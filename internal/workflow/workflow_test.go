@@ -707,3 +707,41 @@ func TestImplementationMergeRequiresPersistedReceiptOnCurrentHead(t *testing.T) 
 		})
 	}
 }
+
+func TestEmptyRollupRequiresEvidenceOfAbsentCI(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, workflows, protected, rules string
+		want                              bool
+	}{
+		{"checks can still register", "1", "false", "[]", false},
+		{"unknown workflow count", "", "false", "[]", false},
+		{"branch protection requires checks", "0", "true", "[]", false},
+		{"ruleset requires CI", "0", "false", `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"test"}]}}]`, false},
+		{"no CI configured", "0", "false", "[]", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := GitHub{Runner: fakeRunner(func(_ context.Context, c execx.Command) (execx.Result, error) {
+				args := strings.Join(c.Args, " ")
+				var out string
+				switch {
+				case strings.Contains(args, "actions/workflows"):
+					out = tc.workflows
+				case strings.Contains(args, "/protection"):
+					out = "true"
+				case strings.Contains(args, "--jq .protected"):
+					out = tc.protected
+				case strings.Contains(args, "rules/branches"):
+					out = tc.rules
+				default:
+					t.Fatalf("unexpected GitHub command %s", args)
+				}
+				return execx.Result{Stdout: out}, nil
+			})}
+			got, err := g.confirmNoCI(t.Context(), "acme/repo", "main")
+			if err != nil || got != tc.want {
+				t.Fatalf("got %t, %v", got, err)
+			}
+		})
+	}
+}

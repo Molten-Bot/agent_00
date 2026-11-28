@@ -1352,6 +1352,17 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 			}
 		}
 	}
+	// Charge the completed repair before the push. A restart after GitHub
+	// accepts it must not grant another repair on the new head.
+	if repo.IssueClaimBranch && repo.ReviewRepairPass > 0 && repo.PRURL != "" {
+		head, err := h.currentHead(ctx, *repo)
+		if err != nil {
+			return ExitGit, "git", err
+		}
+		if err := h.savePublishedReviewRepair(*repo, head, capturedReviewPolicy(cfg, h.FinalReviewPasses)); err != nil {
+			return ExitGit, "git", err
+		}
+	}
 	if exitCode, stage, err := h.pushWithSyncAndConflictResolution(
 		ctx,
 		repo,
@@ -1512,7 +1523,7 @@ checkHeadAttempt:
 			if h.ResumeIssueWorkspace {
 				policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
 				if repo.ReviewRepairPass == 0 {
-					repo.ReviewRepairPass, err = h.loadReviewRepairPass(*repo, checkHead, policy)
+					repo.ReviewRepairPass, err = h.loadReviewRepairPass(ctx, *repo, policy)
 					if err != nil {
 						return ExitPR, "checks", err
 					}
@@ -4931,7 +4942,7 @@ func (h Harness) runFinalReviewCycle(
 		patch = reviewContext.DraftPatch
 		if h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
-			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1)
+			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)
 			if err != nil {
 				return ExitPR, "review", fmt.Errorf("load retained clean review: %w", err)
 			}

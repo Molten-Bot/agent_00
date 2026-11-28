@@ -21,6 +21,8 @@ const draftPatchCommitsQuery = "{base: .base.sha, head: .head.sha, baseRef: .bas
 
 var errDraftPatchTooLarge = fmt.Errorf("%w: reviewed patch evidence exceeds the %d-byte file limit; reduce the patch size and retry", ErrReviewPending, maxDraftPatchBytes)
 
+var ErrDraftBaseChanged = fmt.Errorf("%w: reviewed patch evidence has a stale draft base; collect a fresh review and retry", ErrReviewPending)
+
 type draftPatchCommits struct {
 	Base string `json:"base"`
 	Head string `json:"head"`
@@ -136,7 +138,7 @@ func (p *draftReviewPatch) checkCommits(commits draftPatchCommits) error {
 		return fmt.Errorf("reviewed patch evidence does not match the current draft head: %w", ErrReviewHeadChanged)
 	}
 	if commits.Base == "" || p.commits.Base != commits.Base {
-		return fmt.Errorf("%w: reviewed patch evidence has a stale draft base; collect a fresh review and retry", ErrReviewPending)
+		return ErrDraftBaseChanged
 	}
 	return nil
 }

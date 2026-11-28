@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -376,9 +377,10 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 	if p.MergeStateStatus == "CLEAN" && !slices.ContainsFunc(p.StatusCheckRollup, func(check githubutil.StatusCheck) bool {
 		return check.Name != githubutil.ReviewCheckName && check.Context != githubutil.ReviewCheckName
 	}) {
-		// GitHub confirms a passing commit status even when there are no CI
-		// results. The separate review and merge gates still verify the head.
-		i.ChecksPassed = true
+		i.ChecksPassed, err = g.confirmNoCI(ctx, repo, p.BaseRefName)
+		if err != nil {
+			return Item{}, err
+		}
 	}
 	if !needs.Reviews {
 		return i, nil
@@ -391,6 +393,34 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 		return Item{}, err
 	}
 	return i, nil
+}
+
+// A CLEAN mergeability snapshot can precede check registration. Accept an
+// empty rollup only with independent evidence that no CI is configured.
+func (g GitHub) confirmNoCI(ctx context.Context, repo, base string) (bool, error) {
+	if base == "" {
+		return false, nil
+	}
+	workflows, err := g.command(ctx, "api", "repos/"+repo+"/actions/workflows?per_page=1", "--jq", ".total_count")
+	if err != nil || strings.TrimSpace(workflows) != "0" {
+		return false, err
+	}
+	protected, err := g.command(ctx, "api", "repos/"+repo+"/branches/"+url.PathEscape(base), "--jq", ".protected")
+	if err != nil {
+		return false, err
+	}
+	switch strings.TrimSpace(protected) {
+	case "false":
+	case "true":
+		raw, err := g.command(ctx, "api", "repos/"+repo+"/branches/"+url.PathEscape(base)+"/protection", "--jq", "has(\"required_status_checks\") and (.required_status_checks != null)")
+		if err != nil || strings.TrimSpace(raw) != "false" {
+			return false, err
+		}
+	default:
+		return false, nil
+	}
+	names, err := githubutil.RequiredBranchRuleStatusChecks(ctx, g.command, repo, base)
+	return len(names) == 0 && err == nil, err
 }
 
 var errMergePending = errors.New("GitHub did not confirm the pull request merged")

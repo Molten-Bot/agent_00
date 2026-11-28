@@ -126,6 +126,8 @@ func TestPrepareDraftReviewPatchBoundsArtifact(t *testing.T) {
 }
 
 func TestClaimedIssueDraftHandoff(t *testing.T) {
+	// Only local bare remotes are valid in this fixture, even on authenticated CI hosts.
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	credentialKeys := []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_CONFIG_DIR", "SSH_AUTH_SOCK", reviewCheckTokenEnv}
 	for _, key := range credentialKeys {
 		t.Setenv(key, "test-token")
@@ -167,6 +169,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		filesPartial           bool
 		filesTruncated         bool
 		largePatch             bool
+		advanceBaseOnRetry     bool
+		advanceHeadOnRetry     bool
+		legacyCheckpoint       bool
 		baseMoved              bool
 		baseMovedAfterEvidence bool
 		publishedBaseMoved     bool
@@ -176,6 +181,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairStillHasFindings bool
 		delivery               bool
 		noCI                   bool
+		lateCI                 bool
 		operatorMerge          bool
 		mergedDuringEvidence   bool
 		mergedOnEvidencePoll   bool
@@ -212,9 +218,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
+		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
+		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
+		{name: "review fresh base on retained head", answer: localSuccess, change: true, retry: true, advanceBaseOnRetry: true, wantExit: ExitPR},
 		{name: "deliver repair after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR},
 		{name: "stop repairs at captured limit after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, repairStillHasFindings: true, delivery: true, wantExit: ExitPR},
 		{name: "restore early readiness while checks are pending", answer: localSuccess, change: true, earlyReady: true},
@@ -364,7 +374,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					cmd.Args = append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, cmd.Args...)
 					res, err := (execx.OSRunner{}).Run(ctx, cmd)
-					if err == nil && tc.repair && repairs > 0 && strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
+					if err == nil && ((tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) && strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
 						head := git(remote, "rev-parse", branch)
 						if head != api.head {
 							headBeforeRepair, api.head = api.head, head
@@ -432,7 +442,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if slices.Equal(tc.checkRollups, []string{"[]"}) && !strings.Contains(cmd.Stdin, "Configured CI check names:\n[]") {
 							t.Error("verification prompt omitted the empty configured check list")
 						}
-						if tc.retry && verifications == 1 {
+						if tc.advanceBaseOnRetry && verifications == 1 {
+							git(seed, "commit", "--allow-empty", "-m", "advance main")
+							git(seed, "push", remote, "main")
+							liveBase = git(seed, "rev-parse", "HEAD")
+							base = liveBase
+						} else if tc.retry && verifications == 1 {
 							return execx.Result{Stdout: `{"status":"blocked","evidence":"The requested change needs additional evidence"}`}, nil
 						}
 						if tc.verifierBlocked {
@@ -595,6 +610,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						draft = slices.Contains(cmd.Args, "--undo")
 						return execx.Result{}, nil
+					case args == "api repos/acme/repo/actions/workflows?per_page=1 --jq .total_count":
+						if tc.lateCI {
+							return execx.Result{Stdout: "1"}, nil
+						}
+						return execx.Result{Stdout: "0"}, nil
+					case args == "api repos/acme/repo/branches/main --jq .protected":
+						return execx.Result{Stdout: "false"}, nil
 					case args == "api repos/acme/repo/branches/main/protection/required_status_checks":
 						if tc.timeoutSnapshot != "" {
 							timeoutPolicyRead = timeoutSnapshots > 0
@@ -749,7 +771,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						mergeState := "CLEAN"
 						if tc.delivery && strings.Contains(args, "statusCheckRollup,mergeStateStatus") && !mergeChecksReady {
-							if tc.noCI {
+							if tc.lateCI {
+								rollup = "[]"
+							} else if tc.noCI {
 								mergeState = "BLOCKED"
 							} else {
 								rollup = `[{"name":"CI","status":"IN_PROGRESS"}]`
@@ -1067,7 +1091,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					return
 				}
 			}
-			if tc.headMoved || tc.evidenceOutage {
+			if tc.advanceBaseOnRetry && !errors.Is(result.Err, ErrDraftBaseChanged) {
+				t.Fatalf("expected retryable stale base, got %v", result.Err)
+			}
+			if tc.legacyCheckpoint {
+				if err := os.Remove(filepath.Join(h.IssueWorkspaceDir, "review-repair.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if tc.headMoved || tc.evidenceOutage || tc.advanceHeadOnRetry {
 				// Advance the real branch before recovery. The earlier clean review
 				// must not be replayed against the new remote commit.
 				git(seed, "fetch", remote, branch)
@@ -1081,7 +1114,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				git(remote, "update-ref", "refs/pull/42/head", api.head)
 			}
 			wantReviews := 1
-			if tc.headMoved || tc.evidenceOutage || tc.repair {
+			if tc.headMoved || tc.evidenceOutage || tc.repair || tc.advanceBaseOnRetry {
 				wantReviews = 2
 			}
 			wantVerifications := 1
@@ -1166,7 +1199,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.readyDuringVerifier && (draftRestorations != 1 || reviewerRuns != 1) {
 				t.Fatalf("late readiness triggered %d draft restorations and %d reviewer runs", draftRestorations, reviewerRuns)
 			}
-			if tc.retry && reviewerRuns != 1 {
+			if tc.retry && reviewerRuns != wantReviews {
 				t.Fatalf("same-head verification retry invoked the reviewer %d times", reviewerRuns)
 			}
 			if tc.earlyReady && verificationPolicyReads != 3 {
@@ -1204,5 +1237,28 @@ func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, 
 			return "issue-task", nil
 		},
 		Status: func(string) workflow.Outcome { return workflow.Outcome{Status: "running"} },
+	}
+}
+
+func TestSavedReviewRequiresSameBaseAndPatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	r := githubutil.ReviewReceipt{PRURL: "https://github.com/acme/repo/pull/1", Head: "head", Run: filepath.Base(dir), Pass: 1, ReviewID: 42, URL: "review", Result: json.RawMessage(cleanReviewOutput)}
+	patch := draftReviewPatch{commits: draftPatchCommits{Base: "base", Head: r.Head}, digest: sha256.Sum256([]byte("reviewed change"))}
+	key := reviewJournalKey(r, &patch)
+	r.Marker = "<!-- agent00-review " + key + " -->"
+	if err := saveReviewJournal(filepath.Join(dir, "review-"+key+".receipt.json"), r); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		base, text string
+		want       bool
+	}{{"base", "reviewed change", true}, {"new-base", "reviewed change", false}, {"base", "different change", false}} {
+		patch.commits.Base = tc.base
+		patch.digest = sha256.Sum256([]byte(tc.text))
+		got, err := savedCleanReviewReceipt(dir, r.PRURL, r.Head, r.Policy, 1, &patch)
+		if err != nil || (got != nil) != tc.want {
+			t.Fatalf("base=%s patch=%s reused=%t err=%v", tc.base, tc.text, got != nil, err)
+		}
 	}
 }

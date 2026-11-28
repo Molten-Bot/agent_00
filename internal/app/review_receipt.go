@@ -117,21 +117,8 @@ func (h Harness) publishSubmittedReview(
 		}
 	}
 	receipt.Result, _ = json.Marshal(outcome)
-	identity := struct {
-		PR, Head, Run string
-		Pass          int
-		Policy        githubutil.ReviewPolicy
-		Base          string `json:",omitempty"`
-		PatchSHA256   string `json:",omitempty"`
-	}{PR: prURL, Head: head, Run: receipt.Run, Pass: pass, Policy: receipt.Policy}
-	if patch := review.DraftPatch; patch != nil {
-		// A draft retry can reuse the submitted review only for the same patch.
-		identity.Base = patch.commits.Base
-		identity.PatchSHA256 = fmt.Sprintf("%x", patch.digest)
-	}
-	encodedIdentity, _ := json.Marshal(identity)
+	key := reviewJournalKey(receipt, review.DraftPatch)
 	receipt.Policy.CheckAppID = appID
-	key := fmt.Sprintf("%x", sha256.Sum256(encodedIdentity))
 	receipt.Marker = "<!-- agent00-review " + key + " -->"
 	journal := filepath.Join(runDir, "review-"+key+".pending.json")
 	final := filepath.Join(runDir, "review-"+key+".receipt.json")
@@ -271,9 +258,27 @@ func (h Harness) publishSubmittedReview(
 	return receipt, nil
 }
 
+func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch) string {
+	identity := struct {
+		PR, Head, Run string
+		Pass          int
+		Policy        githubutil.ReviewPolicy
+		Base          string `json:",omitempty"`
+		PatchSHA256   string `json:",omitempty"`
+	}{PR: receipt.PRURL, Head: receipt.Head, Run: receipt.Run, Pass: receipt.Pass, Policy: receipt.Policy}
+	if patch != nil {
+		// A draft retry can reuse the submitted review only for the same patch.
+		identity.Base = patch.commits.Base
+		identity.PatchSHA256 = fmt.Sprintf("%x", patch.digest)
+	}
+	identity.Policy.CheckAppID = 0 // Enforcement is attached after the write identity is computed.
+	encodedIdentity, _ := json.Marshal(identity)
+	return fmt.Sprintf("%x", sha256.Sum256(encodedIdentity))
+}
+
 // A resumed verification can reuse a clean review on the same published head.
 // The review write journal is already tied to the retained issue workspace.
-func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.ReviewPolicy, maxPass int) (*githubutil.ReviewReceipt, error) {
+func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.ReviewPolicy, maxPass int, patch *draftReviewPatch) (*githubutil.ReviewReceipt, error) {
 	entries, err := os.ReadDir(runDir)
 	if err != nil {
 		return nil, err
@@ -292,7 +297,7 @@ func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.Revie
 			continue
 		}
 		key := strings.TrimSuffix(strings.TrimPrefix(name, "review-"), ".receipt.json")
-		if receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
+		if key != reviewJournalKey(receipt, patch) || receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
 			receipt.PRURL != prURL || receipt.Head != head || receipt.Run != filepath.Base(runDir) ||
 			receipt.Policy.Hash != policy.Hash || receipt.Policy.Complexity != policy.Complexity ||
 			receipt.Policy.FixPasses != policy.FixPasses || receipt.Pass < 1 || receipt.Pass > maxPass {
@@ -322,11 +327,11 @@ func (h Harness) savePublishedReviewRepair(repo repoWorkspace, head string, poli
 	return nil
 }
 
-// Only continue the fix budget for the same published repair and policy.
-func (h Harness) loadReviewRepairPass(repo repoWorkspace, head string, policy githubutil.ReviewPolicy) (int, error) {
+// A new head requires fresh evidence but does not replenish the task’s fix budget.
+func (h Harness) loadReviewRepairPass(ctx context.Context, repo repoWorkspace, policy githubutil.ReviewPolicy) (int, error) {
 	raw, err := os.ReadFile(h.reviewRepairProgressPath(repo))
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return h.legacyRepairPass(ctx, repo, policy)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("load published review repair: %w", err)
@@ -335,11 +340,51 @@ func (h Harness) loadReviewRepairPass(repo repoWorkspace, head string, policy gi
 	if err := json.Unmarshal(raw, &progress); err != nil {
 		return 0, fmt.Errorf("decode published review repair: %w", err)
 	}
-	if progress.PRURL != repo.PRURL || progress.Head != head || progress.Policy != policy ||
+	if progress.PRURL != repo.PRURL || progress.Policy != policy ||
 		progress.Pass < 1 || progress.Pass > policy.FixPasses {
 		return 0, nil
 	}
 	return progress.Pass, nil
+}
+
+// Older releases recorded native findings and repair commits but no budget.
+func (h Harness) legacyRepairPass(ctx context.Context, repo repoWorkspace, policy githubutil.ReviewPolicy) (int, error) {
+	dir := filepath.Dir(h.reviewRepairProgressPath(repo))
+	files, err := filepath.Glob(filepath.Join(dir, "review-*.receipt.json"))
+	if err != nil {
+		return 0, err
+	}
+	reviewed := map[string]bool{}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return 0, err
+		}
+		var r githubutil.ReviewReceipt
+		if err := json.Unmarshal(data, &r); err != nil {
+			return 0, err
+		}
+		r.Policy.CheckAppID = 0
+		if r.PRURL == repo.PRURL && r.Run == filepath.Base(dir) && r.Policy == policy && r.ReviewID > 0 && !r.Clean() {
+			reviewed[r.Head] = true
+		}
+	}
+	if len(reviewed) == 0 {
+		return 0, nil
+	}
+	log, err := h.runCommand(ctx, "git", gitCommand(repo.Dir, "log", "--first-parent", "--format=%P%x09%s", "--grep=(review fix pass ", "HEAD", "--"))
+	if err != nil {
+		return 0, err
+	}
+	pass := 0
+	for _, line := range strings.Split(log.Stdout, "\n") {
+		parent, subject, _ := strings.Cut(line, "\t")
+		if reviewed[parent] && strings.HasSuffix(strings.TrimSpace(subject), ")") {
+			pass++
+			delete(reviewed, parent)
+		}
+	}
+	return min(pass, policy.FixPasses), nil
 }
 
 func saveReviewJournal(path string, value any) error {
