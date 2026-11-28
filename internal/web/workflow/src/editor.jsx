@@ -39,6 +39,7 @@ import "@xyflow/react/style.css";
 import "./style.css";
 import { ReviewPasses } from "./review-passes.jsx";
 import { ComplexitySlider } from "./complexity-slider.jsx";
+import { MergeMethodSlider } from "./merge-method-slider.jsx";
 import { ScheduleInterval } from "./schedule-interval.jsx";
 import { RepositoryPicker } from "./repository-picker.jsx";
 import { actionFailedEvent, events, newWorkflow, diagram, replaceDefinition, workflowTemplates, workflowSettings, incompleteWorkflow, automaticLayout } from "./model.js";
@@ -1374,16 +1375,10 @@ function Editor({ defaultComplexity, customEnabled }) {
                     value={current.merge.enabled}
                     onChange={(v) => updateMerge("enabled", v)}
                   />
-                  <Field label="Merge method">
-                    <select
-                      value={current.merge.method}
-                      onChange={(e) => updateMerge("method", e.target.value)}
-                    >
-                      {["squash", "merge", "rebase"].map((m) => (
-                        <option key={m}>{m}</option>
-                      ))}
-                    </select>
-                  </Field>
+                  <MergeMethodSlider
+                    value={current.merge.method}
+                    onChange={(value) => updateMerge("method", value)}
+                  />
                   <Toggle
                     label="Require human approval"
                     value={current.merge.requireApproval}
@@ -1394,11 +1389,6 @@ function Editor({ defaultComplexity, customEnabled }) {
                     value={current.merge.deleteBranch}
                     onChange={(v) => updateMerge("deleteBranch", v)}
                   />
-                  <p className="wf-muted">
-                    Waits for successful checks, a ready PR, and no requested
-                    changes. GitHub branch protection still applies.
-                    Repositories without checks remain waiting.
-                  </p>
                 </>
               )}
             </>

@@ -81,6 +81,40 @@ test('Repository settings show an icon-only GitHub link for the workflow reposit
  await link.locator('img[src="/static/logos/github.svg"]').evaluate(img=>img.decode());
  assert.equal(await panel.getByText('The repository filter and commit signing settings apply to every workflow.',{exact:true}).count(),0);
 });
+test('Merge method slider saves keyboard and icon selections', async t => {
+ const {page,getDocument}=await openEditor(t);
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Issue to merge',exact:true}).click();
+ await waitForSaved(page);
+ const mergeNode=page.locator('.react-flow__node[data-id="merge"]');
+ const panel=page.getByRole('complementary',{name:'Step settings'});
+ const slider=panel.getByRole('slider',{name:'Merge method'});
+ const methods=panel.getByRole('group',{name:'Merge methods'});
+ const selected=methods.getByRole('button',{pressed:true});
+ await mergeNode.click();
+ assert.equal(await slider.getAttribute('aria-valuetext'),'Squash');
+ assert.equal(await selected.textContent(),'Squash');
+ assert.equal(await methods.locator('svg.lucide').count(),3);
+ assert.equal(await panel.getByText(/Waits for successful checks/).count(),0);
+
+ await slider.press('ArrowRight');
+ await waitForSaved(page);
+ assert.equal(await slider.getAttribute('aria-valuetext'),'Merge');
+ assert.equal(await selected.textContent(),'Merge');
+ assert.equal(getDocument().workflows[0].merge.method,'merge');
+
+ await methods.getByRole('button',{name:'Rebase'}).click();
+ await waitForSaved(page);
+ assert.equal(await slider.getAttribute('aria-valuetext'),'Rebase');
+ assert.deepEqual(getDocument().workflows[0].merge,{enabled:true,method:'rebase',requireApproval:true,deleteBranch:true});
+
+ await page.reload();
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Issue to merge, acme/repo, Paused',exact:true}).click();
+ await mergeNode.click();
+ assert.equal(await slider.getAttribute('aria-valuetext'),'Rebase');
+ assert.equal(await selected.textContent(),'Rebase');
+});
 test('Agent task updates its SVG when the active harness changes',async t=>{
  let finishAuth;
  const auth=new Promise(resolve=>{finishAuth=resolve});
