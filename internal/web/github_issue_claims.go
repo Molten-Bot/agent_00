@@ -1110,7 +1110,8 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	runIssue := *run.GitHubIssue
 	run.GitHubIssue = &runIssue
 	runIssue.Claim = claim
-	resumeReview := previous.Outcome == workflow.OutcomeReviewPending && previous.PRVerification == "" &&
+	resumeReview := previous.Outcome == workflow.OutcomeReviewPending &&
+		(previous.PRVerification == "" || isDraftReviewRefresh(previous)) &&
 		verificationPRURL != "" && run.Workflow != nil
 	if metadataRetry || resumeReview {
 		if verificationPRURL == "" || run.Workflow == nil {
@@ -1197,6 +1198,7 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		record.CheckoutComplete = record.CheckoutComplete || previous.CheckoutComplete || previous.PublicationReady
 		record.PublicationReady = previous.PublicationReady
 		record.PRVerification = previous.PRVerification
+		record.CompletedPRVerification = previous.CompletedPRVerification
 		record.PRURL = verificationPRURL
 		if (record.PRVerification != "" || resumeReview) && previous.InstanceID == record.InstanceID {
 			record.RequestID = previous.RequestID

@@ -425,6 +425,10 @@ func (g GitHub) confirmNoCI(ctx context.Context, repo, base string) (bool, error
 
 var errMergePending = errors.New("GitHub did not confirm the pull request merged")
 
+func (g GitHub) CheckReviewBase(ctx context.Context, receipt githubutil.ReviewReceipt) error {
+	return githubutil.VerifyReviewBase(githubutil.WithCaller(ctx, "workflow_review"), g.command, receipt)
+}
+
 func (g GitHub) Merge(ctx context.Context, r Run) error {
 	ctx = githubutil.WithCaller(ctx, "workflow_merge")
 	if r.MergeHead == "" {
@@ -434,10 +438,14 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 	if err != nil {
 		return err
 	}
+	var receipt *githubutil.ReviewReceipt
 	if r.requiresReview() || appID > 0 {
-		receipt := r.cleanReviewReceipt(r.Outcome)
+		receipt = r.cleanReviewReceipt(r.Outcome)
 		if receipt == nil || receipt.Head != r.MergeHead {
 			return fmt.Errorf("waiting for a submitted clean review on the current pull request head")
+		}
+		if r.isDraftHandoff(receipt) && (receipt.Base == "" || receipt.BaseBranch == "") {
+			return githubutil.ErrReviewBaseChanged
 		}
 		if err := githubutil.VerifyPublishedReviewCheck(ctx, g.command, *receipt); err != nil {
 			return err
@@ -446,7 +454,8 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 			return err
 		}
 		if !r.Workflow.Merge.DeleteBranch {
-			return githubutil.MergeReviewedHead(ctx, g.command, *receipt, r.Workflow.Merge.Method)
+			err := githubutil.MergeReviewedHead(ctx, g.command, *receipt, r.Workflow.Merge.Method)
+			return g.classifyMergeFailure(ctx, receipt, err)
 		}
 	} else if err := githubutil.VerifyReviewThreads(ctx, g.command, r.PRURL, r.MergeHead); err != nil {
 		return err
@@ -456,7 +465,7 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 		args = append(args, "--delete-branch")
 	}
 	if _, err = g.command(ctx, args...); err != nil {
-		return err
+		return g.classifyMergeFailure(ctx, receipt, err)
 	}
 	raw, err := g.command(ctx, "pr", "view", r.PRURL, "--repo", r.Item.Repository, "--json", "state")
 	if err != nil {
@@ -474,6 +483,15 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 	default:
 		return errors.Join(errMergePending, errAppMergeVerificationPending)
 	}
+}
+
+func (g GitHub) classifyMergeFailure(ctx context.Context, receipt *githubutil.ReviewReceipt, err error) error {
+	if err != nil && receipt != nil && receipt.Base != "" {
+		if baseErr := githubutil.VerifyReviewBase(ctx, g.command, *receipt); errors.Is(baseErr, githubutil.ErrReviewBaseChanged) {
+			return errors.Join(baseErr, err)
+		}
+	}
+	return err
 }
 
 // CanonicalRepository accepts the forms used by the harness's run config.

@@ -203,6 +203,9 @@ func TestIssueExecutionClearsVerificationOnlyOnVerifiedCompletion(t *testing.T) 
 			if err != nil || got.Outcome != tc.state || got.PRVerification != tc.want {
 				t.Fatalf("saved outcome=%q verification=%q error=%v, want %q and %q", got.Outcome, got.PRVerification, err, tc.state, tc.want)
 			}
+			if tc.state == "completed" && tc.passed && got.CompletedPRVerification != requirement {
+				t.Fatalf("accepted verification instructions were lost: %+v", got)
+			}
 		})
 	}
 }

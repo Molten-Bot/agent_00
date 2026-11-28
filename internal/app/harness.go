@@ -519,7 +519,7 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		if err != nil {
 			return h.failWithRepos(code, stage, err, runDir, published)
 		}
-		if h.IssueChecksPRURL != "" && published[0].PRAlreadyMerged {
+		if (h.IssueChecksPRURL != "" || (issueClaim != nil && h.IssuePRVerification != "")) && published[0].PRAlreadyMerged {
 			return buildResult(runDir, published, false)
 		}
 		repos = published
@@ -2078,6 +2078,7 @@ type prStateView struct {
 	Title          string `json:"title"`
 	State          string `json:"state"`
 	MergedAt       string `json:"mergedAt"`
+	IsDraft        bool   `json:"isDraft"`
 	BaseRefName    string `json:"baseRefName"`
 	HeadRefName    string `json:"headRefName"`
 	HeadRefOID     string `json:"headRefOid"`
@@ -2146,8 +2147,8 @@ func (h Harness) recreatePullRequestIfClosed(ctx context.Context, repo *repoWork
 	return true, nil
 }
 
-func (h Harness) loadPullRequestState(ctx context.Context, repoDir, prURL string) (prStateView, error) {
-	res, err := h.runCommand(ctx, "pr", prStateViewCommand(repoDir, prURL))
+func (h Harness) loadPullRequestState(ctx context.Context, repoDir, prURL string, extraFields ...string) (prStateView, error) {
+	res, err := h.runCommand(ctx, "pr", prStateViewCommand(repoDir, prURL, extraFields...))
 	if err != nil {
 		return prStateView{}, commandErrorWithDetails(
 			fmt.Sprintf("load pull request state for %s", prURL),

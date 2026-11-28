@@ -474,7 +474,10 @@ func (h Harness) ResumeReviewGate(ctx context.Context, receipt githubutil.Review
 }
 
 func (h Harness) resumeReviewGate(ctx context.Context, repo repoWorkspace, receipt githubutil.ReviewReceipt, gate *githubutil.PendingReviewGate) error {
-	if !gate.ThreadsReconciled {
+	if !gate.ThreadsReconciled && len(receipt.VerifiedThreads) > 0 {
+		if err := githubutil.VerifyReviewBase(ctx, h.reviewGH(repo.Dir, gate.Sanitize), receipt); err != nil {
+			return err
+		}
 		if err := githubutil.ReconcileVerifiedReviewThreads(ctx, h.reviewGH(repo.Dir, gate.Sanitize), receipt); err != nil {
 			return err
 		}

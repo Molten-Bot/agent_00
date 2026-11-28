@@ -206,6 +206,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 		if state != "completed" {
 			record.Incident = "missing_pr"
 		} else if result.PRVerificationPassed {
+			record.CompletedPRVerification = record.PRVerification
 			record.PRVerification = ""
 		}
 		if result.PRURL != "" {

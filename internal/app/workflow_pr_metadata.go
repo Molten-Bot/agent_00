@@ -112,6 +112,11 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 		repo.RequiredBranch = normalizeBranchRef(state.HeadRefName)
 		repo.PRVerification = h.IssuePRVerification
 		repo.ReviewRequired = repo.PRVerification != ""
+		if repo.ReviewRequired && h.IssueChecksPRURL == "" && !state.IsDraft {
+			if err := h.ensurePullRequestDraft(ctx, repoWorkspace{PRURL: repo.PRURL}, "pr_verification"); err != nil {
+				return published, ExitPR, "pr_verification", err
+			}
+		}
 		if h.OnPRTitle != nil {
 			h.OnPRTitle(state.URL, state.Title)
 		}
@@ -141,15 +146,20 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 
 func (h Harness) loadWorkflowPRToResume(ctx context.Context, cfg config.Config, target string) (prStateView, error) {
 	repository := githubutil.PullRequestRepository(target)
-	loadState := h.loadPullRequestState
-	if h.IssueChecksPRURL != "" {
-		loadState = h.loadCheckPRState
+	var state prStateView
+	var err error
+	switch {
+	case h.IssueChecksPRURL != "":
+		state, err = h.loadCheckPRState(ctx, "", target)
+	case h.IssuePRVerification != "":
+		state, err = h.loadPullRequestState(ctx, "", target, "isDraft")
+	default:
+		state, err = h.loadPullRequestState(ctx, "", target)
 	}
-	state, err := loadState(ctx, "", target)
 	if err != nil {
 		return prStateView{}, err
 	}
-	if h.IssueChecksPRURL != "" && pullRequestStateIsMerged(state) {
+	if (h.IssueChecksPRURL != "" || h.IssuePRVerification != "") && pullRequestStateIsMerged(state) {
 		return state, nil
 	}
 	if !pullRequestStateIsOpen(state) || state.HeadRefName == "" || state.BaseRefName == "" ||

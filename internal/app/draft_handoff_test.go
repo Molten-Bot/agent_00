@@ -176,7 +176,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		baseMovedAfterEvidence bool
 		publishedBaseMoved     bool
 		concurrentDelivery     bool
-		baseMovedBeforeMerge   bool
+		unknownMergeability    bool
+		deliveryRefresh        string
 		mergedAtReview         string
 		repair                 bool
 		repairHeadLag          int
@@ -228,7 +229,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
 		{name: "review fresh base on retained head", answer: localSuccess, change: true, retry: true, advanceBaseOnRetry: true, wantExit: ExitPR},
 		{name: "refresh repaired draft after concurrent delivery", answer: localSuccess, change: true, repair: true, delivery: true, concurrentDelivery: true},
-		{name: "block merge when the base moves after readiness", answer: localSuccess, change: true, delivery: true, baseMovedBeforeMerge: true},
+		{name: "refresh repaired draft while GitHub recomputes mergeability", answer: localSuccess, change: true, repair: true, delivery: true, concurrentDelivery: true, unknownMergeability: true},
+		{name: "refresh when the base moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "waiting"},
+		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
+		{name: "refresh a legacy receipt without base fields", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "legacy"},
+		{name: "refresh when GitHub rejects a merge on the moved base", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "rejected merge"},
 		{name: "deliver repair after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR},
 		{name: "stop repairs at captured limit after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, repairStillHasFindings: true, delivery: true, wantExit: ExitPR},
 		{name: "restore early readiness while checks are pending", answer: localSuccess, change: true, earlyReady: true},
@@ -328,7 +333,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var draftRestorations, reviewerRuns, verificationPolicyReads int
 			var repairs, repairHeadReads, merges int
 			var headBeforeRepair string
-			var merged, mergeChecksReady bool
+			var merged, mergeChecksReady, refreshedDelivery bool
+			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness"
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
 			var lastWait string
@@ -377,20 +383,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("metadata mutation preceded saved retry target")
 				}
 				switch {
-				case tc.concurrentDelivery && originalReview.ID > 0 && cmd.Name == "gh" && strings.Contains(args, "reviewThreads(first:100"):
+				case verifyThread && originalReview.ID > 0 && cmd.Name == "gh" && strings.Contains(args, "reviewThreads(first:100"):
 					return execx.Result{Stdout: fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"state":"OPEN","headRefOid":%q,"reviewThreads":{"nodes":[
 						{"id":"thread","isResolved":%t,"comments":{"totalCount":1,"nodes":[{"id":"finding","body":"Incorrect output","path":"work.txt","originalLine":1,"viewerDidAuthor":true,
 						"pullRequestReview":{"id":"review","body":%q,"state":"COMMENTED","submittedAt":"2026-11-25T12:00:00Z","viewerDidAuthor":true,"commit":{"oid":%q}}}]}}
 						],"pageInfo":{"hasNextPage":false}}}}}}`, api.head, resolvedThreads == 1, originalReview.Body, originalReview.Head)}, nil
-				case tc.concurrentDelivery && cmd.Name == "gh" && strings.Contains(args, "resolveReviewThread(input:"):
-					if verifications != 1 || api.posts != 3 || !draft || resolvedThreads != 0 || !slices.Contains(cmd.Args, "id=thread") {
+				case verifyThread && cmd.Name == "gh" && strings.Contains(args, "resolveReviewThread(input:"):
+					if api.posts != 3 || !draft || resolvedThreads != 0 || !slices.Contains(cmd.Args, "id=thread") {
 						t.Fatal("thread resolution must follow the refreshed review and draft verification")
 					}
 					resolvedThreads++
 					return execx.Result{Stdout: `{"data":{"resolveReviewThread":{"thread":{"id":"thread","isResolved":true}}}}`}, nil
 				}
 				if res, ok, err := api.handle(cmd); ok {
-					if tc.concurrentDelivery && api.posts == 1 && originalReview.ID == 0 {
+					if verifyThread && api.posts == 1 && originalReview.ID == 0 {
 						if len(api.comments) != 1 {
 							t.Fatal("expected the original inline finding")
 						}
@@ -529,7 +535,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.findings || tc.repairStillHasFindings || (tc.repair && reviewerRuns == 1) {
 							return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output"}]}`}, nil
 						}
-						if tc.concurrentDelivery {
+						if verifyThread {
 							if !strings.Contains(cmd.Stdin, `"thread":`) || !strings.Contains(cmd.Stdin, "+implemented with repair") {
 								t.Fatal("clean review must verify the original finding on the repaired head")
 							}
@@ -572,8 +578,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: `{"state":"MERGED","mergedAt":"2026-11-25T12:00:00Z"}`}, nil
 					case tc.delivery && strings.HasPrefix(args, "api --method PUT repos/acme/repo/pulls/42/merge "):
-						if !mergeChecksReady || merged || draft || ready != 1 || verifications != 1 || api.review.Head != api.head || !slices.Contains(cmd.Args, "sha="+api.head) ||
-							tc.baseMovedBeforeMerge || (tc.concurrentDelivery && resolvedThreads != 1) {
+						if tc.deliveryRefresh == "rejected merge" && !refreshedDelivery {
+							advanceBase()
+							liveBase = base
+							return execx.Result{Stderr: "HTTP 405: Base branch was modified"}, errors.New("exit status 1")
+						}
+						wantVerifications := 1
+						if refreshedDelivery {
+							wantVerifications++
+						}
+						if !mergeChecksReady || merged || draft || ready == 0 || verifications != wantVerifications ||
+							api.review.Head != api.head || !slices.Contains(cmd.Args, "sha="+api.head) ||
+							(tc.deliveryRefresh != "" && !refreshedDelivery) || (verifyThread && resolvedThreads != 1) {
 							t.Fatal("merge must follow draft verification, readiness, and clean review of the published head")
 						}
 						merges++
@@ -832,6 +848,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						mergeable := "MERGEABLE"
 						if tc.concurrentDelivery && liveBase != base && (api.posts == 2 || fileEvidence != "") {
 							mergeable = "CONFLICTING"
+							if tc.unknownMergeability && api.posts == 2 {
+								mergeable = "UNKNOWN"
+							}
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
 					case strings.Contains(args, "api repos/acme/repo/pulls?") && creates > 0:
@@ -979,7 +998,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			tasktiming.Set(timingCtx, tasktiming.App)
 			result := h.Run(timingCtx, cfg)
 			tasktiming.Set(timingCtx, "")
-			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !tc.concurrentDelivery {
+			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread {
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), "task")
 				if err != nil {
 					t.Fatal(err)
@@ -1230,7 +1249,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				t.Fatalf("retry did not preserve and add metadata: labels %v, assignees %v", labels, assignees)
 			}
 			wantReady := 1
-			if tc.keepDraft || tc.concurrentDelivery {
+			if tc.keepDraft || verifyThread {
 				wantReady = 0
 			}
 			if result.Err != nil || result.PRURL != prURL || !result.ReviewRequired || result.ReviewReceipt == nil || !result.PRVerificationPassed ||
@@ -1245,6 +1264,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						refreshLogged, baseWaits, retainedHead, reviewerRuns, result)
 				}
 			}
+			if tc.unknownMergeability && waits != baseWaits {
+				t.Fatalf("stale review waited for mergeability: %d waits, %d for metadata", waits, baseWaits)
+			}
 			if delivery != nil {
 				if tc.repair && (repairs != 1 || reviewerRuns != wantReviews || result.ReviewReceipt.Pass != 2) {
 					t.Fatalf("repair continuation lost its fix budget: repairs=%d, reviews=%d, receipt=%+v", repairs, reviewerRuns, result.ReviewReceipt)
@@ -1254,6 +1276,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				outcome := workflow.Outcome{Status: "succeeded", PRURL: result.PRURL,
 					ReviewReceipt: result.ReviewReceipt, ReviewRequired: result.ReviewRequired, PendingReviewGate: result.PendingReviewGate}
+				if tc.deliveryRefresh == "legacy" {
+					legacy := *outcome.ReviewReceipt
+					legacy.Base, legacy.BaseBranch = "", ""
+					outcome.ReviewReceipt = &legacy
+				}
+				if tc.deliveryRefresh == "readiness" {
+					finish := delivery.FinishReview
+					delivery.FinishReview = func(ctx context.Context, receipt githubutil.ReviewReceipt, gate *githubutil.PendingReviewGate) error {
+						if !refreshedDelivery {
+							advanceBase()
+							liveBase = base
+						}
+						return finish(ctx, receipt, gate)
+					}
+				}
 				if err := delivery.Complete(activation.ID, outcome); err != nil {
 					t.Fatal(err)
 				}
@@ -1263,18 +1300,44 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if tc.concurrentDelivery && (ready != 1 || draft || resolvedThreads != 1) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
 				}
-				if tc.baseMovedBeforeMerge {
-					advanceBase()
-					mergeChecksReady = true
+				if tc.deliveryRefresh != "" {
+					if tc.deliveryRefresh == "waiting" || tc.deliveryRefresh == "legacy" {
+						advanceBase()
+						liveBase = base
+					}
+					if tc.deliveryRefresh == "rejected merge" {
+						mergeChecksReady = true
+					}
 					if err := delivery.Tick(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 					runs, err := delivery.Runs()
-					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID ||
-						!strings.Contains(runs[0].Reason, githubutil.ErrReviewBaseChanged.Error()) || merges != 0 || mergeReceipts != 0 {
-						t.Fatalf("stale base passed the merge gate: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != "issue-task" ||
+						runs[0].Outcome == nil || runs[0].Outcome.Status != workflow.OutcomeReviewPending ||
+						!runs[0].Outcome.DraftReviewRefresh || runs[0].Outcome.ReviewReceipt != nil ||
+						runs[0].Outcome.PendingReviewGate != nil || runs[0].MergeHead != "" || merges != 0 || mergeReceipts != 0 {
+						t.Fatalf("stale base passed the gate or lost its task: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
 					}
-					return
+
+					refreshedDelivery = true
+					h.IssueCheckoutComplete, h.IssuePublicationReady = true, accepted
+					h.IssuePRVerification = savedRequirement
+					cfg.GitHubIssue.Claim.Attempt++
+					cfg.Workflow.ResumePRURL = prURL
+					recovered := h.Run(timingCtx, cfg)
+					if recovered.Err != nil || !recovered.PRVerificationPassed || recovered.PRURL != prURL || recovered.ReviewReceipt == nil ||
+						recovered.ReviewReceipt.Base != base || recovered.ReviewReceipt.Head != retainedHead ||
+						recovered.ReviewReceipt.ReviewID == result.ReviewReceipt.ReviewID ||
+						recovered.ReviewReceipt.Pass != result.ReviewReceipt.Pass || recovered.ReviewReceipt.Policy != result.ReviewReceipt.Policy ||
+						implementations != 1 || creates != 1 || reviewerRuns != wantReviews+1 || verifications != 2 ||
+						(tc.repair && repairs != 1) {
+						t.Fatalf("base refresh lost task, review or repair budget: result=%+v, reviews=%d, verifications=%d, ready=%d, repairs=%d",
+							recovered, reviewerRuns, verifications, ready, repairs)
+					}
+					outcome.ReviewReceipt, outcome.PendingReviewGate = recovered.ReviewReceipt, recovered.PendingReviewGate
+					if err := delivery.Complete(activation.ID, outcome); err != nil {
+						t.Fatal(err)
+					}
 				}
 				wantMerges := 1
 				if tc.operatorMerge {
@@ -1327,7 +1390,7 @@ func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, 
 	gh := workflow.GitHub{Runner: runner}
 	return &workflow.Engine{Store: store, StatePath: filepath.Join(root, "workflow-state.json"),
 		Enabled: func() bool { return true }, Allowed: func(string) bool { return true },
-		Fetch: gh.Fetch, InspectPR: gh.Inspect, InspectPRState: gh.InspectState, Merge: gh.Merge, FinishReview: New(runner).ResumeReviewGate,
+		Fetch: gh.Fetch, InspectPR: gh.Inspect, InspectPRState: gh.InspectState, Merge: gh.Merge, FinishReview: New(runner).ResumeReviewGate, CheckReviewBase: gh.CheckReviewBase,
 		Submit: func(_ context.Context, run workflow.Run) (string, error) {
 			submit(run)
 			return "issue-task", nil

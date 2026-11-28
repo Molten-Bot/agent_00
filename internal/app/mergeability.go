@@ -77,6 +77,17 @@ func (h Harness) probePullRequestMergeability(ctx context.Context, repo repoWork
 			}
 			// Allow GitHub to recompute after the repair push.
 		case "UNKNOWN":
+			// A concurrent delivery can invalidate the reviewed patch while
+			// GitHub is still computing mergeability for the new base.
+			if repo.ReviewedPatch != nil {
+				base, err := h.publishedDraftBase(ctx, repo)
+				if err != nil {
+					return state, err
+				}
+				if base != repo.ReviewedPatch.commits.Base {
+					return state, ErrDraftBaseChanged
+				}
+			}
 		default:
 			return state, fmt.Errorf("unexpected pull request mergeability %q", state.Mergeable)
 		}
@@ -114,6 +125,9 @@ func (h Harness) ensurePullRequestMergeable(
 	h.logf("stage=git status=start action=check_mergeability pr_url=%s", repo.PRURL)
 	state, err := h.probePullRequestMergeability(ctx, *repo, expectedHead, false)
 	if err != nil {
+		if errors.Is(err, ErrReviewPending) {
+			return ExitPR, "pr_verification", err
+		}
 		return ExitPR, "pr", err
 	}
 	if pullRequestStateIsOpen(state.prStateView) && state.Mergeable == "CONFLICTING" {
