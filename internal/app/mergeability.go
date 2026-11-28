@@ -77,6 +77,17 @@ func (h Harness) probePullRequestMergeability(ctx context.Context, repo repoWork
 			}
 			// Allow GitHub to recompute after the repair push.
 		case "UNKNOWN":
+			// A concurrent delivery can invalidate the reviewed patch while
+			// GitHub is still computing mergeability for the new base.
+			if repo.ReviewedPatch != nil {
+				base, err := h.publishedDraftBase(ctx, repo)
+				if err != nil {
+					return state, err
+				}
+				if base != repo.ReviewedPatch.commits.Base {
+					return state, ErrDraftBaseChanged
+				}
+			}
 		default:
 			return state, fmt.Errorf("unexpected pull request mergeability %q", state.Mergeable)
 		}
@@ -114,9 +125,34 @@ func (h Harness) ensurePullRequestMergeable(
 	h.logf("stage=git status=start action=check_mergeability pr_url=%s", repo.PRURL)
 	state, err := h.probePullRequestMergeability(ctx, *repo, expectedHead, false)
 	if err != nil {
+		if errors.Is(err, ErrReviewPending) {
+			return ExitPR, "pr_verification", err
+		}
 		return ExitPR, "pr", err
 	}
 	if pullRequestStateIsOpen(state.prStateView) && state.Mergeable == "CONFLICTING" {
+		if repo.PRVerification != "" {
+			// A conflict reported for a lagging PR snapshot cannot establish
+			// that the published base conflicts with this head.
+			commits, err := h.readDraftPatchState(ctx, *repo)
+			if errors.Is(err, githubutil.ErrReviewInterrupted) {
+				h.recordObservedMerge(repo)
+				return ExitSuccess, "", nil
+			}
+			if err != nil {
+				return ExitPR, "pr_verification", err
+			}
+			base, err := h.publishedDraftBase(ctx, *repo)
+			if err != nil {
+				return ExitPR, "pr_verification", err
+			}
+			if commits.Base != base && repo.ReviewedPatch != nil && repo.ReviewedPatch.commits.Base != base {
+				return ExitPR, "pr_verification", ErrDraftBaseChanged
+			}
+			if commits.Base != base || commits.Head != state.HeadRefOID || commits.Mergeable == nil || *commits.Mergeable {
+				return ExitPR, "pr_verification", ErrDraftBaseMetadataPending
+			}
+		}
 		repairStarted := time.Now()
 		h.logf("stage=merge_conflict status=start action=detect pr_url=%s repo_dir=%s head=%s base_branch=%s",
 			repo.PRURL, repo.RelDir, state.HeadRefOID, state.BaseRefName)

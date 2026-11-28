@@ -17,11 +17,13 @@ import (
 
 const maxDraftPatchBytes = 8 << 20
 
-const draftPatchCommitsQuery = "{base: .base.sha, head: .head.sha, baseRef: .base.ref, headRef: .head.ref, state, merged, draft}"
+const draftPatchCommitsQuery = "{base: .base.sha, head: .head.sha, baseRef: .base.ref, headRef: .head.ref, state, merged, draft, mergeable}"
 
 var errDraftPatchTooLarge = fmt.Errorf("%w: reviewed patch evidence exceeds the %d-byte file limit; reduce the patch size and retry", ErrReviewPending, maxDraftPatchBytes)
 
 var ErrDraftBaseChanged = fmt.Errorf("%w: reviewed patch evidence has a stale draft base; collect a fresh review and retry", ErrReviewPending)
+
+var ErrDraftBaseMetadataPending = fmt.Errorf("%w: waiting for pull request metadata to match the published draft", ErrReviewPending)
 
 type draftPatchCommits struct {
 	Base string `json:"base"`
@@ -171,36 +173,57 @@ func (p *draftReviewPatch) remove() {
 	}
 }
 
-func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspace) error {
-	commits, err := h.loadDraftPatchCommits(ctx, repo)
-	if err != nil {
-		return err
-	}
-	if err := repo.ReviewedPatch.checkCommits(commits); err != nil {
-		return err
-	}
+func (h Harness) publishedDraftBase(ctx context.Context, repo repoWorkspace) (string, error) {
 	if err := h.requireWorkspace(ctx); err != nil {
-		return err
+		return "", err
 	}
 	// PR metadata can lag behind the base ref on origin, where the patch base was fetched.
 	ref := "refs/heads/" + normalizeBranchRef(repo.BaseBranch)
 	remote, err := h.runCommand(ctx, "pr_verification", gitCommand(repo.Dir, "ls-remote", "--heads", publishRemoteOrigin, ref))
 	if err != nil {
-		return fmt.Errorf("%w: confirm published draft base: %w", ErrReviewPending, err)
+		return "", fmt.Errorf("%w: confirm published draft base: %w", ErrReviewPending, err)
 	}
-	commits.Base = remoteBranchHead(remote.Stdout, repo.BaseBranch)
-	if commits.Base == "" {
-		return fmt.Errorf("%w: missing published draft base commit for the reviewed patch", ErrReviewPending)
+	base := remoteBranchHead(remote.Stdout, repo.BaseBranch)
+	if base == "" {
+		return "", fmt.Errorf("%w: missing published draft base commit for the reviewed patch", ErrReviewPending)
 	}
-	return repo.ReviewedPatch.checkCommits(commits)
+	return base, nil
 }
 
-func (h Harness) loadDraftPatchCommits(ctx context.Context, repo repoWorkspace) (draftPatchCommits, error) {
+type draftPatchState struct {
+	draftPatchCommits
+	BaseRef   string `json:"baseRef"`
+	HeadRef   string `json:"headRef"`
+	State     string `json:"state"`
+	Merged    bool   `json:"merged"`
+	Draft     *bool  `json:"draft"`
+	Mergeable *bool  `json:"mergeable"`
+}
+
+func (h Harness) readDraftPatchState(ctx context.Context, repo repoWorkspace) (draftPatchState, error) {
 	endpoint := strings.TrimSuffix(githubutil.ReviewEndpoint(repo.PRURL), "/reviews")
 	cmd := ghCommand(repo.Dir, "api", endpoint, "--jq", draftPatchCommitsQuery)
 	if repo.ReviewSanitize {
 		cmd = commandWithoutGitHubTokenEnv(cmd)
 	}
+	res, err := h.runCheckQuery(ctx, "pr_verification", cmd, checkQueryTimeout)
+	if err != nil {
+		return draftPatchState{}, fmt.Errorf("%w: load current draft base and head commits: %w", ErrReviewPending, err)
+	}
+	var state draftPatchState
+	if json.Unmarshal([]byte(res.Stdout), &state) != nil || state.Base == "" || state.Head == "" || state.Draft == nil {
+		return draftPatchState{}, fmt.Errorf("%w: missing or invalid draft base and head commits for the reviewed patch", ErrReviewPending)
+	}
+	if state.Merged {
+		return draftPatchState{}, errMergedBeforeDraftVerification
+	}
+	if state.State != "open" || state.BaseRef != repo.BaseBranch || state.HeadRef != repo.Branch {
+		return draftPatchState{}, fmt.Errorf("%w: expected the same open pull request and branches when checking reviewed patch evidence", ErrReviewPending)
+	}
+	return state, nil
+}
+
+func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspace) error {
 	sleep := h.Sleep
 	if sleep == nil {
 		sleep = sleepWithContext
@@ -208,49 +231,39 @@ func (h Harness) loadDraftPatchCommits(ctx context.Context, repo repoWorkspace) 
 	confirmRestoredDraft := true
 	poll := newCheckPoll("pr_verification", repo.PRURL)
 	for remaining := h.prChecksWatchTimeout(); ; {
-		res, err := h.runCheckQuery(ctx, "pr_verification", cmd, checkQueryTimeout)
+		state, err := h.readDraftPatchState(ctx, repo)
 		if err != nil {
-			return draftPatchCommits{}, fmt.Errorf("%w: load current draft base and head commits: %w", ErrReviewPending, err)
+			return err
 		}
-		var state struct {
-			draftPatchCommits
-			BaseRef string `json:"baseRef"`
-			HeadRef string `json:"headRef"`
-			State   string `json:"state"`
-			Merged  bool   `json:"merged"`
-			Draft   *bool  `json:"draft"`
+		published, err := h.publishedDraftBase(ctx, repo)
+		if err != nil {
+			return err
 		}
-		if json.Unmarshal([]byte(res.Stdout), &state) != nil || state.Base == "" || state.Head == "" || state.Draft == nil {
-			return draftPatchCommits{}, fmt.Errorf("%w: missing or invalid draft base and head commits for the reviewed patch", ErrReviewPending)
+		if err := repo.ReviewedPatch.checkCommits(draftPatchCommits{Base: published, Head: state.Head}); err != nil {
+			return err
 		}
-		if state.Merged {
-			return draftPatchCommits{}, errMergedBeforeDraftVerification
-		}
-		if state.State != "open" || state.BaseRef != repo.BaseBranch || state.HeadRef != repo.Branch {
-			return draftPatchCommits{}, fmt.Errorf("%w: expected the same open pull request and branches when checking reviewed patch evidence", ErrReviewPending)
+		if state.Base != published {
+			return ErrDraftBaseMetadataPending
 		}
 		if *state.Draft {
-			return state.draftPatchCommits, nil
-		}
-		if err := repo.ReviewedPatch.checkCommits(state.draftPatchCommits); err != nil {
-			return draftPatchCommits{}, err
+			return nil
 		}
 		refreshedAt := time.Now()
 		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {
-			return draftPatchCommits{}, err
+			return err
 		}
 		if confirmRestoredDraft {
 			confirmRestoredDraft = false
 			continue
 		}
 		if remaining <= 0 {
-			return draftPatchCommits{}, errDraftRestoring
+			return errDraftRestoring
 		}
 		h.suspendWorkspace()
 		delay := min(remaining, checkPollDelay(0, 0))
 		poll.report(h, "wait_for_reviewed_head_evidence", repo.ReviewedPatch.commits.Head, nil, refreshedAt, delay)
 		if err := sleep(ctx, delay); err != nil {
-			return draftPatchCommits{}, err
+			return err
 		}
 		remaining -= delay
 	}

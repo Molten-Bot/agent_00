@@ -73,6 +73,9 @@ type IssueClaimRecord struct {
 	NoChangeEvidence bool          `json:"noChangeEvidence,omitempty"`
 	Control          string        `json:"control,omitempty"`
 
+	// CompletedPRVerification retains the accepted instructions for a base refresh.
+	CompletedPRVerification string `json:"completedPrVerification,omitempty"`
+
 	PRRecoveryBlocker string `json:"prRecoveryBlocker,omitempty"`
 
 	// Cross-instance workflow recovery must verify this reservation again before dispatch.

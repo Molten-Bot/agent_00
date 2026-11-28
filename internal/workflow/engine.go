@@ -266,8 +266,9 @@ type Outcome struct {
 	Reason            string                    `json:"reason,omitempty"`
 	CompletedAt       time.Time                 `json:"completedAt,omitzero"`
 
-	PendingReviewGate *githubutil.PendingReviewGate `json:"pendingReviewGate,omitempty"`
-	ReviewRequired    bool                          `json:"reviewRequired,omitempty"`
+	PendingReviewGate  *githubutil.PendingReviewGate `json:"pendingReviewGate,omitempty"`
+	ReviewRequired     bool                          `json:"reviewRequired,omitempty"`
+	DraftReviewRefresh bool                          `json:"draftReviewRefresh,omitempty"`
 	// Accept older journals without using their unacknowledged review verdicts.
 	LegacyReviewClean  bool   `json:"reviewClean,omitempty"`
 	LegacyReviewedHead string `json:"reviewedHead,omitempty"`
@@ -289,6 +290,8 @@ type Engine struct {
 	TimingLog tasktiming.Logf
 
 	FinishReview        func(context.Context, githubutil.ReviewReceipt, *githubutil.PendingReviewGate) error
+	CheckReviewBase     func(context.Context, githubutil.ReviewReceipt) error
+	WakeIssueRecovery   func()
 	InspectPRState      func(context.Context, string, string) (Item, error)
 	RecordReviewOutcome func(string, Outcome) error
 	RecordMerge         func(Run, time.Time) error
@@ -407,6 +410,8 @@ func (e *Engine) logRun(r Run, event string, finishedAt, mergedAt time.Time) {
 		reason = "head_missing"
 	case "Head changed after merge eligibility; a new review is required":
 		reason = "head_changed"
+	case githubutil.ErrReviewBaseChanged.Error():
+		reason = "draft_base_refresh"
 	case "Merge paused: workflow feature, workflow, or repository is disabled":
 		reason = "merge_paused"
 	case "Workflow changed or was disabled before merge":
@@ -938,6 +943,37 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		r.Reason = "Waiting for GitHub quota. " + rate.Error()
 		return true
 	}
+	refreshDraftReview := func() error {
+		outcome := *r.Outcome
+		outcome.Status = OutcomeReviewPending
+		outcome.Reason = githubutil.ErrReviewBaseChanged.Error()
+		outcome.ReviewReceipt = nil
+		outcome.PendingReviewGate = nil
+		outcome.DraftReviewRefresh = true
+		r.Status, r.Reason = awaitingReview, outcome.Reason
+		r.Outcome, r.MergeHead = &outcome, ""
+		if err := finish(); err != nil {
+			return err
+		}
+		if !stale && e.WakeIssueRecovery != nil {
+			e.WakeIssueRecovery()
+		}
+		return nil
+	}
+	checkDraftReviewBase := func(i Item, receipt *githubutil.ReviewReceipt) error {
+		if !r.isDraftHandoff(receipt) {
+			return nil
+		}
+		// Legacy handoff receipts have no proof of which base was reviewed.
+		if receipt.Base == "" || receipt.BaseBranch == "" ||
+			(i.BaseBranch != "" && i.BaseBranch != receipt.BaseBranch) {
+			return githubutil.ErrReviewBaseChanged
+		}
+		if e.CheckReviewBase != nil {
+			return e.CheckReviewBase(ctx, *receipt)
+		}
+		return nil
+	}
 	inspectState := e.InspectPRState
 	if inspectState == nil {
 		inspectState = e.InspectPR
@@ -1238,6 +1274,15 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Reason = "Waiting for a submitted clean review on the current pull request head"
 			return finish()
 		}
+		if err := checkDraftReviewBase(i, receipt); err != nil {
+			if errors.Is(err, githubutil.ErrReviewBaseChanged) {
+				return refreshDraftReview()
+			}
+			if !waitForQuota(err) {
+				r.Reason = "Review writeback pending: " + err.Error()
+			}
+			return finish()
+		}
 		if i.HeadSHA != receipt.Head {
 			r.Reason = "Head changed after merge eligibility; a new review is required"
 			return finish()
@@ -1260,6 +1305,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		outcome.PendingReviewGate = &gate
 		r.Outcome = &outcome
 		switch {
+		case errors.Is(err, githubutil.ErrReviewBaseChanged) && r.isDraftHandoff(receipt):
+			return refreshDraftReview()
 		case errors.Is(err, githubutil.ErrReviewInterrupted) && r.Item.Kind == "issue":
 			r.Status, r.Reason = "merged", observedIssueMergeReason
 		case errors.Is(err, githubutil.ErrReviewInterrupted):
@@ -1332,6 +1379,15 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				r.Reason = "Waiting for a submitted clean review on the current pull request head"
 				return finish()
 			}
+			if err := checkDraftReviewBase(i, receipt); err != nil {
+				if errors.Is(err, githubutil.ErrReviewBaseChanged) {
+					return refreshDraftReview()
+				}
+				if !waitForQuota(err) {
+					r.Reason = "Merge blocked: " + err.Error()
+				}
+				return finish()
+			}
 			r.MergeHead = receipt.Head
 		}
 		r.Status = "waiting"
@@ -1394,6 +1450,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			} else {
 				r.Reason = externalMergeReason
 			}
+		} else if errors.Is(mergeErr, githubutil.ErrReviewBaseChanged) && r.isDraftHandoff(r.cleanReviewReceipt(r.Outcome)) {
+			return refreshDraftReview()
 		} else if errors.Is(mergeErr, githubutil.ErrReviewCheckPending) {
 			r.Reason = "Waiting for the trusted review policy check on the current pull request head"
 		} else if errors.Is(mergeErr, githubutil.ErrReviewThreadsPending) {
@@ -1465,6 +1523,12 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 
 func (r Run) requiresReview() bool {
 	return r.Workflow.Task.Kind == "review" || r.ReviewPolicy().ReviewCycles > 0 || (r.Outcome != nil && r.Outcome.ReviewRequired)
+}
+
+func (r Run) isDraftHandoff(receipt *githubutil.ReviewReceipt) bool {
+	// Claimed draft handoffs set ReviewRequired even with zero configured fix passes.
+	return r.Item.Kind == "issue" && receipt != nil &&
+		(r.Outcome.ReviewRequired || receipt.Base != "" || receipt.BaseBranch != "")
 }
 
 func (r Run) cleanReviewReceipt(outcome *Outcome) *githubutil.ReviewReceipt {

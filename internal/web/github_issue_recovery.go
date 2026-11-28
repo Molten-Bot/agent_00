@@ -20,6 +20,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/githubassets"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/stringsx"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
@@ -361,6 +362,10 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 	if err != nil {
 		return err
 	}
+	record, err = s.restoreDraftVerification(record)
+	if err != nil {
+		return err
+	}
 	if record.PRAlreadyMerged && !record.PRMerged() && record.PRURL != "" {
 		return s.recordMergedIssuePR(ctx, record, issuePullRequest{URL: record.PRURL, Title: record.PRTitle})
 	}
@@ -392,7 +397,7 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 	linkedPRDeferred := !checkLinkedPR
 	if allowed && checkLinkedPR {
 		knownPR, linkedPRErr = s.resolveIssuePR(record)
-		if knownPR != "" {
+		if knownPR != "" && !isDraftReviewRefresh(record) {
 			linkedPRDeferred = s.linkedIssuePRDeferred(record.ID, knownPR)
 		}
 	}
@@ -799,6 +804,46 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 	return nil
 }
 
+// restoreDraftVerification consumes the coordinator's durable refresh request
+// under the issue control lock, after the worker has saved its outcome.
+func (s Server) restoreDraftVerification(record localruntime.IssueClaimRecord) (localruntime.IssueClaimRecord, error) {
+	policy := record.Run.Workflow
+	if s.Workflows == nil || policy == nil || policy.IsDefaultExecution() || record.Outcome != "completed" ||
+		record.PRURL == "" || record.PRMerged() || record.PRAlreadyMerged || record.Control != "" {
+		return record, nil
+	}
+	runs, err := s.Workflows.Runs()
+	if err != nil {
+		return record, err
+	}
+	for _, run := range runs {
+		if run.ID != policy.EventID || run.RequestID != record.RequestID || run.LinkedPRURL() != record.PRURL ||
+			run.Outcome == nil || !run.Outcome.DraftReviewRefresh {
+			continue
+		}
+		err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+			if !current.PRMerged() && !current.PRAlreadyMerged && current.Control == "" && current.Outcome == "completed" {
+				verification := stringsx.FirstNonEmpty(current.PRVerification, current.CompletedPRVerification)
+				if verification == "" {
+					// Older claims cleared their verifier instructions after success.
+					verification = "Verify the submitted clean review and configured PR checks on the published head. " +
+						"Re-evaluate the issue's acceptance criteria and any base-sensitive evidence for this patch against the current base.\n\n" + current.Run.Prompt
+				}
+				current.PRVerification, current.CompletedPRVerification = verification, verification
+				current.State, current.Outcome = "retry_wait", workflow.OutcomeReviewPending
+				current.ReviewHead = ""
+				current.VerifiedAt = time.Time{}
+				current.NextAttemptAt = time.Now().UTC()
+				current.RunError, current.Error = run.Outcome.Reason, run.Outcome.Reason
+			}
+			record = *current
+			return nil
+		})
+		return record, err
+	}
+	return record, nil
+}
+
 func (s Server) resumeIssueChecks(ctx context.Context, record localruntime.IssueClaimRecord) error {
 	if record.Run.Workflow != nil {
 		_, enabled, err := s.workflowIssueSettings(record.Run)
@@ -1118,7 +1163,7 @@ func issueRunFailures(record localruntime.IssueClaimRecord) int {
 		return 0
 	}
 	failures := record.PriorRunFailures
-	if record.Incident == localruntime.IssueIncidentWorkspaceStorage {
+	if record.Incident == localruntime.IssueIncidentWorkspaceStorage || isDraftReviewRefresh(record) {
 		return failures
 	}
 	switch record.Outcome {
@@ -1130,6 +1175,10 @@ func issueRunFailures(record localruntime.IssueClaimRecord) int {
 		}
 	}
 	return failures
+}
+
+func isDraftReviewRefresh(record localruntime.IssueClaimRecord) bool {
+	return record.Outcome == workflow.OutcomeReviewPending && record.RunError == githubutil.ErrReviewBaseChanged.Error()
 }
 
 func issueRetryFailures(record localruntime.IssueClaimRecord) int {

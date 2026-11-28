@@ -849,7 +849,7 @@ func TestIssueRecoveryRetriesUnlockAndAdmissionAfterRestart(t *testing.T) {
 
 func TestLabeledIssueDraftVerificationRetryKeepsWorkflowPolicy(t *testing.T) {
 	t.Parallel()
-	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending} {
+	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt"} {
 		t.Run(outcome, func(t *testing.T) {
 			testLabeledIssueDraftVerificationRetry(t, outcome)
 		})
@@ -1173,8 +1173,12 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	if err := engine.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	previous := completeRecoveryRecord(t, s, outcome, 1)
-	s.Broker.IngestLog(fmt.Sprintf("task status=error request_id=%s exit_code=1 err=verification-failed", previous.RequestID))
+	refresh := outcome == "stale base" || outcome == "legacy receipt"
+	workerOutcome := outcome
+	if refresh {
+		workerOutcome = "completed"
+	}
+	previous := completeRecoveryRecord(t, s, workerOutcome, 1)
 	previous.PublicationReady, previous.CheckoutComplete = true, true
 	previous.PRVerification = "Verify CI and the submitted review on the published head."
 	const prURL = "https://github.com/acme/repo/pull/42"
@@ -1189,12 +1193,45 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	if outcome == "error" || outcome == workflow.OutcomeReviewPending {
 		previous.RunError = verificationFailure
 	}
+	taskOutcome := workflow.Outcome{Status: status, PRURL: prURL, Reason: verificationFailure, ReviewRequired: true}
+	wantVerification := previous.PRVerification
+	if refresh {
+		previous.PRURL = prURL
+		if outcome == "stale base" {
+			previous.CompletedPRVerification = previous.PRVerification
+		} else {
+			wantVerification = "Re-evaluate the issue's acceptance criteria"
+		}
+		previous.PRVerification = ""
+		previous.State = "fulfilled"
+		previous.VerifiedAt = time.Now().Add(-time.Hour)
+		previous.NextAttemptAt = time.Now().Add(time.Hour)
+		s.deferLinkedIssuePRPoll(previous.ID, prURL)
+		s.Broker.IngestLog(fmt.Sprintf("task status=completed request_id=%s pr_url=%s", previous.RequestID, prURL))
+		taskOutcome.Status = "succeeded"
+		taskOutcome.ReviewReceipt = recoveredWorkflowReview(*w, prURL)
+		runs, err := engine.Runs()
+		if err != nil || len(runs) != 1 {
+			t.Fatalf("expected one dispatched workflow: runs=%+v, %v", runs, err)
+		}
+		execution := runs[0].ReviewPolicy()
+		taskOutcome.ReviewReceipt.Policy.FixPasses = execution.ReviewCycles
+		taskOutcome.ReviewReceipt.Policy.Complexity = execution.ReviewAgent.Complexity
+		if outcome == "stale base" {
+			taskOutcome.ReviewReceipt.Base, taskOutcome.ReviewReceipt.BaseBranch = "old-base", "main"
+			engine.CheckReviewBase = func(context.Context, githubutil.ReviewReceipt) error {
+				return githubutil.ErrReviewBaseChanged
+			}
+		}
+	} else {
+		s.Broker.IngestLog(fmt.Sprintf("task status=error request_id=%s exit_code=1 err=verification-failed", previous.RequestID))
+	}
 	if err := s.IssueClaims.Save(previous); err != nil {
 		t.Fatal(err)
 	}
 	f.prs = recoveryPR("open", "null", previous.Run.GitHubIssue.Claim.Branch, "main")
 	f.closingPRURL = prURL
-	if err := engine.Complete(previous.Run.Workflow.EventID, workflow.Outcome{Status: status, PRURL: prURL, Reason: verificationFailure, ReviewRequired: true}); err != nil {
+	if err := engine.Complete(previous.Run.Workflow.EventID, taskOutcome); err != nil {
 		t.Fatal(err)
 	}
 	merges := 0
@@ -1205,25 +1242,38 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	if err := engine.Tick(t.Context()); err != nil || merges != 0 {
 		t.Fatalf("workflow advanced after failed verification: merges=%d, %v", merges, err)
 	}
+	if refresh {
+		runs, err := engine.Runs()
+		if err != nil || len(runs) != 1 || runs[0].Outcome == nil || !runs[0].Outcome.DraftReviewRefresh {
+			t.Fatalf("coordinator did not request a refresh: runs=%+v, %v", runs, err)
+		}
+	}
 	if err := s.ReconcileIssueWork(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if current := latestRecoveryRecord(t, s); current.State != "retry_wait" {
-		t.Fatalf("draft alone fulfilled the issue: %s", current.State)
-	}
-	expireIssueRetry(t, s, previous.ID)
-	if err := s.ReconcileIssueWork(t.Context()); err != nil {
-		t.Fatal(err)
+	if !refresh {
+		if current := latestRecoveryRecord(t, s); current.State != "retry_wait" {
+			t.Fatalf("draft alone fulfilled the issue: %s", current.State)
+		}
+		expireIssueRetry(t, s, previous.ID)
+		if err := s.ReconcileIssueWork(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	current := latestRecoveryRecord(t, s)
 	prior, retry := previous.Run.Workflow, current.Run.Workflow
-	if len(f.submissions) != 2 || current.RequestID != previous.RequestID || current.PRVerification != previous.PRVerification || !current.PublicationReady ||
+	if len(f.submissions) != 2 || current.RequestID != previous.RequestID || !strings.Contains(current.PRVerification, wantVerification) || !current.PublicationReady ||
 		current.Run.GitHubIssue.Claim.Branch != previous.Run.GitHubIssue.Claim.Branch || current.AgentAttempts != 1 ||
 		retry.ID != prior.ID || retry.PolicyHash != prior.PolicyHash || retry.EventID == prior.EventID || current.PRURL != prURL {
 		t.Fatalf("verification retry lost its accepted work or workflow policy: %+v", current)
 	}
 	retained, err := s.IssueClaims.Load(previous.ID)
-	if err != nil || retained.Outcome != previous.Outcome || retained.RunError != previous.RunError || current.PriorRunFailures != issueRunFailures(retained) {
+	if refresh {
+		if err != nil || !isDraftReviewRefresh(retained) || retry.ResumePRURL != prURL ||
+			current.PriorRunFailures != previous.PriorRunFailures || !retained.VerifiedAt.IsZero() {
+			t.Fatalf("base refresh did not invalidate the prior attempt and retry immediately: %+v, %v", retained, err)
+		}
+	} else if err != nil || retained.Outcome != previous.Outcome || retained.RunError != previous.RunError || current.PriorRunFailures != issueRunFailures(retained) {
 		t.Fatalf("verification retry lost the prior attempt outcome: %+v, %v", retained, err)
 	}
 	if tasks := s.Broker.TaskList(); len(tasks) != 1 || tasks[0].RequestID != previous.RequestID ||
@@ -1240,7 +1290,10 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		}
 		return ""
 	}
-	if err := engine.Complete(retry.EventID, workflow.Outcome{Status: "succeeded", PRURL: prURL, ReviewRequired: true, ReviewReceipt: recoveredWorkflowReview(*w, prURL)}); err != nil {
+	engine.CheckReviewBase = nil
+	receipt := recoveredWorkflowReview(*w, prURL)
+	receipt.Base, receipt.BaseBranch = "current-base", "main"
+	if err := engine.Complete(retry.EventID, workflow.Outcome{Status: "succeeded", PRURL: prURL, ReviewRequired: true, ReviewReceipt: receipt}); err != nil {
 		t.Fatal(err)
 	}
 	if err := engine.Tick(t.Context()); err != nil || merges != 1 {

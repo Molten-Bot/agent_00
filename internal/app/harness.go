@@ -519,7 +519,7 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		if err != nil {
 			return h.failWithRepos(code, stage, err, runDir, published)
 		}
-		if h.IssueChecksPRURL != "" && published[0].PRAlreadyMerged {
+		if (h.IssueChecksPRURL != "" || (issueClaim != nil && h.IssuePRVerification != "")) && published[0].PRAlreadyMerged {
 			return buildResult(runDir, published, false)
 		}
 		repos = published
@@ -1082,6 +1082,18 @@ func (h Harness) finalizePullRequestReview(
 		repo.ReviewedPatch.remove()
 		repo.ReviewedPatch = nil
 	}()
+	refreshedDraftBase := false
+	refreshDraftBase := func() bool {
+		if refreshedDraftBase {
+			return false
+		}
+		refreshedDraftBase = true
+		h.logf("stage=pr_verification status=retry action=refresh_draft_base reviewed_base=%s", repo.ReviewedPatch.commits.Base)
+		repo.ReviewReceipt = nil
+		repo.ReviewedPatch.remove()
+		repo.ReviewedPatch = nil
+		return true
+	}
 reviewCurrentHead:
 	draftConflictObserved := false
 	exitCode, stage, err := h.runFinalReviewCycle(
@@ -1108,6 +1120,12 @@ verifyReviewedMergeability:
 	// conflicting PR or report a successful draft handoff without checking again.
 	repairs := repo.MergeConflictRepairs
 	if exitCode, stage, err := h.ensurePullRequestMergeable(ctx, cfg, repo, runtime, codexDir, codexOpts, codexBasePrompt, agentsPath, codexTargetLabel, agentStage, "", false); err != nil || repo.PRAlreadyMerged {
+		if errors.Is(err, ErrDraftBaseChanged) && refreshDraftBase() {
+			goto reviewCurrentHead
+		}
+		if errors.Is(err, ErrDraftBaseChanged) || errors.Is(err, ErrDraftBaseMetadataPending) {
+			repo.ReviewReceipt = nil
+		}
 		return exitCode, stage, err
 	}
 	if repo.MergeConflictRepairs != repairs {
@@ -1153,9 +1171,6 @@ verifyReviewedMergeability:
 		h.step("pr_verification")
 		evidence, err := h.waitForDraftVerificationEvidence(ctx, *repo)
 		if err == nil {
-			evidence.commits, err = h.loadDraftPatchCommits(ctx, *repo)
-		}
-		if err == nil {
 			if err := h.requireWorkspace(ctx); err != nil {
 				return ExitWorkspace, "workspace", err
 			}
@@ -1168,12 +1183,12 @@ verifyReviewedMergeability:
 			err = h.verifyDraftHandoff(ctx, *repo, runtime, codexOpts, evidence)
 		}
 		if err == nil {
-			err = h.confirmDraftPatchCommits(ctx, *repo)
-		}
-		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
 			// start new required checks without changing the reviewed head.
 			_, err = h.waitForDraftVerificationEvidence(ctx, *repo)
+		}
+		if err == nil {
+			err = h.confirmDraftPatchCommits(ctx, *repo)
 		}
 		if errors.Is(err, errPRMergeConflict) {
 			draftConflictObserved = true
@@ -1184,6 +1199,9 @@ verifyReviewedMergeability:
 			h.recordObservedMerge(repo)
 			return ExitSuccess, "", nil
 		}
+		if errors.Is(err, ErrDraftBaseChanged) && refreshDraftBase() {
+			goto reviewCurrentHead
+		}
 		if err != nil {
 			var rate *githubutil.RateLimitError
 			if !errors.Is(err, errDraftChecksPending) && !errors.Is(err, errDraftRestoring) && !errors.As(err, &rate) {
@@ -1191,6 +1209,8 @@ verifyReviewedMergeability:
 			}
 			return ExitPR, "pr_verification", err
 		}
+		repo.ReviewReceipt.Base = repo.ReviewedPatch.commits.Base
+		repo.ReviewReceipt.BaseBranch = repo.BaseBranch
 		h.logf("stage=pr_verification status=ok")
 	}
 	if repo.ReviewReceipt.Pass > 1 || repo.PRVerification != "" {
@@ -1204,6 +1224,13 @@ verifyReviewedMergeability:
 	}
 	tasktiming.Set(ctx, tasktiming.App)
 	if err := h.completeCleanReviewGate(ctx, cfg, repo, !cfg.Draft); err != nil {
+		if errors.Is(err, githubutil.ErrReviewBaseChanged) {
+			if refreshDraftBase() {
+				goto reviewCurrentHead
+			}
+			repo.ReviewReceipt = nil
+			return ExitPR, "pr_verification", ErrDraftBaseChanged
+		}
 		if errors.Is(err, ErrReviewHeadChanged) {
 			repo.ReviewReceipt = nil
 		}
@@ -2051,6 +2078,7 @@ type prStateView struct {
 	Title          string `json:"title"`
 	State          string `json:"state"`
 	MergedAt       string `json:"mergedAt"`
+	IsDraft        bool   `json:"isDraft"`
 	BaseRefName    string `json:"baseRefName"`
 	HeadRefName    string `json:"headRefName"`
 	HeadRefOID     string `json:"headRefOid"`
@@ -2119,8 +2147,8 @@ func (h Harness) recreatePullRequestIfClosed(ctx context.Context, repo *repoWork
 	return true, nil
 }
 
-func (h Harness) loadPullRequestState(ctx context.Context, repoDir, prURL string) (prStateView, error) {
-	res, err := h.runCommand(ctx, "pr", prStateViewCommand(repoDir, prURL))
+func (h Harness) loadPullRequestState(ctx context.Context, repoDir, prURL string, extraFields ...string) (prStateView, error) {
+	res, err := h.runCommand(ctx, "pr", prStateViewCommand(repoDir, prURL, extraFields...))
 	if err != nil {
 		return prStateView{}, commandErrorWithDetails(
 			fmt.Sprintf("load pull request state for %s", prURL),
