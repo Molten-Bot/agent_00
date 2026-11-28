@@ -117,6 +117,28 @@ func (h Harness) ensurePullRequestMergeable(
 		return ExitPR, "pr", err
 	}
 	if pullRequestStateIsOpen(state.prStateView) && state.Mergeable == "CONFLICTING" {
+		if repo.PRVerification != "" {
+			// A conflict reported for a lagging PR snapshot cannot establish
+			// that the published base conflicts with this head.
+			commits, err := h.readDraftPatchState(ctx, *repo)
+			if errors.Is(err, githubutil.ErrReviewInterrupted) {
+				h.recordObservedMerge(repo)
+				return ExitSuccess, "", nil
+			}
+			if err != nil {
+				return ExitPR, "pr_verification", err
+			}
+			base, err := h.publishedDraftBase(ctx, *repo)
+			if err != nil {
+				return ExitPR, "pr_verification", err
+			}
+			if commits.Base != base && repo.ReviewedPatch != nil && repo.ReviewedPatch.commits.Base != base {
+				return ExitPR, "pr_verification", ErrDraftBaseChanged
+			}
+			if commits.Base != base || commits.Head != state.HeadRefOID || commits.Mergeable == nil || *commits.Mergeable {
+				return ExitPR, "pr_verification", ErrDraftBaseMetadataPending
+			}
+		}
 		repairStarted := time.Now()
 		h.logf("stage=merge_conflict status=start action=detect pr_url=%s repo_dir=%s head=%s base_branch=%s",
 			repo.PRURL, repo.RelDir, state.HeadRefOID, state.BaseRefName)

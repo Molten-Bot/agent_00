@@ -489,6 +489,9 @@ func (h Harness) resumeReviewGate(ctx context.Context, repo repoWorkspace, recei
 				return errors.Join(ErrReviewPending, err)
 			}
 		}
+		if err := githubutil.VerifyReviewBase(ctx, h.reviewGH(repo.Dir, gate.Sanitize), receipt); err != nil {
+			return err
+		}
 		return h.markPullRequestReadyForReview(ctx, repo)
 	}
 	return nil

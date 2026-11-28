@@ -124,8 +124,24 @@ func (h Harness) waitForDraftVerificationEvidence(ctx context.Context, repo repo
 	poll := newCheckPoll("pr_verification", repo.PRURL)
 	waitedForChecks := false
 	confirmRestoredDraft := true
+	baseMetadataChecks := 0
 	for remaining := h.prChecksWatchTimeout(); ; {
 		evidence, err := h.collectDraftVerificationEvidence(ctx, repo, &wait)
+		if errors.Is(err, ErrDraftBaseChanged) {
+			return nil, err
+		}
+		if errors.Is(err, ErrDraftBaseMetadataPending) {
+			baseMetadataChecks++
+			if baseMetadataChecks >= maxMergeabilityChecks {
+				return nil, err
+			}
+			h.logf("stage=pr_verification status=waiting action=wait_for_base_metadata retry_in=%s", mergeabilityRetryDelay)
+			h.suspendWorkspace()
+			if err := sleep(ctx, mergeabilityRetryDelay); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if errors.Is(err, errDraftRestoring) && confirmRestoredDraft {
 			// When checks have passed, confirm the first restoration immediately,
 			// including when readiness changed on the last scheduled poll.
@@ -202,6 +218,16 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	if state.HeadRefOID != receipt.Head {
 		return nil, fmt.Errorf("draft head changed after review; collect a clean review and check results on the current head: %w", ErrReviewHeadChanged)
 	}
+	if !state.IsDraft {
+		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := h.confirmDraftPatchCommits(ctx, repo); err != nil {
+			return nil, err
+		}
+		evidence.commits = repo.ReviewedPatch.commits
+	}
 	switch state.Mergeable {
 	case "CONFLICTING":
 		return nil, errPRMergeConflict
@@ -210,12 +236,6 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 			return nil, err
 		}
 	}
-	if !state.IsDraft {
-		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {
-			return nil, err
-		}
-	}
-
 	var checks []githubutil.StatusCheck
 	if len(state.StatusCheckRollup) == 0 || json.Unmarshal(state.StatusCheckRollup, &checks) != nil || checks == nil {
 		return nil, fmt.Errorf("%w: missing or invalid check results for the current draft head", ErrReviewPending)

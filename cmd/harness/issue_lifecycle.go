@@ -232,7 +232,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 			record.Incident = "service_shutdown"
 		}
 		if state == "error" && (errors.Is(result.Err, app.ErrReviewPending) || errors.Is(result.Err, app.ErrReviewHeadChanged)) {
-			if errors.Is(result.Err, app.ErrDraftBaseChanged) {
+			if errors.Is(result.Err, app.ErrDraftBaseChanged) || errors.Is(result.Err, app.ErrDraftBaseMetadataPending) {
 				record.NextAttemptAt = stoppedAt.Add(10 * time.Second)
 			}
 			record.Outcome = workflow.OutcomeReviewPending

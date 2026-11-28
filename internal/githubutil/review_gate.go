@@ -19,6 +19,7 @@ var (
 	ErrReviewCheckPending     = errors.New("waiting for the trusted review policy check on the current pull request head")
 	ErrReviewInterrupted      = errors.New("pull request merged externally before the review gate completed")
 	ErrReviewHeadChanged      = errors.New("pull request head changed; a fresh review is required")
+	ErrReviewBaseChanged      = errors.New("pull request base changed; a fresh review is required")
 	ErrReviewThreadsPending   = errors.New("waiting for unresolved review threads")
 	ErrReviewChangesRequested = errors.New("waiting for requested changes")
 	ErrReviewApprovalPending  = errors.New("waiting for human approval on the current pull request head")
@@ -36,6 +37,8 @@ type ReviewPolicy struct {
 type ReviewReceipt struct {
 	PRURL        string          `json:"prUrl"`
 	Head         string          `json:"head"`
+	Base         string          `json:"base,omitempty"`
+	BaseBranch   string          `json:"baseBranch,omitempty"`
 	Run          string          `json:"run"`
 	Pass         int             `json:"pass"`
 	Policy       ReviewPolicy    `json:"policy"`
@@ -132,7 +135,38 @@ func VerifyReviewGate(ctx context.Context, gh ReviewCommand, receipt ReviewRecei
 // VerifyReviewMergeGate also checks the workflow's human approval requirement
 // and protects CLI merges from switching to a deferred merge queue.
 func VerifyReviewMergeGate(ctx context.Context, gh ReviewCommand, receipt ReviewReceipt, requireApproval, directCLI bool) error {
-	return verifyReviewGate(ctx, gh, receipt, requireApproval, directCLI)
+	if err := verifyReviewGate(ctx, gh, receipt, requireApproval, directCLI); err != nil {
+		return err
+	}
+	return VerifyReviewBase(ctx, gh, receipt)
+}
+
+// VerifyReviewBase samples the live base immediately before readiness or merge.
+// Only draft handoff receipts carry a reviewed base.
+func VerifyReviewBase(ctx context.Context, gh ReviewCommand, receipt ReviewReceipt) error {
+	if receipt.Base == "" && receipt.BaseBranch == "" {
+		return nil
+	}
+	if receipt.Base == "" || receipt.BaseBranch == "" {
+		return fmt.Errorf("incomplete draft review base evidence")
+	}
+	repo := PullRequestRepository(receipt.PRURL)
+	path := url.URL{Path: "repos/" + repo + "/git/ref/heads/" + receipt.BaseBranch}
+	raw, err := gh(ctx, "api", path.EscapedPath())
+	if err != nil {
+		return fmt.Errorf("confirm live draft review base: %w", err)
+	}
+	var ref struct {
+		Ref    string
+		Object struct{ SHA string }
+	}
+	if json.Unmarshal([]byte(raw), &ref) != nil || ref.Ref != "refs/heads/"+receipt.BaseBranch || ref.Object.SHA == "" {
+		return fmt.Errorf("missing live draft review base commit")
+	}
+	if ref.Object.SHA != receipt.Base {
+		return ErrReviewBaseChanged
+	}
+	return nil
 }
 
 func verifyReviewGate(ctx context.Context, gh ReviewCommand, receipt ReviewReceipt, requireApproval, directCLI bool) error {
@@ -164,13 +198,17 @@ func verifySubmittedCleanReview(ctx context.Context, gh ReviewCommand, receipt R
 		return fmt.Errorf("waiting for a submitted clean review receipt")
 	}
 	repo := PullRequestRepository(receipt.PRURL)
-	raw, err := gh(ctx, "pr", "view", PullRequestSelector(receipt.PRURL), "--repo", repo, "--json", "state,headRefOid,reviewDecision")
+	fields := "state,headRefOid,reviewDecision"
+	if receipt.BaseBranch != "" {
+		fields += ",baseRefName"
+	}
+	raw, err := gh(ctx, "pr", "view", PullRequestSelector(receipt.PRURL), "--repo", repo, "--json", fields)
 	if err != nil {
 		return err
 	}
 	var pr struct {
-		State, HeadRefOID string
-		ReviewDecision    json.RawMessage
+		State, HeadRefOID, BaseRefName string
+		ReviewDecision                 json.RawMessage
 	}
 	if err := json.Unmarshal([]byte(raw), &pr); err != nil {
 		return fmt.Errorf("decode pull request gate state: %w", err)
@@ -183,6 +221,9 @@ func verifySubmittedCleanReview(ctx context.Context, gh ReviewCommand, receipt R
 	}
 	if pr.HeadRefOID != receipt.Head {
 		return ErrReviewHeadChanged
+	}
+	if receipt.BaseBranch != "" && pr.BaseRefName != receipt.BaseBranch {
+		return ErrReviewBaseChanged
 	}
 	var decision string
 	if len(pr.ReviewDecision) == 0 || json.Unmarshal(pr.ReviewDecision, &decision) != nil {

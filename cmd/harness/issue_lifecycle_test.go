@@ -1163,20 +1163,32 @@ func TestIssueRepairRecoversRawAgentStdoutAtEveryLogLevel(t *testing.T) {
 
 func TestIssueExecutionRefreshesStaleDraftBasePromptly(t *testing.T) {
 	t.Parallel()
-	store, record := lifecycleRecord(t)
-	work, _, err := prepareIssueExecution(store, record.Run, localruntime.IssueRecoveryConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pr := "https://github.com/acme/repo/pull/42"
-	if err := work.finish(t.Context(), "error", app.Result{PRURL: pr, Err: app.ErrDraftBaseChanged}, nil); err != nil {
-		t.Fatal(err)
-	}
-	got, err := store.Load(record.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.PRURL != pr || got.Outcome != workflow.OutcomeReviewPending || got.NextAttemptAt.Sub(got.StoppedAt) != 10*time.Second {
-		t.Fatalf("stale base recovery: pr=%s outcome=%s retry=%v", got.PRURL, got.Outcome, got.NextAttemptAt)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "changed live base", err: app.ErrDraftBaseChanged},
+		{name: "lagging pull request metadata", err: app.ErrDraftBaseMetadataPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, record := lifecycleRecord(t)
+			work, _, err := prepareIssueExecution(store, record.Run, localruntime.IssueRecoveryConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer work.lock.Close()
+			pr := "https://github.com/acme/repo/pull/42"
+			if err := work.finish(t.Context(), "error", app.Result{PRURL: pr, Err: tc.err}, nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.Load(record.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.RequestID != record.RequestID || got.PRURL != pr || got.Outcome != workflow.OutcomeReviewPending ||
+				got.NextAttemptAt.Sub(got.StoppedAt) != 10*time.Second {
+				t.Fatalf("stale base recovery: task=%s pr=%s outcome=%s retry=%v", got.RequestID, got.PRURL, got.Outcome, got.NextAttemptAt)
+			}
+		})
 	}
 }
