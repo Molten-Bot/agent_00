@@ -170,6 +170,38 @@ func TestFailedWorkflowTimingUsesCompletionAndKeepsUnknownStart(t *testing.T) {
 	}
 }
 
+func TestWorkflowTotalIncludesSameTickFailedPRInspection(t *testing.T) {
+	t.Parallel()
+	w := definition("delivery")
+	e, _, _ := testEngine(t, w)
+	start := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	now := start.Add(time.Minute)
+	e.Now = func() time.Time { return now }
+	e.InspectPRState = func(context.Context, string, string) (Item, error) {
+		now = now.Add(3 * time.Second)
+		return Item{Open: true}, nil
+	}
+	var log strings.Builder
+	e.TimingLog = func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) }
+	state, err := e.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Runs = []Run{{ID: "activation", RequestID: "task", Status: "running", Workflow: w,
+		Item: Item{Kind: "pr", Repository: w.Repository}, StartedAt: &start, Outcome: &Outcome{
+			Status: "failed", CompletedAt: start.Add(time.Second), PRURL: "https://github.com/acme/repo/pull/7",
+		}}}
+	if err := e.save(state); err != nil {
+		t.Fatal(err)
+	}
+	tick(t, e)
+	spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), "task")
+	if err != nil || len(spans) != 1 || spans[0].Stage != tasktiming.WorkflowTotal ||
+		spans[0].WallMS == nil || *spans[0].WallMS != 63000 {
+		t.Fatalf("total should include the coordinator inspection: %+v, err = %v", spans, err)
+	}
+}
+
 func TestWorkflowTotalIncludesWaitBeforePullRequestCloses(t *testing.T) {
 	t.Parallel()
 	w := definition("delivery")

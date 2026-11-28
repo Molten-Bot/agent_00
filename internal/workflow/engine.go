@@ -1148,6 +1148,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		}
 	}
 	if r.watchesFailedPR() && inspectState != nil && e.Allowed(r.Item.Repository) && !e.now().Before(r.GitHubRetryAt) {
+		// This inspection extends the workflow even if the PR remains open and the status stays failed.
+		workerFinishedAt = time.Time{}
 		i, err := inspectState(ctx, r.Item.Repository, r.PRURL)
 		if err != nil {
 			waitForQuota(err)
