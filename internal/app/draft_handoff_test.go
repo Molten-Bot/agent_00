@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
@@ -234,6 +235,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
 		{name: "refresh a legacy receipt without base fields", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "legacy"},
 		{name: "refresh when GitHub rejects a merge on the moved base", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "rejected merge"},
+		{name: "refresh when the base moves during merge write pacing", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "paced merge"},
 		{name: "deliver repair after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR},
 		{name: "stop repairs at captured limit after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, repairStillHasFindings: true, delivery: true, wantExit: ExitPR},
 		{name: "restore early readiness while checks are pending", answer: localSuccess, change: true, earlyReady: true},
@@ -1307,6 +1309,43 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if tc.deliveryRefresh == "rejected merge" {
 						mergeChecksReady = true
+					}
+					if tc.deliveryRefresh == "paced merge" {
+						mergeChecksReady = true
+						delivery.Merge = func(_ context.Context, run workflow.Run) (err error) {
+							synctest.Test(t, func(t *testing.T) {
+								start := time.Now()
+								moved := false
+								seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/fixture"}}
+								traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+									const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+									if slices.Equal(cmd.Args, seed.Args) {
+										return execx.Result{Stderr: trace}, nil
+									}
+									if !refreshedDelivery && !moved && time.Since(start) >= 4*time.Second {
+										advanceBase()
+										liveBase = base
+										moved = true
+									}
+									if moved && slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge") {
+										t.Error("merge write reached GitHub after the reviewed base advanced")
+										return execx.Result{}, errors.New("stale merge write")
+									}
+									if len(cmd.Args) == 2 && strings.Contains(cmd.Args[1], "/reviews?") {
+										cmd.Args = []string{"api", "--paginate", cmd.Args[1]}
+									}
+									result, err := runner.Run(ctx, cmd)
+									result.Stderr += trace
+									return result, err
+								})
+								cooldown := &githubutil.Cooldown{Logf: t.Logf}
+								if _, err := cooldown.Run(t.Context(), traced, seed, false); err != nil {
+									t.Fatal(err)
+								}
+								err = (workflow.GitHub{Runner: traced, Cooldown: cooldown}).Merge(t.Context(), run)
+							})
+							return err
+						}
 					}
 					if err := delivery.Tick(t.Context()); err != nil {
 						t.Fatal(err)

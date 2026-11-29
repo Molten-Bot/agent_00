@@ -261,8 +261,10 @@ func (s Server) ReconcileIssueWork(ctx context.Context) error {
 		return !now.Before(next)
 	})
 	s.issueAutomation.mu.Unlock()
-	ctx, cancel := context.WithTimeout(githubutil.WithCaller(ctx, "issue_recovery"), 30*time.Second)
-	defer cancel()
+	ctx = githubutil.WithCaller(ctx, "issue_recovery")
+	// Bound each scan between claims. Finishing one claim can require five
+	// paced writes, each with its own command timeout.
+	scanUntil := time.Now().Add(30 * time.Second)
 	records, listErr := s.IssueClaims.List()
 	latest := map[string]localruntime.IssueClaimRecord{}
 	for _, record := range records {
@@ -296,6 +298,9 @@ func (s Server) ReconcileIssueWork(ctx context.Context) error {
 		record := latest[keys[index]]
 		if ctx.Err() != nil {
 			return errors.Join(append(problems, ctx.Err())...)
+		}
+		if offset > 0 && !time.Now().Before(scanUntil) {
+			break
 		}
 		if record.Version != 2 {
 			continue

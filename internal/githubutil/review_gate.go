@@ -134,11 +134,9 @@ func VerifyReviewGate(ctx context.Context, gh ReviewCommand, receipt ReviewRecei
 
 // VerifyReviewMergeGate also checks the workflow's human approval requirement
 // and protects CLI merges from switching to a deferred merge queue.
+// Call VerifyReviewBase separately after the merge write slot is available.
 func VerifyReviewMergeGate(ctx context.Context, gh ReviewCommand, receipt ReviewReceipt, requireApproval, directCLI bool) error {
-	if err := verifyReviewGate(ctx, gh, receipt, requireApproval, directCLI); err != nil {
-		return err
-	}
-	return VerifyReviewBase(ctx, gh, receipt)
+	return verifyReviewGate(ctx, gh, receipt, requireApproval, directCLI)
 }
 
 // VerifyReviewBase samples the live base immediately before readiness or merge.

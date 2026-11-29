@@ -184,6 +184,44 @@ func TestCLIPacesActiveReadsAndWritesAcrossCallers(t *testing.T) {
 	})
 }
 
+func TestCLIUsesObservedRESTQuotaForActivePacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		reset := start.Add(time.Minute)
+		var starts []time.Duration
+		c := &Cooldown{Logf: t.Logf}
+		runner := cliRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			starts = append(starts, time.Since(start))
+			endpoint := cmd.Args[1]
+			trace := fmt.Sprintf("* Request to https://api.github.com/%s\n< HTTP/2.0 200 OK\n", endpoint)
+			if endpoint != "graphql" {
+				remaining := 2
+				if len(starts) > 1 {
+					remaining = 1
+				}
+				trace += fmt.Sprintf("< X-RateLimit-Resource: core\n< X-RateLimit-Limit: 5000\n< X-RateLimit-Remaining: %d\n< X-RateLimit-Reset: %d\n", remaining, reset.Unix())
+			}
+			return execx.Result{Stdout: "[]", Stderr: trace + "* Request took 1ms\n"}, nil
+		})
+		for _, args := range [][]string{
+			{"api", "repos/acme/repo/issues"},
+			{"api", "graphql", "-f", "query={viewer{login}}"},
+			{"api", "repos/acme/repo/pulls"},
+			{"api", "repos/acme/repo/pulls"},
+		} {
+			if _, err := c.Run(WithCaller(t.Context(), "worker_checks"), runner, execx.Command{Name: "gh", Args: args}, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := []time.Duration{0, requestInterval, 30 * time.Second, time.Minute}
+		for i, got := range starts {
+			if got != want[i] {
+				t.Errorf("command %d started at %s, want %s", i, got, want[i])
+			}
+		}
+	})
+}
+
 func TestCLIResumesSlowerAfterSecondaryLimitWithRESTQuotaRemaining(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
@@ -221,7 +259,8 @@ func TestCLIResumesSlowerAfterSecondaryLimitWithRESTQuotaRemaining(t *testing.T)
 				t.Fatal(err)
 			}
 		}
-		if starts[1] != 20*time.Second || starts[2]-starts[1] != slowInterval || starts[4]-starts[3] != requestInterval {
+		restSpacing := (time.Hour - starts[3]) / 4943
+		if starts[1] != 20*time.Second || starts[2]-starts[1] != slowInterval || starts[4]-starts[3] != restSpacing {
 			t.Fatalf("request start times: %v", starts)
 		}
 	})

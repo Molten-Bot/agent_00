@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/app"
@@ -141,6 +142,69 @@ func TestIssueRecoveryWithEmptyClaimStoreLeavesGitHubIdle(t *testing.T) {
 	}
 	if f.calls != 0 || len(f.submissions) != 0 {
 		t.Fatalf("empty claim store triggered %d GitHub calls and %d submissions", f.calls, len(f.submissions))
+	}
+}
+
+func TestIssueRecoveryPreservesRetryBudgetDuringPacing(t *testing.T) {
+	for _, lowQuota := range []bool{false, true} {
+		t.Run(fmt.Sprintf("low quota=%t", lowQuota), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := recoveryServer(t)
+				f.labels = nil
+				doc, err := s.Workflows.Store.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := doc.Workflows[0]
+				run := issueRunConfig(GitHubRepo{FullName: w.Repository, DefaultBranch: "main"}, GitHubIssue{Number: 17}, "reference")
+				run.Workflow = &config.WorkflowRunConfig{ID: w.ID, EventID: "issue-17", PolicyHash: w.ExecutionPolicyHash()}
+				claim := &config.GitHubIssueClaim{ID: newIssueClaimID(), Branch: "agent00-issue-17", BaseBranch: "main",
+					ExclusionLabel: localruntime.DefaultGitHubIssueExclusionLabel, Attempt: 1}
+				run.GitHubIssue.Claim = claim
+				record := localruntime.IssueClaimRecord{Version: 2, ID: claim.ID, InstanceID: s.instanceID(), Phase: "observed", State: "observed", Run: run}
+				if err := s.IssueClaims.Save(record); err != nil {
+					t.Fatal(err)
+				}
+
+				reset := time.Now().Add(2 * time.Minute)
+				var writes []time.Time
+				s.GitHubCooldown = &githubutil.Cooldown{Logf: t.Logf}
+				s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					if !githubutil.IsReadCommand(cmd) {
+						writes = append(writes, time.Now())
+					}
+					res, err := f.Run(ctx, cmd)
+					resource, path := "core", "fixture"
+					if cmd.Args[1] == "graphql" {
+						resource, path = "graphql", "graphql"
+					}
+					res.Stderr = fmt.Sprintf("* Request to https://api.github.com/%s\n< HTTP/2.0 200 OK\n", path)
+					if lowQuota && resource == "core" && time.Now().Before(reset) {
+						res.Stderr += fmt.Sprintf("< X-RateLimit-Resource: core\n< X-RateLimit-Limit: 5000\n< X-RateLimit-Remaining: 1\n< X-RateLimit-Reset: %d\n", reset.Unix())
+					}
+					res.Stderr += "* Request took 1ms\n"
+					return res, err
+				})
+				err = s.ReconcileIssueWork(t.Context())
+				if lowQuota {
+					var rate *githubutil.RateLimitError
+					got := latestRecoveryRecord(t, s)
+					if !errors.As(err, &rate) || !rate.Rejected || !got.NextAttemptAt.Equal(reset) || got.Failures != 0 {
+						t.Fatalf("local pacing should defer without a failure: retry=%v, failures=%d, err=%v", got.NextAttemptAt, got.Failures, err)
+					}
+					time.Sleep(time.Until(reset))
+					err = s.ReconcileIssueWork(t.Context())
+				}
+				got := latestRecoveryRecord(t, s)
+				if err != nil || got.ID != record.ID || got.Failures != 0 || len(f.submissions) != 1 || len(writes) != 5 {
+					t.Fatalf("paced recovery should submit the same claim once: writes=%v, submissions=%d, same claim=%t, failures=%d, err=%v",
+						writes, len(f.submissions), got.ID == record.ID, got.Failures, err)
+				}
+				if elapsed := writes[4].Sub(writes[0]); elapsed < 32*time.Second {
+					t.Fatalf("five writes completed after %s, want at least 32s", elapsed)
+				}
+			})
+		})
 	}
 }
 

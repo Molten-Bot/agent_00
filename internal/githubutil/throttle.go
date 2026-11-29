@@ -43,6 +43,7 @@ type Cooldown struct {
 	serial           chan struct{}
 	discoveryNext    time.Time
 	requestNext      time.Time
+	coreNext         time.Time
 	writeNext        time.Time
 	slowUntil        time.Time
 
@@ -229,10 +230,11 @@ const (
 	slowWindow      = 15 * time.Minute
 )
 
-func (c *Cooldown) acquire(ctx context.Context, resource string, discovery, write bool) (func(), error) {
+func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, write bool) (func(), error) {
 	if ctx.Value(serialOwnerKey{}) == c {
 		return func() {}, nil
 	}
+	resource := commandResource(cmd)
 	c.mu.Lock()
 	if c.serial == nil {
 		c.serial = make(chan struct{}, 1)
@@ -261,6 +263,11 @@ func (c *Cooldown) acquire(ctx context.Context, resource string, discovery, writ
 		}
 		c.mu.Lock()
 		next := c.requestNext
+		// Opaque CLI commands can make REST calls even when they usually
+		// use GraphQL. Only explicit API commands identify a single bucket.
+		if len(cmd.Args) == 0 || cmd.Args[0] != "api" || resource == "core" {
+			next = latestTime(next, c.coreNext)
+		}
 		if discovery {
 			next = latestTime(next, c.discoveryNext)
 		}
@@ -274,10 +281,24 @@ func (c *Cooldown) acquire(ctx context.Context, resource string, discovery, writ
 		// Release the permit so a paced write or scan cannot hold up
 		// eligible reads or interactive work.
 		release()
+		if ctx.Value(requestClassKey{}) == "issue_recovery" {
+			// A command that cannot start before its deadline has not
+			// attempted GitHub work. Keep the claim's retry budget intact.
+			if deadline, ok := ctx.Deadline(); ok && !next.Before(deadline) {
+				return nil, &RateLimitError{RetryAt: next, Rejected: true}
+			}
+		}
 		if err := c.Wait(ctx, next); err != nil {
 			return nil, err
 		}
 	}
+}
+
+// RunAfterWriteSlot runs a final check after write pacing admits the command.
+// The check and write share the permit so no local request can delay the write
+// between checking its precondition and sending it. Both requests are charged.
+func (c *Cooldown) RunAfterWriteSlot(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, check func(context.Context) error) (execx.Result, error) {
+	return c.run(ctx, runner, cmd, include, nil, check)
 }
 
 func (c *Cooldown) Run(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool) (execx.Result, error) {
@@ -289,7 +310,7 @@ func (c *Cooldown) Run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 			return c.runRESTPages(ctx, runner, cmd)
 		}
 	}
-	return c.run(ctx, runner, cmd, include, nil)
+	return c.run(ctx, runner, cmd, include, nil, nil)
 }
 
 func (c *Cooldown) runRESTPages(ctx context.Context, runner execx.Runner, cmd execx.Command) (execx.Result, error) {
@@ -302,7 +323,7 @@ func (c *Cooldown) runRESTPages(ctx context.Context, runner execx.Runner, cmd ex
 		seen[endpoint] = true
 		cmd.Args = []string{"api", endpoint}
 		var link string
-		result, err := c.run(ctx, runner, cmd, false, &link)
+		result, err := c.run(ctx, runner, cmd, false, &link, nil)
 		if err != nil {
 			return result, err
 		}
@@ -313,7 +334,7 @@ func (c *Cooldown) runRESTPages(ctx context.Context, runner execx.Runner, cmd ex
 	return execx.Result{Stdout: body.String()}, nil
 }
 
-func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, link *string) (execx.Result, error) {
+func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, link *string, check func(context.Context) error) (execx.Result, error) {
 	caller, _ := ctx.Value(requestClassKey{}).(string)
 	if caller == "" {
 		caller = "github_cli"
@@ -323,14 +344,22 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 	resource := commandResource(cmd)
 	write := !IsReadCommand(cmd)
 	if trace {
-		release, err := c.acquire(ctx, resource, discovery, write)
+		release, err := c.acquire(ctx, cmd, discovery, write)
 		if err != nil {
 			return execx.Result{}, err
 		}
 		defer release()
-		// A worker's publication command may synchronously validate issue
-		// ownership using this same coordinator.
+		// Final write checks and worker publication can synchronously
+		// validate their preconditions through the same coordinator.
 		ctx = context.WithValue(ctx, serialOwnerKey{}, c)
+	}
+	if check != nil {
+		if err := check(ctx); err != nil {
+			return execx.Result{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return execx.Result{}, err
+		}
 	}
 	if until := c.retryAt(resource); !until.IsZero() {
 		return execx.Result{}, &RateLimitError{RetryAt: until, Rejected: true}
@@ -378,12 +407,15 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 		}
 		failure := err
 		var cost time.Duration
-		var requests int
+		var requests, coreRequests int
 		for index, response := range responses {
 			c.observe(response.headers)
 			bucket := response.bucket()
 			if bucket != "other" {
 				requests++
+			}
+			if bucket == "core" || bucket == "rest" {
+				coreRequests++
 			}
 			if bucket == "graphql" {
 				cost += discoveryRequestInterval / 2
@@ -410,6 +442,14 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 				interval = slowInterval
 			}
 			c.requestNext = latestTime(c.requestNext, now).Add(time.Duration(requests) * interval)
+			budget := c.budgets["core"]
+			if coreRequests > 0 && budget.Remaining > 0 && now.Before(budget.ResetAt) {
+				spacing := budget.ResetAt.Sub(now) / time.Duration(budget.Remaining)
+				c.coreNext = latestTime(c.coreNext, now).Add(time.Duration(coreRequests) * spacing)
+				if c.coreNext.After(budget.ResetAt) {
+					c.coreNext = budget.ResetAt
+				}
+			}
 			if write {
 				c.writeNext = latestTime(c.writeNext, now).Add(time.Duration(requests) * writeInterval)
 			}
