@@ -96,6 +96,7 @@
   let selectedIssue = null;
   let selectedIssueNumber = null;
   let loadingIssueNumber = null;
+  const issueStarts = new Map();
   let githubIssueLinkMode = "reference";
   let requestGeneration = 0;
   let searchTimer = null;
@@ -638,6 +639,7 @@
     if (!recoveryReason) addText(taskHeading, "span", "github-issue-link-mode-note", taskLinkModeDescription(issue));
     const actions = document.createElement("div");
     actions.className = "prompt-actions github-issue-task-actions";
+    actions.dataset.issueKey = issueKey(issue, repo);
     const taskStatus = addText(actions, "p", "submit-status submit-status-inline is-visible github-issue-task-status", "");
     taskStatus.setAttribute("role", "status");
     taskStatus.setAttribute("aria-live", "polite");
@@ -656,8 +658,9 @@
     if (recoveryReason) {
       taskStatus.textContent = recoveryReason;
       start.hidden = true;
-      showRecoveryAction(issue, repo);
+      showRecoveryAction(actions, issue, repo);
     }
+    renderIssueStart(actions, issue, repo, true);
   }
 
   function renderEmptyDetail(title, description) {
@@ -688,24 +691,62 @@
     detail.appendChild(empty);
   }
 
+  function issueKey(issue, repo) {
+    return `${String(repo?.full_name || "").toLowerCase()}#${issue.number}`;
+  }
+
+  function renderIssueStart(actions, issue, repo, reopened = false) {
+    const key = issueKey(issue, repo);
+    const start = issueStarts.get(key);
+    if (!start || actions?.dataset.issueKey !== key) return;
+    actions.querySelector(".github-issue-task-status").textContent = start.message;
+    actions.querySelectorAll("button").forEach(button => {
+      button.disabled = start.pending || (!reopened && start.locked);
+    });
+    if (start.recoveryRequired) showRecoveryAction(actions, issue, repo);
+    if (!start.pending) issueStarts.delete(key);
+  }
+
+  async function waitForIssueStart(id) {
+    const deadline = Date.now() + 6 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => window.setTimeout(resolve, 1000));
+      try {
+        const result = await requestJSON(`/api/github/issue-starts/${encodeURIComponent(id)}`, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(10000),
+        });
+        if (result.request_id) return result;
+      } catch (error) {
+        if (error.status === 404) return null;
+        if (error.status && error.status < 500) throw error;
+      }
+    }
+    return null;
+  }
+
   async function submitTask(issue, repo, prompt) {
-    const submitButtons = Array.from(detail.querySelectorAll(".github-issue-task-actions button"));
-    const taskStatus = detail.querySelector(".github-issue-task-status");
+    const key = issueKey(issue, repo);
+    if (issueStarts.has(key)) return;
+    const actions = () => detail.querySelector(".github-issue-task-actions");
     const repoName = String(repo?.full_name || "").trim();
     const repoURL = String(repo?.html_url || (repoName ? `https://github.com/${repoName}` : "")).trim();
     if (!repoName || !repoURL || !String(prompt || "").trim()) {
-      if (taskStatus) taskStatus.textContent = "Repository and task prompt are required.";
+      actions().querySelector(".github-issue-task-status").textContent = "Repository and task prompt are required.";
       track("github_issue_task_validation_failed", issueAnalyticsParams(repo, { validation_error: "missing_input" }));
       return;
     }
-    submitButtons.forEach((button) => { button.disabled = true; });
-    if (taskStatus) taskStatus.textContent = "Submitting task…";
+    const update = (start) => {
+      issueStarts.set(key, start);
+      renderIssueStart(actions(), issue, repo);
+    };
+    update({ pending: true, message: "Requesting task start…" });
     const analyticsParams = issueAnalyticsParams(repo);
     track("github_issue_task_started", analyticsParams);
     try {
-      const body = await requestJSON("/api/local-prompt", {
+      let body = await requestJSON("/api/local-prompt", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Agent-Task-Source": "github_issues" },
+        headers: { "Content-Type": "application/json", "X-Agent-Task-Source": "github_issues", Prefer: "respond-async" },
         body: JSON.stringify({
           repo: repoURL,
           baseBranch: String(repo.default_branch || "").trim(),
@@ -718,31 +759,39 @@
           },
         }),
       });
-      if (taskStatus) taskStatus.textContent = `Task queued (${body.request_id || "request accepted"}).`;
+      if (body.submission_id) {
+        update({ pending: true, message: "Start requested. Checking GitHub in the background…" });
+        body = await waitForIssueStart(body.submission_id);
+        if (!body) {
+          update({ message: "Start status unavailable. Check Current Work before starting again." });
+          return;
+        }
+      }
+      update({ locked: true, message: `Task queued (${body.request_id || "request accepted"}).` });
       track("github_issue_task_succeeded", analyticsParams);
     } catch (error) {
       if (error.status === 409 && error.body?.duplicate) {
-        if (taskStatus) taskStatus.textContent = duplicateNotice(error.body);
+        update({ locked: true, message: duplicateNotice(error.body) });
         track("github_issue_task_duplicate", analyticsParams);
         return;
       }
-      if (taskStatus) taskStatus.textContent = `Could not start task: ${error.message || "request failed"}`;
-      if (error.body?.recoveryRequired) showRecoveryAction(issue, repo);
+      update({
+        message: `Could not start task. ${error.message || "Request failed."}`,
+        recoveryRequired: error.body?.recoveryRequired,
+      });
       track("github_issue_task_failed", analyticsParams);
-      submitButtons.forEach((button) => { button.disabled = false; });
     }
   }
 
-  function showRecoveryAction(issue, repo) {
-    const actions = detail.querySelector(".github-issue-task-actions .prompt-actions-end");
-    if (!actions || actions.querySelector(".github-issue-recover")) return;
+  function showRecoveryAction(actions, issue, repo) {
+    if (actions.querySelector(".github-issue-recover")) return;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "prompt-action-button github-issue-recover";
     button.textContent = "Recover / retry";
     button.addEventListener("click", async () => {
       const buttons = Array.from(actions.querySelectorAll("button"));
-      const taskStatus = actions.closest(".github-issue-task-actions").querySelector(".github-issue-task-status");
+      const taskStatus = actions.querySelector(".github-issue-task-status");
       buttons.forEach((entry) => { entry.disabled = true; });
       let recovered = false;
       try {
@@ -772,7 +821,7 @@
         if (!recovered) buttons.forEach((entry) => { entry.disabled = false; });
       }
     });
-    actions.prepend(button);
+    actions.querySelector(".prompt-actions-end").prepend(button);
   }
 
   async function loadIssue(number) {

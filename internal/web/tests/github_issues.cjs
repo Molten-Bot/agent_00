@@ -3,6 +3,7 @@
 const { before, after, test } = require('node:test');
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
+const { expect } = require('playwright/test');
 const baseURL = process.env.HARNESS_TEST_URL || 'http://127.0.0.1:7777';
 
 // Fixed instants far enough in the past that formatRelativeTime falls back to an
@@ -396,6 +397,52 @@ test('changing an issue filter shows a loading icon while results update', async
   await page.waitForFunction(() => document.getElementById('github-issues-list').getAttribute('aria-busy') === 'false');
   assert.equal(await loading.count(), 0);
   assert.equal(await page.locator('#github-issues-count').innerText(), '0');
+});
+
+test('starting an issue leaves browsing available while GitHub admission runs', async t => {
+  const page = await openIssue(t, assignedIssue);
+  const errors = [];
+  page.on('console', message => {
+    if (message.type() === 'error' && !message.text().startsWith('Failed to load resource:')) errors.push(message.text());
+  });
+  t.after(() => assert.deepEqual(errors, [], 'no browser console errors'));
+  let starts = 0;
+  let result;
+  await page.route('**/api/local-prompt', route => {
+    starts++;
+    assert.equal(route.request().headers().prefer, 'respond-async');
+    return route.fulfill({ status: 202, json: { ok: true, submission_id: 'start-receipt' } });
+  });
+  await page.route('**/api/github/issue-starts/start-receipt', route => route.fulfill(
+    result || { status: 202, json: { ok: true, submission_id: 'start-receipt' } }
+  ));
+  await page.route('**/api/github/issues?**', route => route.fulfill({ json: { issues: [assignedIssue, unassignedIssue] } }));
+  await page.route('**/api/github/issues/8?**', route => route.fulfill({ json: { issue: unassignedIssue } }));
+
+  const start = page.getByRole('button', { name: 'Start task' });
+  const status = page.locator('.github-issue-task-status');
+  await start.click();
+  await expect(status).toHaveText('Start requested. Checking GitHub in the background…');
+  await expect(start).toBeDisabled();
+  await page.locator('[data-branch-filter="with"]').click();
+  await page.getByRole('button', { name: /Nobody owns this yet/ }).click();
+  await expect(page.locator('.github-issue-detail-title')).toHaveText(unassignedIssue.title);
+  await expect(start).toBeEnabled();
+  await page.getByRole('button', { name: /Move assignees and timestamps/ }).click();
+  await expect(status).toHaveText('Start requested. Checking GitHub in the background…');
+  await expect(start).toBeDisabled();
+  result = { status: 409, json: { ok: false, error: 'Issue is already reserved.', recoveryRequired: true } };
+  await expect(status).toHaveText('Could not start task. Issue is already reserved.');
+  await expect(page.getByRole('button', { name: 'Recover / retry' })).toBeEnabled();
+  await expect(start).toBeEnabled();
+  assert.equal(starts, 1);
+
+  await page.getByRole('button', { name: /Nobody owns this yet/ }).click();
+  await expect(page.locator('.github-issue-detail-title')).toHaveText(unassignedIssue.title);
+  result = { status: 202, json: { ok: true, request_id: 'queued-task' } };
+  await start.click();
+  await expect(status).toHaveText('Task queued (queued-task).');
+  assert.equal(starts, 2);
 });
 
 test('header, list, and byline times read in the viewer timezone', async t => {

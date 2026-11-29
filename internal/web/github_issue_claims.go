@@ -255,6 +255,9 @@ func (s Server) claimAndSubmitIssueMode(ctx context.Context, run config.Config, 
 	}
 	s.issueAutomation.admission.Lock()
 	defer s.issueAutomation.admission.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	issue := run.GitHubIssue
 	if issue == nil {
 		return "", fmt.Errorf("issue is required")
