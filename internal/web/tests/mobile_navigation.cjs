@@ -865,14 +865,9 @@ test('Studio keeps issue retries and completion under one task', async t => {
   const { page } = await openPage(t, 'current-work', { width: 430, height: 932 }, true, [first]);
   const cards = page.locator('#task-list .task');
   const task = cards.locator('xpath=self::*[@data-task-id="issue-workflow-42"]');
-  const attemptHistory = task.locator('.task-issue-history details');
-  const attemptSummary = attemptHistory.locator('summary');
   await task.getByText('Blocked', { exact: true }).waitFor();
   await task.getByRole('button', { name: 'Retry task' }).waitFor();
-  assert.equal(await task.getByText(/Pull request head changed/).isVisible(), false);
-  await attemptSummary.click();
-  await task.getByText(/Pull request head changed/).waitFor();
-  assert.equal(await task.getByText(/Pull request head changed/).count(), 1);
+  assert.equal(await task.getByText(/Pull request head changed/).count(), 0);
 
   const update = changes => page.evaluate(next => {
     render({ ...state.snapshot, tasks: [next] });
@@ -899,7 +894,7 @@ test('Studio keeps issue retries and completion under one task', async t => {
     await update({ status: 'queued', issue_state: 'waiting', review_gate });
     const currentStatus = task.locator('.task-issue-status').filter({ hasText: review_gate });
     assert.equal(await currentStatus.innerText(), review_gate);
-    assert.equal(await attemptHistory.getByText(review_gate, { exact: true }).count(), 0);
+    assert.equal(await task.getByText(review_gate, { exact: true }).count(), 1);
   }
   await update({
     status: 'queued', issue_state: 'checks_pending', error: '',
@@ -909,14 +904,12 @@ test('Studio keeps issue retries and completion under one task', async t => {
     }],
   });
   await task.getByText('Waiting for GitHub checks', { exact: true }).waitFor();
-  await task.getByText('Attempt 1 · checks → checks pending', { exact: true }).waitFor();
   await update({
     request_id: 'issue-retry', status: 'queued', issue_state: 'retry_wait', error: 'GitHub checks unavailable',
     retry_at: new Date(Date.now() + 60_000).toISOString(), issue_attempts: attempts,
   });
   await task.getByText(/Waiting to retry/).waitFor();
-  await task.getByText(/GitHub checks unavailable.*Retry after/).waitFor();
-  await task.getByText('Attempt 2 · running · checks → review → pr verification', { exact: true }).waitFor();
+  assert.equal(await task.getByText(/GitHub checks unavailable|Retry after|Attempt history/).count(), 0);
   assert.equal(await cards.count(), 1);
   assert.equal(await task.getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'), first.pr_url);
 
@@ -930,8 +923,7 @@ test('Studio keeps issue retries and completion under one task', async t => {
   await page.locator('#task-history-toggle').click();
   await task.getByText('Merged', { exact: true }).waitFor();
   assert.equal(await task.getByRole('button', { name: /rerun|re-run|retry|resume|recover/i }).count(), 0);
-  if (await attemptHistory.getAttribute('open') === null) await attemptSummary.click();
-  await task.getByText(/Pull request merged before draft verification passed/).waitFor();
+  assert.equal(await task.getByText(/Pull request merged before draft verification passed/).count(), 0);
   assert.equal(await cards.count(), 1);
   assert.equal(await task.getByRole('link', { name: 'Open issue on GitHub.' }).getAttribute('href'), first.github_issue_url);
 });
