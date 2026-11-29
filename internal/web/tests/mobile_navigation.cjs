@@ -865,14 +865,9 @@ test('Studio keeps issue retries and completion under one task', async t => {
   const { page } = await openPage(t, 'current-work', { width: 430, height: 932 }, true, [first]);
   const cards = page.locator('#task-list .task');
   const task = cards.locator('xpath=self::*[@data-task-id="issue-workflow-42"]');
-  const attemptHistory = task.locator('.task-issue-history details');
-  const attemptSummary = attemptHistory.locator('summary');
   await task.getByText('Blocked', { exact: true }).waitFor();
   await task.getByRole('button', { name: 'Retry task' }).waitFor();
-  assert.equal(await task.getByText(/Pull request head changed/).isVisible(), false);
-  await attemptSummary.click();
-  await task.getByText(/Pull request head changed/).waitFor();
-  assert.equal(await task.getByText(/Pull request head changed/).count(), 1);
+  assert.equal(await task.getByText(/Pull request head changed/).count(), 0);
 
   const update = changes => page.evaluate(next => {
     render({ ...state.snapshot, tasks: [next] });
@@ -899,7 +894,7 @@ test('Studio keeps issue retries and completion under one task', async t => {
     await update({ status: 'queued', issue_state: 'waiting', review_gate });
     const currentStatus = task.locator('.task-issue-status').filter({ hasText: review_gate });
     assert.equal(await currentStatus.innerText(), review_gate);
-    assert.equal(await attemptHistory.getByText(review_gate, { exact: true }).count(), 0);
+    assert.equal(await task.getByText(review_gate, { exact: true }).count(), 1);
   }
   await update({
     status: 'queued', issue_state: 'checks_pending', error: '',
@@ -909,14 +904,12 @@ test('Studio keeps issue retries and completion under one task', async t => {
     }],
   });
   await task.getByText('Waiting for GitHub checks', { exact: true }).waitFor();
-  await task.getByText('Attempt 1 · checks → checks pending', { exact: true }).waitFor();
   await update({
     request_id: 'issue-retry', status: 'queued', issue_state: 'retry_wait', error: 'GitHub checks unavailable',
     retry_at: new Date(Date.now() + 60_000).toISOString(), issue_attempts: attempts,
   });
   await task.getByText(/Waiting to retry/).waitFor();
-  await task.getByText(/GitHub checks unavailable.*Retry after/).waitFor();
-  await task.getByText('Attempt 2 · running · checks → review → pr verification', { exact: true }).waitFor();
+  assert.equal(await task.getByText(/GitHub checks unavailable|Retry after|Attempt history/).count(), 0);
   assert.equal(await cards.count(), 1);
   assert.equal(await task.getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'), first.pr_url);
 
@@ -930,10 +923,16 @@ test('Studio keeps issue retries and completion under one task', async t => {
   await page.locator('#task-history-toggle').click();
   await task.getByText('Merged', { exact: true }).waitFor();
   assert.equal(await task.getByRole('button', { name: /rerun|re-run|retry|resume|recover/i }).count(), 0);
-  if (await attemptHistory.getAttribute('open') === null) await attemptSummary.click();
-  await task.getByText(/Pull request merged before draft verification passed/).waitFor();
+  assert.equal(await task.getByText(/Pull request merged before draft verification passed/).count(), 0);
   assert.equal(await cards.count(), 1);
   assert.equal(await task.getByRole('link', { name: 'Open issue on GitHub.' }).getAttribute('href'), first.github_issue_url);
+
+  await task.locator('.task-output-toggle').click();
+  const history = page.locator('#task-fullscreen-attempt-history');
+  const verification = history.getByText(/Pull request merged before draft verification passed/);
+  assert.equal(await verification.isVisible(), false);
+  await history.getByText('Attempt history (2)', { exact: true }).click();
+  await verification.waitFor();
 });
 
 test('Studio keeps restored issue history bounded and folds cached attempts into the current card', async t => {
@@ -989,16 +988,20 @@ test('Studio keeps restored issue history bounded and folds cached attempts into
   for (const absent of ['first', 'legacy-predecessor', 'expired']) {
     assert.equal(await card(absent).count(), 0);
   }
-  await card('retry').getByText('Attempt history (2)', { exact: true }).click();
-  await card('retry').getByText('Attempt 1 output', { exact: true }).click();
-  await card('retry').getByText('[stdout] First attempt output', { exact: true }).waitFor();
+  const checkAttemptOutput = async () => {
+    await card('retry').locator('.task-output-toggle').click();
+    const history = page.locator('#task-fullscreen-attempt-history');
+    await history.getByText('Attempt history (2)', { exact: true }).click();
+    await history.getByText('Attempt 1 output', { exact: true }).click();
+    await history.getByText('[stdout] First attempt output', { exact: true }).waitFor();
+    await page.locator('#task-fullscreen-close').click();
+  };
+  await checkAttemptOutput();
 
   await page.reload();
   await card('retry').getByRole('button', { name: 'Stop task' }).waitFor();
   assert.equal(await card('first').count(), 0);
-  await card('retry').getByText('Attempt history (2)', { exact: true }).click();
-  await card('retry').getByText('Attempt 1 output', { exact: true }).click();
-  await card('retry').getByText('[stdout] First attempt output', { exact: true }).waitFor();
+  await checkAttemptOutput();
 
   tasks = [{ ...successor, status: 'merged', issue_state: 'merged' }];
   await page.evaluate(tasks => render({ ...state.snapshot, tasks }), tasks);
@@ -1006,9 +1009,7 @@ test('Studio keeps restored issue history bounded and folds cached attempts into
   await page.waitForFunction(() => JSON.parse(localStorage.getItem('hubui.taskHistory.v1') || '[]')
     .some(task => task.request_id === 'retry' && task.issue_attempts[0].logs?.length));
   await page.reload();
-  await card('retry').getByText('Attempt history (2)', { exact: true }).click();
-  await card('retry').getByText('Attempt 1 output', { exact: true }).click();
-  await card('retry').getByText('[stdout] First attempt output', { exact: true }).waitFor();
+  await checkAttemptOutput();
 });
 
 test('Studio shows pending draft verification on the same issue task', async t => {

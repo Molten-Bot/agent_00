@@ -550,7 +550,10 @@
           <div class="task-head">
             <span id="task-fullscreen-head-label" class="task-fullscreen-head-label">Task output</span>
           </div>
-          <div id="task-fullscreen-result" class="task-result hidden"></div>
+          <div>
+            <div id="task-fullscreen-result" class="task-result hidden"></div>
+            <div id="task-fullscreen-attempt-history"></div>
+          </div>
           <div id="task-fullscreen-terminal" class="term task-scroll" role="log" aria-label="Task output terminal logs"></div>
         </section>
       </div>
@@ -2078,6 +2081,7 @@
     const taskFullscreenPanelTitle = document.getElementById("task-fullscreen-panel-title");
     const taskFullscreenHeadLabel = document.getElementById("task-fullscreen-head-label");
     const taskFullscreenResult = document.getElementById("task-fullscreen-result");
+    const taskFullscreenAttemptHistory = document.getElementById("task-fullscreen-attempt-history");
     const taskFullscreenTerminal = document.getElementById("task-fullscreen-terminal");
     const taskFullscreenOutputPanel = document.getElementById("task-fullscreen-output-panel");
     const taskImageViewer = document.getElementById("task-image-viewer");
@@ -9176,7 +9180,7 @@
         document.head.appendChild(css);
         workflowEditorLoad = new Promise((resolve, reject) => {
           const script = document.createElement("script");
-          script.src = "/static/workflow-editor.js?v=29";
+          script.src = "/static/workflow-editor.js?v=30";
           script.onload = resolve;
           script.onerror = () => { script.remove(); css.remove(); workflowEditorLoad = null; reject(new Error("Unable to load Workflow editor. Reload to try again.")); };
           document.head.appendChild(script);
@@ -12456,22 +12460,18 @@
     function clearTaskResult(node) {
       if (!node) return;
       node.className = "task-result";
-      delete node.dataset.requestId;
       node.replaceChildren();
     }
 
     function renderTaskResult(task, node) {
       if (!node) return;
-      const historyOpen = node.dataset.requestId === task?.request_id &&
-        Boolean(node.querySelector(".task-issue-history details[open]"));
       clearTaskResult(node);
 
       if (!task) return;
       if (task.issue_attempts?.length) {
         const action = renderTaskPullRequestAction(task, "View pull request") || renderTaskIssueAction(task, "View issue");
         node.className = `task-result show ${statusClass(taskDisplayStatus(task))}`;
-        node.dataset.requestId = task.request_id;
-        node.appendChild(renderIssueTaskHistory(task, historyOpen, true, action));
+        node.appendChild(renderIssueTaskCurrent(task, true, action));
         return;
       }
 
@@ -12905,49 +12905,36 @@
       return details;
     }
 
-    function renderIssueTaskHistory(task, open, showStatus, action) {
-      if (!task.issue_attempts?.length) return null;
-      const region = document.createElement("div");
-      region.className = "task-issue-history";
-      region.addEventListener("click", (event) => event.stopPropagation());
+    function renderIssueTaskCurrent(task, showStatus, action) {
+      if (!showStatus && !action) return null;
+      const current = document.createElement("div");
+      current.className = "task-issue-current";
+      current.addEventListener("click", (event) => event.stopPropagation());
 
-      if (showStatus || action) {
-        const current = document.createElement("div");
-        current.className = "task-issue-current";
-        region.appendChild(current);
-        if (showStatus) {
-          const status = document.createElement("div");
-          status.className = "task-issue-status";
-          status.textContent = issueTaskStatusLabel(task);
-          current.appendChild(status);
-        }
-        if (action) current.appendChild(action);
-        if (task.issue_pr_recovery_blocker) {
-          const blocker = document.createElement("div");
-          blocker.className = "task-issue-blocker";
-          blocker.textContent = task.issue_pr_recovery_blocker;
-          current.appendChild(blocker);
-        }
+      if (showStatus) {
+        const status = document.createElement("div");
+        status.className = "task-issue-status";
+        status.textContent = issueTaskStatusLabel(task);
+        current.appendChild(status);
       }
+      if (action) current.appendChild(action);
+      if (task.issue_pr_recovery_blocker) {
+        const blocker = document.createElement("div");
+        blocker.className = "task-issue-blocker";
+        blocker.textContent = task.issue_pr_recovery_blocker;
+        current.appendChild(blocker);
+      }
+      return current;
+    }
+
+    function renderIssueTaskHistory(task) {
       const details = document.createElement("details");
-      details.open = open;
+      details.className = "task-issue-history";
       const summary = document.createElement("summary");
       summary.textContent = `Attempt history (${task.issue_attempts.length})`;
       details.appendChild(summary);
-      region.appendChild(details);
 
-      if (task.workflow_id && state.reviewSettings?.workflowEnabled) {
-        const link = document.createElement("a");
-        link.href = `#workflow/${encodeURIComponent(task.workflow_id)}`;
-        link.textContent = task.workflow_name || "Workflow";
-        details.appendChild(link);
-      } else if (task.workflow_name) {
-        const workflow = document.createElement("p");
-        workflow.textContent = task.workflow_name;
-        details.appendChild(workflow);
-      }
-
-      const seenDetails = new Set(showStatus ? [issueTaskStatusLabel(task)] : []);
+      const seenDetails = new Set([issueTaskStatusLabel(task)]);
       if (task.issue_pr_recovery_blocker) seenDetails.add(task.issue_pr_recovery_blocker);
       const stages = new Set(["pr_verification"]);
       for (const attempt of task.issue_attempts) {
@@ -13002,7 +12989,7 @@
         message.textContent = detail.join(" · ");
         details.appendChild(message);
       }
-      return region;
+      return details;
     }
 
     function taskCollectionRenderSig(tasks, options = {}) {
@@ -13016,7 +13003,6 @@
         viewMode,
         statusFilter,
         reviewCycleStep: taskReviewStepEnabled(),
-        workflowLinksEnabled: Boolean(state.reviewSettings?.workflowEnabled),
         showOutputAction,
         showImageAction,
         allowCollapse,
@@ -13033,16 +13019,13 @@
             autoMergeStep: taskAutoMergeStepEnabled(task),
             entryStep: taskProgressEntryStepID(task),
             workflowTriggered: Boolean(task?.workflow_triggered),
-            workflowName: task.workflow_name,
-            workflowID: task.workflow_id,
             issueState: task.issue_state,
             executionState: task.execution_state,
             issuePRRecoveryBlocker: task.issue_pr_recovery_blocker,
             issuePlanningStatus: task.issue_planning_status,
-            issueAttempts: task.issue_attempts,
+            issueAttemptRequestIDs: task.issue_attempts?.map(attempt => attempt.request_id),
             issueError: task.task_id ? task.error : undefined,
             issueReviewGate: task.task_id ? task.review_gate : undefined,
-            retryAt: task.retry_at,
             reviewPolicy: task?.review_policy,
             currentState: taskCurrentStateSignature(task),
             name: taskNameText(task),
@@ -13129,10 +13112,6 @@
       const focusedRuntimeID = listNode.contains(document.activeElement) &&
         document.activeElement.matches(".task-runtime-complexity button") &&
         document.activeElement.closest(".task")?.dataset.requestId;
-      const openIssueTasks = new Set(Array.from(
-        listNode.querySelectorAll(".task-issue-history details[open]"),
-        (details) => details.closest(".task").dataset.taskId,
-      ));
       const openTiming = new Set(Array.from(
         listNode.querySelectorAll(".task-stage-timing[open]"),
         (details) => details.closest(".task").dataset.requestId,
@@ -13304,7 +13283,7 @@
             (task.issue_state === "queued" && task.stage && task.stage !== "task")) &&
           (taskStatus === "running" || taskStatus === "pending");
         const progress = !collapsed && !promptOnly && (!issueTask || showIssueProgress) ? renderTaskProgress(task) : null;
-        const issueHistory = renderIssueTaskHistory(task, openIssueTasks.has(task.task_id), !progress, issuePrimaryAction);
+        const issueCurrent = issueTask ? renderIssueTaskCurrent(task, !progress, issuePrimaryAction) : null;
         const showIssueLink = !issuePrimaryAction || Boolean(taskCardPullRequestURL(task));
         if (requestID) {
           node.dataset.requestId = requestID;
@@ -13389,7 +13368,7 @@
           const body = document.createElement("div");
           body.className = "task-body";
           body.appendChild(top);
-          if (issueHistory) body.appendChild(issueHistory);
+          if (issueCurrent) body.appendChild(issueCurrent);
           if (timing) body.appendChild(timing);
           if (compactState) {
             node.classList.add("task-compact-state-left");
@@ -13637,7 +13616,7 @@
           node.classList.add("task-history-status-left");
           node.appendChild(badge);
         }
-        if (issueHistory) body.appendChild(issueHistory);
+        if (issueCurrent) body.appendChild(issueCurrent);
         if (timing) body.appendChild(timing);
         node.appendChild(body);
         if (showTaskSideActions) {
@@ -13801,6 +13780,7 @@
         taskFullscreenHeadLabel.textContent = "Task output";
       }
       clearTaskResult(taskFullscreenResult);
+      updateFullscreenAttemptHistory();
       if (taskFullscreenTerminal) {
         taskFullscreenTerminal.dataset.renderSig = "";
         taskFullscreenTerminal.dataset.pendingRenderSig = "";
@@ -14133,8 +14113,30 @@
       terminalNode.textContent = "";
     }
 
+    function updateFullscreenAttemptHistory(task) {
+      const node = taskFullscreenAttemptHistory;
+      if (!task?.issue_attempts?.length) {
+        node.replaceChildren();
+        delete node.dataset.renderSig;
+        delete node.dataset.requestId;
+        return;
+      }
+      const renderSig = JSON.stringify([
+        task.request_id, task.issue_attempts, issueTaskStatusLabel(task),
+        task.error, task.review_gate, task.warning, task.retry_at, task.issue_pr_recovery_blocker,
+      ]);
+      if (node.dataset.renderSig === renderSig) return;
+
+      const history = renderIssueTaskHistory(task);
+      history.open = node.dataset.requestId === task.request_id && Boolean(node.firstElementChild?.open);
+      node.replaceChildren(history);
+      node.dataset.renderSig = renderSig;
+      node.dataset.requestId = task.request_id;
+    }
+
     function renderTerminalForTasks(tasks, headLabelNode, resultNode, terminalNode) {
       const selected = tasks.find(t => t.request_id === state.selectedTaskId);
+      updateFullscreenAttemptHistory(selected);
       if (!selected) {
         headLabelNode.textContent = "Task output";
         clearTaskResult(resultNode);
@@ -14163,11 +14165,8 @@
         selected.error,
         selected.issue_state,
         selected.execution_state,
-        selected.issue_attempts,
-        selected.retry_at,
-        selected.workflow_id,
-        selected.workflow_name,
-        Boolean(state.reviewSettings?.workflowEnabled),
+        selected.issue_pr_recovery_blocker,
+        issueTask,
         logs.length,
         lastLog?.time || "",
         lastLog?.stream || "",
