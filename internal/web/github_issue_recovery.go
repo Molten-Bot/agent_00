@@ -1102,7 +1102,7 @@ func (s Server) backfillIssueReleaseMergeTime(ctx context.Context, record localr
 	// Terminal cleanup can finish before GitHub's timestamp becomes available.
 	// Retry optional metadata within the task history retention window.
 	if record.PRMergedAt.IsZero() && record.PRURL != "" &&
-		s.Broker.now().Sub(record.UpdatedAt) < defaultClosedTaskRetention &&
+		s.Broker.now().Sub(record.MergeHistoryTime()) < defaultClosedTaskRetention &&
 		!s.linkedIssuePRDeferred(record.ID, record.PRURL) {
 		s.deferLinkedIssuePRPoll(record.ID, record.PRURL)
 		repo := record.Run.GitHubIssue.Repository

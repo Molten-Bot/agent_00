@@ -94,6 +94,43 @@ test('issue task cards and console omit attempt provenance', async t => {
   assert.deepEqual(errors, []);
 });
 
+test('blocked issue output survives restart and follows its attempt through retry', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const log = { time: '', stream: 'stdout', text: 'original attempt output' };
+  const first = {
+    task_id: 'issue-task', request_id: 'original', status: 'error', issue_state: 'blocked',
+    logs: [log], issue_attempts: [{ number: 1, request_id: 'original', status: 'error' }],
+  };
+  let task = first;
+  const origin = new URL(baseURL).origin;
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    if (!url.pathname.startsWith('/api/')) return route.continue();
+    if (url.pathname === '/api/stream') return route.fulfill({ contentType: 'text/event-stream', body: '' });
+    if (url.pathname === '/api/status') return route.fulfill({ json: { tasks: [task] } });
+    if (url.pathname === '/api/agent-auth') return route.fulfill({ json: { auth: { required: false, ready: true } } });
+    return route.fulfill({ json: { ok: true } });
+  });
+
+  await page.goto(`${baseURL}/#current-work`);
+  await page.waitForFunction(() => Boolean(state.snapshot?.tasks?.[0]?.logs?.length));
+  task = { ...first, logs: [] };
+  await page.reload();
+  await page.waitForFunction(() => state.snapshot?.tasks?.[0]?.request_id === 'original');
+  assert.deepEqual(await page.evaluate(() => state.snapshot.tasks[0].logs), [log]);
+
+  task = {
+    ...first, request_id: 'retry', status: 'queued', issue_state: 'queued', logs: [],
+    issue_attempts: [...first.issue_attempts, { number: 2, request_id: 'retry', status: 'queued' }],
+  };
+  await page.reload();
+  await page.waitForFunction(() => state.snapshot?.tasks?.[0]?.request_id === 'retry');
+  assert.deepEqual(await page.evaluate(() => state.snapshot.tasks[0].logs), []);
+  assert.deepEqual(await page.evaluate(() => state.snapshot.tasks[0].issue_attempts[0].logs), [log]);
+});
+
 // openIssue loads the Studio issues panel in a known timezone and opens issue,
 // so every rendered timestamp is the viewer's local time for a fixed instant.
 // Avatars are the one request that leaves the app's origin: serving them is

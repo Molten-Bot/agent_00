@@ -163,7 +163,8 @@ func TestIssueTaskSnapshotKeepsRetryAndCompletionOnOneTask(t *testing.T) {
 	current, total := snapshot()
 	if current.TaskID != waiting.TaskID || current.RequestID != retry.RequestID || total != 1 ||
 		current.PRURL != record.PRURL || current.GitHubIssueURL != issue.URL || current.WorkflowID != policy.ID ||
-		len(current.IssueAttempts) != 2 || current.IssueAttempts[0].Error != record.Error {
+		len(current.IssueAttempts) != 2 || current.IssueAttempts[0].Error != record.Error ||
+		len(current.IssueAttempts[0].Logs) == 0 {
 		t.Fatalf("retry changed task identity or lost evidence: %+v total=%d", current, total)
 	}
 	retry.State, retry.Outcome, retry.RunError = "blocked", "error", "pr_verification: persistent failure"
@@ -344,7 +345,7 @@ func testWorkflowMergeSurvivesRestartWithoutPRLookup(t *testing.T, mergedByApp b
 	record := completeRecoveryRecord(t, s, "completed", 1)
 	record.PRURL = "https://github.com/acme/repo/pull/42"
 	wantState, wantReviewDetail := localruntime.IssueStateMerged, ""
-	mergedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	mergedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 	if !mergedByApp {
 		record.Outcome = "error"
 		record.PRVerification = "Verify draft on the current head."
@@ -396,8 +397,15 @@ func testWorkflowMergeSurvivesRestartWithoutPRLookup(t *testing.T, mergedByApp b
 	checkpoint := restarted.snapshot().Tasks
 	if len(checkpoint) != 1 || checkpoint[0].Status != "merged" || checkpoint[0].CanRerun ||
 		checkpoint[0].PRURL != record.PRURL || checkpoint[0].RetryAt != "" || checkpoint[0].ReviewGate != "" ||
-		checkpoint[0].IssueAttempts[0].ReviewDetail != run.Reason {
+		checkpoint[0].IssueAttempts[0].ReviewDetail != run.Reason ||
+		checkpoint[0].HistoryCompletedAt != formatTimeOrEmpty(mergedAt) {
 		t.Fatalf("task did not honor the confirmed merge checkpoint: %+v", checkpoint)
+	}
+	expired := restarted
+	expired.Broker = NewBroker()
+	expired.Broker.now = func() time.Time { return mergedAt.Add(defaultClosedTaskRetention) }
+	if tasks := expired.snapshot().Tasks; len(tasks) != 0 {
+		t.Fatalf("merged checkpoint survived history retention: %+v", tasks)
 	}
 	if mergedByApp {
 		pendingRun := run
@@ -512,7 +520,7 @@ func TestPRMonitorPersistsIssueMergeBeforeRetiringBrokerTask(t *testing.T) {
 		t.Fatal("monitor task missing")
 	}
 	monitor := PRMergeMonitor{Broker: s.Broker, Logf: t.Logf, RecordIssueMerge: s.RecordMonitoredIssueMerge}
-	const mergedAt = "2026-02-03T04:05:06Z"
+	mergedAt := formatTimeOrEmpty(time.Now().Add(-time.Minute))
 	monitor.applyPRState(t.Context(), task, prViewState{State: "MERGED", Title: recoveryPRTitle, MergedAt: mergedAt}, nil)
 	task, _ = s.Broker.Task(record.RequestID)
 	if task.Status != "merged" {
@@ -564,12 +572,14 @@ func TestIssueRecoveryUsesWorkflowLinkedPRBeforeBranchDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Broker = NewBroker()
+	mergedAt := time.Now().Add(-time.Minute)
 	f.prs = fmt.Sprintf(`[
-		{"number":43,"state":"closed","merged_at":"2026-02-03T04:05:07Z",
+		{"number":43,"state":"closed","merged_at":%q,
 		 "head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main","repo":{"full_name":"acme/repo"}}},
-		{"number":42,"state":"closed","merged_at":"2026-02-03T04:05:06Z",
+		{"number":42,"state":"closed","merged_at":%q,
 		 "head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main","repo":{"full_name":"acme/repo"}}}
-	]`, record.Run.GitHubIssue.Claim.Branch, record.Run.GitHubIssue.Claim.Branch)
+	]`, formatTimeOrEmpty(mergedAt.Add(time.Second)), record.Run.GitHubIssue.Claim.Branch,
+		formatTimeOrEmpty(mergedAt), record.Run.GitHubIssue.Claim.Branch)
 	if err := s.reconcileIssueRecord(t.Context(), record); err != nil {
 		t.Fatal(err)
 	}
