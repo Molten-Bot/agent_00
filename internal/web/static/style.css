@@ -2676,18 +2676,6 @@ select.prompt-control {
 }
 
 
-.task-issue-history {
-  margin-top: 6px;
-  color: var(--text-soft);
-  font-size: 0.78rem;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.task-issue-history summary {
-  cursor: pointer;
-}
-
 .task-stage-timing {
   margin-top: 6px;
   color: var(--text-soft);
@@ -2715,6 +2703,11 @@ select.prompt-control {
 }
 
 .task-issue-current {
+  margin-top: 6px;
+  color: var(--text-soft);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -2743,20 +2736,6 @@ select.prompt-control {
 .task-merged .task-issue-status,
 .task-result.merged .task-issue-status {
   color: color-mix(in srgb, var(--good) 55%, var(--text));
-}
-
-.task-issue-history details a {
-  color: var(--running);
-}
-
-.task-issue-history p,
-.task-issue-history ul {
-  margin: 4px 0 0;
-}
-
-.task-issue-history ul {
-  list-style: none;
-  padding-inline-start: 0.8rem;
 }
 
 .task.task-merged {
