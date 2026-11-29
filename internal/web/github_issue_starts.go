@@ -3,6 +3,9 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -25,11 +28,14 @@ type issueStarts struct {
 }
 
 type issueStart struct {
-	key       string
-	status    int
-	result    map[string]any
-	expiresAt time.Time
+	key        string
+	configHash [sha256.Size]byte
+	status     int
+	result     map[string]any
+	expiresAt  time.Time
 }
+
+var errConflictingIssueStart = errors.New("this issue already has a pending start with different settings")
 
 func (s Server) handleBackgroundIssueStart(w http.ResponseWriter, body []byte, submit func(context.Context, []byte) (string, error)) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -43,9 +49,18 @@ func (s Server) handleBackgroundIssueStart(w http.ResponseWriter, body []byte, s
 		return
 	}
 	key := localruntime.IssueExecutionKey(run.GitHubIssue)
-	id, err := s.issueStarts.start(key, func(ctx context.Context) (int, map[string]any) {
+	normalized, err := json.Marshal(run)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err)
+		return
+	}
+	id, err := s.issueStarts.start(key, sha256.Sum256(normalized), func(ctx context.Context) (int, map[string]any) {
 		return s.submitPrompt(ctx, body, "github_issues", submit)
 	})
+	if errors.Is(err, errConflictingIssueStart) {
+		writeJSONError(w, http.StatusConflict, err)
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -55,7 +70,7 @@ func (s Server) handleBackgroundIssueStart(w http.ResponseWriter, body []byte, s
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "submission_id": id})
 }
 
-func (starts *issueStarts) start(key string, submit func(context.Context) (int, map[string]any)) (string, error) {
+func (starts *issueStarts) start(key string, configHash [sha256.Size]byte, submit func(context.Context) (int, map[string]any)) (string, error) {
 	starts.mu.Lock()
 	defer starts.mu.Unlock()
 	if starts.ctx.Err() != nil {
@@ -69,6 +84,9 @@ func (starts *issueStarts) start(key string, submit func(context.Context) (int, 
 		switch {
 		case job.status == 0:
 			if job.key == key {
+				if job.configHash != configHash {
+					return "", errConflictingIssueStart
+				}
 				return id, nil
 			}
 			pending++
@@ -85,7 +103,7 @@ func (starts *issueStarts) start(key string, submit func(context.Context) (int, 
 		delete(starts.jobs, oldestID)
 	}
 	id := rand.Text()
-	starts.jobs[id] = issueStart{key: key}
+	starts.jobs[id] = issueStart{key: key, configHash: configHash}
 	go func() {
 		ctx, cancel := context.WithTimeout(starts.ctx, issueStartTimeout)
 		defer cancel()

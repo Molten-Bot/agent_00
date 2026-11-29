@@ -660,7 +660,9 @@
       start.hidden = true;
       showRecoveryAction(actions, issue, repo);
     }
-    renderIssueStart(actions, issue, repo, true);
+    if (!recoveryReason || issueStarts.get(actions.dataset.issueKey)?.pending) {
+      renderIssueStart(actions, issue, repo);
+    }
   }
 
   function renderEmptyDetail(title, description) {
@@ -695,16 +697,24 @@
     return `${String(repo?.full_name || "").toLowerCase()}#${issue.number}`;
   }
 
-  function renderIssueStart(actions, issue, repo, reopened = false) {
+  function renderIssueStart(actions, issue, repo) {
     const key = issueKey(issue, repo);
     const start = issueStarts.get(key);
     if (!start || actions?.dataset.issueKey !== key) return;
-    actions.querySelector(".github-issue-task-status").textContent = start.message;
+    const status = actions.querySelector(".github-issue-task-status");
+    status.textContent = start.message;
+    if (start.prURL) {
+      const link = document.createElement("a");
+      link.href = start.prURL;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = start.message;
+      status.replaceChildren(link);
+    }
     actions.querySelectorAll("button").forEach(button => {
-      button.disabled = start.pending || (!reopened && start.locked);
+      button.disabled = start.pending || start.locked;
     });
     if (start.recoveryRequired) showRecoveryAction(actions, issue, repo);
-    if (!start.pending) issueStarts.delete(key);
   }
 
   async function waitForIssueStart(id) {
@@ -727,7 +737,8 @@
 
   async function submitTask(issue, repo, prompt) {
     const key = issueKey(issue, repo);
-    if (issueStarts.has(key)) return;
+    const previousStart = issueStarts.get(key);
+    if (previousStart?.pending || previousStart?.locked) return;
     const actions = () => detail.querySelector(".github-issue-task-actions");
     const repoName = String(repo?.full_name || "").trim();
     const repoURL = String(repo?.html_url || (repoName ? `https://github.com/${repoName}` : "")).trim();
@@ -805,16 +816,12 @@
           body: JSON.stringify({ repository: repo.full_name, number: issue.number, expectedClaimId: claim.expectedClaimId, confirmStopped: true }),
         });
         recovered = true;
-        if (body.prUrl) {
-          const link = document.createElement("a");
-          link.href = body.prUrl;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.textContent = "Verified existing pull request";
-          taskStatus.replaceChildren(link);
-        } else {
-          taskStatus.textContent = `Task queued (${body.request_id || "request accepted"}).`;
-        }
+        issueStarts.set(issueKey(issue, repo), {
+          locked: true,
+          message: body.prUrl ? "Verified existing pull request" : `Task queued (${body.request_id || "request accepted"}).`,
+          prURL: body.prUrl,
+        });
+        renderIssueStart(detail.querySelector(".github-issue-task-actions"), issue, repo);
       } catch (error) {
         taskStatus.textContent = `Could not recover task: ${error.message || "request failed"}`;
       } finally {

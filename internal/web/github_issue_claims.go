@@ -25,10 +25,27 @@ import (
 
 type issueAutomationState struct {
 	mu                sync.Mutex
-	admission         sync.Mutex
+	admission         chan struct{}
 	status            issueAutomationStatus
 	instanceID        string
 	linkedPRPollAfter map[string]time.Time
+}
+
+func (s *issueAutomationState) lockAdmission(ctx context.Context) error {
+	select {
+	case s.admission <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			s.unlockAdmission()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *issueAutomationState) unlockAdmission() {
+	<-s.admission
 }
 
 type issueAutomationStatus struct {
@@ -253,11 +270,10 @@ func (s Server) claimAndSubmitIssueMode(ctx context.Context, run config.Config, 
 	if s.issueAutomation == nil || s.IssueClaims == nil {
 		return "", fmt.Errorf("issue claim storage is unavailable")
 	}
-	s.issueAutomation.admission.Lock()
-	defer s.issueAutomation.admission.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := s.issueAutomation.lockAdmission(ctx); err != nil {
 		return "", err
 	}
+	defer s.issueAutomation.unlockAdmission()
 	issue := run.GitHubIssue
 	if issue == nil {
 		return "", fmt.Errorf("issue is required")
@@ -784,8 +800,11 @@ func (s Server) handleIssueAutomationRetry(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusForbidden, fmt.Errorf("repository is disabled in Settings"))
 		return
 	}
-	s.issueAutomation.admission.Lock()
-	defer s.issueAutomation.admission.Unlock()
+	if err := s.issueAutomation.lockAdmission(r.Context()); err != nil {
+		writeJSONError(w, http.StatusRequestTimeout, err)
+		return
+	}
+	defer s.issueAutomation.unlockAdmission()
 	remote, err := s.latestIssueAttempt(r.Context(), repository, request.Number)
 	if err != nil {
 		writeJSONError(w, githubErrorStatus(w, http.StatusBadGateway, err), err)

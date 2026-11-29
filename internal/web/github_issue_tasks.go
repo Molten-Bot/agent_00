@@ -365,8 +365,10 @@ func (s Server) stopTask(ctx context.Context, requestID string) error {
 }
 
 func (s Server) stopRetainedIssueTask(ctx context.Context, requestID string) error {
-	s.issueAutomation.admission.Lock()
-	defer s.issueAutomation.admission.Unlock()
+	if err := s.issueAutomation.lockAdmission(ctx); err != nil {
+		return err
+	}
+	defer s.issueAutomation.unlockAdmission()
 
 	// Admission can attach a worker while the stop waits for the issue lock.
 	if s.StopTask != nil {

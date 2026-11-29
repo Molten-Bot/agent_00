@@ -442,7 +442,19 @@ test('starting an issue leaves browsing available while GitHub admission runs', 
   result = { status: 202, json: { ok: true, request_id: 'queued-task' } };
   await start.click();
   await expect(status).toHaveText('Task queued (queued-task).');
-  assert.equal(starts, 2);
+  await expect(start).toBeDisabled();
+
+  await page.getByRole('button', { name: /Move assignees and timestamps/ }).click();
+  await expect(status).toHaveText('Could not start task. Issue is already reserved.');
+  await expect(page.getByRole('button', { name: 'Recover / retry' })).toBeEnabled();
+  await expect(start).toBeEnabled();
+  await start.click();
+  await expect(status).toHaveText('Task queued (queued-task).');
+  await page.getByRole('button', { name: /Nobody owns this yet/ }).click();
+  await expect(page.locator('.github-issue-detail-title')).toHaveText(unassignedIssue.title);
+  await expect(status).toHaveText('Task queued (queued-task).');
+  await expect(start).toBeDisabled();
+  assert.equal(starts, 3);
 });
 
 test('header, list, and byline times read in the viewer timezone', async t => {

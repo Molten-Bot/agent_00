@@ -251,7 +251,7 @@ func NewServer(addr string, broker *Broker) Server {
 		Logf:              func(string, ...any) {},
 		gitHubRepos:       &gitHubRepoCache{},
 		issueRecoveryWake: make(chan struct{}, 1),
-		issueAutomation:   &issueAutomationState{},
+		issueAutomation:   &issueAutomationState{admission: make(chan struct{}, 1)},
 		GitHubCooldown:    &githubutil.Cooldown{},
 		LoadLibraryTasks: func() ([]library.TaskSummary, error) {
 			catalog, err := library.LoadCustomizedCatalog(library.DefaultDir)
