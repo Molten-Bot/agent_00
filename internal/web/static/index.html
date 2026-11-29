@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=21">
+  <link rel="stylesheet" href="/static/style.css?v=22">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -1342,46 +1342,44 @@
       return link;
     }
 
-    function renderTaskSiteURLAction(task, kind) {
-      const normalizedKind = String(kind || "").trim().toLowerCase();
-      const isConcept = normalizedKind === "concept";
-      const url = isConcept ? taskConceptSiteURL(task) : taskOriginalSiteURL(task);
-      if (isConcept && !shouldShowTaskConceptSiteLink(task)) {
-        return null;
-      }
-      if (!url && !isConcept) {
-        return null;
-      }
+    function renderTaskRepositoryLink(task) {
+      const url = taskRepoRootURL(task);
+      if (!url) return null;
 
-      const state = isConcept ? taskConceptSiteState(task) : "done";
-      const node = document.createElement(url ? "a" : "span");
-      node.className = `task-site-url-action task-site-url-action-${isConcept ? "concept" : "original"}`;
-      if (state) {
-        node.dataset.state = state;
-      }
-      node.title = isConcept ? url || "Concept URL being created." : githubRepoPathFromValue(url);
-      node.setAttribute("aria-label", isConcept && url ? `Concept URL: ${url}` : node.title);
-
-      if (url) {
-        node.href = url;
-        node.target = "_blank";
-        node.rel = "noopener noreferrer";
-        node.addEventListener("click", (event) => {
-          openExternalTaskLink(event, url, () => {
-            trackAnalyticsEvent(isConcept ? "task_concept_site_opened" : "task_original_site_opened");
-          });
-        });
-      } else {
-        node.setAttribute("role", "img");
-      }
+      const link = document.createElement("a");
+      link.className = "task-site-url-action";
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.title = githubRepoPathFromValue(url);
+      link.setAttribute("aria-label", link.title);
+      link.addEventListener("click", (event) => openExternalTaskLink(event, url, () => {
+        trackAnalyticsEvent("task_original_site_opened");
+      }));
 
       const icon = document.createElement("i");
       icon.className = "task-site-url-glyph";
-      icon.setAttribute("data-lucide", isConcept ? "spotlight" : "link");
+      icon.setAttribute("data-lucide", "link");
       icon.setAttribute("aria-hidden", "true");
-      node.appendChild(icon);
+      link.appendChild(icon);
+      return link;
+    }
 
-      return node;
+    function renderTaskPreviewLink(task) {
+      const url = taskLiveAppURL(task);
+      if (!url) return null;
+
+      const link = document.createElement("a");
+      link.className = "task-preview-link";
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.title = url;
+      link.textContent = "Open live app";
+      link.addEventListener("click", (event) => openExternalTaskLink(event, url, () => {
+        trackAnalyticsEvent("task_concept_site_opened");
+      }));
+      return link;
     }
 
     function renderTaskStatusBadge(task) {
@@ -9700,32 +9698,6 @@
         .trim();
     }
 
-    function taskOriginalSiteURL(task) {
-      return taskRepoRootURL(task);
-    }
-
-    function taskConceptSiteURL(task) {
-      return taskLiveAppURL(task);
-    }
-
-    function shouldShowTaskConceptSiteLink(task) {
-      if (taskConceptSiteURL(task)) {
-        return true;
-      }
-      const status = normalizedTaskStatus(task?.status);
-      if (COMPLETED_STATUSES.has(status)) {
-        return false;
-      }
-      return taskProgressSignals(task).hasWorkflowSeen;
-    }
-
-    function taskConceptSiteState(task) {
-      if (taskConceptSiteURL(task)) {
-        return "done";
-      }
-      return shouldShowTaskConceptSiteLink(task) ? "current" : "";
-    }
-
     function formatTaskBranch(task) {
       const branch = String(task?.branch || "").trim();
       const baseBranch = String(task?.base_branch || "").trim();
@@ -13038,10 +13010,7 @@
             currentState: taskCurrentStateSignature(task),
             name: taskNameText(task),
             repos: formatTaskRepos(task),
-            originalSiteURL: taskOriginalSiteURL(task),
-            conceptSiteURL: taskConceptSiteURL(task),
-            conceptSiteVisible: shouldShowTaskConceptSiteLink(task),
-            conceptSiteState: taskConceptSiteState(task),
+            repoRootURL: taskRepoRootURL(task),
             branch: formatTaskBranch(task),
             timing: taskTimingSignature(task),
             stageTiming: isCompletedTask(task) ? task.timing_revision : undefined,
@@ -13527,24 +13496,17 @@
 
           const repos = document.createElement("div");
           repos.className = "task-meta-sites";
-          const siteLinks = document.createElement("span");
-          siteLinks.className = "task-site-url-actions";
-          const originalSiteAction = renderTaskSiteURLAction(task, "original");
-          if (originalSiteAction) {
-            siteLinks.appendChild(originalSiteAction);
+          const repositoryLink = renderTaskRepositoryLink(task);
+          if (repositoryLink) {
+            repos.appendChild(repositoryLink);
           } else {
             const reposLabel = document.createElement("span");
             reposLabel.className = "task-meta-sites-label";
             reposLabel.textContent = formatTaskRepos(task);
             repos.appendChild(reposLabel);
           }
-          const conceptSiteAction = renderTaskSiteURLAction(task, "concept");
-          if (conceptSiteAction) {
-            siteLinks.appendChild(conceptSiteAction);
-          }
-          if (siteLinks.childElementCount > 0) {
-            repos.appendChild(siteLinks);
-          }
+          const previewLink = renderTaskPreviewLink(task);
+          if (previewLink) repos.appendChild(previewLink);
           const branch = document.createElement("div");
           branch.textContent = formatTaskBranch(task);
           const update = document.createElement("div");
