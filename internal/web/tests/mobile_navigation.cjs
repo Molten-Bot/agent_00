@@ -263,6 +263,35 @@ test('task card shows an icon-only GitHub repository link named for its destinat
   assert.equal(await page.evaluate(() => window.openedRepo), url);
 });
 
+test('workflow tasks show a live app link only once its URL exists', async t => {
+  const url = 'https://example.com/preview';
+  const now = new Date().toISOString();
+  const workflowTask = {
+    repo: 'example/mobile-project', status: 'running', stage: 'workflow',
+    started_at: now, updated_at: now,
+  };
+  const { page } = await openPage(t, 'current-work', { width: 430, height: 932 }, true, [
+    { ...workflowTask, request_id: 'pending-preview', prompt: 'Pending preview' },
+    { ...workflowTask, request_id: 'ready-preview', prompt: 'Ready preview', live_app_url: url },
+  ]);
+  await page.evaluate(() => localStorage.setItem('hubui.theme', 'pink'));
+  await page.reload();
+  await page.waitForFunction(() => document.documentElement.classList.contains('pink'));
+  await page.evaluate(() => { window.open = url => { window.openedPreview = url; }; });
+  const pending = page.locator('#task-list .task').filter({ hasText: 'Pending preview' });
+  const ready = page.locator('#task-list .task').filter({ hasText: 'Ready preview' });
+  const app = ready.getByRole('link', { name: 'Open live app' });
+  await pending.waitFor();
+  await ready.waitFor();
+  assert.equal(await page.locator('#task-list .lucide-spotlight').count(), 0);
+  assert.equal(await pending.getByRole('link', { name: 'Open live app' }).count(), 0);
+  assert.equal(await pending.getByRole('link', { name: 'example/mobile-project' }).count(), 1);
+  assert.equal(await app.getAttribute('href'), url);
+  await app.tap();
+  assert.equal(await page.evaluate(() => window.openedPreview), url);
+  await assertFits(page);
+});
+
 test('task card distinguishes the titled pull request from the merged pull request', async t => {
   const trackedURL = 'https://github.com/example/project/pull/10';
   const titledURL = 'https://github.com/example/other-project/pull/20';
