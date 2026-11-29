@@ -185,22 +185,36 @@ test('issue start stays pending across navigation and reload, then shows the que
   t.after(() => assert.deepEqual(consoleErrors, [], 'no browser console errors during issue start'));
   let submissions = 0;
   let queued = false;
+  let polls = 0;
   await page.route('**/api/local-prompt', route => {
     submissions++;
     assert.equal(route.request().headers().prefer, 'respond-async');
     assert.equal(route.request().postDataJSON().githubIssue.number, assignedIssue.number);
-    return route.fulfill({ status: 202, json: { ok: true, submission_id: 'pending-start' } });
+    return route.fulfill({
+      status: 202, headers: { location: '/api/task-starts/pending-start' },
+      contentType: 'application/json', body: '{"ok":',
+    });
   });
-  await page.route('**/api/github/issue-starts/pending-start', route => queued
-    ? route.fulfill({ json: { ok: true, request_id: 'issue-task' } })
-    : route.fulfill({ status: 202, json: { ok: true, pending: true } }));
+  await page.route('**/api/task-starts/pending-start', route => {
+    polls++;
+    if (polls === 1) return route.fulfill({ status: 503, json: { ok: false, error: 'Temporarily unavailable' } });
+    if (polls === 2) return route.fulfill({ json: { ok: true, request_id: '  ' } });
+    return queued
+      ? route.fulfill({ json: { ok: true, request_id: 'issue-task' } })
+      : route.fulfill({ status: 202, json: { ok: true, pending: true } });
+  });
 
   const start = page.getByRole('button', { name: 'Start task' });
   const pending = page.getByText('Starting task in the background…', { exact: true });
+  const incomplete = page.waitForResponse(response =>
+    response.url().endsWith('/api/task-starts/pending-start') && response.ok(), { timeout: 5000 });
   await start.click();
   await pending.waitFor();
   assert.equal(await start.isDisabled(), true);
   await page.waitForFunction(() => sessionStorage.getItem('hubui.issueStart.example/project#7') === 'pending-start');
+  assert.equal((await (await incomplete).json()).request_id, '  ');
+  await pending.waitFor();
+  assert.equal(await start.isDisabled(), true);
 
   await page.evaluate(() => { location.hash = 'studio-builder'; });
   await pending.waitFor({ state: 'hidden' });
@@ -214,6 +228,17 @@ test('issue start stays pending across navigation and reload, then shows the que
   queued = true;
   await page.getByText('Task queued (issue-task).', { exact: true }).waitFor();
   assert.equal(submissions, 1);
+});
+
+test('issue start with no receipt or task ID reports an unconfirmed start', async t => {
+  const page = await openIssue(t, assignedIssue);
+  await page.route('**/api/local-prompt', route =>
+    route.fulfill({ status: 202, contentType: 'application/json', body: '{"ok":' }));
+  const start = page.getByRole('button', { name: 'Start task' });
+  await start.click();
+  await page.getByText('Could not confirm task start: No task ID or start receipt returned.', { exact: false }).waitFor();
+  assert.equal(await start.isEnabled(), true);
+  assert.equal(await page.getByText('Task queued', { exact: false }).count(), 0);
 });
 
 test('assignees and timestamps lead the issue header instead of trailing the description', async t => {

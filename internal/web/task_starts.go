@@ -9,21 +9,22 @@ import (
 	"time"
 )
 
-// Issue starts use short-lived receipts while the existing claim flow runs.
-// Once dispatched, the task and its claim have their usual durable records.
-type issueStarts struct {
+const taskStartsPath = "/api/task-starts/"
+
+// Task starts use short-lived receipts while preflight and submission run.
+type taskStarts struct {
 	ctx     context.Context
 	mu      sync.Mutex
-	entries map[string]issueStart
+	entries map[string]taskStart
 }
 
-type issueStart struct {
+type taskStart struct {
 	status    int
 	result    map[string]any
 	expiresAt time.Time
 }
 
-func (s *issueStarts) accept(w http.ResponseWriter, submit func(context.Context) (int, map[string]any)) {
+func (s *taskStarts) accept(w http.ResponseWriter, submit func(context.Context) (int, map[string]any)) {
 	id := rand.Text()
 	s.mu.Lock()
 	pending := 0
@@ -37,29 +38,30 @@ func (s *issueStarts) accept(w http.ResponseWriter, submit func(context.Context)
 	}
 	if pending >= 8 || len(s.entries) >= 128 {
 		s.mu.Unlock()
-		writeJSONError(w, http.StatusTooManyRequests, errors.New("too many recent issue starts; try again shortly"))
+		writeJSONError(w, http.StatusTooManyRequests, errors.New("too many recent task starts; try again shortly"))
 		return
 	}
-	s.entries[id] = issueStart{}
+	s.entries[id] = taskStart{}
 	s.mu.Unlock()
 
 	go func() {
 		status, result := submit(s.ctx)
+		result["pending"] = false
 		if status == http.StatusAccepted {
 			status = http.StatusOK
 		}
 		s.mu.Lock()
-		s.entries[id] = issueStart{status: status, result: result, expiresAt: time.Now().Add(15 * time.Minute)}
+		s.entries[id] = taskStart{status: status, result: result, expiresAt: time.Now().Add(15 * time.Minute)}
 		s.mu.Unlock()
 	}()
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Preference-Applied", "respond-async")
-	w.Header().Set("Location", "/api/github/issue-starts/"+id)
+	w.Header().Set("Location", taskStartsPath+id)
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "submission_id": id})
 }
 
-func (s *issueStarts) handleStatus(w http.ResponseWriter, r *http.Request) {
+func (s *taskStarts) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
@@ -74,7 +76,7 @@ func (s *issueStarts) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	switch {
 	case !ok:
-		writeJSONError(w, http.StatusNotFound, errors.New("issue start receipt is unavailable; check Current Work for the result"))
+		writeJSONError(w, http.StatusNotFound, errors.New("task start receipt is unavailable; check Current Work for the result"))
 	case entry.status == 0:
 		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "pending": true})
 	default:

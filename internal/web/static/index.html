@@ -16,6 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
+  <script src="/static/task-starts.js"></script>
   <link rel="stylesheet" href="/static/style.css?v=22">
 </head>
 <body>
@@ -941,7 +942,6 @@
     const DEFERRED_SELECTION_RENDER_FLUSH_DELAY_MS = 32;
     const MAX_PROMPT_IMAGE_COUNT = 12;
     const MAX_PROMPT_IMAGE_BYTES = 8 * 1024 * 1024;
-    const TASK_SOURCE_HEADER = "X-Agent-Task-Source";
     const BACKGROUND_PARTICLE_ANIMATION_ENABLED = false;
     const TASK_HISTORY_LIMIT = 25;
     const TASK_HISTORY_MAX_AGE_MS = 60 * 60 * 1000;
@@ -1963,6 +1963,7 @@
       githubReposLoadError: "",
       githubRepos: stateUI.githubRepos,
       chatSubmittingRepos: new Set(),
+      chatStartStatusByRepo: new Map(),
       chatPromptLog: new Map(),
       chatPromptDrafts: new Map(),
       chatOpenRepoKey: "",
@@ -2024,6 +2025,8 @@
       commitSigningSetupRequired: false,
       commitSigningHoldMessage: "",
       promptSubmitInFlight: false,
+      pendingPromptStarts: new Set(),
+      promptStartStatusByMode: new Map(),
     };
     if (pruneTaskHistory()) {
       persistTaskHistory();
@@ -7694,6 +7697,7 @@
       submitStatus.className = "chat-repo-submit-status";
       submitStatus.setAttribute("aria-live", "polite");
       submitStatus.textContent = "Press Enter to run.";
+      renderChatStartStatus(submitStatus, state.chatStartStatusByRepo.get(repoKey));
 
       // Only the multi-line dictation hint wraps; every other status in the
       // shared action row stays on one line so the card keeps its height.
@@ -7749,9 +7753,11 @@
         if (event.key !== "Enter" || event.shiftKey) return;
         event.preventDefault();
         event.stopPropagation();
-        void submitChatRepoPrompt(repo, prompt, submitStatus, promptImages, promptLog, (images) => {
-          promptImages = normalizePromptImages(images);
+        void submitChatRepoPrompt(repo, prompt, submitStatus, promptImages, promptLog, (submittedImages) => {
+          if (promptImages !== submittedImages) return false;
+          promptImages = [];
           renderChatRepoImages(pasteTarget, promptImages);
+          return true;
         });
       });
       prompt.addEventListener("paste", handleChatRepoImagePaste);
@@ -8951,9 +8957,19 @@
       return String(repo?.name || "").trim();
     }
 
-    async function submitChatRepoPrompt(repo, input, statusNode, images = [], logNode = null, setImages = null) {
+    function renderChatStartStatus(node, status) {
+      if (!node || !status) return;
+      node.textContent = status.message;
+      node.dataset.tone = status.kind;
+      node.dataset.wrap = "";
+      if (status.title) node.title = status.title;
+      else node.removeAttribute("title");
+    }
+
+    async function submitChatRepoPrompt(repo, input, statusNode, images = [], logNode = null, clearSubmittedImages = null) {
       const repoValue = chatRepoRunValue(repo);
-      const prompt = String(input?.value || "").trim();
+      const draft = String(input?.value || "");
+      const prompt = draft.trim();
       const promptImages = normalizePromptImages(images);
       statusNode.removeAttribute("title");
       // A dictation hint may have left the status wrapping; submit messages are
@@ -8991,8 +9007,18 @@
         return;
       }
       state.chatSubmittingRepos.add(submitKey);
-      statusNode.textContent = "Submitting...";
-      statusNode.dataset.tone = "warn";
+      const repoKey = chatRepoKey(repoValue);
+      const storedDraft = state.chatPromptDrafts.get(repoKey);
+      const status = {};
+      state.chatStartStatusByRepo.set(repoKey, status);
+      const ownsStatus = () => state.chatStartStatusByRepo.get(repoKey) === status;
+      const showStatus = (kind, message, title = "") => {
+        if (!ownsStatus()) return;
+        Object.assign(status, { kind, message, title });
+        const node = chatRepoGrid.querySelector(`.chat-repo-card[data-repo-key="${CSS.escape(repoKey)}"] .chat-repo-submit-status`);
+        renderChatStartStatus(node || statusNode, status);
+      };
+      showStatus("warn", "Submitting...");
       trackAnalyticsEvent("chat_repo_prompt_started", {
         repo_visibility: repo?.private ? "private" : "public",
         image_count: promptImages.length,
@@ -9011,31 +9037,9 @@
       }
 
       try {
-        const response = await fetch("/api/local-prompt", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", [TASK_SOURCE_HEADER]: "chat" },
-          body: JSON.stringify(payload),
-        });
-        let body = null;
-        try {
-          body = await response.json();
-        } catch (_err) {
-          body = null;
-        }
-        if (!response.ok) {
-          if (response.status === 409 && body?.duplicate) {
-            statusNode.textContent = duplicateNotice(body);
-            statusNode.dataset.tone = "warn";
-            trackAnalyticsEvent("chat_repo_prompt_duplicate", {
-              repo_visibility: repo?.private ? "private" : "public",
-              image_count: promptImages.length,
-              source: "chat",
-            });
-            return;
-          }
-          throw new Error(body?.error || `submit http ${response.status}`);
-        }
-        const requestID = body?.request_id || "(unknown)";
+        const started = await requestTaskStart("/api/local-prompt", "chat", JSON.stringify(payload));
+        if (started.submission_id) showStatus("warn", "Starting task in the background…");
+        const requestID = started.submission_id ? await waitForTaskStart(started.submission_id) : started.request_id;
         appendChatRepoPromptMessage(repo, {
           prompt,
           requestID,
@@ -9043,36 +9047,37 @@
           source: "chat",
           sourceLabel: "Chat",
         });
-        state.chatClosedRepoKeys.delete(chatRepoKey(repoValue));
+        state.chatClosedRepoKeys.delete(repoKey);
         persistChatClosedRepoKeys();
         state.chatPromptedRepos = dedupeRepoValues([repoValue, ...state.chatPromptedRepos]);
-        state.chatActiveRepoTab = chatRepoKey(repoValue) || state.chatActiveRepoTab;
-        state.chatRepoPage = 1;
+        if (ownsStatus() && input.isConnected && state.appDisplay === "chat" && state.chatOpenRepoKey === repoKey) {
+          state.chatActiveRepoTab = repoKey;
+          state.chatRepoPage = 1;
+        }
         renderChatRepoPromptLog(repo, logNode, { forceScrollBottom: true });
-        input.value = "";
-        state.chatPromptDrafts.delete(chatRepoKey(repoValue));
-        if (typeof setImages === "function") {
-          setImages([]);
+        if (ownsStatus() && input.isConnected && input.value === draft && state.chatPromptDrafts.get(repoKey) === storedDraft &&
+            (!clearSubmittedImages || clearSubmittedImages(images))) {
+          input.value = "";
+          state.chatPromptDrafts.delete(repoKey);
         }
         rememberRepos([repoValue]);
         renderChatRepos();
+        if (!logNode?.isConnected) refreshVisibleChatPromptStatuses();
         trackAnalyticsEvent("chat_repo_prompt_succeeded", {
           repo_visibility: repo?.private ? "private" : "public",
           image_count: promptImages.length,
           source: "chat",
         });
-        statusNode.textContent = compactChatRequestID(requestID) || "Queued.";
-        statusNode.title = `Queued request ${requestID}`;
-        statusNode.dataset.tone = "ok";
+        showStatus("ok", compactChatRequestID(requestID) || "Queued.", `Queued request ${requestID}`);
       } catch (err) {
-        trackAnalyticsEvent("chat_repo_prompt_failed", {
+        const duplicate = err.status === 409 && err.body?.duplicate;
+        trackAnalyticsEvent(duplicate ? "chat_repo_prompt_duplicate" : "chat_repo_prompt_failed", {
           repo_visibility: repo?.private ? "private" : "public",
           image_count: promptImages.length,
           source: "chat",
         });
-        statusNode.textContent = `Submit failed: ${err.message}`;
-        statusNode.dataset.tone = "error";
-        await loadAgentAuthStatus();
+        showStatus(duplicate ? "warn" : "error", duplicate ? duplicateNotice(err.body) : `Submit failed: ${err.message}`);
+        if (!duplicate) await loadAgentAuthStatus();
       } finally {
         state.chatSubmittingRepos.delete(submitKey);
       }
@@ -9324,6 +9329,9 @@
       syncPromptSpeechButton();
       if (isIssues) void window.initGitHubIssuesPanel?.();
       if (previousMode !== mode) {
+        const submissionStatus = state.promptStartStatusByMode.get(mode);
+        if (submissionStatus?.kind) setLocalPromptStatus(submissionStatus.kind, submissionStatus.message);
+        else if (state.promptStartStatusByMode.has(previousMode)) setLocalPromptStatus("", "");
         trackAnalyticsEvent("prompt_mode_changed", { prompt_mode: mode });
         if (state.appDisplay === "studio") trackAppPageView();
       }
@@ -14560,61 +14568,78 @@
         setLocalPromptStatus("error", `Invalid input: ${err.message}`);
         return;
       }
+      const submitKey = `${promptMode}\n${normalized.compact}`;
+      if (state.pendingPromptStarts.has(submitKey)) {
+        trackAnalyticsEvent("prompt_submit_duplicate", { prompt_mode: promptMode, reason: "in_flight" });
+        return;
+      }
       localPromptInput.value = normalized.pretty;
       queuePromptInputSizeSync(localPromptInput);
+      const status = {};
+      state.promptStartStatusByMode.set(promptMode, status);
+      const isCurrent = () => state.promptStartStatusByMode.get(promptMode) === status && state.promptMode === promptMode;
+      const showStatus = (kind, message) => {
+        Object.assign(status, { kind, message });
+        if (isCurrent()) setLocalPromptStatus(kind, message);
+      };
 
+      state.pendingPromptStarts.add(submitKey);
       state.promptSubmitInFlight = true;
       syncLocalPromptSubmitDisabled();
       trackAnalyticsEvent("prompt_submit_started", {
         prompt_mode: promptMode,
         image_count: state.promptImages.length,
       });
-      setLocalPromptStatus("warn", "Submitting...");
+      showStatus("warn", "Submitting...");
 
       try {
-        const submitEndpoint = promptMode === "library" ? "/api/library/run" : "/api/local-prompt";
-        const response = await fetch(submitEndpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", [TASK_SOURCE_HEADER]: promptModeTaskSource(promptMode) },
-          body: normalized.compact,
-        });
-
-        let body = null;
+        let started;
         try {
-          body = await response.json();
-        } catch (_err) {
-          body = null;
+          const endpoint = promptMode === "library" ? "/api/library/run" : "/api/local-prompt";
+          started = await requestTaskStart(endpoint, promptModeTaskSource(promptMode), normalized.compact);
+        } finally {
+          state.promptSubmitInFlight = false;
+          syncLocalPromptSubmitDisabled();
         }
-
-        if (!response.ok) {
-          if (response.status === 409 && body?.duplicate) {
-            trackAnalyticsEvent("prompt_submit_duplicate", { prompt_mode: promptMode });
-            setLocalPromptStatus("warn", duplicateNotice(body));
-            return;
-          }
-          throw new Error(body?.error || `submit http ${response.status}`);
-        }
-
-        const requestID = body?.request_id || "(unknown)";
+        if (started.submission_id) showStatus("warn", "Starting task in the background…");
+        const requestID = started.submission_id ? await waitForTaskStart(started.submission_id) : started.request_id;
         try {
           const parsed = JSON.parse(normalized.compact);
           rememberManualRepoEntries([...(Array.isArray(parsed?.repos) ? parsed.repos : []), parsed?.repo, parsed?.repoUrl, parsed?.repourl]);
           const reviewers = dedupeReviewerValues([...(Array.isArray(parsed?.reviewers) ? parsed.reviewers : []), parsed?.githubHandle, parsed?.githubhandle]);
+          const unchangedDraft = isCurrent() && currentPromptPayload().compact === normalized.compact;
           rememberReviewers(reviewers);
-          selectSubmittedReviewer(reviewers);
+          if (unchangedDraft) {
+            selectSubmittedReviewer(reviewers);
+            if (promptMode === "builder") {
+              builderPromptInput.value = "";
+              resetPromptInputSize(builderPromptInput);
+              clearPromptImages(false);
+              builderTargetSubdir.value = ".";
+            } else if (promptMode === "library") {
+              libraryTargetSubdir.value = ".";
+            } else {
+              localPromptInput.value = "";
+              resetPromptInputSize(localPromptInput);
+            }
+            syncBuilderDraftClearState();
+          }
         } catch (_err) {
-          // Ignore local history extraction failures.
+          // A changed draft can be incomplete while the submitted task queues.
         }
-        clearSubmittedPromptState();
         trackAnalyticsEvent("prompt_submit_succeeded", { prompt_mode: promptMode });
-        setLocalPromptStatus("ok", `Queued request ${requestID}`);
+        showStatus("ok", `Queued request ${requestID}`);
       } catch (err) {
-        trackAnalyticsEvent("prompt_submit_failed", { prompt_mode: promptMode });
-        setLocalPromptStatus("error", `Submit failed: ${err.message}`);
-        await loadAgentAuthStatus();
+        if (err.status === 409 && err.body?.duplicate) {
+          trackAnalyticsEvent("prompt_submit_duplicate", { prompt_mode: promptMode });
+          showStatus("warn", duplicateNotice(err.body));
+        } else {
+          trackAnalyticsEvent("prompt_submit_failed", { prompt_mode: promptMode });
+          showStatus("error", `Submit failed: ${err.message}`);
+          await loadAgentAuthStatus();
+        }
       } finally {
-        state.promptSubmitInFlight = false;
-        syncLocalPromptSubmitDisabled();
+        state.pendingPromptStarts.delete(submitKey);
       }
     }
 
@@ -15348,6 +15373,6 @@
   <script src="/static/commit-signing.js"></script>
   <script src="/static/custom-library-sources.js"></script>
   <script src="/static/marked.umd.js?v=18.2.1"></script>
-  <script src="/static/github-issues.js?v=22"></script>
+  <script src="/static/github-issues.js?v=23"></script>
 </body>
 </html>

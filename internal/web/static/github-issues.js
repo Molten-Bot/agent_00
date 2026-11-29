@@ -724,22 +724,6 @@
     if (!start.pending) issueStarts.delete(key);
   }
 
-  async function waitForIssueStart(receipt) {
-    while (true) {
-      try {
-        const result = await requestJSON(`/api/github/issue-starts/${encodeURIComponent(receipt)}`, {
-          cache: "no-store",
-          signal: AbortSignal.timeout(10000),
-        });
-        if (!result.pending) return result;
-      } catch (error) {
-        if (error.status) throw error;
-        // A lost connection leaves the server-side submission in progress.
-      }
-      await new Promise((resolve) => window.setTimeout(resolve, 1000));
-    }
-  }
-
   function submitTask(issue, repo, prompt) {
     const taskStatus = detail.querySelector(".github-issue-task-status");
     const repoName = String(repo?.full_name || "").trim();
@@ -751,21 +735,17 @@
       return;
     }
     track("github_issue_task_started", issueAnalyticsParams(repo));
-    void finishIssueStart(issue, repo, requestJSON("/api/local-prompt", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Agent-Task-Source": "github_issues", Prefer: "respond-async" },
-      body: JSON.stringify({
-        repo: repoURL,
-        baseBranch: String(repo.default_branch || "").trim(),
-        prompt: String(prompt).trim(),
-        githubIssue: {
-          repository: repoName,
-          number: issue.number,
-          url: issue.url,
-          linkMode: githubIssueLinkMode,
-        },
-      }),
-    }));
+    void finishIssueStart(issue, repo, requestTaskStart("/api/local-prompt", "github_issues", JSON.stringify({
+      repo: repoURL,
+      baseBranch: String(repo.default_branch || "").trim(),
+      prompt: String(prompt).trim(),
+      githubIssue: {
+        repository: repoName,
+        number: issue.number,
+        url: issue.url,
+        linkMode: githubIssueLinkMode,
+      },
+    })));
   }
 
   async function finishIssueStart(issue, repo, submission) {
@@ -775,12 +755,13 @@
     issueStarts.set(key, start);
     renderIssueStart(issue, repo);
     try {
-      let body = await submission;
+      const body = await submission;
+      let requestID = body.request_id;
       if (body.submission_id) {
         storedIssueStart(key, body.submission_id);
-        body = await waitForIssueStart(body.submission_id);
+        requestID = await waitForTaskStart(body.submission_id);
       }
-      start.message = `Task queued (${body.request_id || "request accepted"}).`;
+      start.message = `Task queued (${requestID}).`;
       track("github_issue_task_succeeded", analyticsParams);
     } catch (error) {
       if (error.status === 409 && error.body?.duplicate) {
@@ -821,6 +802,8 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ repository: repo.full_name, number: issue.number, expectedClaimId: claim.expectedClaimId, confirmStopped: true }),
         });
+        const requestID = taskStartRequestID(body);
+        if (!body.prUrl && !requestID) throw new Error("No task ID returned. Check Current Work for the result.");
         recovered = true;
         if (body.prUrl) {
           const link = document.createElement("a");
@@ -830,7 +813,7 @@
           link.textContent = "Verified existing pull request";
           taskStatus.replaceChildren(link);
         } else {
-          taskStatus.textContent = `Task queued (${body.request_id || "request accepted"}).`;
+          taskStatus.textContent = `Task queued (${requestID}).`;
         }
       } catch (error) {
         taskStatus.textContent = `Could not recover task: ${error.message || "request failed"}`;

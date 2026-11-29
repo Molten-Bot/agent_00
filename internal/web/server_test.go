@@ -1642,7 +1642,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		!strings.Contains(markup, `const canCloseProject = canCloseChatProject(repoKey);`) ||
 		!strings.Contains(markup, `closeButton.className = "chat-repo-card-close";`) ||
 		!strings.Contains(markup, `if (state.chatClosedRepoKeys.has(key) && !activeKeys.has(key)) continue;`) ||
-		!strings.Contains(markup, `state.chatClosedRepoKeys.delete(chatRepoKey(repoValue));`) ||
+		!strings.Contains(markup, `state.chatClosedRepoKeys.delete(repoKey);`) ||
 		!strings.Contains(markup, `reposIcon.innerHTML = `+"`"+`<i data-lucide="brick-wall" aria-hidden="true"></i>`+"`"+`;`) ||
 		!strings.Contains(markup, `reposLabel.textContent = "All repositories";`) ||
 		!strings.Contains(markup, `function selectedChatRepo(repos, selectedTab)`) ||
@@ -1676,7 +1676,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		strings.Contains(markup, `Loading repositories...`) {
 		t.Fatalf("expected GitHub repository loading to stay out of Current Work and visible chat text")
 	}
-	if !strings.Contains(markup, `function submitChatRepoPrompt(repo, input, statusNode, images = [], logNode = null, setImages = null)`) ||
+	if !strings.Contains(markup, `function submitChatRepoPrompt(repo, input, statusNode, images = [], logNode = null, clearSubmittedImages = null)`) ||
 		!strings.Contains(markup, `function chatRepoOwnerIconName(repo)`) ||
 		!strings.Contains(markup, `repo?.owner_type || repo?.owner_kind`) ||
 		!strings.Contains(markup, `return chatRepoOwnerType(repo) === "organization" ? "building-2" : "user";`) ||
@@ -1700,7 +1700,8 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		!strings.Contains(markup, `chat-repo-card-visibility-public`) ||
 		!strings.Contains(markup, `chat-repo-card-visibility-private`) ||
 		!strings.Contains(markup, `appendChatRepoPromptMessage(repo, {`) ||
-		!strings.Contains(markup, `fetch("/api/local-prompt", {`) ||
+		!strings.Contains(markup, `requestTaskStart("/api/local-prompt", "chat", JSON.stringify(payload))`) ||
+		!strings.Contains(markup, `await waitForTaskStart(started.submission_id)`) ||
 		!strings.Contains(markup, `payload.baseBranch = branch;`) {
 		t.Fatalf("expected index chat repositories to open prompt panels, show visibility icons, show prompt chat logs, and submit repository tasks")
 	}
@@ -2178,7 +2179,8 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		t.Fatalf("expected chat repository prompts to open a file picker for click-to-add screenshots")
 	}
 	if !strings.Contains(markup, "images: promptImages,") ||
-		!strings.Contains(markup, "setImages([]);") {
+		!strings.Contains(markup, "clearSubmittedImages(images)") ||
+		!strings.Contains(markup, "if (promptImages !== submittedImages) return false;") {
 		t.Fatalf("expected chat repository submits to include pasted screenshots and clear them after queueing")
 	}
 	if !strings.Contains(markup, "function chatRepoHasPendingRelease(repoKey)") ||
@@ -2238,7 +2240,8 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	if !strings.Contains(markup, "clearPromptImages(false);") {
 		t.Fatalf("expected index html to clear attached screenshots after a successful submit without repopulating raw JSON")
 	}
-	if !strings.Contains(markup, "resetBuilderTargetSubdir();") {
+	if !strings.Contains(markup, `builderTargetSubdir.value = ".";`) ||
+		!strings.Contains(markup, `libraryTargetSubdir.value = ".";`) {
 		t.Fatalf("expected index html to reset target subdir as part of queued-submit cleanup")
 	}
 	if strings.Contains(markup, "resetBaseBranchToDefault(false);") {
@@ -2251,8 +2254,9 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		!strings.Contains(markup, "libraryRepoInput.dataset.repoBeforeEdit") {
 		t.Fatalf("expected index html to reset branch only when repository changes")
 	}
-	if !strings.Contains(markup, "clearSubmittedPromptState();") {
-		t.Fatalf("expected index html to clear the submitted prompt state after a successful queue")
+	if !strings.Contains(markup, `const unchangedDraft = isCurrent() && currentPromptPayload().compact === normalized.compact;`) ||
+		!strings.Contains(markup, `if (unchangedDraft) {`) {
+		t.Fatalf("expected index html to clear only the unchanged draft after a successful queue")
 	}
 	if !strings.Contains(markup, `window.__RUNTIME_UI_CONFIG__ = {"automaticMode":false,"configuredHarness":"","configuredAgentLabel":"","promptImageHarnesses":["claude","codex"],"githubReposReady":false};`) {
 		t.Fatalf("expected index html to include default UI config")
@@ -2285,22 +2289,20 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 			t.Fatalf("expected index html to include analytics event tag %q", want)
 		}
 	}
-	if !strings.Contains(markup, `localPromptInput.value = normalized.pretty;
-      queuePromptInputSizeSync(localPromptInput);
-
-      state.promptSubmitInFlight = true;
-      syncLocalPromptSubmitDisabled();`) {
+	if !strings.Contains(markup, `state.promptSubmitInFlight = true;
+      syncLocalPromptSubmitDisabled();`) ||
+		!strings.Contains(markup, `started = await requestTaskStart(endpoint, promptModeTaskSource(promptMode), normalized.compact);`) {
 		t.Fatalf("expected index html to keep selected task history filter when Run starts")
 	}
 	if strings.Contains(markup, "taskStateBlocksSubmission") || strings.Contains(markup, "pendingSubmittedRequestID") {
 		t.Fatal("task status must not block queueing another prompt")
 	}
 	if !strings.Contains(markup, `trackAnalyticsEvent("prompt_submit_duplicate", { prompt_mode: promptMode });
-            setLocalPromptStatus("warn", duplicateNotice(body));`) {
+          showStatus("warn", duplicateNotice(err.body));`) {
 		t.Fatalf("expected index html to keep selected task history filter when a duplicate submit resolves to an active task")
 	}
-	if !strings.Contains(markup, `clearSubmittedPromptState();
-        trackAnalyticsEvent("prompt_submit_succeeded", { prompt_mode: promptMode });`) {
+	if !strings.Contains(markup, `trackAnalyticsEvent("prompt_submit_succeeded", { prompt_mode: promptMode });
+        showStatus("ok", `+"`"+`Queued request ${requestID}`+"`"+`);`) {
 		t.Fatalf("expected index html to keep prompt submit success flow without changing task history filter")
 	}
 	if !strings.Contains(markup, `trackAnalyticsEvent("task_rerun_duplicate", { forced: force });
@@ -2739,8 +2741,9 @@ func TestHandlerServesChatView(t *testing.T) {
 		`const openPrompt = () => {`,
 		`if (isRepoCardControlTarget(event.target, card)) return;`,
 		`card.setAttribute("aria-expanded", "true");`,
-		`fetch("/api/local-prompt", {`,
-		`headers: { "Content-Type": "application/json", "X-Agent-Task-Source": "chat" },`,
+		`<script src="/static/task-starts.js"></script>`,
+		`requestTaskStart("/api/local-prompt", "chat", submitKey)`,
+		`await waitForTaskStart(started.submission_id)`,
 		`payload.baseBranch = branch;`,
 		`function trackChatEvent(name, params)`,
 		`trackChatEvent("chat_repo_prompt_started"`,

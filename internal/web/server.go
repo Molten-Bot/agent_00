@@ -133,7 +133,7 @@ type Server struct {
 	issueAutomation                   *issueAutomationState
 	gitHubRepos                       *gitHubRepoCache
 	issueRecoveryWake                 chan struct{}
-	issueStarts                       *issueStarts
+	taskStarts                        *taskStarts
 	Ready                             chan<- error
 }
 
@@ -322,7 +322,7 @@ func (s Server) Handler() http.Handler {
 }
 
 func (s Server) handler(ctx context.Context) http.Handler {
-	s.issueStarts = &issueStarts{ctx: ctx, entries: make(map[string]issueStart)}
+	s.taskStarts = &taskStarts{ctx: ctx, entries: make(map[string]taskStart)}
 	s.assetPlaybackKey = []byte(rand.Text())
 	mux := http.NewServeMux()
 	staticFS, err := fs.Sub(staticFiles, "static")
@@ -345,7 +345,8 @@ func (s Server) handler(ctx context.Context) http.Handler {
 	mux.HandleFunc("/api/library/sources", s.handleCustomLibrarySources)
 	mux.HandleFunc("/api/stream", s.handleStream)
 	mux.HandleFunc("/api/local-prompt", s.handleLocalPrompt)
-	mux.HandleFunc("/api/github/issue-starts/{id}", s.issueStarts.handleStatus)
+	mux.HandleFunc(taskStartsPath+"{id}", s.taskStarts.handleStatus)
+	mux.HandleFunc("/api/github/issue-starts/{id}", s.taskStarts.handleStatus)
 	mux.HandleFunc("/api/speech/status", s.handleSpeechStatus)
 	mux.HandleFunc("/api/speech/transcribe", s.handleSpeechTranscribe)
 	mux.HandleFunc("/api/github/profile", s.handleGitHubProfile)
@@ -572,46 +573,22 @@ func (s Server) githubIssuesEnabled(ctx context.Context) (bool, error) {
 	return settings.GitHubIssuesEnabled, err
 }
 
-func (s Server) chatEnabled(ctx context.Context) (bool, error) {
-	if s.ReviewSettingsStatus == nil {
-		return true, nil
+func (s Server) inputModeError(ctx context.Context, source string) (int, string) {
+	if s.ReviewSettingsStatus == nil || (source != "chat" && source != "json") {
+		return 0, ""
 	}
 	settings, err := s.ReviewSettingsStatus(ctx)
-	return settings.ChatEnabled, err
-}
-
-func (s Server) requireChatEnabled(w http.ResponseWriter, r *http.Request) bool {
-	enabled, err := s.chatEnabled(r.Context())
+	label, enabled := "chat", settings.ChatEnabled
+	if source == "json" {
+		label, enabled = "json input", settings.JSONEnabled
+	}
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "chat settings are unavailable"})
-		return false
+		return http.StatusServiceUnavailable, label + " settings are unavailable"
 	}
 	if !enabled {
-		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "chat is disabled in settings"})
-		return false
+		return http.StatusForbidden, label + " is disabled in settings"
 	}
-	return true
-}
-
-func (s Server) jsonEnabled(ctx context.Context) (bool, error) {
-	if s.ReviewSettingsStatus == nil {
-		return true, nil
-	}
-	settings, err := s.ReviewSettingsStatus(ctx)
-	return settings.JSONEnabled, err
-}
-
-func (s Server) requireJSONEnabled(w http.ResponseWriter, r *http.Request) bool {
-	enabled, err := s.jsonEnabled(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "json input settings are unavailable"})
-		return false
-	}
-	if !enabled {
-		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "json input is disabled in settings"})
-		return false
-	}
-	return true
+	return 0, ""
 }
 
 func (s Server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -620,7 +597,8 @@ func (s Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.requireChatEnabled(w, r) {
+	if status, message := s.inputModeError(r.Context(), "chat"); status != 0 {
+		writeJSON(w, status, map[string]any{"ok": false, "error": message})
 		return
 	}
 
@@ -659,6 +637,7 @@ func (s Server) handleChat(w http.ResponseWriter, r *http.Request) {
           <span class="sr-only">Dictate</span>
         </button>
       </section>
+      <script src="/static/task-starts.js"></script>
       <script>
         (function initChatRepos() {
           const grid = document.getElementById("chat-repo-grid");
@@ -681,6 +660,8 @@ func (s Server) handleChat(w http.ResponseWriter, r *http.Request) {
           let repoPage = 1;
           let allRepos = [];
           let repoSearchQuery = "";
+          const pendingStarts = new Set();
+          const statusOwners = new WeakMap();
           const signingHold = { required: false, message: "" };
           const speech = {
             enabled: false,
@@ -1474,7 +1455,8 @@ func (s Server) handleChat(w http.ResponseWriter, r *http.Request) {
           }
 
           async function submitRepoPrompt(repo, input, statusNode) {
-            const prompt = String(input.value || "").trim();
+            const draft = String(input.value || "");
+            const prompt = draft.trim();
             // A dictation hint may have left the status wrapping; submit
             // messages are single-line again, and they own the line from here
             // so the hint must not be retired out from under them later.
@@ -1511,42 +1493,40 @@ func (s Server) handleChat(w http.ResponseWriter, r *http.Request) {
             if (branch) {
               payload.baseBranch = branch;
             }
+            const submitKey = JSON.stringify(payload);
+            if (pendingStarts.has(submitKey)) return;
+            pendingStarts.add(submitKey);
+            const statusOwner = {};
+            statusOwners.set(statusNode, statusOwner);
+            const ownsStatus = () => statusOwners.get(statusNode) === statusOwner;
             statusNode.textContent = "Submitting...";
             statusNode.dataset.tone = "warn";
             trackChatEvent("chat_repo_prompt_started", repoAnalyticsParams(repo, {
               has_default_branch: Boolean(branch)
             }));
-            let failureEvent = "chat_repo_prompt_failed";
-            let httpStatus;
             try {
-              const response = await fetch("/api/local-prompt", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", "X-Agent-Task-Source": "chat" },
-                body: JSON.stringify(payload)
-              });
-              let body = null;
-              try {
-                body = await response.json();
-              } catch (_err) {
-                body = null;
+              const started = await requestTaskStart("/api/local-prompt", "chat", submitKey);
+              if (started.submission_id && ownsStatus()) statusNode.textContent = "Starting task in the background…";
+              const requestID = started.submission_id ? await waitForTaskStart(started.submission_id) : started.request_id;
+              if (ownsStatus()) {
+                if (input.value === draft) input.value = "";
+                statusNode.textContent = "Queued request " + requestID;
+                statusNode.dataset.tone = "ok";
               }
-              if (!response.ok) {
-                httpStatus = response.status;
-                if (httpStatus === 409 && body?.duplicate) failureEvent = "chat_repo_prompt_duplicate";
-                throw new Error(body && body.error ? body.error : "submit http " + response.status);
-              }
-              const requestID = body && body.request_id ? body.request_id : "(unknown)";
-              input.value = "";
-              statusNode.textContent = "Queued request " + requestID;
-              statusNode.dataset.tone = "ok";
               trackChatEvent("chat_repo_prompt_succeeded", repoAnalyticsParams(repo));
             } catch (err) {
-              statusNode.textContent = "Submit failed: " + (err && err.message ? err.message : "unknown error");
-              statusNode.dataset.tone = "error";
-              trackChatEvent(failureEvent, repoAnalyticsParams(repo, { http_status: httpStatus }));
+              if (ownsStatus()) {
+                statusNode.textContent = "Submit failed: " + err.message;
+                statusNode.dataset.tone = "error";
+              }
+              const event = err.status === 409 && err.body?.duplicate
+                ? "chat_repo_prompt_duplicate" : "chat_repo_prompt_failed";
+              trackChatEvent(event, repoAnalyticsParams(repo, { http_status: err.status }));
               // A rejection can be the signing hold appearing between loads, so
               // surface the banner instead of leaving only the API message.
               void refreshCommitSigningHold();
+            } finally {
+              pendingStarts.delete(submitKey);
             }
           }
 
@@ -2805,14 +2785,8 @@ func (s Server) handlePromptSubmit(
 	}
 
 	source := taskSourceFromPromptSubmit(r, body, defaultSource)
-	if source == "chat" && !s.requireChatEnabled(w, r) {
-		return
-	}
-	if source == "json" && !s.requireJSONEnabled(w, r) {
-		return
-	}
-	if source == "github_issues" && r.Header.Get("Prefer") == "respond-async" && s.issueStarts != nil {
-		s.issueStarts.accept(w, func(ctx context.Context) (int, map[string]any) {
+	if r.Header.Get("Prefer") == "respond-async" && s.taskStarts != nil {
+		s.taskStarts.accept(w, func(ctx context.Context) (int, map[string]any) {
 			return s.promptSubmissionResult(ctx, body, source, submit)
 		})
 		return
@@ -2822,6 +2796,9 @@ func (s Server) handlePromptSubmit(
 }
 
 func (s Server) promptSubmissionResult(ctx context.Context, body []byte, source string, submit func(context.Context, []byte) (string, error)) (int, map[string]any) {
+	if status, message := s.inputModeError(ctx, source); status != 0 {
+		return status, map[string]any{"ok": false, "error": message}
+	}
 	requestID, err := s.submitInputWorkflow(ctx, body, source, submit)
 	if err != nil {
 		if errors.Is(err, errIssueRecoveryRequired) {
@@ -2857,9 +2834,12 @@ func (s Server) promptSubmissionResult(ctx context.Context, body []byte, source 
 func taskSourceFromPromptSubmit(r *http.Request, body []byte, fallback string) string {
 	source := ""
 	if r != nil {
-		source = r.Header.Get(taskSourceHeader)
+		source = normalizeTaskSource(r.Header.Get(taskSourceHeader))
 	}
-	return stringsx.FirstNonEmpty(normalizeTaskSource(source), sourceFromRunConfigJSON(body), normalizeTaskSource(fallback))
+	if source != "" {
+		return source
+	}
+	return stringsx.FirstNonEmpty(sourceFromRunConfigJSON(body), normalizeTaskSource(fallback))
 }
 
 func (s Server) handleTaskAction(w http.ResponseWriter, r *http.Request) {

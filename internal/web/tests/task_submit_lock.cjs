@@ -485,7 +485,7 @@ test('Studio Run is available when a newer snapshot has already pruned the submi
   await expect(run).toHaveAttribute('title', '');
 });
 
-for (const mode of ['prompt', 'library']) {
+for (const mode of ['prompt', 'library', 'json']) {
   test(`Studio queues multiple ${mode} tasks under resource pressure without waiting for snapshots`, async t => {
     const page = await browser.newPage();
     t.after(() => page.close());
@@ -495,6 +495,8 @@ for (const mode of ['prompt', 'library']) {
     await installControlledTaskStream(page);
     const writes = [];
     let releaseSubmission;
+    let firstQueued = false;
+    let firstReceiptChecks = 0;
     await page.route('**/*', async route => {
       const url = new URL(route.request().url());
       if (url.origin !== new URL(baseURL).origin) return route.abort();
@@ -511,7 +513,7 @@ for (const mode of ['prompt', 'library']) {
         ok: true, auth: { required: false, ready: true, state: 'ready' },
       } });
       if (url.pathname === '/api/review-settings') return route.fulfill({ json: {
-        ok: true, settings: { default_library_enabled: true },
+        ok: true, settings: { default_library_enabled: true, json_enabled: true },
       } });
       if (url.pathname === '/api/library') return route.fulfill({ json: {
         ok: true, tasks: [{ name: 'unit-test-coverage', title: 'Unit test coverage', prompt: 'Add tests', promptContextLabel: 'Additional context' }],
@@ -519,16 +521,27 @@ for (const mode of ['prompt', 'library']) {
       if (url.pathname === '/api/github/repos') return route.fulfill({ json: { ok: true, repos: [] } });
       if (route.request().method() === 'POST' &&
           ['/api/local-prompt', '/api/library/run'].includes(url.pathname)) {
-        writes.push({ endpoint: url.pathname, body: route.request().postDataJSON() });
-        if (writes.length === 1) await new Promise(resolve => { releaseSubmission = resolve; });
-        return route.fulfill({ json: { ok: true, request_id: `queued-${writes.length}` } });
+        assert.equal(route.request().headers().prefer, 'respond-async');
+        writes.push({ endpoint: url.pathname, source: route.request().headers()['x-agent-task-source'] });
+        const id = writes.length;
+        if (id === 1) await new Promise(resolve => { releaseSubmission = resolve; });
+        return route.fulfill({ status: 202, json: { ok: true, submission_id: `receipt-${id}` } });
       }
+      if (url.pathname === '/api/task-starts/receipt-1') {
+        firstReceiptChecks++;
+        return firstQueued
+          ? route.fulfill({ json: { ok: true, request_id: 'queued-1' } })
+          : route.fulfill({ status: 202, json: { ok: true, pending: true } });
+      }
+      if (url.pathname === '/api/task-starts/receipt-2') return route.fulfill({ json: { ok: true, request_id: 'queued-2' } });
       return route.fulfill({ json: { ok: true } });
     });
-    await page.goto(baseURL + (mode === 'library' ? '/#studio-library' : ''));
+    await page.goto(baseURL + (mode === 'prompt' ? '' : `/#studio-${mode}`));
     const run = page.locator('#local-prompt-submit');
     const fill = async text => {
-      if (mode === 'library') {
+      if (mode === 'json') {
+        await page.locator('#local-prompt-input').fill(JSON.stringify({ repos: ['https://github.com/acme/repo'], prompt: text }));
+      } else if (mode === 'library') {
         await page.locator('#library-repo-input').fill('acme/repo');
         await expect(page.locator('.library-task-option-toggle').first()).toHaveAttribute('aria-pressed', 'true');
         await page.locator('#library-prompt-context-input').fill(text);
@@ -545,11 +558,96 @@ for (const mode of ['prompt', 'library']) {
       .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     assert.equal(writes.length, 1, 'double submit cannot duplicate the HTTP request');
     releaseSubmission();
+    const status = page.locator('#local-prompt-status');
+    await expect(status).toHaveText('Starting task in the background…');
     await expect(run).toBeEnabled();
-    await fill('Second task');
+    await expect.poll(() => firstReceiptChecks).toBeGreaterThan(0);
+
+    // Check both payload deduplication during polling and reuse across modes.
+    await run.click();
+    assert.equal(writes.length, 1);
+    const secondMode = mode === 'prompt' ? 'library' : mode;
+    if (mode === 'prompt') {
+      await page.locator('#prompt-mode-library').click();
+      await page.locator('#library-repo-input').fill('acme/repo');
+      await page.locator('#library-prompt-context-input').fill('Second task');
+    } else {
+      await fill('Second task');
+    }
     await run.click();
     await expect.poll(() => writes.length).toBe(2);
     await expect(run).toBeEnabled();
-    assert.equal(writes[1].endpoint, mode === 'library' ? '/api/library/run' : '/api/local-prompt');
+    await expect(status).toHaveText('Queued request queued-2');
+    assert.deepEqual(writes.map(write => write.source), [mode, secondMode]);
+    assert.equal(writes[1].endpoint, secondMode === 'library' ? '/api/library/run' : '/api/local-prompt');
+
+    const nextDraft = page.locator(secondMode === 'library' ? '#library-prompt-context-input' : '#local-prompt-input');
+    await nextDraft.fill('New draft');
+    const completed = page.waitForResponse(response => response.url().endsWith('/receipt-1') && response.status() === 200);
+    firstQueued = true;
+    await completed;
+    if (mode === 'prompt') {
+      await page.locator('#prompt-mode-builder').click();
+      await expect(status).toHaveText('Queued request queued-1');
+      await page.locator('#prompt-mode-library').click();
+    }
+    await expect(status).toHaveText('Queued request queued-2');
+    await expect(nextDraft).toHaveValue('New draft');
+  });
+}
+
+for (const path of ['/#chat', '/chat']) {
+  test(`Chat ${path} accepts another prompt while admission is pending`, async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    t.after(() => assert.deepEqual(errors, [], 'no browser JavaScript errors'));
+    await installControlledTaskStream(page);
+    let submissions = 0;
+    let firstQueued = false;
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== new URL(baseURL).origin) return route.abort();
+      if (!url.pathname.startsWith('/api/')) return route.continue();
+      if (url.pathname === '/api/github/repos') return route.fulfill({ json: {
+        ok: true, repos: [{ full_name: 'acme/repo', default_branch: 'main' }],
+      } });
+      if (url.pathname === '/api/review-settings') return route.fulfill({ json: { ok: true, settings: { chat_enabled: true } } });
+      if (url.pathname === '/api/agent-auth') return route.fulfill({ json: { ok: true, auth: { required: false, ready: true } } });
+      if (url.pathname === '/api/local-prompt') {
+        assert.equal(route.request().headers().prefer, 'respond-async');
+        assert.equal(route.request().headers()['x-agent-task-source'], 'chat');
+        submissions++;
+        return route.fulfill({ status: 202, json: { ok: true, submission_id: `chat-${submissions}` } });
+      }
+      if (url.pathname === '/api/task-starts/chat-1' && !firstQueued) {
+        return route.fulfill({ status: 202, json: { ok: true, pending: true } });
+      }
+      if (url.pathname.startsWith('/api/task-starts/')) {
+        return route.fulfill({ json: { ok: true, request_id: url.pathname.split('/').at(-1) } });
+      }
+      return route.fulfill({ json: { ok: true, tasks: [], events: [] } });
+    });
+    await page.goto(baseURL + path);
+    const prompt = page.locator('.chat-repo-prompt:visible');
+    if (path === '/chat') await page.locator('.chat-repo-card').click();
+    const status = page.locator('.chat-repo-submit-status:visible');
+    await prompt.fill('First prompt');
+    await prompt.press('Enter');
+    await expect(status).toHaveText('Starting task in the background…');
+    await prompt.press('Enter');
+    await prompt.fill('Second prompt');
+    await prompt.press('Enter');
+    await expect(status).toContainText('chat-2');
+    assert.equal(submissions, 2);
+
+    await prompt.fill('New draft');
+    const completed = page.waitForResponse(response => response.url().endsWith('/chat-1') && response.status() === 200);
+    firstQueued = true;
+    await completed;
+    if (path === '/#chat') await expect(page.locator('.chat-repo-log')).toContainText('First prompt');
+    await expect(status).toContainText('chat-2');
+    await expect(prompt).toHaveValue('New draft');
   });
 }
