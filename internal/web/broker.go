@@ -73,6 +73,7 @@ type TaskStatusTransition struct {
 
 type Task struct {
 	HistoryOnly            bool               `json:"history_only,omitempty"`
+	HistoryCompletedAt     string             `json:"history_completed_at,omitempty"`
 	TaskID                 string             `json:"task_id,omitempty"`
 	IssueState             string             `json:"issue_state,omitempty"`
 	IssuePRRecoveryBlocker string             `json:"issue_pr_recovery_blocker,omitempty"`

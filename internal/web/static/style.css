@@ -4991,6 +4991,36 @@ html.pink .task-progress-step.current .task-progress-step-icon.is-agent-logo {
   height: 100%;
 }
 
+.task-issue-history {
+  max-height: 30vh;
+  overflow: auto;
+  padding: 6px 14px;
+  color: var(--text-soft);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.task-issue-history summary {
+  cursor: pointer;
+}
+
+.task-issue-history p,
+.task-issue-history ul {
+  margin: 4px 0 0;
+}
+
+.task-issue-history ul {
+  list-style: none;
+  padding-inline-start: 0.8rem;
+}
+
+.task-issue-history pre {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
 .task-result {
   display: none;
   align-items: center;
