@@ -325,7 +325,7 @@ function Editor({ defaultComplexity, customEnabled }) {
     [preview, setPreview] = useState(null),
     [busy, setBusy] = useState(false),
     [saving, setSaving] = useState(false),
-    [templatesOpen, setTemplatesOpen] = useState(true);
+    [templatesOpen, setTemplatesOpen] = useState(null);
   const fitView = useRef(null);
   const reposRequestPending = useRef(false);
   const [dragging, setDragging] = useState(false);
@@ -383,6 +383,9 @@ function Editor({ defaultComplexity, customEnabled }) {
       updateEditor({ doc: d });
     } catch (e) {
       setNotice(e.message);
+    } finally {
+      const loaded = latest.current.doc;
+      setTemplatesOpen(open => open ?? (loaded !== null && !loaded.workflows?.length));
     }
   }
   async function loadRepos() {
@@ -875,7 +878,7 @@ function Editor({ defaultComplexity, customEnabled }) {
           <div className="wf-templates-heading">
             <span className="wf-section-label">WORKFLOW TEMPLATES</span>
             <button type="button" className="wf-templates-toggle" aria-label={templatesLabel} title={templatesLabel}
-              aria-expanded={templatesOpen} aria-controls="wf-templates" onClick={() => setTemplatesOpen(open => !open)}>
+              aria-expanded={!!templatesOpen} aria-controls="wf-templates" onClick={() => setTemplatesOpen(open => !open)}>
               <ChevronDown size={14} aria-hidden="true" />
             </button>
           </div>
