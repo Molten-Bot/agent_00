@@ -36,7 +36,7 @@ func (h Harness) runGitHubCommand(ctx context.Context, cooldown *githubutil.Cool
 		res, err := cooldown.Run(ctx, checkQueryRunner{h, phase}, cmd, false)
 		var rate *githubutil.RateLimitError
 		if !h.WaitForGitHub || !errors.As(err, &rate) ||
-			(!isGitHubReadCommand(cmd) && (!rate.Rejected || !isIndependentGitHubWrite(cmd))) {
+			(!githubutil.IsReadCommand(cmd) && (!rate.Rejected || !isIndependentGitHubWrite(cmd))) {
 			return res, err
 		}
 		h.logf("stage=%s status=waiting action=github_rate_limit retry_at=%s", phase, rate.RetryAt.UTC().Format(time.RFC3339))
@@ -49,35 +49,6 @@ func (h Harness) runGitHubCommand(ctx context.Context, cooldown *githubutil.Cool
 func waitForGitHubCooldown(ctx context.Context, cooldown *githubutil.Cooldown, retryAt time.Time) error {
 	defer tasktiming.Enter(ctx, tasktiming.GitHub)()
 	return cooldown.Wait(ctx, retryAt)
-}
-
-func isGitHubReadCommand(cmd execx.Command) bool {
-	if len(cmd.Args) < 2 {
-		return false
-	}
-	switch cmd.Args[0] {
-	case "auth":
-		return cmd.Args[1] == "status"
-	case "api":
-		// Review writes require fresh head evidence before retrying.
-		if index := slices.Index(cmd.Args, "--method"); index >= 0 && index+1 < len(cmd.Args) {
-			return cmd.Args[index+1] == "GET"
-		}
-		if slices.Contains(cmd.Args, "graphql") {
-			return slices.ContainsFunc(cmd.Args, func(arg string) bool {
-				query, ok := strings.CutPrefix(arg, "query=")
-				query = strings.TrimSpace(query)
-				return ok && (strings.HasPrefix(query, "query") || strings.HasPrefix(query, "{"))
-			})
-		}
-		return !slices.Contains(cmd.Args, "-f") && !slices.Contains(cmd.Args, "-F") && !slices.Contains(cmd.Args, "--input")
-	case "issue", "pr", "repo", "run", "workflow":
-		switch cmd.Args[1] {
-		case "view", "list", "checks", "diff":
-			return true
-		}
-	}
-	return false
 }
 
 // These writes do not depend on previously read review evidence. A definite

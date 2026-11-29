@@ -42,6 +42,9 @@ type Cooldown struct {
 	installation     *Cooldown
 	serial           chan struct{}
 	discoveryNext    time.Time
+	requestNext      time.Time
+	writeNext        time.Time
+	slowUntil        time.Time
 
 	// Logf enables buffered GitHub CLI HTTP tracing. Only counters and
 	// GitHub rate-limit metadata leave the coordinator.
@@ -217,7 +220,16 @@ func WithDefaultCaller(ctx context.Context, caller string) context.Context {
 // GraphQL responses per minute. Charge every response, including each page.
 const discoveryRequestInterval = 2 * time.Second
 
-func (c *Cooldown) acquire(ctx context.Context, discovery bool) (func(), error) {
+const (
+	// Leave headroom under GitHub's secondary point and content creation limits.
+	// Count all exchanges in an opaque CLI command at the command's rate.
+	requestInterval = 150 * time.Millisecond
+	writeInterval   = 8 * time.Second
+	slowInterval    = time.Second
+	slowWindow      = 15 * time.Minute
+)
+
+func (c *Cooldown) acquire(ctx context.Context, resource string, discovery, write bool) (func(), error) {
 	if ctx.Value(serialOwnerKey{}) == c {
 		return func() {}, nil
 	}
@@ -233,21 +245,34 @@ func (c *Cooldown) acquire(ctx context.Context, discovery bool) (func(), error) 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		if !discovery {
-			return release, nil
-		}
-		if err := c.CheckDiscovery(); err != nil {
+		if err := ctx.Err(); err != nil {
 			release()
 			return nil, err
 		}
+		if until := c.retryAt(resource); !until.IsZero() {
+			release()
+			return nil, &RateLimitError{RetryAt: until, Rejected: true}
+		}
+		if discovery {
+			if err := c.CheckDiscovery(); err != nil {
+				release()
+				return nil, err
+			}
+		}
 		c.mu.Lock()
-		next := c.discoveryNext
+		next := c.requestNext
+		if discovery {
+			next = latestTime(next, c.discoveryNext)
+		}
+		if write {
+			next = latestTime(next, c.writeNext)
+		}
 		c.mu.Unlock()
 		if !c.clock().Before(next) {
 			return release, nil
 		}
-		// Release the permit while waiting so a low-priority scan cannot
-		// hold up review, ownership checks, or an interactive request.
+		// Release the permit so a paced write or scan cannot hold up
+		// eligible reads or interactive work.
 		release()
 		if err := c.Wait(ctx, next); err != nil {
 			return nil, err
@@ -295,8 +320,10 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 	}
 	discovery := caller == "workflow_discovery" || caller == "pr_monitor"
 	trace := c.TracksRequests() && cmd.Name == "gh"
+	resource := commandResource(cmd)
+	write := !IsReadCommand(cmd)
 	if trace {
-		release, err := c.acquire(ctx, discovery)
+		release, err := c.acquire(ctx, resource, discovery, write)
 		if err != nil {
 			return execx.Result{}, err
 		}
@@ -305,7 +332,7 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 		// ownership using this same coordinator.
 		ctx = context.WithValue(ctx, serialOwnerKey{}, c)
 	}
-	if until := c.retryAt(commandResource(cmd)); !until.IsZero() {
+	if until := c.retryAt(resource); !until.IsZero() {
 		return execx.Result{}, &RateLimitError{RetryAt: until, Rejected: true}
 	}
 	if discovery {
@@ -351,9 +378,13 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 		}
 		failure := err
 		var cost time.Duration
+		var requests int
 		for index, response := range responses {
 			c.observe(response.headers)
 			bucket := response.bucket()
+			if bucket != "other" {
+				requests++
+			}
 			if bucket == "graphql" {
 				cost += discoveryRequestInterval / 2
 			} else if bucket != "other" {
@@ -371,9 +402,20 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 				err = rate
 			}
 		}
-		if discovery && cost > 0 {
+		if requests > 0 {
 			c.mu.Lock()
-			c.discoveryNext = c.clock().Add(cost)
+			now := c.clock()
+			interval := requestInterval
+			if now.Before(c.slowUntil) {
+				interval = slowInterval
+			}
+			c.requestNext = latestTime(c.requestNext, now).Add(time.Duration(requests) * interval)
+			if write {
+				c.writeNext = latestTime(c.writeNext, now).Add(time.Duration(requests) * writeInterval)
+			}
+			if discovery {
+				c.discoveryNext = now.Add(cost)
+			}
 			c.mu.Unlock()
 		}
 		if len(responses) == 0 {
@@ -471,6 +513,7 @@ func (c *Cooldown) ClassifyFailure(status int, headers http.Header, message stri
 		}
 		c.until = now.Add(c.delay + jitter)
 	}
+	c.slowUntil = c.until.Add(slowWindow)
 	return &RateLimitError{Cause: cause, RetryAt: c.until}
 }
 
