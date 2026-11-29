@@ -793,18 +793,27 @@
 
         <form id="review-settings-form" class="stack review-settings-form" data-settings-panel="review">
           <fieldset id="settings-panel-automation" class="review-settings-section review-settings-automation" role="tabpanel" aria-labelledby="settings-tab-automation" hidden>
-            <legend class="review-settings-section-title sr-only">Features</legend><label class="selectable-option">
-          <input class="sr-only" id="review-settings-default-library" type="checkbox" checked>
-          <svg viewBox="0 0 24 24" aria-hidden="true" data-lucide="library-big"><rect width="8" height="18" x="3" y="3" rx="1"/><path d="M7 3v18"/><path d="M20.4 18.9c.2.5-.1 1.1-.6 1.3l-1.9.7c-.5.2-1.1-.1-1.3-.6L11.1 5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z"/></svg>
-          <span>Bundled library</span>
-        </label><label class="selectable-option">
+            <legend class="review-settings-section-title sr-only">Features</legend>
+            <div class="complexity-slider">
+              <label for="settings-default-complexity">Default task complexity</label>
+              <input id="settings-default-complexity" type="range" min="0" max="2" step="1" value="1"
+                title="Standard" aria-valuetext="Standard">
+              <div class="complexity-stops" role="group" aria-label="Default complexity presets">
+                <button type="button" data-complexity="easy" aria-label="Easy" title="Easy" aria-pressed="false"><i data-lucide="rabbit" aria-hidden="true"></i></button>
+                <button type="button" data-complexity="standard" aria-label="Standard" title="Standard" aria-pressed="true"><i data-lucide="brain" aria-hidden="true"></i></button>
+                <button type="button" data-complexity="advanced" aria-label="Advanced" title="Advanced" aria-pressed="false"><i data-lucide="sparkles" aria-hidden="true"></i></button>
+              </div>
+            </div>
+            <label class="selectable-option">
+              <input class="sr-only" id="review-settings-default-library" type="checkbox" checked>
+              <svg viewBox="0 0 24 24" aria-hidden="true" data-lucide="library-big"><rect width="8" height="18" x="3" y="3" rx="1"/><path d="M7 3v18"/><path d="M20.4 18.9c.2.5-.1 1.1-.6 1.3l-1.9.7c-.5.2-1.1-.1-1.3-.6L11.1 5.1c-.2-.5.1-1.1.6-1.3l1.9-.7c.5-.2 1.1.1 1.3.6Z"/></svg>
+              <span>Bundled library</span>
+            </label>
+            <label class="selectable-option">
               <input class="sr-only" id="review-settings-github-issues-enabled" type="checkbox">
               <i data-lucide="folder-kanban" aria-hidden="true"></i>
               <span>GitHub Issues</span>
             </label>
-            <p id="settings-github-rate" role="status" hidden></p>
-            
-            
             <label class="selectable-option">
               <input class="sr-only" id="review-settings-chat-enabled" type="checkbox">
               <svg viewBox="0 0 24 24" aria-hidden="true" data-lucide="message-circle"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"/></svg>
@@ -820,16 +829,7 @@
               <svg class="lucide lucide-diagram-flow-vertical" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 003.5 3.5 3.5 3.5 0 013.5 3.5v.5"/><path d="M12 8v.5A3.5 3.5 0 018.5 12 3.5 3.5 0 005 15.5v.5"/><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/></svg>
               <span>Custom workflow execution (beta)</span>
             </label>
-            <div class="complexity-slider">
-              <label for="settings-default-complexity">Default task complexity</label>
-              <input id="settings-default-complexity" type="range" min="0" max="2" step="1" value="1"
-                title="Standard" aria-valuetext="Standard">
-              <div class="complexity-stops" role="group" aria-label="Default complexity presets">
-                <button type="button" data-complexity="easy" aria-label="Easy" title="Easy" aria-pressed="false"><i data-lucide="rabbit" aria-hidden="true"></i></button>
-                <button type="button" data-complexity="standard" aria-label="Standard" title="Standard" aria-pressed="true"><i data-lucide="brain" aria-hidden="true"></i></button>
-                <button type="button" data-complexity="advanced" aria-label="Advanced" title="Advanced" aria-pressed="false"><i data-lucide="sparkles" aria-hidden="true"></i></button>
-              </div>
-            </div>
+            <p id="settings-github-rate" role="status" hidden></p>
           </fieldset>
           <div id="settings-panel-repositories" class="review-settings-section" role="tabpanel" aria-labelledby="settings-tab-repositories" hidden>
             <div class="repository-settings-heading">
