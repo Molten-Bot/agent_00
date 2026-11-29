@@ -712,7 +712,8 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	if !strings.Contains(markup, "function setTaskPanelView(view, options = {})") {
 		t.Fatalf("expected index html to include task panel view mode switching")
 	}
-	if !strings.Contains(markup, "function historyTasks(snapshot)") || !strings.Contains(markup, "function rememberCompletedTaskHistory(snapshot)") {
+	if !strings.Contains(markup, "function historyTasks(snapshot)") ||
+		!strings.Contains(markup, "rememberCompletedTaskHistory(snapshot, previousSnapshot);") {
 		t.Fatalf("expected index html to include running completed-task history aggregation")
 	}
 	if !strings.Contains(markup, "function completedTaskHistoryKey(task)") || !strings.Contains(markup, "function preferCompletedHistoryTask(current, next)") {
@@ -783,7 +784,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	if !strings.Contains(markup, "if (!requestID || isTaskHistoryExpired(task, nowMs)) {") {
 		t.Fatalf("expected index html to skip expired completed tasks when rebuilding task history")
 	}
-	if !strings.Contains(markup, "if (isCompletedTask(task) && isTaskHistoryExpired(historyCopy || task, nowMs)) {") {
+	if !strings.Contains(markup, "if (isTaskHistoryEntry(task) && isTaskHistoryExpired(historyCopy || task, nowMs)) {") {
 		t.Fatalf("expected index html to hide live completed tasks from history once they exceed max age")
 	}
 	if !strings.Contains(markup, "if (pruneTaskHistory()) {") ||

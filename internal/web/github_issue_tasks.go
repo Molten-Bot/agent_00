@@ -16,14 +16,15 @@ import (
 )
 
 type issueTaskAttempt struct {
-	Number       int      `json:"number"`
-	RequestID    string   `json:"request_id,omitempty"`
-	Status       string   `json:"status"`
-	Stage        string   `json:"stage,omitempty"`
-	Stages       []string `json:"stages,omitempty"`
-	Error        string   `json:"error,omitempty"`
-	Detail       string   `json:"detail,omitempty"`
-	ReviewDetail string   `json:"review_detail,omitempty"`
+	Number       int       `json:"number"`
+	RequestID    string    `json:"request_id,omitempty"`
+	Status       string    `json:"status"`
+	Stage        string    `json:"stage,omitempty"`
+	Stages       []string  `json:"stages,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	Detail       string    `json:"detail,omitempty"`
+	ReviewDetail string    `json:"review_detail,omitempty"`
+	Logs         []TaskLog `json:"logs,omitempty"`
 }
 
 // RecordMonitoredIssueMerge persists the receipt before the broker retires the task.
@@ -140,7 +141,7 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		requestID := stringsx.FirstNonEmpty(latest.RequestID, "issue-"+latest.ID)
 		task, live := byRequest[requestID]
 		task.CanRerun = task.CanRerun && isCompletedTaskStatus(task.Status)
-		if !live && s.issueTaskHistoryHidden(latest, requestID) {
+		if !live && (latest.Version != 2 || s.Broker.issueTaskClosed(requestID, latest.ID)) {
 			continue
 		}
 		issue := latest.Run.GitHubIssue
@@ -160,9 +161,6 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		}
 		task.IssuePlanningStatus = latest.PlanningStatus
 		task.RetryAt = formatTimeOrEmpty(latest.NextAttemptAt)
-		if latest.Fulfilled() && (latest.Outcome == "error" || latest.Outcome == "interrupted") {
-			task.IssueState = "blocked"
-		}
 		if !live {
 			task.HistoryOnly = true
 			task.Error = latest.FailureDetail()
@@ -179,6 +177,9 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 				if prURL := run.LinkedPRURL(); run.PRMergeConfirmed() && prURL != "" &&
 					(knownPR == "" || strings.EqualFold(knownPR, prURL)) {
 					merged = true
+					if run.UpdatedAt.After(latest.UpdatedAt) {
+						latest.UpdatedAt = run.UpdatedAt
+					}
 					task.PRURL = stringsx.FirstNonEmpty(task.PRURL, prURL)
 					if run.Status != "merged" {
 						latest.ReviewDetail = stringsx.FirstNonEmpty(latest.ReviewDetail, run.Reason)
@@ -220,18 +221,22 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 			task.UpdatedAt = formatTimeOrEmpty(latest.UpdatedAt)
 		}
 		if (task.IssueState == "" || task.IssueState == "verifying" || task.IssueState == "fulfilled") &&
-			latest.Outcome == workflow.OutcomeReviewPending {
+			!latest.Fulfilled() && latest.Outcome == workflow.OutcomeReviewPending {
 			task.IssueState = workflow.OutcomeReviewPending
 		}
 		switch {
-		case latest.PRMerged() || latest.PlanningStatus == issueDone || task.Status == "merged":
-			task.Status, task.Error, task.ReviewGate = "merged", "", ""
+		case merged:
+			task.Status = "merged"
+		case task.IssueState == "fulfilled" && latest.Fulfilled():
+			task.Status, task.Error, task.ReviewGate, task.RetryAt = "completed", "", "", ""
+			task.ExecutionState, task.Controls = "", TaskControls{}
 		case latest.Outcome == "stopped" || task.Status == "stopped":
 			task.Status, task.IssueState, task.ReviewGate, task.RetryAt = "stopped", "stopped", "", ""
 			task.Error, task.Warning = "task was stopped by operator", ""
 		case latest.Control == "paused" && !latest.Fulfilled():
 			task.Status, task.IssueState, task.RetryAt = "paused", "paused", ""
-		case task.IssueState == "retry_wait" || task.IssueState == localruntime.IssueChecksPending ||
+		case task.IssueState == "retry_wait" || task.IssueState == "waiting_for_worker" ||
+			task.IssueState == localruntime.IssueChecksPending ||
 			task.IssueState == workflow.OutcomeReviewPending ||
 			task.IssueState == "waiting" || task.IssueState == "awaiting_review":
 			if isCompletedTaskStatus(task.Status) || !live {
@@ -242,14 +247,13 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 			task.Status = "error"
 			task.Error = stringsx.FirstNonEmpty(latest.PRRecoveryBlocker, latest.Error, latest.RunError, task.Error)
 		}
-		task.Controls.Stop = s.canStopRetainedIssueTask(latest, task)
-		if !live && isCompletedTaskStatus(task.Status) {
-			task.DeleteScope = s.Broker.completedAttemptGenerations(requestID)
-			if task.DeleteScope[requestID] == "" {
-				// The claim ID is also the broker generation assigned at dispatch.
-				task.DeleteScope[requestID] = issue.Claim.ID
-			}
+		// Check the projected lifecycle, including a workflow merge receipt,
+		// before retaining the task. Worker outcomes can outlive the worker.
+		if isCompletedTaskStatus(task.Status) && (merged || task.IssueState != "blocked") &&
+			s.Broker.now().Sub(parseTimeOrZero(task.UpdatedAt)) >= defaultClosedTaskRetention {
+			continue
 		}
+		task.Controls.Stop = s.canStopRetainedIssueTask(latest, task)
 
 		for i, attempt := range attempts {
 			stage := attempt.Step
@@ -261,11 +265,15 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 			if i == len(attempts)-1 {
 				attempt.ReviewDetail = latest.ReviewDetail
 			}
-			task.IssueAttempts = append(task.IssueAttempts, issueTaskAttempt{
+			entry := issueTaskAttempt{
 				Number: attempt.Run.GitHubIssue.Claim.Attempt, RequestID: attempt.RequestID,
 				Status: status, Stage: stage, Stages: attempt.Stages, Error: attempt.FailureDetail(), Detail: attempt.Error,
 				ReviewDetail: attempt.ReviewDetail,
-			})
+			}
+			if attempt.RequestID != requestID {
+				entry.Logs = byRequest[attempt.RequestID].Logs
+			}
+			task.IssueAttempts = append(task.IssueAttempts, entry)
 		}
 		if merged {
 			task.Status, task.IssueState, task.RetryAt = "merged", localruntime.IssueStateMerged, ""
@@ -405,7 +413,7 @@ func (s Server) persistRetainedIssueStop(record localruntime.IssueClaimRecord) e
 
 func (s Server) issueTaskHistoryHidden(record localruntime.IssueClaimRecord, requestID string) bool {
 	return record.Version != 2 || s.Broker.issueTaskClosed(requestID, record.ID) ||
-		((record.PRMerged() || isCompletedTaskStatus(record.Outcome)) && record.State != "blocked" &&
+		((record.Fulfilled() || isCompletedTaskStatus(record.Outcome)) && record.State != "blocked" &&
 			record.State != "retry_wait" && s.Broker.now().Sub(record.UpdatedAt) >= defaultClosedTaskRetention)
 }
 

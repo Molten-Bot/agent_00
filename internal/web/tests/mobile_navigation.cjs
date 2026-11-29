@@ -936,6 +936,73 @@ test('Studio keeps issue retries and completion under one task', async t => {
   assert.equal(await task.getByRole('link', { name: 'Open issue on GitHub.' }).getAttribute('href'), first.github_issue_url);
 });
 
+test('Studio keeps restored issue history bounded and folds cached attempts into the current card', async t => {
+  const now = new Date().toISOString();
+  const expired = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+  const issueTask = (id, status, issue_state, updated_at = now) => ({
+    task_id: `issue-${id}`, request_id: id, issue_title: `Issue ${id}`, status, issue_state,
+    started_at: updated_at, updated_at,
+    issue_attempts: [{ number: 1, request_id: id, status }],
+  });
+  const first = {
+    ...issueTask('first', 'error', 'blocked'), task_id: 'issue-delivery',
+    logs: [{ stream: 'stdout', text: 'First attempt output' }],
+  };
+  const successor = {
+    ...issueTask('retry', 'queued', 'retry_wait'), task_id: first.task_id, controls: { stop: true },
+    issue_attempts: [...first.issue_attempts, { number: 2, request_id: 'retry', status: 'queued' }],
+  };
+  const running = issueTask('active', 'running', 'running_agent', expired);
+  const blocked = { ...issueTask('blocked', 'error', 'blocked', expired), can_rerun: true };
+  const merged = {
+    ...issueTask('merged', 'queued', 'merged_unverified'), can_rerun: true, controls: { stop: true },
+    review_gate: 'Stale review gate', issue_attempts: [{ number: 1, status: 'review_pending' }],
+  };
+  const oldMerge = issueTask('expired', 'merged', 'merged', expired);
+  const recent = Array.from({ length: 26 }, (_, i) =>
+    issueTask(`closed-${i}`, 'completed', 'fulfilled', new Date(Date.now() - 60_000 - i).toISOString()));
+  let tasks = [successor, running, blocked, merged, oldMerge, ...recent];
+  const { page } = await openPage(t, 'current-work', { width: 430, height: 932 }, true, () => ({ tasks }));
+  await page.addInitScript(cached => {
+    if (sessionStorage.getItem('issue-history-fixture-loaded')) return;
+    sessionStorage.setItem('issue-history-fixture-loaded', '1');
+    localStorage.setItem('hubui.taskHistory.v1', JSON.stringify(cached));
+  }, [
+    first,
+    { ...first, request_id: 'legacy-predecessor', task_id: 'issue-active', issue_attempts: [] },
+  ]);
+  await page.reload();
+
+  const cards = page.locator('#task-list .task');
+  const card = id => cards.locator(`xpath=self::*[@data-request-id="${id}"]`);
+  await card('retry').getByRole('button', { name: 'Stop task' }).waitFor();
+  await card('blocked').getByRole('button', { name: 'Retry task' }).waitFor();
+  assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(node => node.dataset.requestId).sort()),
+    ['active', 'blocked', 'retry']);
+
+  await page.locator('#task-history-toggle').click();
+  await card('merged').getByText('Merged', { exact: true }).waitFor();
+  assert.equal(await card('merged').getByText('Stale review gate').isVisible(), false);
+  assert.equal(await card('merged').getByRole('button', { name: /stop|retry/i }).count(), 0);
+  assert.equal(await cards.count(), 28, '25 terminal cards plus three recoverable cards');
+  for (const absent of ['first', 'legacy-predecessor', 'expired']) {
+    assert.equal(await card(absent).count(), 0);
+  }
+  await card('retry').getByText('Attempt history (2)', { exact: true }).click();
+  await card('retry').getByText('Attempt 1 output', { exact: true }).click();
+  await card('retry').getByText('[stdout] First attempt output', { exact: true }).waitFor();
+
+  tasks = [{ ...successor, status: 'merged', issue_state: 'merged' }];
+  await page.evaluate(tasks => render({ ...state.snapshot, tasks }), tasks);
+  await card('retry').getByText('Merged', { exact: true }).waitFor();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('hubui.taskHistory.v1') || '[]')
+    .some(task => task.request_id === 'retry' && task.issue_attempts[0].logs?.length));
+  await page.reload();
+  await card('retry').getByText('Attempt history (2)', { exact: true }).click();
+  await card('retry').getByText('Attempt 1 output', { exact: true }).click();
+  await card('retry').getByText('[stdout] First attempt output', { exact: true }).waitFor();
+});
+
 test('Studio shows pending draft verification on the same issue task', async t => {
   const now = new Date().toISOString();
   const head = '1234567890abcdef1234567890abcdef12345678';

@@ -1779,7 +1779,7 @@
         if (!raw) return new Map();
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed)) return new Map();
-        const byID = new Map();
+        const byTask = new Map();
         let changed = false;
         const nowMs = Date.now();
         for (const task of parsed) {
@@ -1789,8 +1789,16 @@
             changed = true;
             continue;
           }
-          byID.set(requestID, copy);
+          const key = copy.task_id ? `issue:${copy.task_id}` : `request:${requestID}`;
+          const previous = byTask.get(key);
+          const current = preferCompletedHistoryTask(previous, copy);
+          if (previous) {
+            if (copy.task_id) mergeIssueAttemptLogs(current, current === copy ? previous : copy);
+            changed = true;
+          }
+          byTask.set(key, current);
         }
+        const byID = new Map(Array.from(byTask.values(), task => [task.request_id, task]));
         if (Number.isFinite(TASK_HISTORY_LIMIT) && TASK_HISTORY_LIMIT > 0 && byID.size > TASK_HISTORY_LIMIT) {
           const limited = Array.from(byID.values()).sort((a, b) => {
             const completedDiff = historyTaskCompletedAt(b) - historyTaskCompletedAt(a);
@@ -9777,6 +9785,9 @@
 
     function normalizedTaskStatus(status) {
       const normalized = String(status || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+      if (normalized === "merged_unverified") {
+        return "merged";
+      }
       if (normalized === "ok") {
         return "completed";
       }
@@ -9845,6 +9856,42 @@
         return false;
       }
       return COMPLETED_STATUSES.has(normalizedTaskStatus(task.status));
+    }
+
+    function isBlockedIssueTask(task) {
+      return task.task_id && task.issue_state === "blocked" && normalizedTaskStatus(task.status) !== "merged";
+    }
+
+    function isTaskHistoryEntry(task) {
+      return isCompletedTask(task) && !isBlockedIssueTask(task);
+    }
+
+    function normalizeIssueTask(task) {
+      if (task?.issue_state !== "merged_unverified" && task?.status !== "merged_unverified") {
+        return task;
+      }
+      const attempts = task.issue_attempts;
+      return {
+        ...task,
+        status: "merged",
+        issue_state: "merged",
+        stage: "finalize",
+        stage_status: "merged",
+        exit_code: 0,
+        execution_state: "",
+        can_rerun: false,
+        controls: {},
+        error: "",
+        warning: "",
+        retry_at: "",
+        review_gate: "",
+        issue_pr_recovery_blocker: "",
+        issue_attempts: attempts?.map((attempt, index) => index < attempts.length - 1 ? attempt : {
+          ...attempt,
+          error: attempt.error || task.error,
+          review_detail: attempt.review_detail || task.review_gate,
+        }),
+      };
     }
 
     function syncLocalPromptSubmitDisabled() {
@@ -10101,7 +10148,7 @@
       const historyByID = state.taskHistoryByID instanceof Map ? state.taskHistoryByID : new Map();
       let changed = false;
       for (const requestID of Array.from(state.taskHistoryUnseenIDs.values())) {
-        if (!historyByID.has(requestID)) {
+        if (!isTaskHistoryEntry(historyByID.get(requestID))) {
           state.taskHistoryUnseenIDs.delete(requestID);
           changed = true;
         }
@@ -11153,11 +11200,16 @@
       if (!task || !task.request_id) {
         return null;
       }
+      task = normalizeIssueTask(task);
       const historyCompletedAt = String(task.history_completed_at || task.updated_at || task.started_at || "").trim();
       return {
         ...task,
         history_completed_at: historyCompletedAt,
         logs: cloneTaskLogsForHistory(task.logs),
+        issue_attempts: task.issue_attempts?.map(attempt => ({
+          ...attempt,
+          logs: attempt.logs?.length ? cloneTaskLogsForHistory(attempt.logs) : undefined,
+        })),
       };
     }
 
@@ -11170,9 +11222,6 @@
         if (!requestID || isTaskHistoryExpired(task, nowMs)) {
           state.taskHistoryByID.delete(requestID);
           changed = true;
-          if (state.taskHistoryUnseenIDs instanceof Set) {
-            state.taskHistoryUnseenIDs.delete(requestID);
-          }
         }
       }
       if (
@@ -11208,7 +11257,7 @@
       let nextExpiryAt = Infinity;
       const consider = (task) => {
         const completedAt = historyTaskCompletedAt(task);
-        if (!Number.isFinite(completedAt) || completedAt <= 0) {
+        if (!Number.isFinite(completedAt) || completedAt <= 0 || isTaskHistoryExpired(task, nowMs)) {
           return;
         }
         nextExpiryAt = Math.min(nextExpiryAt, completedAt + TASK_HISTORY_MAX_AGE_MS + 1);
@@ -11219,7 +11268,7 @@
         }
       }
       for (const task of state.snapshot?.tasks || []) {
-        if (!isCompletedTask(task)) {
+        if (!isTaskHistoryEntry(task)) {
           continue;
         }
         const requestID = String(task?.request_id || "").trim();
@@ -11246,9 +11295,6 @@
         const prunedUnseen = pruneTaskHistoryUnseenIDs();
         if (pruned) {
           persistTaskHistory();
-          persistTaskHistoryUnseenIDs();
-        } else if (prunedUnseen) {
-          persistTaskHistoryUnseenIDs();
         }
         renderTasks(state.snapshot);
         renderFullscreenTasks(state.snapshot);
@@ -11260,7 +11306,17 @@
       }, Math.min(delay, 2147483647));
     }
 
-    function rememberCompletedTaskHistory(snapshot) {
+    function mergeIssueAttemptLogs(task, source) {
+      for (const attempt of task.issue_attempts || []) {
+        if (!attempt.request_id || attempt.request_id === task.request_id || attempt.logs?.length) continue;
+        const logs = attempt.request_id === source.request_id && source.logs?.length
+          ? source.logs
+          : source.issue_attempts?.find(entry => entry.request_id === attempt.request_id)?.logs;
+        if (logs?.length) attempt.logs = logs;
+      }
+    }
+
+    function rememberCompletedTaskHistory(snapshot, previousSnapshot) {
       const nowMs = Date.now();
       const liveTaskIDs = new Set();
       let changed = false;
@@ -11268,16 +11324,34 @@
         state.taskHistoryByID = new Map();
         changed = true;
       }
+      const liveIssueTasks = new Map();
+      const liveIssueAttempts = new Map();
+      for (const task of snapshot?.tasks || []) {
+        if (!task.task_id) continue;
+        liveIssueTasks.set(task.task_id, task);
+        for (const attempt of task.issue_attempts || []) {
+          if (attempt.request_id) liveIssueAttempts.set(attempt.request_id, task);
+        }
+      }
+      for (const previous of previousSnapshot?.tasks || []) {
+        const current = liveIssueTasks.get(previous.task_id);
+        if (current) mergeIssueAttemptLogs(current, previous);
+      }
+      // A newer request can replace the card even if a cached predecessor
+      // has a later timestamp or no longer occurs in the server's attempt list.
+      for (const [requestID, cached] of state.taskHistoryByID) {
+        const current = liveIssueTasks.get(cached.task_id) || liveIssueAttempts.get(requestID);
+        if (!current) continue;
+        mergeIssueAttemptLogs(current, cached);
+        if (current.request_id !== requestID || !isTaskHistoryEntry(current)) {
+          state.taskHistoryByID.delete(requestID);
+          changed = true;
+        }
+      }
       for (const task of snapshot?.tasks || []) {
         const requestID = String(task?.request_id || "").trim();
         liveTaskIDs.add(requestID);
-        for (const attempt of task.issue_attempts || []) {
-          if (attempt.request_id && (attempt.request_id !== requestID || !isCompletedTask(task))) {
-            changed = state.taskHistoryByID.delete(attempt.request_id) || changed;
-            state.taskHistoryUnseenIDs.delete(attempt.request_id);
-          }
-        }
-        if (!isCompletedTask(task)) {
+        if (!isTaskHistoryEntry(task)) {
           continue;
         }
         if (!requestID || isTaskHistoryExpired(task, nowMs)) {
@@ -11288,11 +11362,15 @@
           continue;
         }
         const existing = state.taskHistoryByID.get(requestID);
-        if (existing?.history_completed_at && taskDeleteGeneration(existing) === taskDeleteGeneration(copy)) {
+        if (existing?.history_completed_at && taskDeleteGeneration(existing) === taskDeleteGeneration(copy) &&
+            (!task.task_id || normalizedTaskStatus(existing.status) === normalizedTaskStatus(copy.status))) {
           copy.history_completed_at = existing.history_completed_at;
         }
         if (typeof existing?.prompt === "string" && existing.prompt.trim() !== "") {
           copy.prompt = existing.prompt;
+        }
+        if (task.task_id && !copy.logs.length && existing?.logs?.length) {
+          copy.logs = existing.logs;
         }
         const existingLogsLength = Array.isArray(existing?.logs) ? existing.logs.length : 0;
         const nextLogsLength = Array.isArray(copy.logs) ? copy.logs.length : 0;
@@ -11308,6 +11386,7 @@
           taskIssueURL(existing) === taskIssueURL(copy) &&
           String(existing.pr_title_updated_at || "") === String(copy.pr_title_updated_at || "") &&
           JSON.stringify(existing.delete_attempt_generations) === JSON.stringify(copy.delete_attempt_generations) &&
+          JSON.stringify(existing.issue_attempts) === JSON.stringify(copy.issue_attempts) &&
           existingLogsLength === nextLogsLength
         ) {
           continue;
@@ -11340,9 +11419,6 @@
       const prunedUnseen = pruneTaskHistoryUnseenIDs();
       if (changed || pruned) {
         persistTaskHistory();
-        if (pruned) {
-          persistTaskHistoryUnseenIDs();
-        }
       }
       if (prunedUnseen) {
         applyTaskPanelViewMeta();
@@ -11384,7 +11460,7 @@
           continue;
         }
         const historyCopy = state.taskHistoryByID.get(requestID);
-        if (isCompletedTask(task) && isTaskHistoryExpired(historyCopy || task, nowMs)) {
+        if (isTaskHistoryEntry(task) && isTaskHistoryExpired(historyCopy || task, nowMs)) {
           continue;
         }
         const stablePrompt = isCompletedTask(task) &&
@@ -11395,6 +11471,7 @@
         out.push({
           ...task,
           prompt: stablePrompt,
+          logs: task.logs?.length ? task.logs : historyCopy?.logs,
           history_completed_at: historyCopy?.history_completed_at || task.history_completed_at || task.updated_at || task.started_at || "",
           history_only: false,
           can_rerun: Boolean(task?.can_rerun),
@@ -11430,8 +11507,7 @@
 
     function runningTasks(snapshot) {
       const out = currentTasks(snapshot);
-      return out.filter((task) => !isCompletedTask(task) ||
-        (task.task_id && task.issue_state === "blocked"));
+      return out.filter((task) => !isCompletedTask(task) || isBlockedIssueTask(task));
     }
 
     function taskHistoryDedupeKeys(task) {
@@ -11462,6 +11538,11 @@
       if (!current) {
         return next;
       }
+      if (current.task_id && current.task_id === next.task_id) {
+        const attemptDiff = (next.issue_attempts?.at(-1)?.number || 0) -
+          (current.issue_attempts?.at(-1)?.number || 0);
+        if (attemptDiff !== 0) return attemptDiff > 0 ? next : current;
+      }
       const completedDiff = historyTaskCompletedAt(next) - historyTaskCompletedAt(current);
       if (completedDiff !== 0) {
         return completedDiff > 0 ? next : current;
@@ -11480,7 +11561,7 @@
     function completedTasks(snapshot) {
       const deduped = new Map();
       for (const task of historyTasks(snapshot)) {
-        if (!isCompletedTask(task)) {
+        if (!isTaskHistoryEntry(task)) {
           continue;
         }
         const key = completedTaskHistoryKey(task);
@@ -12854,6 +12935,20 @@
         const stageHistory = Array.from(stages).join(" → ");
         const evidence = distinctDetails(attempt.error, attempt.detail, attempt.review_detail);
         row.textContent = [`Attempt ${attempt.number}`, stages.has(status) ? "" : status, stageHistory, ...evidence].filter(Boolean).join(" · ");
+        if (attempt.logs?.length) {
+          const output = document.createElement("details");
+          const outputSummary = document.createElement("summary");
+          outputSummary.textContent = `Attempt ${attempt.number} output`;
+          output.appendChild(outputSummary);
+          output.addEventListener("toggle", () => {
+            if (!output.open || output.childElementCount > 1) return;
+            const pre = document.createElement("pre");
+            pre.textContent = visibleTerminalLogs(attempt.logs)
+              .map(log => `[${log.stream || "meta"}] ${log.text}`).join("\n");
+            output.appendChild(pre);
+          });
+          row.appendChild(output);
+        }
         list.appendChild(row);
       }
       details.appendChild(list);
@@ -14240,6 +14335,9 @@
         return;
       }
       if (snapshotIsOlder(snapshot)) return;
+      if (snapshot.tasks?.some(task => task.issue_state === "merged_unverified" || task.status === "merged_unverified")) {
+        snapshot = { ...snapshot, tasks: snapshot.tasks.map(normalizeIssueTask) };
+      }
       syncCustomLibraryGeneration(snapshot);
       const previousSnapshot = state.snapshot;
       const selectedTask = previousSnapshot?.tasks?.find((task) => task.request_id === state.selectedTaskId);
@@ -14256,7 +14354,7 @@
       syncNewReviewTaskFocus(previousSnapshot, snapshot);
       syncTaskCompletionSparkles(previousSnapshot, snapshot);
       syncChatRepoActivity(previousSnapshot, snapshot);
-      rememberCompletedTaskHistory(snapshot);
+      rememberCompletedTaskHistory(snapshot, previousSnapshot);
       syncChatPromptMessagesFromSnapshot(snapshot);
       syncChatPromptMessageTaskStatuses(snapshot);
       const observedRepos = [];

@@ -2759,6 +2759,12 @@ select.prompt-control {
   padding-inline-start: 0.8rem;
 }
 
+.task-issue-history pre {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
 .task.task-merged {
   opacity: 0.62;
   border-color: color-mix(in srgb, var(--border) 86%, #6b7280);
