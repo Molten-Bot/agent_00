@@ -51,6 +51,10 @@ func TestIssueTaskHistoryRetentionAfterRestart(t *testing.T) {
 				},
 			},
 		}
+		if tc.state == localruntime.IssueStateMergedUnverified {
+			record.PRMergedAt = now.Add(-2 * time.Minute)
+			record.UnlockPending = true
+		}
 		if err := s.IssueClaims.Save(record); err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +76,23 @@ func TestIssueTaskHistoryRetentionAfterRestart(t *testing.T) {
 		return tasks
 	}
 	fresh := readTasks()
-	now = now.Add(defaultClosedTaskRetention + time.Minute)
+	now = now.Add(defaultClosedTaskRetention - time.Minute)
+	for _, record := range records {
+		if record.PRMergedAt.IsZero() {
+			continue
+		}
+		if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+			current.UnlockError = "label cleanup failed"
+			current.UnlockFailures++
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if task, ok := readTasks()[record.RequestID]; ok {
+			t.Errorf("label cleanup extended merged history past the merge receipt: %+v", task)
+		}
+	}
+	now = now.Add(2 * time.Minute)
 	retained := readTasks()
 	for i, tc := range cases {
 		requestID := fmt.Sprintf("request-%d", i+1)
@@ -84,6 +104,9 @@ func TestIssueTaskHistoryRetentionAfterRestart(t *testing.T) {
 		}
 		if task.Status == "merged" && (task.IssueState != localruntime.IssueStateMerged || task.Controls != (TaskControls{})) {
 			t.Errorf("merged task retained active state: %+v", task)
+		}
+		if !record.PRMergedAt.IsZero() && task.HistoryCompletedAt != formatTimeOrEmpty(record.PRMergedAt) {
+			t.Errorf("history completion = %q, want merge time %s", task.HistoryCompletedAt, record.PRMergedAt)
 		}
 		if task, ok := retained[requestID]; ok == tc.expired {
 			t.Errorf("%s after retention: exists = %v, task = %+v", tc.state, ok, task)

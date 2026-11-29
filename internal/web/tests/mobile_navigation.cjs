@@ -958,7 +958,7 @@ test('Studio keeps restored issue history bounded and folds cached attempts into
     ...issueTask('merged', 'queued', 'merged_unverified'), can_rerun: true, controls: { stop: true },
     review_gate: 'Stale review gate', issue_attempts: [{ number: 1, status: 'review_pending' }],
   };
-  const oldMerge = issueTask('expired', 'merged', 'merged', expired);
+  const oldMerge = { ...issueTask('expired', 'merged', 'merged'), history_completed_at: expired };
   const recent = Array.from({ length: 26 }, (_, i) =>
     issueTask(`closed-${i}`, 'completed', 'fulfilled', new Date(Date.now() - 60_000 - i).toISOString()));
   let tasks = [successor, running, blocked, merged, oldMerge, ...recent];
@@ -970,6 +970,7 @@ test('Studio keeps restored issue history bounded and folds cached attempts into
   }, [
     first,
     { ...first, request_id: 'legacy-predecessor', task_id: 'issue-active', issue_attempts: [] },
+    { ...oldMerge, history_completed_at: now },
   ]);
   await page.reload();
 
@@ -988,6 +989,13 @@ test('Studio keeps restored issue history bounded and folds cached attempts into
   for (const absent of ['first', 'legacy-predecessor', 'expired']) {
     assert.equal(await card(absent).count(), 0);
   }
+  await card('retry').getByText('Attempt history (2)', { exact: true }).click();
+  await card('retry').getByText('Attempt 1 output', { exact: true }).click();
+  await card('retry').getByText('[stdout] First attempt output', { exact: true }).waitFor();
+
+  await page.reload();
+  await card('retry').getByRole('button', { name: 'Stop task' }).waitFor();
+  assert.equal(await card('first').count(), 0);
   await card('retry').getByText('Attempt history (2)', { exact: true }).click();
   await card('retry').getByText('Attempt 1 output', { exact: true }).click();
   await card('retry').getByText('[stdout] First attempt output', { exact: true }).waitFor();

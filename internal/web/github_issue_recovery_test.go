@@ -947,7 +947,7 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 			const failure = "pr_verification: reviewed patch evidence is truncated"
 			const prURL = "https://github.com/acme/repo/pull/42"
 			engine := s.Workflows
-			startedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			startedAt := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
 			engine.Now = func() time.Time { return startedAt }
 			policy := record.Run.Workflow
 			item := workflow.Item{Kind: "issue", Repository: record.Run.GitHubIssue.Repository, Number: record.Run.GitHubIssue.Number}
@@ -1000,7 +1000,8 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			f.prs = recoveryPR("closed", `"2026-01-01T00:02:00Z"`, record.Run.GitHubIssue.Claim.Branch, "main")
+			mergedAt := startedAt.Add(2 * time.Minute)
+			f.prs = recoveryPR("closed", fmt.Sprintf("%q", formatTimeOrEmpty(mergedAt)), record.Run.GitHubIssue.Claim.Branch, "main")
 			restarted := automationServer(t, f.automationGitHub)
 			restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
 			restarted.GitHubIssueRunner, restarted.IssueRecovery, restarted.Workflows = f, s.IssueRecovery, s.Workflows
@@ -2781,7 +2782,8 @@ func TestIssuePRMetadataFailureSettlesOperatorMerge(t *testing.T) {
 	w := doc.Workflows[0]
 	const eventID = "metadata-failure-activation"
 	record.Run.Workflow = &config.WorkflowRunConfig{ID: w.ID, EventID: eventID, PolicyHash: w.ExecutionPolicyHash()}
-	s.Workflows.Now = func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+	startedAt := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
+	s.Workflows.Now = func() time.Time { return startedAt }
 	item := workflow.Item{Kind: "issue", Repository: w.Repository, Number: record.Run.GitHubIssue.Number}
 	if err := s.Workflows.PrepareIssueRecovery(w.ID, w.ExecutionPolicyHash(), eventID, "", item, nil); err != nil {
 		t.Fatal(err)
@@ -2789,7 +2791,8 @@ func TestIssuePRMetadataFailureSettlesOperatorMerge(t *testing.T) {
 	if err := s.IssueClaims.Save(record); err != nil {
 		t.Fatal(err)
 	}
-	f.pendingPR = strings.Replace(strings.TrimSuffix(strings.TrimPrefix(recoveryPR("closed", `"2026-01-01T00:02:00Z"`, record.Run.GitHubIssue.Claim.Branch, "main"), "["), "]"), recoveryPRTitle, "Published PR", 1)
+	mergedAt := startedAt.Add(2 * time.Minute)
+	f.pendingPR = strings.Replace(strings.TrimSuffix(strings.TrimPrefix(recoveryPR("closed", fmt.Sprintf("%q", formatTimeOrEmpty(mergedAt)), record.Run.GitHubIssue.Claim.Branch, "main"), "["), "]"), recoveryPRTitle, "Published PR", 1)
 	for range 2 {
 		if err := s.ReconcileIssueWork(t.Context()); err != nil {
 			t.Fatal(err)

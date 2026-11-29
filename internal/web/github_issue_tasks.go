@@ -168,6 +168,7 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		}
 		task.PRURL = stringsx.FirstNonEmpty(latest.PRURL, task.PRURL)
 		merged := latest.PRMerged() || latest.PRAlreadyMerged || latest.PlanningStatus == issueDone || task.Status == "merged"
+		mergedAt := latest.PRMergedAt
 		if latest.Run.Workflow != nil && !latest.Run.Workflow.IsDefaultExecution() {
 			task.WorkflowID, task.WorkflowName = latest.Run.Workflow.ID, latest.Run.Workflow.Name
 			task.WorkflowTriggered = true
@@ -177,6 +178,12 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 				if prURL := run.LinkedPRURL(); run.PRMergeConfirmed() && prURL != "" &&
 					(knownPR == "" || strings.EqualFold(knownPR, prURL)) {
 					merged = true
+					if mergedAt.IsZero() && run.AppMerge != nil && !run.AppMerge.PendingVerification {
+						mergedAt = run.AppMerge.MergedAt
+					}
+					if mergedAt.IsZero() && run.ObservedMerge != nil {
+						mergedAt = run.ObservedMerge.MergedAt
+					}
 					if run.UpdatedAt.After(latest.UpdatedAt) {
 						latest.UpdatedAt = run.UpdatedAt
 					}
@@ -249,8 +256,13 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		}
 		// Check the projected lifecycle, including a workflow merge receipt,
 		// before retaining the task. Worker outcomes can outlive the worker.
+		completedAt := parseTimeOrZero(task.UpdatedAt)
+		if merged && !mergedAt.IsZero() {
+			completedAt = mergedAt
+			task.HistoryCompletedAt = formatTimeOrEmpty(mergedAt)
+		}
 		if isCompletedTaskStatus(task.Status) && (merged || task.IssueState != "blocked") &&
-			s.Broker.now().Sub(parseTimeOrZero(task.UpdatedAt)) >= defaultClosedTaskRetention {
+			s.Broker.now().Sub(completedAt) >= defaultClosedTaskRetention {
 			continue
 		}
 		task.Controls.Stop = s.canStopRetainedIssueTask(latest, task)

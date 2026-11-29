@@ -920,6 +920,7 @@
     const TASK_PANEL_VIEW_KEY = "hubui.taskPanelView";
     const TASK_STATUS_FILTER_KEY = "hubui.taskStatusFilter";
     const TASK_HISTORY_KEY = "hubui.taskHistory.v1";
+    const ACTIVE_ISSUE_ATTEMPT_LOGS_KEY = "hubui.activeIssueAttemptLogs.v1";
     const TASK_HISTORY_UNSEEN_KEY = "hubui.taskHistoryUnseen.v1";
     const TASK_SOUND_MUTED_KEY = "hubui.taskSoundMuted";
     const CHAT_CLOSED_REPOS_KEY = "hubui.chatClosedRepoKeys.v1";
@@ -1832,6 +1833,14 @@
       }
     }
 
+    function loadActiveIssueAttemptLogs() {
+      try {
+        return JSON.parse(localStorage.getItem(ACTIVE_ISSUE_ATTEMPT_LOGS_KEY)) || {};
+      } catch (_err) {
+        return {};
+      }
+    }
+
     function loadTaskHistoryUnseenIDs() {
       try {
         const raw = localStorage.getItem(TASK_HISTORY_UNSEEN_KEY);
@@ -1946,6 +1955,7 @@
       dashboardRuntimePausedSeconds: 0,
       taskViewDockCompletionPending: false,
       taskHistoryByID: loadTaskHistory(),
+      activeIssueAttemptLogs: loadActiveIssueAttemptLogs(),
       taskHistoryUnseenIDs: loadTaskHistoryUnseenIDs(),
       githubReposLoading: false,
       githubReposReady: Boolean(stateUI.githubReposReady),
@@ -11316,6 +11326,29 @@
       }
     }
 
+    function persistActiveIssueAttemptLogs(tasks) {
+      const next = Object.create(null);
+      for (const task of tasks) {
+        if (isTaskHistoryEntry(task)) continue;
+        const attempts = (task.issue_attempts || [])
+          .filter(attempt => attempt.request_id && attempt.request_id !== task.request_id && attempt.logs?.length)
+          .map(attempt => ({ request_id: attempt.request_id, logs: cloneTaskLogsForHistory(attempt.logs) }));
+        if (attempts.length) next[task.task_id] = attempts;
+      }
+      const serialized = JSON.stringify(next);
+      if (serialized === JSON.stringify(state.activeIssueAttemptLogs)) return;
+      state.activeIssueAttemptLogs = next;
+      try {
+        if (serialized === "{}") {
+          localStorage.removeItem(ACTIVE_ISSUE_ATTEMPT_LOGS_KEY);
+        } else {
+          localStorage.setItem(ACTIVE_ISSUE_ATTEMPT_LOGS_KEY, serialized);
+        }
+      } catch (_err) {
+        // Ignore localStorage failures.
+      }
+    }
+
     function rememberCompletedTaskHistory(snapshot, previousSnapshot) {
       const nowMs = Date.now();
       const liveTaskIDs = new Set();
@@ -11337,13 +11370,18 @@
         const current = liveIssueTasks.get(previous.task_id);
         if (current) mergeIssueAttemptLogs(current, previous);
       }
+      for (const task of liveIssueTasks.values()) {
+        const attempts = state.activeIssueAttemptLogs[task.task_id];
+        if (Array.isArray(attempts)) mergeIssueAttemptLogs(task, { issue_attempts: attempts });
+      }
       // A newer request can replace the card even if a cached predecessor
       // has a later timestamp or no longer occurs in the server's attempt list.
       for (const [requestID, cached] of state.taskHistoryByID) {
         const current = liveIssueTasks.get(cached.task_id) || liveIssueAttempts.get(requestID);
         if (!current) continue;
         mergeIssueAttemptLogs(current, cached);
-        if (current.request_id !== requestID || !isTaskHistoryEntry(current)) {
+        if (current.request_id !== requestID || !isTaskHistoryEntry(current) ||
+            (current.history_completed_at && isTaskHistoryExpired(current, nowMs))) {
           state.taskHistoryByID.delete(requestID);
           changed = true;
         }
@@ -11362,7 +11400,7 @@
           continue;
         }
         const existing = state.taskHistoryByID.get(requestID);
-        if (existing?.history_completed_at && taskDeleteGeneration(existing) === taskDeleteGeneration(copy) &&
+        if (!task.history_completed_at && existing?.history_completed_at && taskDeleteGeneration(existing) === taskDeleteGeneration(copy) &&
             (!task.task_id || normalizedTaskStatus(existing.status) === normalizedTaskStatus(copy.status))) {
           copy.history_completed_at = existing.history_completed_at;
         }
@@ -11376,6 +11414,7 @@
         const nextLogsLength = Array.isArray(copy.logs) ? copy.logs.length : 0;
         if (
           existing &&
+          existing.history_completed_at === copy.history_completed_at &&
           String(existing.updated_at || "") === String(copy.updated_at || "") &&
           String(existing.status || "") === String(copy.status || "") &&
           String(existing.error || "") === String(copy.error || "") &&
@@ -11417,6 +11456,7 @@
       }
       const pruned = pruneTaskHistory(nowMs);
       const prunedUnseen = pruneTaskHistoryUnseenIDs();
+      persistActiveIssueAttemptLogs(liveIssueTasks.values());
       if (changed || pruned) {
         persistTaskHistory();
       }
