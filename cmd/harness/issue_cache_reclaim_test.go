@@ -130,8 +130,11 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
+			request := localTaskDiskRequest(nextCtx, history, key)
+			// Keep the simulated disk independent of the test's temporary filesystem.
+			request.CheckPersistentStorage = func(string) error { return nil }
 			go func() {
-				_, release, err := controller.AcquireWorkspace(ctx, "next-issue", localTaskDiskRequest(nextCtx, history, key), false)
+				_, release, err := controller.AcquireWorkspace(ctx, "next-issue", request, false)
 				if err == nil {
 					release()
 				}
