@@ -133,6 +133,7 @@ type Server struct {
 	issueAutomation                   *issueAutomationState
 	gitHubRepos                       *gitHubRepoCache
 	issueRecoveryWake                 chan struct{}
+	issueStarts                       *issueStarts
 	Ready                             chan<- error
 }
 
@@ -250,7 +251,7 @@ func NewServer(addr string, broker *Broker) Server {
 		Logf:              func(string, ...any) {},
 		gitHubRepos:       &gitHubRepoCache{},
 		issueRecoveryWake: make(chan struct{}, 1),
-		issueAutomation:   &issueAutomationState{},
+		issueAutomation:   &issueAutomationState{admission: make(chan struct{}, 1)},
 		GitHubCooldown:    &githubutil.Cooldown{},
 		LoadLibraryTasks: func() ([]library.TaskSummary, error) {
 			catalog, err := library.LoadCustomizedCatalog(library.DefaultDir)
@@ -276,7 +277,7 @@ func (s Server) Run(ctx context.Context) error {
 
 	httpServer := &http.Server{
 		Addr:              s.Addr,
-		Handler:           s.Handler(),
+		Handler:           s.handler(ctx),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	listener, err := net.Listen("tcp", s.Addr)
@@ -317,7 +318,12 @@ func notifyServerReady(ready chan<- error, err error) {
 
 // Handler returns the HTTP handler for the monitor UI/API.
 func (s Server) Handler() http.Handler {
+	return s.handler(context.Background())
+}
+
+func (s Server) handler(ctx context.Context) http.Handler {
 	s.assetPlaybackKey = []byte(rand.Text())
+	s.issueStarts = &issueStarts{ctx: ctx, jobs: make(map[string]issueStart)}
 	mux := http.NewServeMux()
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
@@ -339,6 +345,7 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/api/library/sources", s.handleCustomLibrarySources)
 	mux.HandleFunc("/api/stream", s.handleStream)
 	mux.HandleFunc("/api/local-prompt", s.handleLocalPrompt)
+	mux.HandleFunc("/api/github/issue-starts/{id}", s.handleIssueStartStatus)
 	mux.HandleFunc("/api/speech/status", s.handleSpeechStatus)
 	mux.HandleFunc("/api/speech/transcribe", s.handleSpeechTranscribe)
 	mux.HandleFunc("/api/github/profile", s.handleGitHubProfile)
@@ -2804,39 +2811,45 @@ func (s Server) handlePromptSubmit(
 	if source == "json" && !s.requireJSONEnabled(w, r) {
 		return
 	}
-	requestID, err := s.submitInputWorkflow(r.Context(), body, source, submit)
+	if source == "github_issues" && r.Header.Get("Prefer") == "respond-async" {
+		s.handleBackgroundIssueStart(w, body, submit)
+		return
+	}
+	status, result := s.submitPrompt(r.Context(), body, source, submit)
+	writeJSON(w, status, result)
+}
+
+func (s Server) submitPrompt(ctx context.Context, body []byte, source string, submit func(context.Context, []byte) (string, error)) (int, map[string]any) {
+	requestID, err := s.submitInputWorkflow(ctx, body, source, submit)
 	if err != nil {
 		if errors.Is(err, errIssueRecoveryRequired) {
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "recoveryRequired": true})
-			return
+			return http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "recoveryRequired": true}
 		}
 		if duplicateRequestID, duplicateState, ok := duplicateSubmissionDetails(err); ok {
-			writeJSON(w, http.StatusConflict, map[string]any{
+			return http.StatusConflict, map[string]any{
 				"ok":         false,
 				"error":      err.Error(),
 				"duplicate":  true,
 				"request_id": duplicateRequestID,
 				"state":      duplicateState,
-			})
-			return
+			}
 		}
 		if s.Broker != nil {
 			s.Broker.RecordRejectedPromptSubmissionWithSource(body, "invalid", err, source)
 		}
-		writeJSON(w, http.StatusBadRequest, map[string]any{
+		return http.StatusBadRequest, map[string]any{
 			"ok":    false,
 			"error": err.Error(),
-		})
-		return
+		}
 	}
 	if s.Broker != nil {
 		s.Broker.RecordTaskSource(requestID, source)
 	}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	return http.StatusAccepted, map[string]any{
 		"ok":         true,
 		"request_id": requestID,
-	})
+	}
 }
 
 func taskSourceFromPromptSubmit(r *http.Request, body []byte, fallback string) string {

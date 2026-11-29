@@ -64,10 +64,9 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		err := s.ReconcileIssueWork(ctx)
-		if s.MaintainIssueWorkspaces != nil && ctx.Err() == nil {
-			s.issueAutomation.admission.Lock()
+		if s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
 			s.MaintainIssueWorkspaces(ctx)
-			s.issueAutomation.admission.Unlock()
+			s.issueAutomation.unlockAdmission()
 		}
 		var status issueAutomationStatus
 		var rate *githubutil.RateLimitError
@@ -250,8 +249,10 @@ func (s Server) ReconcileIssueWork(ctx context.Context) error {
 	if s.IssueRecovery == nil || s.IssueClaims == nil || s.issueAutomation == nil {
 		return nil
 	}
-	s.issueAutomation.admission.Lock()
-	defer s.issueAutomation.admission.Unlock()
+	if err := s.issueAutomation.lockAdmission(ctx); err != nil {
+		return err
+	}
+	defer s.issueAutomation.unlockAdmission()
 	if s.MemoryPressure != nil && s.MemoryPressure() {
 		return errIssueRecoveryDeferred
 	}
