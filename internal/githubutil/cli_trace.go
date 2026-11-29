@@ -107,6 +107,36 @@ func stableRead(cmd execx.Command) (string, execx.Command) {
 	return strings.Join(cmd.Args, " "), cmd
 }
 
+// IsReadCommand identifies GitHub CLI commands that can be retried as reads.
+func IsReadCommand(cmd execx.Command) bool {
+	if len(cmd.Args) < 2 {
+		return false
+	}
+	switch cmd.Args[0] {
+	case "auth":
+		return cmd.Args[1] == "status"
+	case "api":
+		// Review writes require fresh head evidence before retrying.
+		if index := slices.Index(cmd.Args, "--method"); index >= 0 && index+1 < len(cmd.Args) {
+			return cmd.Args[index+1] == "GET"
+		}
+		if slices.Contains(cmd.Args, "graphql") {
+			return slices.ContainsFunc(cmd.Args, func(arg string) bool {
+				query, ok := strings.CutPrefix(arg, "query=")
+				query = strings.TrimSpace(query)
+				return ok && (strings.HasPrefix(query, "query") || strings.HasPrefix(query, "{"))
+			})
+		}
+		return !slices.Contains(cmd.Args, "-f") && !slices.Contains(cmd.Args, "-F") && !slices.Contains(cmd.Args, "--input")
+	case "issue", "pr", "repo", "run", "workflow":
+		switch cmd.Args[1] {
+		case "view", "list", "checks", "diff":
+			return true
+		}
+	}
+	return false
+}
+
 func commandResource(cmd execx.Command) string {
 	if len(cmd.Args) == 0 {
 		return ""

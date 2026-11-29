@@ -596,24 +596,22 @@ func runServer(args []string) int {
 			defer lease.suspend()
 			forceRetry := false
 			for {
-				if taskHandle != nil {
-					if waitErr := taskHandle.WaitUntilRunnable(runCtx); waitErr != nil {
-						if taskHandle.IsStopped() {
-							finalState = "stopped"
-							daemonLogger("task status=stopped request_id=%s err=%q", requestID, errTaskStoppedByOperator)
-							return
-						}
-						finalState = "error"
-						daemonLogger("task status=error request_id=%s err=%q", requestID, waitErr)
-						if !errors.Is(waitErr, context.Canceled) {
-							failedResult := app.Result{
-								ExitCode: app.ExitPreflight,
-								Err:      fmt.Errorf("task wait: %w", waitErr),
-							}
-							issueResult = failedResult
-						}
+				if waitErr := waitForLocalTaskAdmission(runCtx, taskHandle, githubCooldown, lease); waitErr != nil {
+					if taskHandle.IsStopped() {
+						finalState = "stopped"
+						daemonLogger("task status=stopped request_id=%s err=%q", requestID, errTaskStoppedByOperator)
 						return
 					}
+					finalState = "error"
+					daemonLogger("task status=error request_id=%s err=%q", requestID, waitErr)
+					if !errors.Is(waitErr, context.Canceled) {
+						failedResult := app.Result{
+							ExitCode: app.ExitPreflight,
+							Err:      fmt.Errorf("task wait: %w", waitErr),
+						}
+						issueResult = failedResult
+					}
+					return
 				}
 
 				settings := signingSettings(activeCfg, runner)
@@ -688,6 +686,13 @@ func runServer(args []string) int {
 						issueResult = failedResult
 					}
 					return
+				}
+
+				// GitHub may have entered a cooldown while this task waited
+				// for signing verification or worker capacity.
+				if !githubCooldown.RetryAt().IsZero() {
+					admission.Release()
+					continue
 				}
 
 				tasktiming.Set(runCtx, tasktiming.App)
@@ -1535,6 +1540,35 @@ func validatedSigningSnapshotForTask(
 		}
 		if err := taskHandle.WaitUntilRunnable(ctx); err != nil {
 			return nil, err
+		}
+	}
+}
+
+func waitForLocalTaskAdmission(ctx context.Context, handle *localTaskHandle, cooldown *githubutil.Cooldown, lease *taskWorkspaceLease) error {
+	waiting := false
+	for {
+		if handle != nil {
+			if err := handle.WaitUntilRunnable(ctx); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		until := cooldown.RetryAt()
+		if until.IsZero() {
+			if waiting {
+				lease.reportState("queued")
+			}
+			return nil
+		}
+		if !waiting {
+			waiting = true
+			lease.reportState("waiting_for_github")
+			defer tasktiming.Enter(ctx, tasktiming.GitHub)()
+		}
+		if err := cooldown.Wait(ctx, until); err != nil {
+			return err
 		}
 	}
 }

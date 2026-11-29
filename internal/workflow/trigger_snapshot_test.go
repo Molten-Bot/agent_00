@@ -276,7 +276,8 @@ func TestWorkflowDiscoveryDoesNotConsumeEventDuringQuotaPause(t *testing.T) {
 	}
 	now = reset
 	tick(t, e)
-	now = now.Add(30 * time.Second)
+	// The new window has 100 requests left across the next hour.
+	now = now.Add(time.Hour / 100)
 	tick(t, e)
 	runs, err := e.Runs()
 	if *submitted != 1 || len(runs) != 1 || runs[0].Item.Number != 2 || err != nil {

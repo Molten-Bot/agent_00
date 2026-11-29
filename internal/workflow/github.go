@@ -32,9 +32,20 @@ func (e *pullRequestSnapshotError) Error() string { return e.err.Error() }
 func (e *pullRequestSnapshotError) Unwrap() error { return e.err }
 
 func (g GitHub) command(ctx context.Context, args ...string) (string, error) {
+	return g.commandAfterWriteSlot(ctx, nil, args...)
+}
+
+func (g GitHub) commandAfterWriteSlot(ctx context.Context, check func(context.Context) error, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	r, err := g.Cooldown.Run(ctx, g.Runner, execx.Command{Name: "gh", Args: args}, g.Cooldown != nil)
+	cmd := execx.Command{Name: "gh", Args: args}
+	var r execx.Result
+	var err error
+	if check == nil {
+		r, err = g.Cooldown.Run(ctx, g.Runner, cmd, g.Cooldown != nil)
+	} else {
+		r, err = g.Cooldown.RunAfterWriteSlot(ctx, g.Runner, cmd, g.Cooldown != nil, check)
+	}
 	if err != nil {
 		return "", fmt.Errorf("GitHub %s: %w", args[0], err)
 	}
@@ -439,6 +450,7 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 		return err
 	}
 	var receipt *githubutil.ReviewReceipt
+	mergeCommand := g.command
 	if r.requiresReview() || appID > 0 {
 		receipt = r.cleanReviewReceipt(r.Outcome)
 		if receipt == nil || receipt.Head != r.MergeHead {
@@ -453,8 +465,15 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 		if err := githubutil.VerifyReviewMergeGate(ctx, g.command, *receipt, r.Workflow.Merge.RequireApproval, r.Workflow.Merge.DeleteBranch); err != nil {
 			return err
 		}
+		if receipt.Base != "" || receipt.BaseBranch != "" {
+			mergeCommand = func(ctx context.Context, args ...string) (string, error) {
+				return g.commandAfterWriteSlot(ctx, func(ctx context.Context) error {
+					return githubutil.VerifyReviewBase(ctx, g.command, *receipt)
+				}, args...)
+			}
+		}
 		if !r.Workflow.Merge.DeleteBranch {
-			err := githubutil.MergeReviewedHead(ctx, g.command, *receipt, r.Workflow.Merge.Method)
+			err := githubutil.MergeReviewedHead(ctx, mergeCommand, *receipt, r.Workflow.Merge.Method)
 			return g.classifyMergeFailure(ctx, receipt, err)
 		}
 	} else if err := githubutil.VerifyReviewThreads(ctx, g.command, r.PRURL, r.MergeHead); err != nil {
@@ -464,7 +483,7 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 	if r.Workflow.Merge.DeleteBranch {
 		args = append(args, "--delete-branch")
 	}
-	if _, err = g.command(ctx, args...); err != nil {
+	if _, err = mergeCommand(ctx, args...); err != nil {
 		return g.classifyMergeFailure(ctx, receipt, err)
 	}
 	raw, err := g.command(ctx, "pr", "view", r.PRURL, "--repo", r.Item.Repository, "--json", "state")
@@ -486,7 +505,7 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 }
 
 func (g GitHub) classifyMergeFailure(ctx context.Context, receipt *githubutil.ReviewReceipt, err error) error {
-	if err != nil && receipt != nil && receipt.Base != "" {
+	if err != nil && !errors.Is(err, githubutil.ErrReviewBaseChanged) && receipt != nil && receipt.Base != "" {
 		if baseErr := githubutil.VerifyReviewBase(ctx, g.command, *receipt); errors.Is(baseErr, githubutil.ErrReviewBaseChanged) {
 			return errors.Join(baseErr, err)
 		}

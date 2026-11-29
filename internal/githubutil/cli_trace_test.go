@@ -99,8 +99,8 @@ func TestCLIWorkflowDiscoveryPacesEachRESTPage(t *testing.T) {
 		if err != nil || result.Stdout != "[]\n[]\n" {
 			t.Fatalf("pages = %+v, %v", result, err)
 		}
-		for _, endpoint := range []string{"graphql", "graphql"} {
-			if _, err := c.Run(ctx, runner, execx.Command{Name: "gh", Args: []string{"api", endpoint}}, false); err != nil {
+		for range 2 {
+			if _, err := c.Run(ctx, runner, execx.Command{Name: "gh", Args: []string{"api", "graphql", "-f", "query={viewer{login}}"}}, false); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -149,4 +149,119 @@ func TestCLITraceRedactsSubprocessFailureAndCountsSecondaryLimit(t *testing.T) {
 	if _, err := c.Run(t.Context(), execx.OSRunner{}, cmd, false); !errors.As(err, &rate) || calls.Load() != 1 {
 		t.Fatalf("got %v after %d calls", err, calls.Load())
 	}
+}
+
+func TestCLIPacesActiveReadsAndWritesAcrossCallers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var starts []time.Duration
+		c := &Cooldown{Logf: t.Logf}
+		runner := cliRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			starts = append(starts, time.Since(start))
+			trace := "* Request to https://api.github.com/repos/acme/repo/pulls\n< HTTP/2.0 200 OK\n\n[]\n* Request took 1ms\n"
+			if cmd.Args[0] == "pr" {
+				trace += trace
+			}
+			return execx.Result{Stdout: "[]", Stderr: trace}, nil
+		})
+		run := func(caller string, args ...string) {
+			t.Helper()
+			if _, err := c.Run(WithCaller(t.Context(), caller), runner, execx.Command{Name: "gh", Args: args}, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		run("issue_admission", "api", "--method", "POST", "repos/acme/repo/issues/1/labels")
+		run("worker_checks", "pr", "checks", "1")
+		run("workflow_review", "api", "repos/acme/repo/pulls/1/reviews")
+		run("workflow_merge", "api", "graphql", "-f", "query=mutation{example}")
+		want := []time.Duration{0, requestInterval, 3 * requestInterval, writeInterval}
+		for i, got := range starts {
+			if got != want[i] {
+				t.Errorf("command %d started at %s, want %s", i, got, want[i])
+			}
+		}
+	})
+}
+
+func TestCLIUsesObservedRESTQuotaForActivePacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		reset := start.Add(time.Minute)
+		var starts []time.Duration
+		c := &Cooldown{Logf: t.Logf}
+		runner := cliRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			starts = append(starts, time.Since(start))
+			endpoint := cmd.Args[1]
+			trace := fmt.Sprintf("* Request to https://api.github.com/%s\n< HTTP/2.0 200 OK\n", endpoint)
+			if endpoint != "graphql" {
+				remaining := 2
+				if len(starts) > 1 {
+					remaining = 1
+				}
+				trace += fmt.Sprintf("< X-RateLimit-Resource: core\n< X-RateLimit-Limit: 5000\n< X-RateLimit-Remaining: %d\n< X-RateLimit-Reset: %d\n", remaining, reset.Unix())
+			}
+			return execx.Result{Stdout: "[]", Stderr: trace + "* Request took 1ms\n"}, nil
+		})
+		for _, args := range [][]string{
+			{"api", "repos/acme/repo/issues"},
+			{"api", "graphql", "-f", "query={viewer{login}}"},
+			{"api", "repos/acme/repo/pulls"},
+			{"api", "repos/acme/repo/pulls"},
+		} {
+			if _, err := c.Run(WithCaller(t.Context(), "worker_checks"), runner, execx.Command{Name: "gh", Args: args}, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := []time.Duration{0, requestInterval, 30 * time.Second, time.Minute}
+		for i, got := range starts {
+			if got != want[i] {
+				t.Errorf("command %d started at %s, want %s", i, got, want[i])
+			}
+		}
+	})
+}
+
+func TestCLIResumesSlowerAfterSecondaryLimitWithRESTQuotaRemaining(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var starts []time.Duration
+		c := &Cooldown{Logf: t.Logf}
+		runner := cliRunner(func(_ context.Context, _ execx.Command) (execx.Result, error) {
+			starts = append(starts, time.Since(start))
+			const request = "* Request to https://api.github.com/repos/acme/repo/issues\n"
+			quota := fmt.Sprintf("< X-RateLimit-Resource: core\n< X-RateLimit-Limit: 5000\n< X-RateLimit-Remaining: 4943\n< X-RateLimit-Reset: %d\n", start.Add(time.Hour).Unix())
+			if len(starts) == 1 {
+				return execx.Result{Stderr: request + "< HTTP/2.0 403 Forbidden\n< Retry-After: 20\n" + quota + "\n* Request took 1ms\ngh: secondary rate limit"}, errors.New("exit status 1")
+			}
+			return execx.Result{Stdout: "[]", Stderr: request + "< HTTP/2.0 200 OK\n" + quota + "\n* Request took 1ms"}, nil
+		})
+		cmd := execx.Command{Name: "gh", Args: []string{"api", "repos/acme/repo/issues"}}
+		for _, caller := range []string{"issue_admission", "workflow_review", "worker_checks"} {
+			_, err := c.Run(WithCaller(t.Context(), caller), runner, cmd, false)
+			var rate *RateLimitError
+			if !errors.As(err, &rate) || !rate.Rejected || !rate.RetryAt.Equal(start.Add(20*time.Second)) {
+				t.Fatalf("%s: got %v, want definite secondary limit rejection", caller, err)
+			}
+		}
+		if status := c.Status(); len(starts) != 1 || status.Core == nil || status.Core.Remaining != 4943 || status.DiscoveryPaused {
+			t.Fatalf("started %d requests, status %+v", len(starts), status)
+		}
+		time.Sleep(20 * time.Second)
+		for range 2 {
+			if _, err := c.Run(t.Context(), runner, cmd, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(slowWindow)
+		for range 2 {
+			if _, err := c.Run(t.Context(), runner, cmd, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		restSpacing := (time.Hour - starts[3]) / 4943
+		if starts[1] != 20*time.Second || starts[2]-starts[1] != slowInterval || starts[4]-starts[3] != restSpacing {
+			t.Fatalf("request start times: %v", starts)
+		}
+	})
 }
