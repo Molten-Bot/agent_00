@@ -58,6 +58,10 @@ func TestIssueTaskHistoryRetentionAfterRestart(t *testing.T) {
 		if err := s.IssueClaims.Save(record); err != nil {
 			t.Fatal(err)
 		}
+		record, err := s.IssueClaims.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
 		records[record.RequestID] = record
 	}
 
@@ -76,11 +80,11 @@ func TestIssueTaskHistoryRetentionAfterRestart(t *testing.T) {
 		return tasks
 	}
 	fresh := readTasks()
-	now = now.Add(defaultClosedTaskRetention - time.Minute)
 	for _, record := range records {
-		if record.PRMergedAt.IsZero() {
+		if !record.PRMerged() {
 			continue
 		}
+		now = record.MergeHistoryTime().Add(defaultClosedTaskRetention)
 		if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 			current.UnlockError = "label cleanup failed"
 			current.UnlockFailures++
@@ -88,11 +92,13 @@ func TestIssueTaskHistoryRetentionAfterRestart(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		s.Broker = NewBroker()
+		s.Broker.now = func() time.Time { return now }
 		if task, ok := readTasks()[record.RequestID]; ok {
-			t.Errorf("label cleanup extended merged history past the merge receipt: %+v", task)
+			t.Errorf("label cleanup extended merged history past the retention window: %+v", task)
 		}
 	}
-	now = now.Add(2 * time.Minute)
+	now = time.Now().Add(defaultClosedTaskRetention + time.Minute)
 	retained := readTasks()
 	for i, tc := range cases {
 		requestID := fmt.Sprintf("request-%d", i+1)
@@ -105,8 +111,9 @@ func TestIssueTaskHistoryRetentionAfterRestart(t *testing.T) {
 		if task.Status == "merged" && (task.IssueState != localruntime.IssueStateMerged || task.Controls != (TaskControls{})) {
 			t.Errorf("merged task retained active state: %+v", task)
 		}
-		if !record.PRMergedAt.IsZero() && task.HistoryCompletedAt != formatTimeOrEmpty(record.PRMergedAt) {
-			t.Errorf("history completion = %q, want merge time %s", task.HistoryCompletedAt, record.PRMergedAt)
+		if record.PRMerged() && (record.MergeHistoryTime().IsZero() ||
+			task.HistoryCompletedAt != formatTimeOrEmpty(record.MergeHistoryTime())) {
+			t.Errorf("history completion = %q, want merge history time %s", task.HistoryCompletedAt, record.MergeHistoryTime())
 		}
 		if task, ok := retained[requestID]; ok == tc.expired {
 			t.Errorf("%s after retention: exists = %v, task = %+v", tc.state, ok, task)

@@ -97,6 +97,35 @@ func TestBeginExecutionDiskFullHoldsIssueWithoutChargingRetry(t *testing.T) {
 	}
 }
 
+func TestLegacyMergeObservationSurvivesClaimUpdates(t *testing.T) {
+	t.Parallel()
+
+	store := &IssueClaimStore{Root: t.TempDir()}
+	id := strings.Repeat("b", 32)
+	legacy := IssueClaimRecord{
+		ID: id, State: IssueStateMergedUnverified, UpdatedAt: time.Now().UTC().Add(-time.Hour),
+		Run: config.Config{GitHubIssue: &config.GitHubIssueConfig{Claim: &config.GitHubIssueClaim{ID: id}}},
+	}
+	if err := writeIssueJSON(store.Root, id+".json", legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(id, func(record *IssueClaimRecord) error {
+		record.UnlockFailures++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(legacy); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &IssueClaimStore{Root: store.Root}
+	got, err := restarted.Load(id)
+	if err != nil || !got.MergeHistoryTime().Equal(legacy.UpdatedAt) || !got.UpdatedAt.After(legacy.UpdatedAt) {
+		t.Fatalf("history time = %s, updated time = %s, error = %v, want history at %s",
+			got.MergeHistoryTime(), got.UpdatedAt, err, legacy.UpdatedAt)
+	}
+}
+
 func TestBeginExecutionRejectsStaleSnapshotAfterMerge(t *testing.T) {
 	t.Parallel()
 	for _, state := range []string{IssueStateMerged, IssueStateMergedUnverified} {

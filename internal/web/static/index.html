@@ -11321,11 +11321,16 @@
     }
 
     function mergeIssueAttemptLogs(task, source) {
+      const logsForRequest = (requestID) => requestID === source.request_id && source.logs?.length
+        ? source.logs
+        : source.issue_attempts?.find(entry => entry.request_id === requestID)?.logs;
+      if (task.request_id && !task.logs?.length) {
+        const logs = logsForRequest(task.request_id);
+        if (logs?.length) task.logs = logs;
+      }
       for (const attempt of task.issue_attempts || []) {
         if (!attempt.request_id || attempt.request_id === task.request_id || attempt.logs?.length) continue;
-        const logs = attempt.request_id === source.request_id && source.logs?.length
-          ? source.logs
-          : source.issue_attempts?.find(entry => entry.request_id === attempt.request_id)?.logs;
+        const logs = logsForRequest(attempt.request_id);
         if (logs?.length) attempt.logs = logs;
       }
     }
@@ -11337,6 +11342,9 @@
         const attempts = (task.issue_attempts || [])
           .filter(attempt => attempt.request_id && attempt.request_id !== task.request_id && attempt.logs?.length)
           .map(attempt => ({ request_id: attempt.request_id, logs: cloneTaskLogsForHistory(attempt.logs) }));
+        if (isBlockedIssueTask(task) && task.request_id && task.logs?.length) {
+          attempts.push({ request_id: task.request_id, logs: cloneTaskLogsForHistory(task.logs) });
+        }
         if (attempts.length) next[task.task_id] = attempts;
       }
       const serialized = JSON.stringify(next);

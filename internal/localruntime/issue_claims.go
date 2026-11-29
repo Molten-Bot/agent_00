@@ -50,6 +50,7 @@ type IssueClaimRecord struct {
 	PRURL            string        `json:"prUrl,omitempty"`
 	PRTitle          string        `json:"prTitle,omitempty"`
 	PRMergedAt       time.Time     `json:"prMergedAt,omitzero"`
+	MergeObservedAt  time.Time     `json:"prMergeObservedAt,omitzero"`
 	PRMergedByApp    bool          `json:"prMergedByApp,omitempty"`
 	ReviewDetail     string        `json:"mergeReviewDetail,omitempty"`
 	VerifiedAt       time.Time     `json:"verifiedAt,omitempty"`
@@ -104,6 +105,20 @@ func (r IssueClaimRecord) PRMerged() bool {
 	return r.State == IssueStateMerged || r.State == IssueStateMergedUnverified
 }
 
+// MergeHistoryTime prefers GitHub's timestamp when it becomes available.
+func (r IssueClaimRecord) MergeHistoryTime() time.Time {
+	if !r.PRMergedAt.IsZero() {
+		return r.PRMergedAt
+	}
+	return r.MergeObservedAt
+}
+
+func (r *IssueClaimRecord) setMergeObservationTime(observedAt time.Time) {
+	if r.MergeObservedAt.IsZero() && (r.PRMerged() || r.PRAlreadyMerged) {
+		r.MergeObservedAt = observedAt
+	}
+}
+
 type IssueClaimStore struct {
 	Root string
 	mu   sync.Mutex
@@ -144,16 +159,21 @@ func (s *IssueClaimStore) Save(record IssueClaimRecord) error {
 	defer s.mu.Unlock()
 	// Workflow reconciliation can record a merge while another caller
 	// holds a pre-merge snapshot. Keep the terminal receipt in that case.
-	if current, err := s.read(filepath.Join(s.Root, record.ID+".json")); err == nil && current.PRMerged() {
-		if !record.PRMerged() {
-			return nil
+	if current, err := s.read(filepath.Join(s.Root, record.ID+".json")); err == nil {
+		if current.PRMerged() {
+			if !record.PRMerged() {
+				return nil
+			}
+			record.PRMergedByApp = record.PRMergedByApp || current.PRMergedByApp
+			if !current.PRMergedAt.IsZero() {
+				record.PRMergedAt = current.PRMergedAt
+			}
+			if current.ReviewDetail != "" {
+				record.ReviewDetail = current.ReviewDetail
+			}
 		}
-		record.PRMergedByApp = record.PRMergedByApp || current.PRMergedByApp
-		if !current.PRMergedAt.IsZero() {
-			record.PRMergedAt = current.PRMergedAt
-		}
-		if current.ReviewDetail != "" {
-			record.ReviewDetail = current.ReviewDetail
+		if !current.MergeObservedAt.IsZero() {
+			record.MergeObservedAt = current.MergeObservedAt
 		}
 	}
 	return s.save(record)
@@ -161,6 +181,7 @@ func (s *IssueClaimStore) Save(record IssueClaimRecord) error {
 
 func (s *IssueClaimStore) save(record IssueClaimRecord) error {
 	record.UpdatedAt = time.Now().UTC()
+	record.setMergeObservationTime(record.UpdatedAt)
 	if err := writeIssueJSON(s.Root, record.ID+".json", record); err != nil {
 		return err
 	}
@@ -318,6 +339,8 @@ func readIssueRecord(path string) (IssueClaimRecord, error) {
 	if !issueClaimIDPattern.MatchString(record.ID) || filepath.Base(path) != record.ID+".json" || record.Run.GitHubIssue == nil || record.Run.GitHubIssue.Claim == nil || record.Run.GitHubIssue.Claim.ID != record.ID {
 		return record, fmt.Errorf("invalid persisted issue claim")
 	}
+	// Seed older receipts from the saved timestamp before cleanup can change it.
+	record.setMergeObservationTime(record.UpdatedAt)
 	if record.ExecutionAgentAttempts != nil && !record.PRMerged() && (record.Outcome == "" || record.Outcome == IssueChecksPending) {
 		_, err := os.Stat(issueStorageReserve(filepath.Dir(path), record.ID))
 		if errors.Is(err, os.ErrNotExist) {
