@@ -924,7 +924,7 @@ test('Workflow draft controls are icon buttons in the header and preview stays a
  assert.equal(getDocument().workflows.length,0);
 });
 
-test('Workflow templates can be collapsed and reopened from the sidebar heading', async t => {
+test('Workflow templates default to open only when there are no saved workflows', async t => {
  const {page}=await openEditor(t);
  await selectRepository(page,'acme/repo');
  const template=page.getByRole('button',{name:'Implement issues',exact:true});
@@ -939,6 +939,18 @@ test('Workflow templates can be collapsed and reopened from the sidebar heading'
  await show.click();
  await template.click();
  assert.equal(await page.getByLabel('Workflow name').inputValue(),'Implement issues');
+ await waitForSaved(page);
+ assert.equal(await hide.getAttribute('aria-expanded'),'true');
+
+ await page.reload();
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues, acme/repo, Paused',exact:true}).waitFor();
+ assert.equal(await show.getAttribute('aria-expanded'),'false');
+ await selectRepository(page,'acme/other');
+ assert.equal(await show.getAttribute('aria-expanded'),'false');
+ await show.click();
+ await template.waitFor();
+ assert.equal(await hide.getAttribute('aria-expanded'),'true');
 });
 
 test('Workflow header actions stay on one row at narrow desktop widths', async t => {
