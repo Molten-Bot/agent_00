@@ -176,6 +176,46 @@ async function openIssue(t, issue, { timezoneId = 'Asia/Tokyo', touch = false, a
   return page;
 }
 
+test('issue start stays pending across navigation and reload, then shows the queued task', async t => {
+  const page = await openIssue(t, assignedIssue);
+  const consoleErrors = [];
+  page.on('console', message => {
+    if (message.type() === 'error' && !message.text().startsWith('Failed to load resource')) consoleErrors.push(message.text());
+  });
+  t.after(() => assert.deepEqual(consoleErrors, [], 'no browser console errors during issue start'));
+  let submissions = 0;
+  let queued = false;
+  await page.route('**/api/local-prompt', route => {
+    submissions++;
+    assert.equal(route.request().headers().prefer, 'respond-async');
+    assert.equal(route.request().postDataJSON().githubIssue.number, assignedIssue.number);
+    return route.fulfill({ status: 202, json: { ok: true, submission_id: 'pending-start' } });
+  });
+  await page.route('**/api/github/issue-starts/pending-start', route => queued
+    ? route.fulfill({ json: { ok: true, request_id: 'issue-task' } })
+    : route.fulfill({ status: 202, json: { ok: true, pending: true } }));
+
+  const start = page.getByRole('button', { name: 'Start task' });
+  const pending = page.getByText('Starting task in the background…', { exact: true });
+  await start.click();
+  await pending.waitFor();
+  assert.equal(await start.isDisabled(), true);
+  await page.waitForFunction(() => sessionStorage.getItem('hubui.issueStart.example/project#7') === 'pending-start');
+
+  await page.evaluate(() => { location.hash = 'studio-builder'; });
+  await pending.waitFor({ state: 'hidden' });
+  await page.evaluate(() => { location.hash = 'studio-issues'; });
+  await pending.waitFor();
+  await page.reload();
+  await page.locator('#github-issues-list .github-issue-list-item').first().click();
+  await pending.waitFor();
+  assert.equal(await start.isDisabled(), true);
+
+  queued = true;
+  await page.getByText('Task queued (issue-task).', { exact: true }).waitFor();
+  assert.equal(submissions, 1);
+});
+
 test('assignees and timestamps lead the issue header instead of trailing the description', async t => {
   const page = await openIssue(t, assignedIssue);
   assert.equal(await page.locator('.github-issue-detail-body .github-issue-metadata').count(), 0,
