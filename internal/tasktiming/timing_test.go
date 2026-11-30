@@ -16,7 +16,7 @@ func TestAttemptTimingSeparatesQueueAgentAndOtherWork(t *testing.T) {
 	ctx := WithRecorder(t.Context(), "task", "first", func() time.Time { return now }, logf)
 	advance := func(seconds int) { now = now.Add(time.Duration(seconds) * time.Second) }
 
-	Accepted(ctx, now)
+	Accepted(ctx, now, time.Time{})
 	advance(12)
 	Set(ctx, Implementation)
 	advance(3)
@@ -29,7 +29,7 @@ func TestAttemptTimingSeparatesQueueAgentAndOtherWork(t *testing.T) {
 	second()
 	Set(ctx, "")
 	retry := WithRecorder(t.Context(), "task", "retry", func() time.Time { return now }, logf)
-	Accepted(retry, now)
+	Accepted(retry, now, time.Time{})
 	advance(4)
 	Set(retry, Checks)
 	advance(20)

@@ -2328,4 +2328,9 @@ func TestTaskShowsPublishedReviewEvidenceAndPendingGate(t *testing.T) {
 			t.Fatalf("task did not preserve review evidence and pending gate: %+v", task)
 		}
 	}
+	broker.IngestLog("workflow event=transition request_id=review-task status=waiting reason=github_write_pacing retry_at=2026-11-30T12:00:56Z")
+	task, ok := broker.Task("review-task")
+	if !ok || task.ReviewGate != "Waiting for the shared GitHub write budget. Retry at 2026-11-30T12:00:56Z" {
+		t.Fatalf("task did not report merge write admission wait: %+v", task)
+	}
 }

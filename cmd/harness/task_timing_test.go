@@ -29,7 +29,8 @@ func TestTaskTimingSurvivesTranscriptCleanupAndRestart(t *testing.T) {
 
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	timingCtx := tasktiming.WithRecorder(t.Context(), id, "first", func() time.Time { return now }, router.Printf)
-	tasktiming.Accepted(timingCtx, now)
+	submission := tasktiming.WithIssueAdmissionStart(t.Context(), now.Add(-41*time.Second))
+	tasktiming.Accepted(timingCtx, now, tasktiming.IssueAdmissionStart(submission))
 	now = now.Add(2 * time.Second)
 	tasktiming.Set(timingCtx, "")
 	task, _ := broker.Task(id)
@@ -52,7 +53,8 @@ func TestTaskTimingSurvivesTranscriptCleanupAndRestart(t *testing.T) {
 	}
 	t.Cleanup(func() { restarted.Close() })
 	spans, err := restarted.TaskTiming(t.Context(), id)
-	if err != nil || len(spans) != 1 || spans[0].WallMS == nil || *spans[0].WallMS != 2000 {
+	if err != nil || len(spans) != 2 || spans[0].Stage != tasktiming.IssueAdmission || spans[0].WallMS == nil || *spans[0].WallMS != 41000 ||
+		spans[1].Stage != tasktiming.Queue || spans[1].WallMS == nil || *spans[1].WallMS != 2000 || spans[0].Attempt != spans[1].Attempt {
 		t.Fatalf("restored timeline = %+v, err = %v", spans, err)
 	}
 }

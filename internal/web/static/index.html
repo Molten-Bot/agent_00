@@ -12790,6 +12790,7 @@
           switch (task.review_gate) {
             case "Waiting for successful checks": return "Waiting for GitHub checks";
             case "Waiting for the trusted review policy check on the current pull request head":
+            case "Waiting for the shared GitHub write budget":
             case "Waiting for unresolved review threads":
             case "Waiting for human approval":
             case "Waiting for requested changes":
@@ -12808,6 +12809,7 @@
       const requestIDs = new Set((task.issue_attempts || []).map(attempt => attempt.request_id).filter(Boolean));
       requestIDs.add(task.request_id);
       const labels = {
+        issue_admission: "GitHub issue admission",
         queue: "Queue wait",
         app: "App processing",
         implementation: "Implementation",
@@ -12819,6 +12821,7 @@
         ready: "Mark ready",
         merge: "Merge",
         github_wait: "GitHub wait",
+        codex_session_wait: "Codex session wait",
         merge_wait: "Merge confirmation wait",
         workflow_wait: "Workflow wait",
         workflow_total: "Workflow total",

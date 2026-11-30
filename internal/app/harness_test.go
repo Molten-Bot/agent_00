@@ -4338,6 +4338,14 @@ func TestRunFailedChecksWithNoRemediationChangesFails(t *testing.T) {
 	}
 }
 
+func fallbackPRStateJSON(branch, head string) string {
+	return fmt.Sprintf(`{"id":"PR_id","state":"OPEN","baseRefName":"main","headRefName":%q,"headRefOid":%q}`, branch, head)
+}
+
+func fallbackCheckRollupCommand(repoDir string) execx.Command {
+	return ghCommand(repoDir, "api", "graphql", "-f", "id=PR_id", "-f", "query="+prCheckRollupQuery)
+}
+
 func TestRunNoChecksReportedRetriesBeforePassing(t *testing.T) {
 	t.Parallel()
 
@@ -4368,8 +4376,11 @@ func TestRunNoChecksReportedRetriesBeforePassing(t *testing.T) {
 		{cmd: prCreateCommand(repoDir, cfg, branch), res: execx.Result{Stdout: prURL + "\n"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL), res: execx.Result{Stdout: `{"url":"` + prURL + `","state":"OPEN"}`}},
-		{cmd: workflowDispatchCommand(repoDir, branch)},
+		{cmd: headCommitSHACommand(repoDir), res: execx.Result{Stdout: "abcdef123456"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
+		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
+		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
+		{cmd: workflowDispatchCommand(repoDir, branch)},
 		{cmd: prChecksCommand(repoDir, prURL)},
 	}}
 
@@ -4431,9 +4442,13 @@ func TestRunNoChecksReportedAfterRetryWindowTriggersRemediation(t *testing.T) {
 		{cmd: prCreateCommand(repoDir, cfg, branch), res: execx.Result{Stdout: prURL + "\n"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL), res: execx.Result{Stdout: `{"url":"` + prURL + `","state":"OPEN"}`}},
+		{cmd: headCommitSHACommand(repoDir), res: execx.Result{Stdout: "abcdef123456"}},
+		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
+		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
+		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
 		{cmd: workflowDispatchCommand(repoDir, branch)},
 	}
-	for i := 1; i <= maxPRChecksNoReportRetries; i++ {
+	for i := 2; i <= maxPRChecksNoReportRetries; i++ {
 		exps = append(exps, expectedRun{
 			cmd: prChecksCommand(repoDir, prURL),
 			res: execx.Result{Stderr: noChecks + "\n"},
@@ -4512,9 +4527,13 @@ func TestRunNoChecksReportedResolvesFromWorkflowDispatchSnapshot(t *testing.T) {
 		{cmd: prCreateCommand(repoDir, cfg, branch), res: execx.Result{Stdout: prURL + "\n"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL), res: execx.Result{Stdout: `{"url":"` + prURL + `","state":"OPEN"}`}},
+		{cmd: headCommitSHACommand(repoDir), res: execx.Result{Stdout: "abcdef123456"}},
+		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
+		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
+		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
 		{cmd: workflowDispatchCommand(repoDir, branch)},
 	}
-	for i := 1; i <= maxPRChecksNoReportRetries; i++ {
+	for i := 2; i <= maxPRChecksNoReportRetries; i++ {
 		exps = append(exps, expectedRun{
 			cmd: prChecksCommand(repoDir, prURL),
 			res: execx.Result{Stderr: noChecks + "\n"},
@@ -4598,9 +4617,13 @@ func TestRunNoChecksReportedWithNoRequiredStatusChecksPasses(t *testing.T) {
 		{cmd: prCreateCommand(repoDir, cfg, branch), res: execx.Result{Stdout: prURL + "\n"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL), res: execx.Result{Stdout: `{"url":"` + prURL + `","state":"OPEN"}`}},
+		{cmd: headCommitSHACommand(repoDir), res: execx.Result{Stdout: "abcdef123456"}},
+		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
+		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
+		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
 		{cmd: workflowDispatchCommand(repoDir, branch), res: execx.Result{Stderr: "HTTP 422: Workflow does not have 'workflow_dispatch' trigger"}, err: errors.New("workflow dispatch failed")},
 	}
-	for i := 1; i <= maxPRChecksNoReportRetries; i++ {
+	for i := 2; i <= maxPRChecksNoReportRetries; i++ {
 		exps = append(exps, expectedRun{
 			cmd: prChecksCommand(repoDir, prURL),
 			res: execx.Result{Stderr: noChecks + "\n"},

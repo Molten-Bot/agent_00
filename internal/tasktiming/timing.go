@@ -11,6 +11,7 @@ import (
 type Stage string
 
 const (
+	IssueAdmission Stage = "issue_admission"
 	Queue          Stage = "queue"
 	App            Stage = "app"
 	Implementation Stage = "implementation"
@@ -22,6 +23,7 @@ const (
 	Ready          Stage = "ready"
 	Merge          Stage = "merge"
 	GitHub         Stage = "github_wait"
+	CodexSession   Stage = "codex_session_wait"
 	MergeWait      Stage = "merge_wait"
 	WorkflowWait   Stage = "workflow_wait"
 	WorkflowTotal  Stage = "workflow_total"
@@ -86,6 +88,7 @@ func milliseconds(ms *int64) string {
 
 type recorderKey struct{}
 type agentKey struct{}
+type issueAdmissionKey struct{}
 
 type recorder struct {
 	requestID     string
@@ -106,8 +109,20 @@ func WithRecorder(ctx context.Context, requestID, attempt string, now func() tim
 	return context.WithValue(ctx, recorderKey{}, &recorder{requestID: requestID, attempt: attempt, now: now, logf: logf, prefix: rand.Text() + "-"})
 }
 
-func Accepted(ctx context.Context, at time.Time) {
+func WithIssueAdmissionStart(ctx context.Context, at time.Time) context.Context {
+	return context.WithValue(ctx, issueAdmissionKey{}, at)
+}
+
+func IssueAdmissionStart(ctx context.Context) time.Time {
+	at, _ := ctx.Value(issueAdmissionKey{}).(time.Time)
+	return at
+}
+
+func Accepted(ctx context.Context, at, admissionStart time.Time) {
 	if r, _ := ctx.Value(recorderKey{}).(*recorder); r != nil {
+		if !admissionStart.IsZero() {
+			r.setAt(IssueAdmission, admissionStart)
+		}
 		r.setAt(Queue, at)
 	}
 }
