@@ -12808,6 +12808,7 @@
       const requestIDs = new Set((task.issue_attempts || []).map(attempt => attempt.request_id).filter(Boolean));
       requestIDs.add(task.request_id);
       const labels = {
+        issue_admission: "GitHub issue admission",
         queue: "Queue wait",
         app: "App processing",
         implementation: "Implementation",
@@ -12819,6 +12820,7 @@
         ready: "Mark ready",
         merge: "Merge",
         github_wait: "GitHub wait",
+        codex_session_wait: "Codex session wait",
         merge_wait: "Merge confirmation wait",
         workflow_wait: "Workflow wait",
         workflow_total: "Workflow total",

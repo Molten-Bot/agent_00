@@ -466,6 +466,9 @@ func TestPrepareAgentIOEnvRootsVolatilePathsInRunDir(t *testing.T) {
 	if got, want := envValue(env, "XDG_CACHE_HOME"), filepath.Join(wantRoot, "cache"); got != want {
 		t.Fatalf("XDG_CACHE_HOME = %q, want %q", got, want)
 	}
+	if got, want := envValue(env, "PYTHONPYCACHEPREFIX"), filepath.Join(wantRoot, "cache", "python"); got != want {
+		t.Fatalf("PYTHONPYCACHEPREFIX = %q, want %q", got, want)
+	}
 	if got, want := envValue(env, "CODEX_HOME"), codexConfigDir; got != want {
 		t.Fatalf("CODEX_HOME = %q, want %q", got, want)
 	}

@@ -139,6 +139,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		prURL        = "https://github.com/acme/repo/pull/42"
 		requirement  = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
 		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
+		reviewPolicy = "Require repaired output in work.txt and remove generated.tmp."
 	)
 	for _, tc := range []struct {
 		name, answer           string
@@ -521,9 +522,22 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "No fix available."}, nil
 					case tc.repair && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
+						if tc.concurrentDelivery {
+							if !strings.Contains(cmd.Stdin, "Remove unwanted files directly from the working tree without `git rm`") ||
+								!strings.Contains(cmd.Stdin, "Apply the isolated findings when they require a different result") {
+								t.Fatal("repair was offered no worktree-only way to apply the isolated findings")
+							}
+							if err := os.Remove(filepath.Join(cmd.Dir, "generated.tmp")); err != nil {
+								return execx.Result{}, err
+							}
+						}
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte("implemented with repair\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						if tc.concurrentDelivery && (!strings.Contains(cmd.Stdin, reviewPolicy) ||
+							!strings.Contains(cmd.Stdin, "When they require a different result from the original implementation prompt, report the mismatch")) {
+							t.Fatal("reviewer did not receive the captured acceptance criteria and their precedence")
+						}
 						if tc.timeoutSnapshot != "" && !(timeoutPolicyRead && timeoutHeadRead && timeoutMergeabilityRead) {
 							t.Fatal("review started before required policy, current head, and mergeability checks")
 						}
@@ -535,6 +549,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Errorf("draft reviewer did not receive the fetched base ref and commit range %s", wantRange)
 						}
 						if tc.findings || tc.repairStillHasFindings || (tc.repair && reviewerRuns == 1) {
+							if tc.concurrentDelivery {
+								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output","body":"Correct the output and remove generated.tmp directly from the worktree."}]}`}, nil
+							}
 							return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output"}]}`}, nil
 						}
 						if verifyThread {
@@ -556,6 +573,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if err := os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(content), 0o600); err != nil {
 								return execx.Result{}, err
+							}
+							if tc.concurrentDelivery {
+								if err := os.WriteFile(filepath.Join(cmd.Dir, "generated.tmp"), []byte("generated\n"), 0o600); err != nil {
+									return execx.Result{}, err
+								}
 							}
 						}
 						return execx.Result{Stdout: tc.answer}, tc.agentErr
@@ -976,7 +998,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if tc.repair {
 					passes = 1
 				}
-				delivery = newIssueDeliveryTestEngine(t, root, runner, passes, func(run workflow.Run) {
+				var reviewInstructions string
+				if tc.concurrentDelivery {
+					cfg.Prompt = "Write implemented to work.txt."
+					reviewInstructions = reviewPolicy
+				}
+				delivery = newIssueDeliveryTestEngine(t, root, runner, passes, reviewInstructions, func(run workflow.Run) {
 					dispatches++
 					activation = run
 				})
@@ -1266,6 +1293,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						refreshLogged, baseWaits, retainedHead, reviewerRuns, result)
 				}
 			}
+			if tc.concurrentDelivery {
+				if got := git(remote, "ls-tree", "--name-only", headBeforeRepair, "generated.tmp"); got != "generated.tmp" {
+					t.Fatal("implementation did not publish the generated file on the original head")
+				}
+				if got := git(remote, "ls-tree", "--name-only", api.head, "generated.tmp"); got != "" {
+					t.Fatal("harness did not publish the working-tree deletion on the repaired head")
+				}
+			}
 			if tc.unknownMergeability && waits != baseWaits {
 				t.Fatalf("stale review waited for mergeability: %d waits, %d for metadata", waits, baseWaits)
 			}
@@ -1415,9 +1450,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 	}
 }
 
-func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, passes int, submit func(workflow.Run)) *workflow.Engine {
+func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, passes int, reviewInstructions string, submit func(workflow.Run)) *workflow.Engine {
 	t.Helper()
-	policy := workflow.ExecutionPolicy{ReviewCycles: passes, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy"}}
+	policy := workflow.ExecutionPolicy{ReviewCycles: passes, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy", Instructions: reviewInstructions}}
 	definition := workflow.Definition{ID: "delivery", Name: "Delivery", Repository: "acme/repo", Enabled: true, IncludeBacklog: true,
 		Trigger: workflow.Trigger{Event: "issue.opened"}, Filters: workflow.Filters{Mode: "all"},
 		Task:  workflow.Task{Kind: "implement", Instructions: "Update work.txt.", IssueLinkMode: "reference"},

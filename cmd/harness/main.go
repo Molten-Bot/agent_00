@@ -520,7 +520,7 @@ func runServer(args []string) int {
 				daemonLogger("workflow status=warn action=record_timing_attempt err=%q", err)
 			}
 		}
-		tasktiming.Accepted(runCtx, acceptedAt)
+		tasktiming.Accepted(runCtx, acceptedAt, tasktiming.IssueAdmissionStart(reqCtx))
 
 		go func(
 			requestID string,

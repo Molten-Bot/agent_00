@@ -159,8 +159,7 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 		return free, err
 	}
 	defer lock.Close()
-	cache := filepath.Join(name, workspace.AgentIODirName, "cache")
-	caches := []string{filepath.Join(cache, "npm", "_cacache"), filepath.Join(cache, "go-build")}
+	caches := issueCachePaths(name)
 	// Avoid rereading the journal for workspaces whose caches are already gone.
 	caches = slices.DeleteFunc(caches, func(rel string) bool {
 		return errors.Is(checkIssueCachePath(root, rel), os.ErrNotExist)
@@ -237,6 +236,16 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 		free = after
 	}
 	return free, errors.Join(problems...)
+}
+
+func issueCachePaths(name string) []string {
+	cache := filepath.Join(name, workspace.AgentIODirName, "cache")
+	return []string{
+		filepath.Join(cache, "npm", "_cacache"),
+		filepath.Join(cache, "go-build"),
+		filepath.Join(cache, "ms-playwright"),
+		filepath.Join(cache, "python"),
+	}
 }
 
 func checkIssueCachePath(root *os.Root, rel string) error {

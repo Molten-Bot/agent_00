@@ -5300,7 +5300,8 @@ func finalReviewMode(passes int) string {
 func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext string, pass, total int) string {
 	instructions := ""
 	if reviewInstructions = strings.TrimSpace(reviewInstructions); reviewInstructions != "" {
-		instructions = "Review agent instructions:\n" + reviewInstructions + "\n\n"
+		instructions = "Review agent instructions:\n" + reviewInstructions + "\n\n" +
+			"Apply these instructions as acceptance criteria for the current diff. Apply each criterion where its stated conditions match the diff. When they require a different result from the original implementation prompt, report the mismatch as a review finding. Continue to follow the bundled review skill for evidence and output format.\n\n"
 	}
 	return strings.TrimSpace(fmt.Sprintf(
 		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\nScope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n%sOriginal task prompt:\n%s\n\n%s",
@@ -5325,6 +5326,8 @@ func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []
 	b.WriteString("For this automated pass, the isolated findings below are the complete repair input. Do not independently collect, act on, or broaden the change to other PR comments or earlier pass findings.\n")
 	b.WriteString("Update the existing pull request branch; do not create a new pull request or change branches.\n")
 	b.WriteString("The runtime exposes Git metadata read-only. Do not merge, rebase, cherry-pick, commit, stage, reset, switch branches, or run any other command that writes `.git`; only edit working-tree files.\n")
+	b.WriteString("Remove unwanted files directly from the working tree without `git rm`. Run validation without recreating any generated files that this pass removes. The harness stages additions, edits, and deletions.\n")
+	b.WriteString("Apply the isolated findings when they require a different result from the original implementation prompt.\n")
 	b.WriteString("Do not commit or push; leave the verified changes for the harness.\n\n")
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
@@ -7502,10 +7505,17 @@ func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentru
 		return agentruntime.AcquireCodexSession(ctx, home)
 	}
 	resume := func() {}
-	defer func() { resume() }()
+	finishTiming := func() {}
+	defer func() {
+		finishTiming()
+		resume()
+	}()
 	return agentruntime.AcquireCodexSessionWithAdmission(ctx, home, func() {
+		finishTiming = tasktiming.Enter(ctx, tasktiming.CodexSession)
 		resume = h.OnCodexSessionWait()
 	}, func(ctx context.Context) error {
+		finishTiming()
+		finishTiming = func() {}
 		defer func() {
 			resume()
 			resume = func() {}
@@ -9155,6 +9165,7 @@ func prepareAgentIOEnv(runDir string, environ []string) ([]string, error) {
 		"YARN_CACHE_FOLDER=" + filepath.Join(cacheDir, "yarn"),
 		"PNPM_HOME=" + filepath.Join(cacheDir, "pnpm"),
 		"PIP_CACHE_DIR=" + filepath.Join(cacheDir, "pip"),
+		"PYTHONPYCACHEPREFIX=" + filepath.Join(cacheDir, "python"),
 		"UV_CACHE_DIR=" + filepath.Join(cacheDir, "uv"),
 		"GOCACHE=" + filepath.Join(cacheDir, "go-build"),
 		"GOMODCACHE=" + filepath.Join(cacheDir, "go-mod"),

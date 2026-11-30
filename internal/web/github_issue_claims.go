@@ -20,6 +20,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/githubassets"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
@@ -264,6 +265,7 @@ var errIssueRecoveryRequired = errors.New("issue is reserved by a previous attem
 
 // Explicit starts recover previous attempts under the one-worker-per-issue assumption.
 func (s Server) claimAndSubmitIssueMode(ctx context.Context, run config.Config, settings ReviewSettingsState, login string, submit func(context.Context, []byte) (string, error), manual bool) (string, error) {
+	ctx = tasktiming.WithIssueAdmissionStart(ctx, time.Now())
 	if err := s.applyDefaultExecution(&run); err != nil {
 		return "", err
 	}

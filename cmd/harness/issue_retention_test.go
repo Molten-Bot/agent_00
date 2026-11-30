@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
+	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
 func mergedIssueWithIncompleteEvidence(record localruntime.IssueClaimRecord, mergedAt time.Time) localruntime.IssueClaimRecord {
@@ -34,6 +36,7 @@ func TestIssueRetentionPrunesMergedWorkspaceWithIncompleteEvidence(t *testing.T)
 	now := time.Now()
 	record = mergedIssueWithIncompleteEvidence(record, now.Add(-2*issueEvidenceRetention))
 	record.WorkspaceDir = filepath.Join(base, "issue-workspaces", record.ID)
+	record.ReviewHead = initIssueRetentionCheckout(t, record.WorkspaceDir)
 	if err := store.Save(record); err != nil {
 		t.Fatal(err)
 	}
@@ -43,13 +46,13 @@ func TestIssueRetentionPrunesMergedWorkspaceWithIncompleteEvidence(t *testing.T)
 	}
 	logRoot := filepath.Join(base, "logs", ".log")
 	logDir, _ := taskLogDir(logRoot, record.RequestID)
-	checkout := filepath.Join(record.WorkspaceDir, "repo", "cache")
+	checkout := filepath.Join(record.WorkspaceDir, "repo")
 	evidence := []string{
 		filepath.Join(logDir, logFileName), filepath.Join(logDir, taskTimingLogFileName),
 		filepath.Join(record.WorkspaceDir, "review-pass.pending.json"),
 		filepath.Join(record.WorkspaceDir, "review-repair.json"),
 	}
-	for _, path := range append([]string{checkout}, evidence...) {
+	for _, path := range evidence {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -113,15 +116,14 @@ func TestIssueRetentionPrunesWorkspaceInheritedByMergedRetry(t *testing.T) {
 				tc.protectAttempt(&previous)
 			}
 			logDir, _ := taskLogDir(logRoot, previous.RequestID)
-			checkout := filepath.Join(previous.WorkspaceDir, "repo", "cache")
+			retry.ReviewHead = initIssueRetentionCheckout(t, previous.WorkspaceDir)
+			checkout := filepath.Join(previous.WorkspaceDir, "repo")
 			timing := filepath.Join(logDir, taskTimingLogFileName)
-			for _, path := range []string{checkout, timing} {
-				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.MkdirAll(filepath.Dir(timing), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(timing, []byte("saved"), 0600); err != nil {
+				t.Fatal(err)
 			}
 			for _, record := range []localruntime.IssueClaimRecord{previous, retry} {
 				if err := store.Save(record); err != nil {
@@ -182,7 +184,7 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 		return r
 	}
 	cache := func(root, id string) string {
-		return filepath.Join(root, id, "repo", "cache")
+		return filepath.Join(root, id, "generated", "cache")
 	}
 
 	merged := mergedIssueWithIncompleteEvidence(claim("a", 1, "fulfilled", "completed", ""), now)
@@ -256,6 +258,113 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 	if stats := sweep(now.Add(issueEvidenceRetention)); stats.reclaimedBytes != 0 {
 		t.Errorf("repeat cleanup reclaimed bytes %+v", stats)
 	}
+}
+
+func TestIssueRetentionReclaimsCachesWithoutDiscardingLocalWork(t *testing.T) {
+	for _, kind := range []string{"unstaged", "staged", "untracked", "ignored", "skip_worktree", "unpublished_head", "unpublished_branch", "unknown_published_head"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			store, record := lifecycleRecord(t)
+			base := filepath.Dir(store.Root)
+			now := time.Now()
+			record = mergedIssueWithIncompleteEvidence(record, now)
+			record.State, record.PRVerification, record.VerifiedAt = localruntime.IssueStateMerged, "", now
+			record.WorkspaceDir = filepath.Join(base, "issue-workspaces", record.ID)
+			record.ReviewHead = initIssueRetentionCheckout(t, record.WorkspaceDir)
+			repo := filepath.Join(record.WorkspaceDir, "repo")
+			changed := filepath.Join(repo, "fixture.txt")
+			switch kind {
+			case "untracked", "ignored":
+				changed = filepath.Join(repo, "unpublished.txt")
+				if kind == "ignored" {
+					if err := os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte("unpublished.txt\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "skip_worktree":
+				issueRetentionGit(t, repo, "update-index", "--skip-worktree", "fixture.txt")
+			case "unpublished_branch":
+				issueRetentionGit(t, repo, "checkout", "-b", "unpublished")
+			case "unknown_published_head":
+				record.ReviewHead = ""
+				record.ReviewRequired = false
+			}
+			if kind != "unknown_published_head" {
+				if err := os.WriteFile(changed, []byte("unpublished\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch kind {
+			case "staged":
+				issueRetentionGit(t, repo, "add", "fixture.txt")
+			case "unpublished_head", "unpublished_branch":
+				issueRetentionGit(t, repo, "commit", "-am", "unpublished")
+				if kind == "unpublished_branch" {
+					issueRetentionGit(t, repo, "checkout", "main")
+				}
+			}
+
+			cache := filepath.Join(record.WorkspaceDir, workspace.AgentIODirName, "cache", "go-build", "object")
+			if err := os.MkdirAll(filepath.Dir(cache), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cache, []byte("rebuildable"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			repairs := &localruntime.IssueRepairStore{Root: filepath.Join(base, "issue-repairs")}
+			for _, at := range []time.Time{now, now.Add(2 * issueEvidenceRetention)} {
+				if _, err := retainIssueEvidence(t.Context(), store, repairs, "", nil, at); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(cache); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("generated cache still present: %v", err)
+				}
+				want := "unpublished\n"
+				if kind == "unknown_published_head" || kind == "unpublished_branch" {
+					want = "published\n"
+				}
+				if body, err := os.ReadFile(changed); err != nil || string(body) != want {
+					t.Fatalf("checkout content = %q, %v, want %q", body, err, want)
+				}
+				if kind == "unpublished_branch" && issueRetentionGit(t, repo, "show", "unpublished:fixture.txt") != "unpublished" {
+					t.Fatal("lost the unpublished branch")
+				}
+				if kind == "staged" && issueRetentionGit(t, repo, "show", ":fixture.txt") != "unpublished" {
+					t.Fatal("lost the staged change")
+				}
+			}
+		})
+	}
+}
+
+func initIssueRetentionCheckout(t *testing.T, workspaceDir string) string {
+	t.Helper()
+	repo := filepath.Join(workspaceDir, "repo")
+	if err := os.MkdirAll(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	issueRetentionGit(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "fixture.txt"), []byte("published\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	issueRetentionGit(t, repo, "add", "fixture.txt")
+	issueRetentionGit(t, repo, "commit", "-m", "published")
+	return issueRetentionGit(t, repo, "rev-parse", "HEAD")
+}
+
+func issueRetentionGit(t *testing.T, repo string, args ...string) string {
+	t.Helper()
+	result, err := (execx.OSRunner{}).Run(t.Context(), execx.Command{
+		Name: "git", Dir: repo,
+		Args: append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...),
+	})
+	if err != nil {
+		t.Fatalf("git %v: %v (%s)", args, err, result.Stderr)
+	}
+	return strings.TrimSpace(result.Stdout)
 }
 
 func TestIssueRetentionRetriesUnsafeRoot(t *testing.T) {

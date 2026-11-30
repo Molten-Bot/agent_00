@@ -1184,7 +1184,15 @@ func issueRunFailures(record localruntime.IssueClaimRecord) int {
 }
 
 func isDraftReviewRefresh(record localruntime.IssueClaimRecord) bool {
-	return record.Outcome == workflow.OutcomeReviewPending && record.RunError == githubutil.ErrReviewBaseChanged.Error()
+	if record.Outcome != workflow.OutcomeReviewPending {
+		return false
+	}
+	switch strings.TrimPrefix(record.RunError, "pr_verification: ") {
+	case githubutil.ErrReviewBaseChanged.Error(), app.ErrDraftBaseChanged.Error(), app.ErrDraftBaseMetadataPending.Error():
+		return true
+	default:
+		return false
+	}
 }
 
 func issueRetryFailures(record localruntime.IssueClaimRecord) int {
