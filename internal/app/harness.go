@@ -4956,7 +4956,13 @@ func (h Harness) runFinalReviewCycle(
 	reviewCtx := reviewContinuation(ctx)
 	defer tasktiming.Enter(ctx, tasktiming.Review)()
 	firstPass := repo.ReviewRepairPass + 1
+	sleep := h.Sleep
+	if sleep == nil {
+		sleep = sleepWithContext
+	}
 	for pass := firstPass; ; pass++ {
+		baseChecks := 0
+	retryReviewBase:
 		tasktiming.Set(ctx, tasktiming.Review)
 		if err := h.requireWorkspace(reviewCtx); err != nil {
 			return ExitWorkspace, "workspace", err
@@ -5011,6 +5017,25 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", err
 		}
 		patch = reviewContext.DraftPatch
+		if patch != nil {
+			draftRepo := *repo
+			draftRepo.ReviewSanitize = reviewContext.GitHubTokenEnvSanitized
+			err := h.confirmDraftReviewBase(ctx, draftRepo, patch.commits)
+			if errors.Is(err, ErrDraftBaseMetadataPending) {
+				baseChecks++
+				if baseChecks < maxMergeabilityChecks {
+					h.logf("stage=review status=waiting action=wait_for_review_base_metadata retry_in=%s", mergeabilityRetryDelay)
+					h.suspendWorkspace()
+					if err := sleep(ctx, mergeabilityRetryDelay); err != nil {
+						return ExitPR, "review", err
+					}
+					goto retryReviewBase
+				}
+			}
+			if err != nil {
+				return ExitPR, "review", err
+			}
+		}
 		if h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
 			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)

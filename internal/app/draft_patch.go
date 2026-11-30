@@ -223,6 +223,29 @@ func (h Harness) readDraftPatchState(ctx context.Context, repo repoWorkspace) (d
 	return state, nil
 }
 
+func (h Harness) confirmDraftReviewBase(ctx context.Context, repo repoWorkspace, commits draftPatchCommits) error {
+	state, err := h.readDraftPatchState(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if state.Head != commits.Head {
+		return ErrReviewHeadChanged
+	}
+	if err := h.confirmPublishedReviewHead(ctx, repo, commits.Head); err != nil {
+		return err
+	}
+	published, err := h.publishedDraftBase(ctx, repo)
+	if err != nil {
+		return err
+	}
+	// Both the fetched patch and GitHub's view of this head must agree
+	// with the live base before the reviewer can use that evidence.
+	if commits.Base != published || state.Base != published {
+		return ErrDraftBaseMetadataPending
+	}
+	return nil
+}
+
 func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspace) error {
 	sleep := h.Sleep
 	if sleep == nil {
