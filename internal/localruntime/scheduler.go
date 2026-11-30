@@ -57,6 +57,7 @@ type taskWaiter struct {
 	notify       chan struct{}
 	disk         *TaskDiskRequest
 	priority     int
+	review       bool
 	root         string
 	device       string
 	diskBytes    uint64
@@ -72,8 +73,10 @@ type TaskDiskRequest struct {
 	Workspace     workspace.Manager
 	ExistingDir   string
 	RequiredBytes func() uint64
-	// Higher priorities are admitted first when a worker slot becomes available.
+	// Higher priorities are admitted first within each class.
 	Priority int
+	// Review gives review work first use of the next available worker slot.
+	Review bool
 	// CheckPersistentStorage validates the backing filesystem for retained work.
 	CheckPersistentStorage func(string) error
 	// CleanupOnCompletion identifies workspaces removed before reservation release.
@@ -209,6 +212,7 @@ func (c *AdaptiveScheduler) acquire(ctx context.Context, requestID string, disk 
 
 	if disk != nil {
 		waiter.priority = disk.Priority
+		waiter.review = disk.Review
 	}
 
 	var (
@@ -231,6 +235,9 @@ func (c *AdaptiveScheduler) acquire(ctx context.Context, requestID string, disk 
 		return "", nil, err
 	}
 	index := slices.IndexFunc(c.waiters, func(queued *taskWaiter) bool {
+		if waiter.review != queued.review {
+			return waiter.review
+		}
 		return waiter.priority > queued.priority
 	})
 	if index < 0 {
@@ -259,13 +266,17 @@ func (c *AdaptiveScheduler) acquire(ctx context.Context, requestID string, disk 
 	c.mu.Unlock()
 
 	if queued {
+		reason := queueReason
+		if reason == "" {
+			reason = " reason=worker_capacity"
+		}
 		c.logf(
 			"task status=queued request_id=%s queue_depth=%d running=%d allowed=%d%s",
 			stringsx.FirstNonEmpty(waiter.requestID, fmt.Sprintf("queued-%d", waiter.id)),
 			queueDepth,
 			running,
 			allowed,
-			queueReason,
+			reason,
 		)
 		// Re-sample immediately after queueing so work does not sit idle until the
 		// next background tick when pressure has already dropped back below the

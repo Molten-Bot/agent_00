@@ -66,8 +66,8 @@ func TestIsReviewOnlyRun(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := isReviewOnlyRun(tc.cfg); got != tc.want {
-				t.Fatalf("isReviewOnlyRun(%+v) = %v, want %v", tc.cfg, got, tc.want)
+			if got := IsReviewOnlyRun(tc.cfg); got != tc.want {
+				t.Fatalf("IsReviewOnlyRun(%+v) = %v, want %v", tc.cfg, got, tc.want)
 			}
 		})
 	}

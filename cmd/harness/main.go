@@ -581,6 +581,7 @@ func runServer(args []string) int {
 
 			diskKey := localruntime.TaskDiskKey(runCfg.RepoList())
 			diskRequest := localTaskDiskRequest(runCtx, diskHistory, diskKey)
+			diskRequest.Review = app.IsReviewOnlyRun(runCfg)
 			switch runCfg.GitHubIssuePriority() {
 			case "P0":
 				diskRequest.Priority = 2

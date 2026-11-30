@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
+	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
@@ -161,6 +163,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		checkAfterVerification bool
 		keepDraft              bool
 		watchOutages           int
+		resumeCheckConclusion  string
 		timeoutSnapshot        string
 		wantCIRemediation      bool
 		evidenceOutage         bool
@@ -195,6 +198,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		separatePRWorkflow     bool
 		recoverReadyPR         bool
 		pacedDelivery          bool
+		reviewContention       bool
 		noCI                   bool
 		lateCI                 bool
 		fallbackCI             string
@@ -222,6 +226,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			timeoutSnapshot: `[]`},
 		{name: "checks watch recovers within the same run", answer: localSuccess, change: true, watchOutages: 1},
 		{name: "checks resume on the published draft", answer: localSuccess, change: true, watchOutages: 3, wantExit: ExitPR},
+		{name: "green resumed checks earn review admission", answer: localSuccess, change: true, delivery: true,
+			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "SUCCESS"},
+		{name: "failed resumed checks enter at ordinary priority", answer: localSuccess, change: true, delivery: true,
+			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "FAILURE"},
 		{name: "draft evidence resumes with a fresh review on the new head", answer: localSuccess, change: true, evidenceOutage: true, wantExit: ExitPR},
 		{name: "standard handoff requires a passing verdict", answer: "Draft handoff: " + draftHandoffStandard, change: true, verifierBlocked: true, wantExit: ExitPR},
 		{name: "missing current-head checks", answer: localSuccess, change: true, checkRollups: []string{"null", "null"}, wantExit: ExitPR,
@@ -234,6 +242,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "admit Easy review ahead of queued implementations", answer: localSuccess, change: true, delivery: true, reviewContention: true},
 		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
 		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
 		{name: "deliver after create recovers an existing ready PR", answer: localSuccess, change: true, delivery: true, recoverReadyPR: true},
@@ -357,6 +366,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var createStarted time.Time
 			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
+			var resumeCheckReads int
+			var resumedCheckPending bool
+			var resumeAdmissions []bool
 			var fallbackDispatches, fallbackRechecks int
 			var pacedAt time.Time
 			var fallbackHead string
@@ -422,11 +434,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 			var timing strings.Builder
+			var greenAt time.Time
+			var reviewLatency string
+			var reviewContention *draftReviewContention
+			taskID := "task"
+			if tc.reviewContention {
+				reviewContention = newDraftReviewContention(t, root)
+			}
 			runner := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 				if len(cmd.Args) > 1 && cmd.Name == "gh" && cmd.Args[0] == "api" && cmd.Args[1] == "--include" {
 					cmd.Args = append([]string{"api"}, cmd.Args[2:]...)
 				}
 				args := strings.Join(cmd.Args, " ")
+				if tc.reviewContention && cmd.Name == "gh" && strings.Contains(args, "--method POST repos/acme/repo/pulls/42/reviews") {
+					api.submittedAt = now.Format(time.RFC3339)
+				}
 				if tc.earlyReady && cmd.Name == "gh" && (strings.HasPrefix(args, "pr merge ") || slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge")) {
 					t.Fatal("workflow without auto-merge attempted a merge")
 				}
@@ -617,6 +639,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedLine+"\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						if tc.reviewContention {
+							if !workspaceHeld || cmd.Dir != filepath.Join(root, "issue-workspace", "repo") ||
+								!strings.Contains(cmd.Stdin, "+implemented\n") ||
+								!strings.Contains(cmd.Stdin, "Inspect nearby code and tests only as needed") ||
+								strings.Contains(cmd.Stdin, "Existing pull request discussion:\n") ||
+								strings.Contains(cmd.Stdin, backpressureHeading) {
+								t.Fatal("Easy reviewer did not receive the focused diff with workspace admission")
+							}
+							reviewContention.assertOtherImplementationsQueued(t)
+						}
 						if tc.queuedReviewBase && reviewerRuns == 1 && (retainedHead != api.head || liveBase != base || baseWaits != 1) {
 							t.Error("first review must use the same head after workspace readmission and base metadata convergence")
 						}
@@ -865,6 +897,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
+						if tc.reviewContention {
+							checks := fmt.Sprintf(`[{"name":"CI","conclusion":"SUCCESS","isRequired":true,"completedAt":%q}]`, greenAt.Format(time.RFC3339))
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, checks, false, "")}, nil
+						}
 						if tc.fallbackCI != "" && watchReads == 2 {
 							fallbackRechecks++
 							if workspaceHeld || time.Since(pacedAt) < 8*time.Second || api.head != fallbackHead {
@@ -923,7 +959,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.staleConflict != "" {
 							watchedHeads = append(watchedHeads, api.head)
 						}
-						if tc.queuedReviewBase && watchReads == 1 {
+						if resumeCheckReads > 0 && !resumedCheckPending {
+							resumedCheckPending = true
+							return execx.Result{Stdout: "CI\tpending\n"}, pendingCheckExit{}
+						}
+						if (tc.reviewContention || tc.queuedReviewBase) && watchReads == 1 {
 							return execx.Result{Stdout: "CI\tpending\n"}, pendingCheckExit{}
 						}
 						if tc.fallbackCI != "" && watchReads <= 2 {
@@ -973,6 +1013,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						fileEvidence := ""
 						rollup := `[{"name":"CI","conclusion":"SUCCESS"}]`
+						if tc.resumeCheckConclusion != "" && commandsEqual(cmd, prStateViewCommand("", prURL, "statusCheckRollup", "id", "mergeable")) {
+							if workspaceHeld {
+								t.Fatal("resumed preflight polled inside workspace admission")
+							}
+							resumeCheckReads++
+							rollup = `[{"name":"CI","status":"IN_PROGRESS"}]`
+							if resumeCheckReads > 1 {
+								rollup = fmt.Sprintf(`[{"name":"CI","conclusion":%q}]`, tc.resumeCheckConclusion)
+							}
+						}
 						if tc.timeoutSnapshot != "" {
 							rollup = `[{"name":"CI","conclusion":"SUCCESS"},{"name":"Browser","conclusion":"SUCCESS"}]`
 						} else if tc.noCI {
@@ -1059,6 +1109,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return execx.Result{}, fmt.Errorf("unexpected command %s %s", cmd.Name, args)
 			})
 			h := New(runner)
+			if tc.reviewContention {
+				h.Now = func() time.Time { return now }
+			}
 			h.OnIssuePRPublished = func(url string) error {
 				if !publicationReported && !createStarted.IsZero() {
 					wantDraftWrites := 0
@@ -1079,10 +1132,27 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantVerificationEstimate := verificationEstimate
 			h.CheckTimings = &CheckTimings{}
 			h.CheckTimings.record(verificationTimingKey, verificationEstimate)
-			h.ReleaseWorkspace = func() { workspaceHeld = false }
-			h.AcquireWorkspace = func(context.Context) error {
+			h.ReleaseWorkspace = func() {
+				workspaceHeld = false
+				if tc.reviewContention {
+					reviewContention.releaseWorkspace()
+				}
+			}
+			h.AcquireWorkspace = func(ctx context.Context) error {
 				if mergeSeenDuringRepair {
 					t.Fatal("repair cycle requested disk after observing a merge")
+				}
+				if resumeCheckReads > 0 && !workspaceHeld {
+					resumeAdmissions = append(resumeAdmissions, IsReviewContinuation(ctx))
+				}
+				if tc.reviewContention {
+					defer tasktiming.Enter(ctx, tasktiming.Queue)()
+					if !workspaceHeld && reviewContention.sessionWaits > 0 {
+						now = now.Add(time.Minute)
+					}
+					if err := reviewContention.acquire(ctx, taskID); err != nil {
+						return err
+					}
 				}
 				if tc.queuedReviewBase && !workspaceHeld && watchReads == 2 && retainedHead == "" {
 					// The completed CI wait trains the estimate. GitHub still reports the old base.
@@ -1092,12 +1162,23 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				workspaceHeld = true
 				return nil
 			}
+			if tc.reviewContention {
+				h.OnCodexSessionWait = func() func() {
+					h.ReleaseWorkspace()
+					reviewContention.contend(t)
+					now = now.Add(30 * time.Second)
+					return func() {}
+				}
+			}
 			h.PRChecksWatchTimeout = 10 * time.Second
 			if tc.earlyReady && !tc.readyOnPassingPoll {
 				h.PRChecksWatchTimeout = 20 * time.Second
 			}
 			h.Logf = func(format string, args ...any) {
 				line := fmt.Sprintf(format, args...)
+				if strings.Contains(line, "action=record_review_latency") {
+					reviewLatency = line
+				}
 				refreshLogged = refreshLogged || strings.Contains(line, "action=refresh_draft_base")
 				metadataWaitLogged = strings.Contains(line, "action=wait_for_base_metadata") || strings.Contains(line, "action=wait_for_review_base_metadata")
 				if strings.Contains(line, "action=wait_for_reviewed_head_evidence") {
@@ -1105,8 +1186,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			h.Sleep = func(ctx context.Context, delay time.Duration) error {
+				if tc.reviewContention && waits == 0 {
+					delay = delay.Truncate(time.Second)
+				}
 				now = now.Add(delay)
 				waits++
+				if resumeCheckReads > 0 && workspaceHeld {
+					t.Fatal("resumed check wait kept workspace admission")
+				}
+				if tc.reviewContention && waits == 1 {
+					if workspaceHeld {
+						t.Fatal("CI wait kept workspace admission")
+					}
+					greenAt = now.Add(-5 * time.Second)
+					reviewContention.lockSession(t)
+				}
 				if tc.fallbackCI != "" && waits == 1 {
 					if workspaceHeld || delay < prChecksNoReportRetryDelay {
 						t.Fatal("check registration wait must release workspace admission")
@@ -1163,7 +1257,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return nil
 			}
 			t.Cleanup(func() {
-				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && got != wantVerificationEstimate {
+				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && !tc.reviewContention && tc.resumeCheckConclusion == "" && got != wantVerificationEstimate {
 					t.Errorf("draft evidence wait changed build estimate to %v, want %v", got, wantVerificationEstimate)
 				}
 			})
@@ -1210,12 +1304,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var terminalDelivery workflow.Run
 			var dispatches, mergeReceipts int
 			receiptWriteErr := errors.New("temporary issue claim write failure")
-			taskID := "task"
 			if tc.delivery {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair {
+				if tc.repair || tc.reviewContention || tc.resumeCheckConclusion != "" {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -1273,6 +1366,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
 				tasktiming.Set(timingCtx, tasktiming.App)
 				defer tasktiming.Set(timingCtx, "")
+				if tc.reviewContention {
+					if err := reviewContention.acquire(timingCtx, taskID); err != nil {
+						t.Fatal(err)
+					}
+					defer reviewContention.releaseWorkspace()
+				}
 				return h.Run(timingCtx, cfg)
 			}
 			var result Result
@@ -1302,6 +1401,34 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("fallback rechecks=%d dispatches=%d watches=%d reviews=%d repairs=%d: %+v",
 						fallbackRechecks, fallbackDispatches, watchReads, reviewerRuns, repairs, result)
 				}
+			}
+			if tc.reviewContention {
+				if implementations != 1 || reviewerRuns != 1 || api.posts != 1 || repairs != 0 || ready != 1 ||
+					result.ReviewReceipt == nil || result.ReviewReceipt.Head != api.head || result.ReviewReceipt.Policy.FixPasses != 1 ||
+					!strings.Contains(reviewLatency, "ci_wake_ms=5000 green_to_review_ms=97000") {
+					t.Fatalf("review contention lost delivery or latency evidence: %s, %+v", reviewLatency, result)
+				}
+				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
+				var workspaceMS, sessionMS, reviewMS int64
+				for _, span := range spans {
+					if span.WallMS == nil {
+						t.Fatalf("incomplete timing span: %+v", span)
+					}
+					switch span.Stage {
+					case tasktiming.Queue:
+						workspaceMS += *span.WallMS
+					case tasktiming.CodexSession:
+						sessionMS += *span.WallMS
+					case tasktiming.Review:
+						if span.AgentMS != nil {
+							reviewMS += *span.AgentMS
+						}
+					}
+				}
+				if err != nil || workspaceMS != 60000 || sessionMS != 30000 || reviewMS != 2000 {
+					t.Fatalf("expected separate workspace, Codex and agent time: %v\n%s", err, timing.String())
+				}
+				t.Logf("%s workspace_wait_ms=%d codex_session_wait_ms=%d review_agent_ms=%d", reviewLatency, workspaceMS, sessionMS, reviewMS)
 			}
 			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread {
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
@@ -1537,6 +1664,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if repairRetry {
 					h.Workspace.NewGUID = func() string { return "retry-run" }
 				}
+				if tc.resumeCheckConclusion != "" {
+					h.ReleaseWorkspace()
+				}
 				result = run(t.Context())
 				if tc.staleConflict == "clean" {
 					if !errors.Is(result.Err, ErrDraftConflictPending) || result.PRURL != prURL || result.ReviewReceipt != nil ||
@@ -1549,6 +1679,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if tc.retry {
 					wantVerifications++
+				}
+			}
+			if tc.resumeCheckConclusion != "" {
+				want := []bool{tc.resumeCheckConclusion == "SUCCESS", true}
+				if resumeCheckReads != 2 || !resumedCheckPending || !slices.Equal(resumeAdmissions, want) {
+					t.Fatalf("resumed preflight reads=%d, pending=%t, review priority by admission=%v, want %v",
+						resumeCheckReads, resumedCheckPending, resumeAdmissions, want)
 				}
 			}
 			if tc.repairStillHasFindings {
@@ -1948,5 +2085,138 @@ func TestSavedReviewRequiresSameBaseAndPatch(t *testing.T) {
 		if err != nil || (got != nil) != tc.want {
 			t.Fatalf("base=%s patch=%s reused=%t err=%v", tc.base, tc.text, got != nil, err)
 		}
+	}
+}
+
+// Hold the only worker with one competing implementation while two more wait.
+type draftReviewContention struct {
+	ctx          context.Context
+	home         string
+	session      *agentruntime.CodexSession
+	sessionWaits int
+	scheduler    *localruntime.AdaptiveScheduler
+	disk         localruntime.TaskDiskRequest
+	release      func()
+	started      chan string
+	queued       chan string
+	finishFirst  chan struct{}
+	workers      sync.WaitGroup
+}
+
+func newDraftReviewContention(t *testing.T, root string) *draftReviewContention {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	c := &draftReviewContention{
+		ctx: ctx, home: t.TempDir(), started: make(chan string, 3), queued: make(chan string, 3),
+		finishFirst: make(chan struct{}),
+		disk:        localruntime.TaskDiskRequest{Workspace: workspace.Manager{Root: root}},
+	}
+	t.Setenv("CODEX_HOME", c.home)
+	t.Cleanup(func() {
+		cancel()
+		c.workers.Wait()
+		if c.session != nil {
+			c.session.Release()
+		}
+	})
+	var finishFirst sync.Once
+	c.scheduler = localruntime.NewAdaptiveScheduler(localruntime.SchedulerConfig{MinParallel: 1, MaxParallel: 1},
+		func(format string, args ...any) {
+			if format != "task status=queued request_id=%s queue_depth=%d running=%d allowed=%d%s" {
+				return
+			}
+			id := args[0].(string)
+			if strings.HasPrefix(id, "competing-") {
+				c.queued <- id
+			} else {
+				finishFirst.Do(func() { close(c.finishFirst) })
+			}
+		}, localruntime.WithSchedulerDiskSpace(func(string) (string, uint64, uint64, error) {
+			return "disk", 8 * workspace.MinimumFreeBytes, 8 * workspace.MinimumFreeBytes, nil
+		}))
+	return c
+}
+
+func (c *draftReviewContention) acquire(ctx context.Context, taskID string) error {
+	if c.release != nil {
+		return nil
+	}
+	disk := c.disk
+	disk.Review = IsReviewContinuation(ctx)
+	if disk.Review {
+		disk.ExistingDir = filepath.Join(disk.Workspace.Root, "issue-workspace")
+	}
+	_, release, err := c.scheduler.AcquireWorkspace(c.ctx, taskID, disk, false)
+	c.release = release
+	return err
+}
+
+func (c *draftReviewContention) releaseWorkspace() {
+	if c.release != nil {
+		c.release()
+		c.release = nil
+	}
+}
+
+func (c *draftReviewContention) lockSession(t *testing.T) {
+	t.Helper()
+	var err error
+	c.session, err = agentruntime.AcquireCodexSession(c.ctx, c.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (c *draftReviewContention) contend(t *testing.T) {
+	t.Helper()
+	c.sessionWaits++
+	if c.sessionWaits != 1 || c.session == nil {
+		t.Fatal("expected one wait for the external Codex session")
+	}
+	for i := range 3 {
+		id := fmt.Sprintf("competing-%d", i)
+		disk := c.disk
+		disk.Priority = 1
+		c.workers.Go(func() {
+			_, release, err := c.scheduler.AcquireWorkspace(c.ctx, id, disk, false)
+			if err != nil {
+				return
+			}
+			defer release()
+			c.started <- id
+			if i == 0 {
+				select {
+				case <-c.finishFirst:
+				case <-c.ctx.Done():
+				}
+			} else {
+				<-c.ctx.Done()
+			}
+		})
+		events := c.queued
+		if i == 0 {
+			events = c.started
+		}
+		select {
+		case got := <-events:
+			if got != id {
+				t.Fatalf("implementation admission event = %s, want %s", got, id)
+			}
+		case <-c.ctx.Done():
+			t.Fatal("timed out staging implementation contention")
+		}
+	}
+	c.session.Release()
+	c.session = nil
+}
+
+func (c *draftReviewContention) assertOtherImplementationsQueued(t *testing.T) {
+	t.Helper()
+	if c.sessionWaits != 1 {
+		t.Fatal("review did not wait for Codex session")
+	}
+	select {
+	case id := <-c.started:
+		t.Fatalf("review ran after queued implementation %s", id)
+	default:
 	}
 }

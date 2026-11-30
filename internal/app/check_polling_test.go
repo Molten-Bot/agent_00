@@ -161,7 +161,7 @@ func TestResumedChecksYieldForConflictBeforeWorkspaceAdmission(t *testing.T) {
 		waits++
 		return nil
 	}
-	if merged, err := h.waitForResumedChecks(t.Context(), url); merged || err != nil || waits != 1 || len(runner.exps) != 0 {
+	if merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{}); merged || err != nil || waits != 1 || len(runner.exps) != 0 {
 		t.Fatalf("resumed check wait = (%t, %v), sleeps = %d, remaining commands = %d", merged, err, waits, len(runner.exps))
 	}
 }
@@ -244,8 +244,12 @@ func TestResumedCheckWaitUsesOnlyGitHubUntilChecksSettle(t *testing.T) {
 				t.Fatal("remote check wait tried to acquire workspace")
 				return nil
 			}
-			if merged, err := h.waitForResumedChecks(t.Context(), url); merged != tc.merged || err != nil || len(runner.exps) != 0 {
+			var observed reviewCheckTiming
+			if merged, err := h.waitForResumedChecks(t.Context(), url, &observed); merged != tc.merged || err != nil || len(runner.exps) != 0 {
 				t.Fatalf("remote check wait = (%t, %v), want (%t, nil), with %d queries remaining", merged, err, tc.merged, len(runner.exps))
+			}
+			if got, want := observed.head == "current" && !observed.observedAt.IsZero(), strings.Contains(tc.final, passing); got != want {
+				t.Fatalf("green observation = %+v, want recorded = %t", observed, want)
 			}
 			if got := h.CheckTimings.average(key); got != estimate {
 				t.Fatalf("resumed wait changed build estimate to %v, want %v", got, estimate)
@@ -291,7 +295,7 @@ func TestResumedCheckWaitDeadlineIncludesQueriesAndRetries(t *testing.T) {
 					return execx.Result{Stdout: `{"state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current","statusCheckRollup":` + tc.rollup + `}`}, nil
 				}))
 				h.PRChecksWatchTimeout = timeout
-				merged, err := h.waitForResumedChecks(t.Context(), url)
+				merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{})
 				if merged || !errors.Is(err, ErrChecksUnavailable) || time.Since(start) != timeout {
 					t.Fatalf("resumed check wait = (%t, %v) after %v", merged, err, time.Since(start))
 				}
@@ -436,7 +440,7 @@ func TestResumedCheckWaitClassifiesGitHubQueryErrors(t *testing.T) {
 			}
 			h := New(runner)
 			h.Sleep = func(context.Context, time.Duration) error { return nil }
-			merged, err := h.waitForResumedChecks(t.Context(), url)
+			merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{})
 			if merged || !errors.Is(err, queryErr) || errors.Is(err, ErrChecksUnavailable) != tc.retryable ||
 				!strings.Contains(err.Error(), tc.stderr) || len(runner.calls) != tc.attempts {
 				t.Fatalf("remote wait = (%t, %v), queries = %d", merged, err, len(runner.calls))
@@ -552,7 +556,7 @@ func TestResumedCheckReconciliationUsesRemainingDeadline(t *testing.T) {
 			return execx.Result{}, ctx.Err()
 		}))
 		h.PRChecksWatchTimeout = timeout
-		merged, err := h.waitForResumedChecks(t.Context(), url)
+		merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{})
 		if merged || !errors.Is(err, ErrChecksUnavailable) || time.Since(start) != timeout || len(runner.exps) != 0 {
 			t.Fatalf("remote check wait = (%t, %v) after %v, remaining queries=%d", merged, err, time.Since(start), len(runner.exps))
 		}
@@ -599,7 +603,7 @@ func TestResumedCheckWaitRemembersDisappearedCheckUntilHeadChangesOrCheckReturns
 				}
 				return nil
 			}
-			if merged, err := h.waitForResumedChecks(t.Context(), url); merged || err != nil || waits != 2 || len(runner.exps) != 0 {
+			if merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{}); merged || err != nil || waits != 2 || len(runner.exps) != 0 {
 				t.Fatalf("remote check wait = (%t, %v), waits=%d, remaining queries=%d", merged, err, waits, len(runner.exps))
 			}
 		})
@@ -681,7 +685,7 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 				h := New(runner)
 				h.PRChecksWatchTimeout = 5 * time.Second
 				start := time.Now()
-				merged, err := h.waitForResumedChecks(t.Context(), url)
+				merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{})
 				if merged != tc.merged || errors.Is(err, ErrChecksUnavailable) != tc.retry || len(runner.exps) != 0 || time.Since(start) != 4*time.Second {
 					t.Fatalf("remote check wait = (%t, %v) after %v, remaining queries=%d", merged, err, time.Since(start), len(runner.exps))
 				}

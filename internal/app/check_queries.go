@@ -11,6 +11,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
+	"github.com/Molten-Bot/agent_00/internal/stringsx"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 )
 
@@ -243,8 +244,8 @@ const prCheckRollupQuery = `query($id: ID!, $endCursor: String) {
               contexts(first: 100, after: $endCursor) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
-                  ... on CheckRun { name conclusion isRequired(pullRequestId: $id) }
-                  ... on StatusContext { context state isRequired(pullRequestId: $id) }
+                  ... on CheckRun { name conclusion completedAt isRequired(pullRequestId: $id) }
+                  ... on StatusContext { context state createdAt isRequired(pullRequestId: $id) }
                 }
               }
             }
@@ -257,7 +258,13 @@ const prCheckRollupQuery = `query($id: ID!, $endCursor: String) {
 
 type prCheckRollupEntry struct {
 	githubutil.StatusCheck
-	IsRequired bool
+	IsRequired             bool
+	CompletedAt, CreatedAt string
+}
+
+type reviewCheckTiming struct {
+	head                string
+	greenAt, observedAt time.Time
 }
 
 type prCheckRollupContexts struct {
@@ -338,11 +345,7 @@ func (h Harness) readPRCheckRollup(ctx context.Context, repo repoWorkspace, id, 
 	}
 }
 
-func (h Harness) confirmCurrentRequiredChecks(ctx context.Context, repo repoWorkspace, expected string) error {
-	return h.confirmHeadChecks(ctx, repo, expected, false)
-}
-
-func (h Harness) confirmHeadChecks(ctx context.Context, repo repoWorkspace, expected string, ready bool) error {
+func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, expected string, ready bool) error {
 	stateCmd := prStateViewCommand(repo.Dir, repo.PRURL, "id")
 	if repo.ReviewSanitize {
 		stateCmd = commandWithoutGitHubTokenEnv(stateCmd)
@@ -369,14 +372,14 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo repoWorkspace, expe
 			return fmt.Errorf("%w: pull request base or head branch was missing", ErrChecksUnavailable)
 		}
 	}
-	if err := checkPRMatches(state, repo, expected); err != nil {
+	if err := checkPRMatches(state, *repo, expected); err != nil {
 		return err
 	}
-	required, err := h.requiredCIStatusChecks(ctx, repo, ready)
+	required, err := h.requiredCIStatusChecks(ctx, *repo, ready)
 	if err != nil {
 		return err
 	}
-	checks, err := h.readPRCheckRollup(ctx, repo, state.ID, expected)
+	checks, err := h.readPRCheckRollup(ctx, *repo, state.ID, expected)
 	if err != nil {
 		return err
 	}
@@ -412,7 +415,28 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo repoWorkspace, expe
 			return fmt.Errorf("%w: required check %q has no passing result on the current head", ErrChecksUnavailable, name)
 		}
 	}
+	if !ready {
+		repo.ReviewChecks.greenAt = checksGreenAt(checks)
+	}
 	return nil
+}
+
+func checksGreenAt(checks []prCheckRollupEntry) time.Time {
+	var greenAt time.Time
+	for _, check := range checks {
+		if check.Name == githubutil.ReviewCheckName || check.Context == githubutil.ReviewCheckName {
+			continue
+		}
+		passed, _ := githubutil.CIStatus([]githubutil.StatusCheck{check.StatusCheck})
+		finished, err := time.Parse(time.RFC3339Nano, stringsx.FirstNonEmpty(check.CompletedAt, check.CreatedAt))
+		if !passed || err != nil || finished.IsZero() {
+			return time.Time{}
+		}
+		if finished.After(greenAt) {
+			greenAt = finished
+		}
+	}
+	return greenAt
 }
 
 func (h Harness) requiredCIStatusChecks(ctx context.Context, repo repoWorkspace, requireEvidence bool) ([]string, error) {

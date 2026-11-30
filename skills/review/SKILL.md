@@ -5,7 +5,7 @@ description: Review pull requests and code changes for actionable correctness, r
 
 # Review Pull Requests
 
-Inspect the effective diff against its merge base. Read the original task, PR metadata, discussion, changed code, callers, tests, configuration, migrations, and checks that affect the change.
+Inspect the effective diff against its merge base. Read the original task and the prepared evidence. For a focused review, inspect the changed code and nearby code or tests needed to judge it and verify any supplied findings. For other reviews, also consider PR metadata, discussion, callers, configuration, migrations, and checks that affect the change.
 
 Work from the prepared PR context and the local checkout. Do not edit files, commit, push, or rewrite the pull request. The harness alone publishes the review and manages GitHub retries. Do not post reviews, comments, or progress updates, and do not attempt or check whether you can publish. These instructions apply even when authenticated GitHub tools are available or the task context asks you to post.
 

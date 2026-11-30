@@ -29,6 +29,7 @@ type reviewAPIStub struct {
 	lostResponse bool
 	hideReview   bool
 	comments     []inlineReviewFinding
+	submittedAt  string
 }
 
 func (r *reviewAPIStub) handle(cmd execx.Command) (execx.Result, bool, error) {
@@ -49,9 +50,12 @@ func (r *reviewAPIStub) handle(cmd execx.Command) (execx.Result, bool, error) {
 			return execx.Result{}, true, r.writeErr
 		}
 		r.comments = submitted.Comments
+		if r.submittedAt == "" {
+			r.submittedAt = "2026-11-25T12:00:00Z"
+		}
 		r.review = githubutil.SubmittedReview{
 			ID: int64(r.posts), Head: submitted.Head, State: "COMMENTED", Body: submitted.Body,
-			URL: "https://github.com/acme/repo/pull/42#pullrequestreview-1", SubmittedAt: "2026-11-25T12:00:00Z",
+			URL: "https://github.com/acme/repo/pull/42#pullrequestreview-1", SubmittedAt: r.submittedAt,
 		}
 		if r.lostResponse {
 			return execx.Result{}, true, errors.New("response lost")
