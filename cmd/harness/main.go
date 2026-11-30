@@ -422,6 +422,9 @@ func runServer(args []string) int {
 		if err := validateRunConfigPromptImages(runCfg); err != nil {
 			return "", err
 		}
+		if err := checkRunApprovalPolicy(reqCtx, runner, runCfg); err != nil {
+			return "", err
+		}
 		source = strings.TrimSpace(source)
 		if source == "" {
 			source = localSubmitSource
@@ -925,6 +928,17 @@ func runServer(args []string) int {
 			if stats.reclaimedBytes > 0 {
 				scheduler.RecheckQueue()
 			}
+		}
+		uiServer.CheckIssueApprovalPolicy = func(checkCtx context.Context, runCfg config.Config) error {
+			activeCfg, err := effectiveRuntimeConfig(cfg)
+			if err != nil {
+				return fmt.Errorf("load runtime config: %w", err)
+			}
+			runCfg, err = localruntime.ApplyBoundAgentRuntime(applyDefaultAgentRuntimeConfig(runCfg, activeCfg), activeCfg)
+			if err != nil {
+				return err
+			}
+			return checkRunApprovalPolicy(checkCtx, runner, runCfg)
 		}
 		uiServer.IssueReady = func(checkCtx context.Context) error {
 			if err := signingSubmissionGate(checkCtx, cfg, runner); err != nil {
@@ -2731,15 +2745,11 @@ func runBootDiagnostics(
 
 	failedRequiredChecks := 0
 	if runtime.Harness == agentruntime.HarnessCodex {
-		home, policyErr := agentruntime.CodexHome(os.Environ())
-		if policyErr == nil {
-			policyErr = agentruntime.CheckCodexRules(home)
-		}
-		if policyErr != nil {
+		if policyErr := runtime.CheckApprovalPolicy(ctx, runner); policyErr != nil {
 			failedRequiredChecks++
 			logf("boot.diagnosis status=error requirement=codex_policy_files err=%q", policyErr)
 		} else {
-			logf("boot.diagnosis status=ok requirement=codex_policy_files detail=%q", "No NUL-byte corruption detected in user rules")
+			logf("boot.diagnosis status=ok requirement=codex_policy_files")
 		}
 	}
 	for _, check := range checks {
@@ -2795,6 +2805,15 @@ func applyDefaultAgentRuntimeConfig(runCfg config.Config, initCfg localruntime.I
 		runCfg.AgentCommand = strings.TrimSpace(initCfg.AgentCommand)
 	}
 	return runCfg
+}
+
+func checkRunApprovalPolicy(ctx context.Context, runner execx.Runner, runCfg config.Config) error {
+	runCfg.ApplyDefaults()
+	runtime, err := agentruntime.Resolve(runCfg.AgentHarness, runCfg.AgentCommand)
+	if err != nil {
+		return err
+	}
+	return runtime.CheckApprovalPolicy(ctx, runner)
 }
 
 func validateRunConfigPromptImages(runCfg config.Config) error {
