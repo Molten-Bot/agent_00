@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/web"
@@ -67,12 +69,37 @@ func TestTaskTimingSurvivesTranscriptCleanupAndRestart(t *testing.T) {
 }
 
 func TestConfirmedIssueMergeRetainsTaskTiming(t *testing.T) {
-	const (
-		id      = "issue-task"
-		prURL   = "https://github.com/acme/repo/pull/42"
-		eventID = "issue-event"
-	)
 	root := t.TempDir()
+	// The offline fixture needs app's private test helpers. Run that subtest
+	// separately and feed its emitted timing lines into the serve-mode router.
+	fixturePath := filepath.Join(root, "handoff.json")
+	result, err := (execx.OSRunner{}).Run(t.Context(), execx.Command{
+		Name: "go", Args: []string{"test", "-count=1", "../../internal/app",
+			"-run", "^TestClaimedIssueDraftHandoff$/^deliver_captured_policy_repair_with_worktree_deletion$",
+			"-args", "-draft-handoff-timing-output=" + fixturePath},
+	})
+	if err != nil {
+		t.Fatalf("offline issue handoff: %v\n%s\n%s", err, result.Stdout, result.Stderr)
+	}
+	body, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Run    workflow.Run
+		PR     workflow.Item
+		ByApp  bool
+		Timing string
+	}
+	if err := json.Unmarshal(body, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	run, pr := fixture.Run, fixture.PR
+	id, prURL, mergedAt := run.RequestID, pr.URL, pr.MergedAt
+	if id == "" || run.ID == "" || prURL == "" || !pr.Merged || !fixture.ByApp || mergedAt.IsZero() {
+		t.Fatalf("offline handoff did not confirm an app merge: task=%q event=%q byApp=%t PR=%+v", id, run.ID, fixture.ByApp, pr)
+	}
+
 	t.Setenv("HARNESS_WORKSPACE_DISK_BASE", root)
 	t.Setenv("HARNESS_WORKSPACE_ROOT_NAME", "workspaces")
 	workDir := filepath.Join(root, "workspaces", strings.Repeat("a", 32))
@@ -109,14 +136,13 @@ func TestConfirmedIssueMergeRetainsTaskTiming(t *testing.T) {
 	}
 	server, logger := start()
 	claimID := strings.Repeat("b", 32)
-	mergedAt := time.Now().UTC()
 	record := localruntime.IssueClaimRecord{
 		Version: 2, ID: claimID, RequestID: id, State: "fulfilled", Outcome: "completed",
-		PRURL: prURL, PRTitle: "Verified fixture", VerifiedAt: mergedAt.Add(-time.Second),
+		PRURL: prURL, PRTitle: pr.Title, VerifiedAt: mergedAt.Add(-time.Second),
 		CompletedPRVerification: "Verify repaired fixture", WorkspaceDir: workDir,
 		Run: config.Config{
 			GitHubIssue: &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, Claim: &config.GitHubIssueClaim{ID: claimID, Attempt: 1}},
-			Workflow:    &config.WorkflowRunConfig{ID: "delivery", EventID: eventID},
+			Workflow:    &config.WorkflowRunConfig{ID: run.Workflow.ID, EventID: run.ID},
 		},
 	}
 	if err := server.IssueClaims.Save(record); err != nil {
@@ -129,21 +155,25 @@ func TestConfirmedIssueMergeRetainsTaskTiming(t *testing.T) {
 	server.Logf("task status=start request_id=%s", id)
 	server.Logf("agent request_id=%s %s", id, transcript)
 	server.Logf("task status=completed request_id=%s pr_url=%s workspace=%q", id, prURL, workDir)
-	stages := []tasktiming.Stage{tasktiming.IssueAdmission, tasktiming.Implementation, tasktiming.Checks,
-		tasktiming.Review, tasktiming.Repair, tasktiming.Verification, tasktiming.Ready, tasktiming.Merge}
-	for i, stage := range stages {
-		endedAt := mergedAt.Add(time.Duration(i-len(stages)+1) * time.Second)
-		tasktiming.Start("attempt", string(stage), stage, endedAt.Add(-time.Second)).End(endedAt).Write(server.Logf, id)
+	for line := range strings.SplitSeq(fixture.Timing, "\n") {
+		server.Logf("%s", line)
 	}
 	before := readTiming(server)
-	if len(before) != len(stages) {
-		t.Fatalf("seeded timeline = %+v, want %d spans", before, len(stages))
+	want, err := tasktiming.Read(t.Context(), strings.NewReader(fixture.Timing), id)
+	if err != nil || !reflect.DeepEqual(before, want) {
+		t.Fatalf("timing endpoint returned %+v from %d offline spans, err = %v", before, len(want), err)
+	}
+	for _, stage := range []tasktiming.Stage{tasktiming.IssueAdmission, tasktiming.Implementation, tasktiming.Checks,
+		tasktiming.Review, tasktiming.Repair, tasktiming.Verification, tasktiming.Ready, tasktiming.Merge} {
+		if !slices.ContainsFunc(before, func(span tasktiming.Span) bool {
+			return span.Stage == stage && span.EndedAt != nil && span.WallMS != nil
+		}) {
+			t.Errorf("offline handoff timeline missing completed %s span: %+v", stage, before)
+		}
 	}
 
 	// The workflow saves the app receipt before the PR monitor observes the merge.
-	pr := workflow.Item{URL: prURL, Title: record.PRTitle, Merged: true, MergedAt: mergedAt}
-	run := workflow.Run{ID: eventID, RequestID: id, Item: workflow.Item{Kind: "issue"}}
-	if err := server.RecordIssueMerge(run, pr, true); err != nil {
+	if err := server.RecordIssueMerge(run, pr, fixture.ByApp); err != nil {
 		t.Fatal(err)
 	}
 	task, _ := server.Broker.Task(id)
