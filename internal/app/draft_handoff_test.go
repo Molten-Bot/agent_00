@@ -186,6 +186,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		delivery               bool
 		noCI                   bool
 		lateCI                 bool
+		fallbackCI             string
 		operatorMerge          bool
 		mergedDuringEvidence   bool
 		mergedOnEvidencePoll   bool
@@ -222,6 +223,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
+		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
 		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
@@ -331,6 +334,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
+			var fallbackDispatches, fallbackRechecks int
+			var pacedAt time.Time
+			var fallbackHead string
 			var timeoutPolicyRead, timeoutHeadRead, timeoutMergeabilityRead bool
 			var draftRestorations, reviewerRuns, verificationPolicyReads int
 			var repairs, repairHeadReads, merges int
@@ -707,6 +713,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
+						if tc.fallbackCI != "" && watchReads == 2 {
+							fallbackRechecks++
+							if workspaceHeld || time.Since(pacedAt) < 8*time.Second || api.head != fallbackHead {
+								t.Fatal("fallback inventory read ran before pacing, with workspace held, or on a different head")
+							}
+							rollup := `[]`
+							if tc.fallbackCI == "native" {
+								rollup = `[{"name":"CI","isRequired":true}]`
+							}
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, rollup, false, "")}, nil
+						}
 						if tc.timeoutSnapshot != "" {
 							timeoutHeadRead = timeoutSnapshots > 0
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
@@ -728,6 +745,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: `{"statuses":[]}`}, nil
 					case slices.Equal(cmd.Args, append(workflowDispatchRunsCommand("", branch).Args, "--repo", "acme/repo", "--commit", api.head)):
 						return execx.Result{Stdout: "[]"}, nil
+					case tc.fallbackCI != "" && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
+						fallbackDispatches++
+						if tc.fallbackCI != "empty" || fallbackRechecks != 1 || api.head != fallbackHead {
+							t.Fatal("fallback mutation reached GitHub without a fresh, empty inventory on the original head")
+						}
+						return execx.Result{}, nil
 					case strings.HasPrefix(args, "pr checks "):
 						if tc.timeoutSnapshot != "" {
 							if slices.Contains(cmd.Args, "--required") {
@@ -745,6 +768,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
 						}
 						watchReads++
+						if tc.fallbackCI != "" && watchReads <= 2 {
+							if watchReads == 1 {
+								fallbackHead = api.head
+							} else if pacedAt.IsZero() || time.Since(pacedAt) >= 8*time.Second {
+								t.Fatal("expected second empty watch after registration interval and before the write permit")
+							}
+							return execx.Result{Stderr: "no checks reported"}, errors.New("exit status 1")
+						}
 						if tc.noCI {
 							return execx.Result{Stderr: "no required checks reported"}, errors.New("exit status 1")
 						}
@@ -888,9 +919,24 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					lastWait = line
 				}
 			}
-			h.Sleep = func(_ context.Context, delay time.Duration) error {
+			h.Sleep = func(ctx context.Context, delay time.Duration) error {
 				now = now.Add(delay)
 				waits++
+				if tc.fallbackCI != "" && waits == 1 {
+					if workspaceHeld || delay < prChecksNoReportRetryDelay {
+						t.Fatal("check registration wait must release workspace admission")
+					}
+					time.Sleep(delay)
+					// Model another worker writing during the registration interval.
+					seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/fixture"}}
+					seedRunner := issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+						pacedAt = time.Now()
+						return execx.Result{Stderr: "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+					})
+					if _, err := h.GitHubCooldown.Run(ctx, seedRunner, seed, false); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if metadataWaitLogged {
 					baseWaits++
 					if delay != mergeabilityRetryDelay || workspaceHeld || ready > 0 {
@@ -929,7 +975,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return nil
 			}
 			t.Cleanup(func() {
-				if got := h.CheckTimings.average(verificationTimingKey); got != verificationEstimate {
+				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && got != verificationEstimate {
 					t.Errorf("draft evidence wait changed build estimate to %v, want %v", got, verificationEstimate)
 				}
 			})
@@ -995,11 +1041,41 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					DefaultApplied: true, PolicyHash: activation.Workflow.ExecutionPolicyHash(),
 					ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent}
 			}
-			timingCtx := tasktiming.WithRecorder(t.Context(), "task", "attempt", func() time.Time { return now },
-				func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
-			tasktiming.Set(timingCtx, tasktiming.App)
-			result := h.Run(timingCtx, cfg)
-			tasktiming.Set(timingCtx, "")
+			run := func(ctx context.Context) Result {
+				timingCtx := tasktiming.WithRecorder(ctx, "task", "attempt", func() time.Time { return now },
+					func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
+				tasktiming.Set(timingCtx, tasktiming.App)
+				defer tasktiming.Set(timingCtx, "")
+				return h.Run(timingCtx, cfg)
+			}
+			var result Result
+			if tc.fallbackCI == "" {
+				result = run(t.Context())
+			} else {
+				h.GitHubCooldown = &githubutil.Cooldown{Logf: func(string, ...any) {}}
+				h.Runner = issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					if cmd.Name == "gh" && len(cmd.Args) == 2 && cmd.Args[0] == "api" && strings.Contains(cmd.Args[1], "?per_page=100") {
+						endpoint := cmd.Args[1]
+						cmd.Args = []string{"api", "--paginate", endpoint}
+						res, err := runner.Run(ctx, cmd)
+						res.Stderr += "\n* Request to https://api.github.com/" + endpoint + "\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+						return res, err
+					}
+					return runner.Run(ctx, cmd)
+				})
+				synctest.Test(t, func(t *testing.T) {
+					result = run(t.Context())
+				})
+				wantDispatches := 0
+				if tc.fallbackCI == "empty" {
+					wantDispatches = 1
+				}
+				if fallbackRechecks != 1 || fallbackDispatches != wantDispatches || watchReads < 3 || fallbackHead == "" ||
+					api.head != fallbackHead || reviewerRuns != 1 || repairs != 0 {
+					t.Fatalf("fallback rechecks=%d dispatches=%d watches=%d reviews=%d repairs=%d: %+v",
+						fallbackRechecks, fallbackDispatches, watchReads, reviewerRuns, repairs, result)
+				}
+			}
 			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread {
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), "task")
 				if err != nil {
@@ -1363,7 +1439,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					h.IssuePRVerification = savedRequirement
 					cfg.GitHubIssue.Claim.Attempt++
 					cfg.Workflow.ResumePRURL = prURL
-					recovered := h.Run(timingCtx, cfg)
+					recovered := run(t.Context())
 					if recovered.Err != nil || !recovered.PRVerificationPassed || recovered.PRURL != prURL || recovered.ReviewReceipt == nil ||
 						recovered.ReviewReceipt.Base != base || recovered.ReviewReceipt.Head != retainedHead ||
 						recovered.ReviewReceipt.ReviewID == result.ReviewReceipt.ReviewID ||

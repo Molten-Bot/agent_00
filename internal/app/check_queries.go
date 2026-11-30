@@ -32,8 +32,19 @@ func (r checkQueryRunner) Run(ctx context.Context, cmd execx.Command) (execx.Res
 }
 
 func (h Harness) runGitHubCommand(ctx context.Context, cooldown *githubutil.Cooldown, phase string, cmd execx.Command) (execx.Result, error) {
+	return h.runGitHubCommandAfterWriteSlot(ctx, cooldown, phase, cmd, nil)
+}
+
+func (h Harness) runGitHubCommandAfterWriteSlot(ctx context.Context, cooldown *githubutil.Cooldown, phase string, cmd execx.Command, check func(context.Context) error) (execx.Result, error) {
 	for {
-		res, err := cooldown.Run(ctx, checkQueryRunner{h, phase}, cmd, false)
+		var res execx.Result
+		var err error
+		runner := checkQueryRunner{h, phase}
+		if check == nil {
+			res, err = cooldown.Run(ctx, runner, cmd, false)
+		} else {
+			res, err = cooldown.RunAfterWriteSlot(ctx, runner, cmd, false, check)
+		}
 		var rate *githubutil.RateLimitError
 		if !h.WaitForGitHub || !errors.As(err, &rate) ||
 			(!githubutil.IsReadCommand(cmd) && (!rate.Rejected || !isIndependentGitHubWrite(cmd))) {
@@ -44,6 +55,39 @@ func (h Harness) runGitHubCommand(ctx context.Context, cooldown *githubutil.Cool
 			return res, errors.Join(rate, err)
 		}
 	}
+}
+
+var errWorkflowDispatchNotNeeded = errors.New("checks already reported on the current pull request head")
+
+func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, head string) error {
+	ctx = githubutil.WithDefaultCaller(ctx, "worker_checks")
+	queries := h
+	// Leave rate-limit waits to the outer command, after it releases the permit.
+	queries.WaitForGitHub = false
+	_, err := h.runGitHubCommandAfterWriteSlot(ctx, h.GitHubCooldown, "checks", workflowDispatchCommand(repo.Dir, repo.Branch), func(ctx context.Context) error {
+		stateCmd := prStateViewCommand(repo.Dir, repo.PRURL, "id")
+		if repo.ReviewSanitize {
+			stateCmd = commandWithoutGitHubTokenEnv(stateCmd)
+		}
+		state, err := queries.readCheckPRState(ctx, stateCmd)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		if err := checkPRMatches(state, repo, head); err != nil {
+			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		checks, err := queries.readPRCheckRollup(ctx, repo, state.ID, head)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		for _, check := range checks {
+			if check.Name != githubutil.ReviewCheckName && check.Context != githubutil.ReviewCheckName {
+				return errWorkflowDispatchNotNeeded
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 func waitForGitHubCooldown(ctx context.Context, cooldown *githubutil.Cooldown, retryAt time.Time) error {
