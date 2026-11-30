@@ -1172,6 +1172,7 @@ func TestIssueExecutionRefreshesStaleDraftBasePromptly(t *testing.T) {
 	}{
 		{name: "changed live base", err: app.ErrDraftBaseChanged},
 		{name: "lagging pull request metadata", err: app.ErrDraftBaseMetadataPending},
+		{name: "ambiguous merge conflict", err: app.ErrDraftConflictPending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, record := lifecycleRecord(t)
