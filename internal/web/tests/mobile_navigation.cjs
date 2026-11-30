@@ -41,6 +41,7 @@ async function openPage(t, hash, viewport = { width: 430, height: 932 }, mobile 
     if (url.pathname === '/api/agent-auth') json.auth = { required: false, ready: true, harness: 'codex', state: 'ready' };
     if (url.pathname === '/api/review-settings') json.settings = {
       review_level: 'off', default_library_enabled: true, json_enabled: true, chat_enabled: true, github_issues_enabled: true,
+      workflow_enabled: true,
     };
     if (url.pathname === '/api/github/repos') json.repos = Array.from({ length: 40 }, (_, i) => ({
       name: `project-${i + 1}`, full_name: `example/project-${i + 1}`, description: 'An example repository for mobile navigation.', private: false,
@@ -181,6 +182,17 @@ async function assertFits(page) {
   assert.ok(geometry.dockBottom <= geometry.height + 1, 'navigation remains onscreen');
 }
 
+test('320px: JSON sits next to Workflow and primary dock labels fit', async t => {
+  const { page } = await openPage(t, 'studio-builder', { width: 320, height: 844 });
+  await page.locator('#github-issues-dock-link').waitFor();
+  await page.locator('#workflow-dock-link').waitFor();
+  await page.locator('#workflow-dock-link + #prompt-mode-json').waitFor();
+  const labels = await page.locator('.prompt-mode-tabs-dock > .prompt-mode-link:visible .prompt-mode-mobile-label')
+    .evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+  assert.ok(labels.every(({ left }, i) => i === 0 || left >= labels[i - 1].right), 'dock labels do not overlap');
+  await assertFits(page);
+});
+
 for (const viewport of [{ width: 390, height: 844 }, { width: 430, height: 932 }, { width: 440, height: 956 }, { width: 932, height: 430 }, { width: 430, height: 500 }]) {
   test(`phone ${viewport.width}×${viewport.height}: navigate, scroll to the last library entry, and keep Run accessible`, async t => {
     const { page } = await openPage(t, 'studio-library', viewport);
@@ -196,7 +208,6 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 430, height: 932 }
     const submit = await page.locator('#local-prompt-submit').boundingBox();
     const dock = await page.locator('.page-bottom-dock').boundingBox();
     assert.ok(submit.y >= 0 && submit.y + submit.height <= dock.y + 1, 'Run is above the dock');
-    await page.locator('#mobile-dock-more').tap();
     await page.locator('#prompt-mode-json').tap();
     await page.waitForFunction(() => document.body.dataset.promptMode === 'json');
     assert.equal(await page.locator('#mobile-dock-more').getAttribute('aria-expanded'), 'false');
