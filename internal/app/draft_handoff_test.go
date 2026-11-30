@@ -175,6 +175,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		filesTruncated         bool
 		largePatch             bool
 		advanceBaseOnRetry     bool
+		queuedReviewBase       bool
 		advanceHeadOnRetry     bool
 		legacyCheckpoint       bool
 		baseMoved              bool
@@ -245,6 +246,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
 		{name: "review fresh base on retained head", answer: localSuccess, change: true, retry: true, advanceBaseOnRetry: true, wantExit: ExitPR},
+		{name: "refresh live base before queued review", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, queuedReviewBase: true},
 		{name: "refresh repaired draft after concurrent delivery", answer: localSuccess, change: true, repair: true, delivery: true, concurrentDelivery: true},
 		{name: "refresh repaired draft while GitHub recomputes mergeability", answer: localSuccess, change: true, repair: true, delivery: true, concurrentDelivery: true, unknownMergeability: true},
 		{name: "refresh when the base moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "waiting"},
@@ -587,6 +589,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedLine+"\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						if tc.queuedReviewBase && reviewerRuns == 1 && (retainedHead != api.head || liveBase != base || baseWaits != 1) {
+							t.Error("first review must use the same head after workspace readmission and base metadata convergence")
+						}
 						if tc.concurrentDelivery && (!strings.Contains(cmd.Stdin, reviewPolicy) ||
 							!strings.Contains(cmd.Stdin, "Apply each criterion where its stated conditions match the diff")) {
 							t.Fatal("reviewer did not receive the captured acceptance criteria and their precedence")
@@ -704,7 +709,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if !hasGitHubCredential(cmd) {
 							return execx.Result{}, errors.New("private draft commit metadata requires authentication")
 						}
-						if tc.baseMoved {
+						if tc.baseMoved && api.posts > 0 {
 							liveBase = "different-base"
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"base":%q,"head":%q,"baseRef":"main","headRef":%q,"state":"open","merged":%t,"draft":%t,"mergeable":true}`,
@@ -883,6 +888,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
 						}
 						watchReads++
+						if tc.queuedReviewBase && watchReads == 1 {
+							return execx.Result{Stdout: "CI\tpending\n"}, pendingCheckExit{}
+						}
 						if tc.fallbackCI != "" && watchReads <= 2 {
 							if watchReads == 1 {
 								fallbackHead = api.head
@@ -1030,12 +1038,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			const verificationEstimate = 30 * time.Second
 			const verificationTimingKey = "acme/repo/checks"
+			wantVerificationEstimate := verificationEstimate
 			h.CheckTimings = &CheckTimings{}
 			h.CheckTimings.record(verificationTimingKey, verificationEstimate)
 			h.ReleaseWorkspace = func() { workspaceHeld = false }
 			h.AcquireWorkspace = func(context.Context) error {
 				if mergeSeenDuringRepair {
 					t.Fatal("repair cycle requested disk after observing a merge")
+				}
+				if tc.queuedReviewBase && !workspaceHeld && watchReads == 2 && retainedHead == "" {
+					// The completed CI wait trains the estimate. GitHub still reports the old base.
+					wantVerificationEstimate = h.CheckTimings.average(verificationTimingKey)
+					advanceBase()
 				}
 				workspaceHeld = true
 				return nil
@@ -1047,7 +1061,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			h.Logf = func(format string, args ...any) {
 				line := fmt.Sprintf(format, args...)
 				refreshLogged = refreshLogged || strings.Contains(line, "action=refresh_draft_base")
-				metadataWaitLogged = strings.Contains(line, "action=wait_for_base_metadata")
+				metadataWaitLogged = strings.Contains(line, "action=wait_for_base_metadata") || strings.Contains(line, "action=wait_for_review_base_metadata")
 				if strings.Contains(line, "action=wait_for_reviewed_head_evidence") {
 					lastWait = line
 				}
@@ -1075,7 +1089,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if delay != mergeabilityRetryDelay || workspaceHeld || ready > 0 {
 						t.Fatalf("unexpected metadata wait: delay=%s workspace=%t ready=%d", delay, workspaceHeld, ready)
 					}
-					if tc.concurrentDelivery || tc.publishedBaseMoved {
+					if tc.queuedReviewBase && (api.posts != 0 || reviewerRuns != 0 || verifications != 0 || !draft || liveBase == base) {
+						t.Fatal("stale base metadata must defer review and leave the same draft gated")
+					}
+					if tc.concurrentDelivery || tc.publishedBaseMoved || tc.queuedReviewBase {
 						liveBase = base
 					}
 				}
@@ -1108,8 +1125,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return nil
 			}
 			t.Cleanup(func() {
-				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && got != verificationEstimate {
-					t.Errorf("draft evidence wait changed build estimate to %v, want %v", got, verificationEstimate)
+				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && got != wantVerificationEstimate {
+					t.Errorf("draft evidence wait changed build estimate to %v, want %v", got, wantVerificationEstimate)
 				}
 			})
 			h.SaveWorkflowPRResume = func(url string) error { savedResume = url; return nil }
@@ -1530,9 +1547,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("repair continuation lost its fix budget: repairs=%d, reviews=%d, receipt=%+v", repairs, reviewerRuns, result.ReviewReceipt)
 				}
 				if tc.policyRepair {
+					wantTree, wantWatchReads := "work.txt", 2
+					if tc.queuedReviewBase {
+						wantTree, wantWatchReads = "concurrent.txt\nwork.txt", 3
+					}
 					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" || api.head == originalReview.Head ||
-						git(remote, "rev-parse", branch) != api.head || git(remote, "ls-tree", "--name-only", api.head) != "work.txt" ||
-						git(remote, "show", api.head+":work.txt") != "VERIFIED" || watchReads != 2 {
+						git(remote, "rev-parse", branch) != api.head || git(remote, "ls-tree", "--name-only", api.head) != wantTree ||
+						git(remote, "show", api.head+":work.txt") != "VERIFIED" || watchReads != wantWatchReads {
 						t.Fatalf("captured repair did not publish and check the expected head: policy=%+v, original=%s, repaired=%s, check runs=%d", policy, originalReview.Head, api.head, watchReads)
 					}
 				}
