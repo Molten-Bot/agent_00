@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
@@ -76,8 +77,25 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 	if err != nil {
 		return free, err
 	}
+	other, unlock, err := tryLockOtherIssueRuntime(filepath.Dir(rootPath))
+	if err != nil {
+		return free, err
+	}
+	var otherRecords []localruntime.IssueClaimRecord
+	if other != nil {
+		if unlock != nil {
+			defer unlock()
+		}
+		// An active runtime creates workspaces in its own layout. A retry can
+		// inherit another layout's workspace only from an existing claim in
+		// its journal, so exclude those references even without the lock.
+		otherRecords, err = other.List()
+		if err != nil {
+			return free, err
+		}
+	}
 	slices.SortStableFunc(records, func(a, b localruntime.IssueClaimRecord) int {
-		return a.VerifiedAt.Compare(b.VerifiedAt)
+		return issueCacheReclaimTime(a).Compare(issueCacheReclaimTime(b))
 	})
 	var problems []error
 	visited := make(map[string]bool)
@@ -97,6 +115,12 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 		if err != nil || len(id) != 16 {
 			continue
 		}
+		shared := slices.ContainsFunc(otherRecords, func(other localruntime.IssueClaimRecord) bool {
+			return referencesIssueWorkspace(other, name)
+		})
+		if shared {
+			continue // Let the cross-journal retention sweep handle shared data.
+		}
 		visited[dir] = true
 		free, err = r.reclaimWorkspace(ctx, root, name, dir, path, device, free, targetFree, record)
 		if err != nil {
@@ -106,8 +130,24 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 	return free, errors.Join(problems...)
 }
 
+// Match IDs and inherited workspace names across mount paths.
+func referencesIssueWorkspace(record localruntime.IssueClaimRecord, name string) bool {
+	if record.ID == name {
+		return true
+	}
+	dir, err := filepath.Abs(record.WorkspaceDir)
+	return record.WorkspaceDir != "" && err == nil && filepath.Base(filepath.Dir(dir)) == "issue-workspaces" && filepath.Base(dir) == name
+}
+
+func issueCacheReclaimTime(record localruntime.IssueClaimRecord) time.Time {
+	if record.PRMerged() && record.VerifiedAt.IsZero() {
+		return record.MergeHistoryTime()
+	}
+	return record.VerifiedAt
+}
+
 func canReclaimIssueCaches(record localruntime.IssueClaimRecord) bool {
-	return record.Version == 2 && record.Fulfilled() && !record.VerifiedAt.IsZero() &&
+	return record.Version == 2 && (record.PRMerged() || (record.Fulfilled() && !record.VerifiedAt.IsZero())) &&
 		record.WorkspaceDir != "" && record.ExecutionAgentAttempts == nil &&
 		record.Outcome != localruntime.IssueChecksPending
 }
@@ -137,8 +177,7 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 	}
 	found := false
 	for _, current := range records {
-		currentDir, err := filepath.Abs(current.WorkspaceDir)
-		if err != nil || currentDir != dir {
+		if !referencesIssueWorkspace(current, name) {
 			continue
 		}
 		if !canReclaimIssueCaches(current) || localruntime.IssueExecutionKey(current.Run.GitHubIssue) != key {
@@ -148,7 +187,10 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 		if err != nil || !stopped {
 			return free, err
 		}
-		found = found || current.ID == record.ID
+		if current.ID == record.ID {
+			currentDir, err := filepath.Abs(current.WorkspaceDir)
+			found = err == nil && currentDir == dir
+		}
 	}
 	if !found {
 		return free, nil
