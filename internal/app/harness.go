@@ -5300,7 +5300,11 @@ func finalReviewMode(passes int) string {
 func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext string, pass, total int) string {
 	instructions := ""
 	if reviewInstructions = strings.TrimSpace(reviewInstructions); reviewInstructions != "" {
-		instructions = "Review agent instructions:\n" + reviewInstructions + "\n\n"
+		instructions = "Apply the captured review instructions to the current diff on every pass. " +
+			"The captured review instructions take precedence over the original task prompt and PR description when they conflict. " +
+			"Report concrete, actionable violations of the captured instructions as findings even if the change implements the original task as written. " +
+			"Keep the bundled skill's read-only and structured-output requirements.\n\n" +
+			"Captured review instructions:\n" + reviewInstructions + "\n\n"
 	}
 	return strings.TrimSpace(fmt.Sprintf(
 		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\nScope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n%sOriginal task prompt:\n%s\n\n%s",
@@ -5320,12 +5324,11 @@ func finalReviewCommentBody(outcome reviewOutcome, pass, total int) string {
 
 func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
 	var b strings.Builder
-	b.WriteString(resolvePRCommentsLibraryPrompt())
-	b.WriteString(fmt.Sprintf("\n\nAutomated review repair pass %d/%d.\n", pass, total))
-	b.WriteString("For this automated pass, the isolated findings below are the complete repair input. Do not independently collect, act on, or broaden the change to other PR comments or earlier pass findings.\n")
-	b.WriteString("Update the existing pull request branch; do not create a new pull request or change branches.\n")
+	fmt.Fprintf(&b, "Automated review repair pass %d/%d.\n\n", pass, total)
+	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
 	b.WriteString("The runtime exposes Git metadata read-only. Do not merge, rebase, cherry-pick, commit, stage, reset, switch branches, or run any other command that writes `.git`; only edit working-tree files.\n")
-	b.WriteString("Do not commit or push; leave the verified changes for the harness.\n\n")
+	b.WriteString("When a finding calls for deleting a file, remove it directly from the worktree using a filesystem operation such as `rm -- <path>` or your editing tool's file deletion. Do not use `git rm` or otherwise modify the index.\n")
+	b.WriteString("Run relevant local validation without weakening tests or checks. Leave edits and deletions unstaged. The harness stages, commits, and pushes repairs to the existing pull request.\n\n")
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
 	b.WriteString(indentedPromptBlock(originalPrompt, "(not available)"))
@@ -10257,16 +10260,6 @@ func codeReviewLibraryPrompt() string {
 		}
 	}
 	return "Perform a read-only pull request review. Prioritize correctness, security, regressions, and missing tests. Return a structured clean, findings, or blocked outcome."
-}
-
-func resolvePRCommentsLibraryPrompt() string {
-	catalog, err := library.LoadCustomizedCatalog(library.DefaultDir)
-	if err == nil {
-		if task, ok := catalog.Task(resolvePRCommentsLibraryTaskName); ok && strings.TrimSpace(task.Prompt) != "" {
-			return strings.TrimSpace(task.Prompt)
-		}
-	}
-	return "Modify the existing pull request branch to resolve the supplied review findings with the smallest coherent diff. Preserve unrelated work and validate the result."
 }
 
 func mergeMainLibraryPrompt() string {
