@@ -579,6 +579,11 @@ func (b *Broker) IngestLog(line string) {
 				t.ReviewGate = "Pull request head changed. A fresh review is required."
 			case "merge_blocked":
 				t.ReviewGate = "Merge blocked. See workflow events for details."
+			case "github_write_pacing":
+				t.ReviewGate = "Waiting for the shared GitHub write budget."
+				if retryAt := parseTimeOrZero(fields["retry_at"]); !retryAt.IsZero() {
+					t.ReviewGate += " Retry at " + retryAt.UTC().Format(time.RFC3339Nano)
+				}
 			case "merge_pending":
 				t.ReviewGate = "Waiting for GitHub to confirm the pull request merged."
 			default:

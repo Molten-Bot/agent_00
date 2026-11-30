@@ -139,6 +139,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		prURL        = "https://github.com/acme/repo/pull/42"
 		requirement  = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
 		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
+		reviewPolicy = "Require repaired output in work.txt and remove generated.tmp."
 	)
 	for _, tc := range []struct {
 		name, answer           string
@@ -185,8 +186,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairStillHasFindings bool
 		delivery               bool
 		separatePRWorkflow     bool
+		pacedDelivery          bool
 		noCI                   bool
 		lateCI                 bool
+		fallbackCI             string
 		operatorMerge          bool
 		mergedDuringEvidence   bool
 		mergedOnEvidencePoll   bool
@@ -225,10 +228,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
 		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
 		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
+		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
+		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
 		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
+		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
 		{name: "review fresh base on retained head", answer: localSuccess, change: true, retry: true, advanceBaseOnRetry: true, wantExit: ExitPR},
@@ -334,6 +340,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
+			var fallbackDispatches, fallbackRechecks int
+			var pacedAt time.Time
+			var fallbackHead string
 			var timeoutPolicyRead, timeoutHeadRead, timeoutMergeabilityRead bool
 			var draftRestorations, reviewerRuns, verificationPolicyReads int
 			var repairs, repairHeadReads, merges int
@@ -524,9 +533,22 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "No fix available."}, nil
 					case tc.repair && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
+						if tc.concurrentDelivery {
+							if !strings.Contains(cmd.Stdin, "Remove unwanted files directly from the working tree without `git rm`") ||
+								!strings.Contains(cmd.Stdin, "Apply the isolated findings when they require a different result") {
+								t.Fatal("repair was offered no worktree-only way to apply the isolated findings")
+							}
+							if err := os.Remove(filepath.Join(cmd.Dir, "generated.tmp")); err != nil {
+								return execx.Result{}, err
+							}
+						}
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte("implemented with repair\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						if tc.concurrentDelivery && (!strings.Contains(cmd.Stdin, reviewPolicy) ||
+							!strings.Contains(cmd.Stdin, "When they require a different result from the original implementation prompt, report the mismatch")) {
+							t.Fatal("reviewer did not receive the captured acceptance criteria and their precedence")
+						}
 						if tc.timeoutSnapshot != "" && !(timeoutPolicyRead && timeoutHeadRead && timeoutMergeabilityRead) {
 							t.Fatal("review started before required policy, current head, and mergeability checks")
 						}
@@ -538,6 +560,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Errorf("draft reviewer did not receive the fetched base ref and commit range %s", wantRange)
 						}
 						if tc.findings || tc.repairStillHasFindings || (tc.repair && reviewerRuns == 1) {
+							if tc.concurrentDelivery {
+								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output","body":"Correct the output and remove generated.tmp directly from the worktree."}]}`}, nil
+							}
 							return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output"}]}`}, nil
 						}
 						if verifyThread {
@@ -559,6 +584,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if err := os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(content), 0o600); err != nil {
 								return execx.Result{}, err
+							}
+							if tc.concurrentDelivery {
+								if err := os.WriteFile(filepath.Join(cmd.Dir, "generated.tmp"), []byte("generated\n"), 0o600); err != nil {
+									return execx.Result{}, err
+								}
 							}
 						}
 						return execx.Result{Stdout: tc.answer}, tc.agentErr
@@ -710,6 +740,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
+						if tc.fallbackCI != "" && watchReads == 2 {
+							fallbackRechecks++
+							if workspaceHeld || time.Since(pacedAt) < 8*time.Second || api.head != fallbackHead {
+								t.Fatal("fallback inventory read ran before pacing, with workspace held, or on a different head")
+							}
+							rollup := `[]`
+							if tc.fallbackCI == "native" {
+								rollup = `[{"name":"CI","isRequired":true}]`
+							}
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, rollup, false, "")}, nil
+						}
 						if tc.timeoutSnapshot != "" {
 							timeoutHeadRead = timeoutSnapshots > 0
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
@@ -731,6 +772,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: `{"statuses":[]}`}, nil
 					case slices.Equal(cmd.Args, append(workflowDispatchRunsCommand("", branch).Args, "--repo", "acme/repo", "--commit", api.head)):
 						return execx.Result{Stdout: "[]"}, nil
+					case tc.fallbackCI != "" && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
+						fallbackDispatches++
+						if tc.fallbackCI != "empty" || fallbackRechecks != 1 || api.head != fallbackHead {
+							t.Fatal("fallback mutation reached GitHub without a fresh, empty inventory on the original head")
+						}
+						return execx.Result{}, nil
 					case strings.HasPrefix(args, "pr checks "):
 						if tc.timeoutSnapshot != "" {
 							if slices.Contains(cmd.Args, "--required") {
@@ -748,6 +795,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
 						}
 						watchReads++
+						if tc.fallbackCI != "" && watchReads <= 2 {
+							if watchReads == 1 {
+								fallbackHead = api.head
+							} else if pacedAt.IsZero() || time.Since(pacedAt) >= 8*time.Second {
+								t.Fatal("expected second empty watch after registration interval and before the write permit")
+							}
+							return execx.Result{Stderr: "no checks reported"}, errors.New("exit status 1")
+						}
 						if tc.noCI {
 							return execx.Result{Stderr: "no required checks reported"}, errors.New("exit status 1")
 						}
@@ -894,9 +949,24 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					lastWait = line
 				}
 			}
-			h.Sleep = func(_ context.Context, delay time.Duration) error {
+			h.Sleep = func(ctx context.Context, delay time.Duration) error {
 				now = now.Add(delay)
 				waits++
+				if tc.fallbackCI != "" && waits == 1 {
+					if workspaceHeld || delay < prChecksNoReportRetryDelay {
+						t.Fatal("check registration wait must release workspace admission")
+					}
+					time.Sleep(delay)
+					// Model another worker writing during the registration interval.
+					seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/fixture"}}
+					seedRunner := issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+						pacedAt = time.Now()
+						return execx.Result{Stderr: "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+					})
+					if _, err := h.GitHubCooldown.Run(ctx, seedRunner, seed, false); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if metadataWaitLogged {
 					baseWaits++
 					if delay != mergeabilityRetryDelay || workspaceHeld || ready > 0 {
@@ -935,7 +1005,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return nil
 			}
 			t.Cleanup(func() {
-				if got := h.CheckTimings.average(verificationTimingKey); got != verificationEstimate {
+				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && got != verificationEstimate {
 					t.Errorf("draft evidence wait changed build estimate to %v, want %v", got, verificationEstimate)
 				}
 			})
@@ -984,7 +1054,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if tc.repair {
 					passes = 1
 				}
-				delivery = newIssueDeliveryTestEngine(t, root, runner, passes, func(run workflow.Run) {
+				var reviewInstructions string
+				if tc.concurrentDelivery {
+					cfg.Prompt = "Write implemented to work.txt."
+					reviewInstructions = reviewPolicy
+				}
+				delivery = newIssueDeliveryTestEngine(t, root, runner, passes, reviewInstructions, func(run workflow.Run) {
 					dispatches++
 					activation = run
 				})
@@ -1025,11 +1100,41 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent}
 				}
 			}
-			timingCtx := tasktiming.WithRecorder(t.Context(), "task", "attempt", func() time.Time { return now },
-				func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
-			tasktiming.Set(timingCtx, tasktiming.App)
-			result := h.Run(timingCtx, cfg)
-			tasktiming.Set(timingCtx, "")
+			run := func(ctx context.Context) Result {
+				timingCtx := tasktiming.WithRecorder(ctx, "task", "attempt", func() time.Time { return now },
+					func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
+				tasktiming.Set(timingCtx, tasktiming.App)
+				defer tasktiming.Set(timingCtx, "")
+				return h.Run(timingCtx, cfg)
+			}
+			var result Result
+			if tc.fallbackCI == "" {
+				result = run(t.Context())
+			} else {
+				h.GitHubCooldown = &githubutil.Cooldown{Logf: func(string, ...any) {}}
+				h.Runner = issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					if cmd.Name == "gh" && len(cmd.Args) == 2 && cmd.Args[0] == "api" && strings.Contains(cmd.Args[1], "?per_page=100") {
+						endpoint := cmd.Args[1]
+						cmd.Args = []string{"api", "--paginate", endpoint}
+						res, err := runner.Run(ctx, cmd)
+						res.Stderr += "\n* Request to https://api.github.com/" + endpoint + "\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+						return res, err
+					}
+					return runner.Run(ctx, cmd)
+				})
+				synctest.Test(t, func(t *testing.T) {
+					result = run(t.Context())
+				})
+				wantDispatches := 0
+				if tc.fallbackCI == "empty" {
+					wantDispatches = 1
+				}
+				if fallbackRechecks != 1 || fallbackDispatches != wantDispatches || watchReads < 3 || fallbackHead == "" ||
+					api.head != fallbackHead || reviewerRuns != 1 || repairs != 0 {
+					t.Fatalf("fallback rechecks=%d dispatches=%d watches=%d reviews=%d repairs=%d: %+v",
+						fallbackRechecks, fallbackDispatches, watchReads, reviewerRuns, repairs, result)
+				}
+			}
 			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread {
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), "task")
 				if err != nil {
@@ -1296,6 +1401,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						refreshLogged, baseWaits, retainedHead, reviewerRuns, result)
 				}
 			}
+			if tc.concurrentDelivery {
+				if got := git(remote, "ls-tree", "--name-only", headBeforeRepair, "generated.tmp"); got != "generated.tmp" {
+					t.Fatal("implementation did not publish the generated file on the original head")
+				}
+				if got := git(remote, "ls-tree", "--name-only", api.head, "generated.tmp"); got != "" {
+					t.Fatal("harness did not publish the working-tree deletion on the repaired head")
+				}
+			}
 			if tc.unknownMergeability && waits != baseWaits {
 				t.Fatalf("stale review waited for mergeability: %d waits, %d for metadata", waits, baseWaits)
 			}
@@ -1367,6 +1480,86 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if tc.concurrentDelivery && (ready != 1 || draft || resolvedThreads != 1) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
 				}
+				if tc.pacedDelivery {
+					synctest.Test(t, func(t *testing.T) {
+						delivery.Now = time.Now
+						merge, inspect, inspectState := delivery.Merge, delivery.InspectPR, delivery.InspectPRState
+						defer func() {
+							delivery.Merge, delivery.InspectPR, delivery.InspectPRState, delivery.Now = merge, inspect, inspectState, nil
+						}()
+						cooldown := &githubutil.Cooldown{Logf: t.Logf}
+						competingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/17/comments"}
+						checksPending, checked, baseChecked := true, false, false
+						const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+						traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+							switch {
+							case slices.Equal(cmd.Args, competingWrite):
+								return execx.Result{Stderr: strings.Repeat(trace, 7)}, nil
+							case slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge"):
+								deadline, ok := ctx.Deadline()
+								if !checked || !baseChecked || !ok || time.Until(deadline) != 45*time.Second {
+									t.Fatal("admitted write lacks fresh gates or its full execution deadline")
+								}
+							case slices.Contains(cmd.Args, "repos/acme/repo/git/ref/heads/main"):
+								baseChecked = true
+							case len(cmd.Args) == 2 && strings.Contains(cmd.Args[1], "/reviews?"):
+								cmd.Args = []string{"api", "--paginate", cmd.Args[1]}
+							case strings.HasSuffix(cmd.Args[len(cmd.Args)-1], "statusCheckRollup,mergeStateStatus") &&
+								!strings.Contains(cmd.Args[len(cmd.Args)-1], "reviewDecision"):
+								checked = true
+								if checksPending {
+									mergeChecksReady = false
+									defer func() { mergeChecksReady = true }()
+								}
+							}
+							got, err := runner.Run(ctx, cmd)
+							got.Stderr += trace
+							return got, err
+						})
+						gh := workflow.GitHub{Runner: traced, Cooldown: cooldown}
+						delivery.Merge, delivery.InspectPR, delivery.InspectPRState = gh.Merge, gh.Inspect, gh.InspectState
+						start := time.Now()
+						if _, err := cooldown.Run(t.Context(), traced, execx.Command{Name: "gh", Args: competingWrite}, false); err != nil {
+							t.Fatal(err)
+						}
+						tick := func() {
+							t.Helper()
+							if err := delivery.Tick(t.Context()); err != nil {
+								t.Fatal(err)
+							}
+						}
+						mergeChecksReady = true
+						tick()
+						runs, err := delivery.Runs()
+						retryAt := start.Add(56 * time.Second)
+						if err != nil || len(runs) != 1 || runs[0].Status != "waiting" || !runs[0].GitHubRetryAt.Equal(retryAt) ||
+							runs[0].Reason != "Waiting for the shared GitHub write budget" || runs[0].ID != activation.ID ||
+							runs[0].RequestID != "issue-task" || runs[0].MergeHead != api.head || runs[0].MergeRequested || runs[0].AppMerge != nil ||
+							runs[0].Outcome == nil || runs[0].Outcome.ReviewReceipt == nil ||
+							runs[0].Outcome.ReviewReceipt.ReviewID != result.ReviewReceipt.ReviewID ||
+							runs[0].Outcome.ReviewReceipt.Pass != 2 || runs[0].Outcome.ReviewReceipt.Policy.FixPasses != 1 ||
+							checked || merges != 0 || mergeReceipts != 0 || time.Since(start) >= 45*time.Second {
+							t.Fatalf("write pacing lost the waiting delivery: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
+						}
+						time.Sleep(time.Until(retryAt) - time.Second)
+						tick()
+						if checked || merges != 0 {
+							t.Fatal("merge retried before the write slot")
+						}
+						time.Sleep(time.Second)
+						tick()
+						runs, err = delivery.Runs()
+						if err != nil || len(runs) != 1 || runs[0].Reason != "Waiting for successful checks" || !checked || merges != 0 {
+							t.Fatalf("admitted attempt did not revalidate current checks: runs=%+v merges=%d err=%v", runs, merges, err)
+						}
+						checksPending, checked = false, false
+						tick()
+						if merges != 1 || mergeReceipts != 1 || draft || ready != 1 || repairs != 1 || api.posts != wantReviews {
+							t.Fatalf("admitted merge changed delivery evidence: merges=%d receipts=%d draft=%t ready=%d repairs=%d reviews=%d",
+								merges, mergeReceipts, draft, ready, repairs, api.posts)
+						}
+					})
+				}
 				if tc.deliveryRefresh != "" {
 					if tc.deliveryRefresh == "waiting" || tc.deliveryRefresh == "legacy" {
 						advanceBase()
@@ -1407,7 +1600,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if _, err := cooldown.Run(t.Context(), traced, seed, false); err != nil {
 									t.Fatal(err)
 								}
-								err = (workflow.GitHub{Runner: traced, Cooldown: cooldown}).Merge(t.Context(), run)
+								gh := workflow.GitHub{Runner: traced, Cooldown: cooldown}
+								err = gh.Merge(t.Context(), run)
+								var paced *githubutil.WritePacingError
+								if errors.As(err, &paced) {
+									time.Sleep(time.Until(paced.RetryAt))
+									err = gh.Merge(t.Context(), run)
+								}
 							})
 							return err
 						}
@@ -1428,7 +1627,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					h.IssuePRVerification = savedRequirement
 					cfg.GitHubIssue.Claim.Attempt++
 					cfg.Workflow.ResumePRURL = prURL
-					recovered := h.Run(timingCtx, cfg)
+					recovered := run(t.Context())
 					if recovered.Err != nil || !recovered.PRVerificationPassed || recovered.PRURL != prURL || recovered.ReviewReceipt == nil ||
 						recovered.ReviewReceipt.Base != base || recovered.ReviewReceipt.Head != retainedHead ||
 						recovered.ReviewReceipt.ReviewID == result.ReviewReceipt.ReviewID ||
@@ -1494,9 +1693,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 	}
 }
 
-func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, passes int, submit func(workflow.Run)) *workflow.Engine {
+func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, passes int, reviewInstructions string, submit func(workflow.Run)) *workflow.Engine {
 	t.Helper()
-	policy := workflow.ExecutionPolicy{ReviewCycles: passes, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy"}}
+	policy := workflow.ExecutionPolicy{ReviewCycles: passes, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy", Instructions: reviewInstructions}}
 	definition := workflow.Definition{ID: "delivery", Name: "Delivery", Repository: "acme/repo", Enabled: true, IncludeBacklog: true,
 		Trigger: workflow.Trigger{Event: "issue.opened"}, Filters: workflow.Filters{Mode: "all"},
 		Task:  workflow.Task{Kind: "implement", Instructions: "Update work.txt.", IssueLinkMode: "reference"},

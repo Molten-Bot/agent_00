@@ -187,7 +187,10 @@ type Run struct {
 
 	TimingWait     *tasktiming.Span `json:"timingWait,omitempty"`
 	MergeRequested bool             `json:"mergeRequested,omitempty"`
+	mergeAllowed   func() bool
 }
+
+const mergeWritePaced = "Waiting for the shared GitHub write budget"
 
 // Retain merge evidence until its issue claim receipt is written.
 type mergeReceipt struct {
@@ -443,8 +446,15 @@ func (e *Engine) logRun(r Run, event string, finishedAt, mergedAt time.Time) {
 	}
 	if !r.GitHubRetryAt.IsZero() {
 		reason = "github_rate_limit"
+		if r.Reason == mergeWritePaced {
+			reason = "github_write_pacing"
+		}
 	}
 	startedAt, durationMS := "unknown", "unknown"
+	retryField := ""
+	if reason == "github_write_pacing" {
+		retryField = " retry_at=" + r.GitHubRetryAt.UTC().Format(time.RFC3339Nano)
+	}
 	mergeField := ""
 	if !mergedAt.IsZero() {
 		mergeField = " merged_at=" + mergedAt.UTC().Format(time.RFC3339Nano)
@@ -471,7 +481,7 @@ func (e *Engine) logRun(r Run, event string, finishedAt, mergedAt time.Time) {
 		total.Write(e.TimingLog, r.RequestID)
 	}
 	if e.Logf != nil {
-		e.Logf("workflow event=%s workflow_id=%q run_id=%q request_id=%q started_at=%s%s status=%s reason=%s duration_ms=%s", event, r.Workflow.ID, r.ID, r.RequestID, startedAt, mergeField, r.Status, reason, durationMS)
+		e.Logf("workflow event=%s workflow_id=%q run_id=%q request_id=%q started_at=%s%s status=%s reason=%s duration_ms=%s%s", event, r.Workflow.ID, r.ID, r.RequestID, startedAt, mergeField, r.Status, reason, durationMS, retryField)
 	}
 }
 func (e *Engine) Preview(ctx context.Context, w Definition) ([]Decision, error) {
@@ -930,7 +940,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				return fmt.Errorf("record confirmed workflow merge: %w", err)
 			}
 		}
-		if !stale && (original.Status != r.Status || original.Reason != r.Reason) {
+		if !stale && (original.Status != r.Status || original.Reason != r.Reason ||
+			(r.Reason == mergeWritePaced && !original.GitHubRetryAt.Equal(r.GitHubRetryAt))) {
 			e.logRun(r, "transition", finishedAt, mergedAt)
 		}
 		return nil
@@ -1425,12 +1436,17 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Status = "failed"
 			r.Reason = "Head changed after merge eligibility; a new review is required"
 		} else if !e.Allowed(r.Item.Repository) || !e.StillEnabled(r.Workflow) {
-			r.Reason = "Workflow changed or was disabled before merge"
+			r.Reason = errMergeWorkflowPaused.Error()
 		} else if mergeErr := func() error {
 			actionStarted = e.now()
 			span := tasktiming.Start(r.timingAttempt(), "merge-"+rand.Text(), tasktiming.Merge, actionStarted)
 			span.Write(e.TimingLog, r.RequestID)
-			err := e.Merge(ctx, r)
+			attempt := r
+			attempt.mergeAllowed = func() bool {
+				return e.Allowed(r.Item.Repository) && e.StillEnabled(r.Workflow) &&
+					(r.Item.Kind != "issue" || e.IssueTaskStopped == nil || !e.IssueTaskStopped(r.ID))
+			}
+			err := e.Merge(ctx, attempt)
 			span.End(e.now()).Write(e.TimingLog, r.RequestID)
 			return err
 		}(); errors.Is(mergeErr, githubutil.ErrReviewInterrupted) {
@@ -1453,6 +1469,18 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			}
 		} else if errors.Is(mergeErr, githubutil.ErrReviewBaseChanged) && r.isDraftHandoff(r.cleanReviewReceipt(r.Outcome)) {
 			return refreshDraftReview()
+		} else if errors.Is(mergeErr, githubutil.ErrReviewHeadChanged) {
+			r.Status = "failed"
+			if reviewRequired {
+				r.Status = awaitingReview
+			}
+			r.Reason = "Head changed after merge eligibility; a new review is required"
+		} else if errors.Is(mergeErr, errMergeDraft) {
+			r.Reason = errMergeDraft.Error()
+		} else if errors.Is(mergeErr, errMergeChecksPending) {
+			r.Reason = errMergeChecksPending.Error()
+		} else if errors.Is(mergeErr, errMergeWorkflowPaused) {
+			r.Reason = errMergeWorkflowPaused.Error()
 		} else if errors.Is(mergeErr, githubutil.ErrReviewCheckPending) {
 			r.Reason = "Waiting for the trusted review policy check on the current pull request head"
 		} else if errors.Is(mergeErr, githubutil.ErrReviewThreadsPending) {
@@ -1481,7 +1509,10 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				r.Reason = "Waiting for GitHub to confirm the app merge"
 			}
 		} else if mergeErr != nil {
-			if !waitForQuota(mergeErr) {
+			var pacing *githubutil.WritePacingError
+			if errors.As(mergeErr, &pacing) {
+				r.GitHubRetryAt, r.Reason = pacing.RetryAt, mergeWritePaced
+			} else if !waitForQuota(mergeErr) {
 				r.Reason = "Merge blocked: " + mergeErr.Error()
 			}
 		} else {

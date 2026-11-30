@@ -382,14 +382,8 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	agentStage := runtimeLogStage(runtime)
 
 	h.logf("stage=preflight status=start")
-	if runtime.Harness == agentruntime.HarnessCodex {
-		home, err := agentruntime.CodexHome(os.Environ())
-		if err == nil {
-			err = agentruntime.CheckCodexRules(home)
-		}
-		if err != nil {
-			return h.fail(ExitPreflight, "preflight", err, "")
-		}
+	if err := runtime.CheckApprovalPolicy(ctx, h.Runner); err != nil {
+		return h.fail(ExitPreflight, "preflight", err, "")
 	}
 	for _, cmd := range preflightCommandsWithRuntime(runtime) {
 		if _, err := h.runCommand(ctx, "preflight", cmd); err != nil {
@@ -1530,6 +1524,7 @@ func (h Harness) checkPublishedPullRequest(
 	}
 	attempt := 0
 	conflictDetected := false
+	var lastFallbackPR, lastFallbackHead string
 checkHeadAttempt:
 	for {
 		tasktiming.Set(ctx, tasktiming.Checks)
@@ -1577,6 +1572,7 @@ checkHeadAttempt:
 			checkSummary string
 		)
 		noReportBudget := maxPRChecksNoReportRetries * prChecksNoReportRetryDelay
+		var fallbackHead string
 		// Check propagation and execution share one timing sample for this head.
 		poll := newCheckPoll("checks", repo.PRURL)
 		poll.refreshMergeability = func(ctx context.Context) error {
@@ -1779,6 +1775,20 @@ checkHeadAttempt:
 				}
 			}
 			if noChecksReported && noReportRetry == 0 && h.IssueChecksPRURL == "" {
+				fallbackHead = checkHead
+				if fallbackHead == "" {
+					var err error
+					fallbackHead, err = h.currentHead(ctx, *repo)
+					if err != nil {
+						return ExitGit, "git", err
+					}
+				}
+			}
+			// Give native checks one polling interval to register before
+			// requesting a paced fallback write.
+			if noChecksReported && noReportRetry == 1 && fallbackHead != "" &&
+				(repo.PRURL != lastFallbackPR || fallbackHead != lastFallbackHead) {
+				lastFallbackPR, lastFallbackHead = repo.PRURL, fallbackHead
 				h.logf(
 					"stage=checks status=start action=workflow_dispatch reason=no_checks_reported repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d",
 					repo.URL,
@@ -1787,7 +1797,17 @@ checkHeadAttempt:
 					defaultCIWorkflowPath,
 					attempt+1,
 				)
-				if _, dispatchErr := h.runCommand(ctx, "checks", workflowDispatchCommand(repo.Dir, repo.Branch)); dispatchErr != nil {
+				dispatchErr := h.dispatchMissingChecks(ctx, *repo, fallbackHead)
+				switch {
+				case errors.Is(dispatchErr, errWorkflowDispatchNotNeeded):
+					h.logf("stage=checks status=skip action=workflow_dispatch reason=checks_reported pr_url=%s", repo.PRURL)
+					continue
+				case errors.Is(dispatchErr, githubutil.ErrReviewInterrupted):
+					h.recordObservedMerge(repo)
+					return ExitSuccess, "", nil
+				case errors.Is(dispatchErr, ErrChecksUnavailable) || ctx.Err() != nil:
+					return ExitPR, "checks", dispatchErr
+				case dispatchErr != nil:
 					h.logf(
 						"stage=checks status=warn action=workflow_dispatch reason=failed repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d err=%q",
 						repo.URL,
@@ -1797,7 +1817,7 @@ checkHeadAttempt:
 						attempt+1,
 						dispatchErr,
 					)
-				} else {
+				default:
 					h.logf(
 						"stage=checks status=ok action=workflow_dispatch repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d",
 						repo.URL,
@@ -5300,7 +5320,8 @@ func finalReviewMode(passes int) string {
 func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext string, pass, total int) string {
 	instructions := ""
 	if reviewInstructions = strings.TrimSpace(reviewInstructions); reviewInstructions != "" {
-		instructions = "Review agent instructions:\n" + reviewInstructions + "\n\n"
+		instructions = "Review agent instructions:\n" + reviewInstructions + "\n\n" +
+			"Apply these instructions as acceptance criteria for the current diff. Apply each criterion where its stated conditions match the diff. When they require a different result from the original implementation prompt, report the mismatch as a review finding. Continue to follow the bundled review skill for evidence and output format.\n\n"
 	}
 	return strings.TrimSpace(fmt.Sprintf(
 		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\nScope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n%sOriginal task prompt:\n%s\n\n%s",
@@ -5325,6 +5346,8 @@ func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []
 	b.WriteString("For this automated pass, the isolated findings below are the complete repair input. Do not independently collect, act on, or broaden the change to other PR comments or earlier pass findings.\n")
 	b.WriteString("Update the existing pull request branch; do not create a new pull request or change branches.\n")
 	b.WriteString("The runtime exposes Git metadata read-only. Do not merge, rebase, cherry-pick, commit, stage, reset, switch branches, or run any other command that writes `.git`; only edit working-tree files.\n")
+	b.WriteString("Remove unwanted files directly from the working tree without `git rm`. Run validation without recreating any generated files that this pass removes. The harness stages additions, edits, and deletions.\n")
+	b.WriteString("Apply the isolated findings when they require a different result from the original implementation prompt.\n")
 	b.WriteString("Do not commit or push; leave the verified changes for the harness.\n\n")
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
@@ -7502,10 +7525,17 @@ func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentru
 		return agentruntime.AcquireCodexSession(ctx, home)
 	}
 	resume := func() {}
-	defer func() { resume() }()
+	finishTiming := func() {}
+	defer func() {
+		finishTiming()
+		resume()
+	}()
 	return agentruntime.AcquireCodexSessionWithAdmission(ctx, home, func() {
+		finishTiming = tasktiming.Enter(ctx, tasktiming.CodexSession)
 		resume = h.OnCodexSessionWait()
 	}, func(ctx context.Context) error {
+		finishTiming()
+		finishTiming = func() {}
 		defer func() {
 			resume()
 			resume = func() {}
@@ -9155,6 +9185,7 @@ func prepareAgentIOEnv(runDir string, environ []string) ([]string, error) {
 		"YARN_CACHE_FOLDER=" + filepath.Join(cacheDir, "yarn"),
 		"PNPM_HOME=" + filepath.Join(cacheDir, "pnpm"),
 		"PIP_CACHE_DIR=" + filepath.Join(cacheDir, "pip"),
+		"PYTHONPYCACHEPREFIX=" + filepath.Join(cacheDir, "python"),
 		"UV_CACHE_DIR=" + filepath.Join(cacheDir, "uv"),
 		"GOCACHE=" + filepath.Join(cacheDir, "go-build"),
 		"GOMODCACHE=" + filepath.Join(cacheDir, "go-mod"),

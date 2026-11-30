@@ -29,6 +29,15 @@ func (e *RateLimitError) Error() string {
 }
 func (e *RateLimitError) Unwrap() error { return e.Cause }
 
+// WritePacingError reports a locally deferred write before it runs.
+type WritePacingError struct {
+	RetryAt time.Time
+}
+
+func (e *WritePacingError) Error() string {
+	return "Waiting for the shared GitHub write budget until " + e.RetryAt.UTC().Format(time.RFC3339Nano)
+}
+
 // Cooldown is shared by pollers using the same GitHub credentials. Pollers
 // retry on their normal ticks. Never replay a possibly mutating gh command.
 type Cooldown struct {
@@ -230,7 +239,7 @@ const (
 	slowWindow      = 15 * time.Minute
 )
 
-func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, write bool) (func(), error) {
+func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, write, deferPacedWrite bool) (func(), error) {
 	if ctx.Value(serialOwnerKey{}) == c {
 		return func() {}, nil
 	}
@@ -271,16 +280,21 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 		if discovery {
 			next = latestTime(next, c.discoveryNext)
 		}
+		now := c.clock()
+		writePaced := write && now.Before(c.writeNext)
 		if write {
 			next = latestTime(next, c.writeNext)
 		}
 		c.mu.Unlock()
-		if !c.clock().Before(next) {
+		if !now.Before(next) {
 			return release, nil
 		}
 		// Release the permit so a paced write or scan cannot hold up
 		// eligible reads or interactive work.
 		release()
+		if deferPacedWrite && writePaced {
+			return nil, &WritePacingError{RetryAt: next}
+		}
 		if ctx.Value(requestClassKey{}) == "issue_recovery" {
 			// A command that cannot start before its deadline has not
 			// attempted GitHub work. Keep the claim's retry budget intact.
@@ -294,11 +308,18 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 	}
 }
 
-// RunAfterWriteSlot runs a final check after write pacing admits the command.
+// RunAfterWriteSlot waits for write admission before running the final check and command.
 // The check and write share the permit so no local request can delay the write
 // between checking its precondition and sending it. Both requests are charged.
 func (c *Cooldown) RunAfterWriteSlot(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, check func(context.Context) error) (execx.Result, error) {
-	return c.run(ctx, runner, cmd, include, nil, check)
+	return c.run(ctx, runner, cmd, include, nil, check, false, 0)
+}
+
+// RunOrDeferAfterWriteSlot returns a retry time if a write is paced.
+// Once admitted, the final check and write share the permit and the write
+// receives its own execution timeout.
+func (c *Cooldown) RunOrDeferAfterWriteSlot(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, check func(context.Context) error, timeout time.Duration) (execx.Result, error) {
+	return c.run(ctx, runner, cmd, include, nil, check, true, timeout)
 }
 
 func (c *Cooldown) Run(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool) (execx.Result, error) {
@@ -310,7 +331,7 @@ func (c *Cooldown) Run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 			return c.runRESTPages(ctx, runner, cmd)
 		}
 	}
-	return c.run(ctx, runner, cmd, include, nil, nil)
+	return c.run(ctx, runner, cmd, include, nil, nil, false, 0)
 }
 
 func (c *Cooldown) runRESTPages(ctx context.Context, runner execx.Runner, cmd execx.Command) (execx.Result, error) {
@@ -323,7 +344,7 @@ func (c *Cooldown) runRESTPages(ctx context.Context, runner execx.Runner, cmd ex
 		seen[endpoint] = true
 		cmd.Args = []string{"api", endpoint}
 		var link string
-		result, err := c.run(ctx, runner, cmd, false, &link, nil)
+		result, err := c.run(ctx, runner, cmd, false, &link, nil, false, 0)
 		if err != nil {
 			return result, err
 		}
@@ -334,7 +355,7 @@ func (c *Cooldown) runRESTPages(ctx context.Context, runner execx.Runner, cmd ex
 	return execx.Result{Stdout: body.String()}, nil
 }
 
-func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, link *string, check func(context.Context) error) (execx.Result, error) {
+func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, link *string, check func(context.Context) error, deferPacedWrite bool, timeout time.Duration) (execx.Result, error) {
 	caller, _ := ctx.Value(requestClassKey{}).(string)
 	if caller == "" {
 		caller = "github_cli"
@@ -344,7 +365,7 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 	resource := commandResource(cmd)
 	write := !IsReadCommand(cmd)
 	if trace {
-		release, err := c.acquire(ctx, cmd, discovery, write)
+		release, err := c.acquire(ctx, cmd, discovery, write, deferPacedWrite)
 		if err != nil {
 			return execx.Result{}, err
 		}
@@ -393,6 +414,11 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 		cmd.Env = append(cmd.Env, "GH_DEBUG=api", "NO_COLOR=1")
 		cmd.OmitFailureDetails = true
 		ctx = context.WithValue(ctx, cliTraceKey{}, true)
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 	result, err := runner.Run(ctx, cmd)
 	var headers http.Header

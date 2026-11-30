@@ -259,6 +259,10 @@ func TestRunFallsBackToNoChecksWorkflowDispatchWhenRecreateStateLookupFails(t *t
 		{cmd: prCreateCommand(repoDir, cfg, branch), res: execx.Result{Stdout: prURL + "\n"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL), err: errors.New("pr view failed")},
+		{cmd: headCommitSHACommand(repoDir), res: execx.Result{Stdout: "abcdef123456"}},
+		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks}, err: errors.New("checks unavailable")},
+		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
+		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
 		{cmd: workflowDispatchCommand(repoDir, branch)},
 		{cmd: prChecksCommand(repoDir, prURL)},
 	}}
@@ -314,6 +318,10 @@ func TestRunFallsBackToNoChecksWorkflowDispatchWhenRecreateStateDecodeFails(t *t
 		{cmd: prCreateCommand(repoDir, cfg, branch), res: execx.Result{Stdout: prURL + "\n"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks + "\n"}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL), res: execx.Result{Stdout: `{`}},
+		{cmd: headCommitSHACommand(repoDir), res: execx.Result{Stdout: "abcdef123456"}},
+		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks}, err: errors.New("checks unavailable")},
+		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
+		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
 		{cmd: workflowDispatchCommand(repoDir, branch)},
 		{cmd: prChecksCommand(repoDir, prURL)},
 	}}
