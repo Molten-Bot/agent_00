@@ -171,8 +171,8 @@ func (h Harness) ensurePullRequestMergeable(
 			return ExitGit, "git", fmt.Errorf("cannot repair pull request conflicts: invalid base or mismatched head branch")
 		}
 		if repo.PRVerification != "" {
-			// A conflict reported for a lagging PR snapshot cannot establish
-			// that the published base conflicts with this head.
+			// GitHub can report stale mergeability even after the base SHA
+			// catches up. Confirm the published pair before starting repair.
 			commits, err := h.readDraftPatchState(ctx, *repo)
 			if errors.Is(err, githubutil.ErrReviewInterrupted) {
 				h.recordObservedMerge(repo)
@@ -188,25 +188,24 @@ func (h Harness) ensurePullRequestMergeable(
 			if commits.Head != state.HeadRefOID || baseBranch != repo.BaseBranch {
 				return ExitPR, "pr_verification", ErrDraftBaseMetadataPending
 			}
-			if commits.Base != base {
-				conflict, err := h.probeDraftGitConflict(ctx, *repo, base, commits.Head)
-				if ctx.Err() != nil {
-					return ExitPR, "pr_verification", ctx.Err()
-				}
-				if err != nil {
-					h.logf("stage=pr_verification status=waiting action=confirm_draft_conflict reason=git_probe_unavailable err=%q", err)
-					return ExitPR, "pr_verification", ErrDraftConflictPending
-				}
-				h.logf("stage=pr_verification status=ok action=probe_draft_conflict base=%s head=%s conflict=%t", base, commits.Head, conflict)
-				if !conflict {
-					if repo.ReviewedPatch != nil && repo.ReviewedPatch.commits.Base != base {
-						return ExitPR, "pr_verification", ErrDraftBaseChanged
-					}
-					h.logf("stage=pr_verification status=waiting action=confirm_draft_conflict reason=current_pair_merges_cleanly")
-					return ExitPR, "pr_verification", ErrDraftConflictPending
-				}
-			} else if commits.Mergeable == nil || *commits.Mergeable {
+			if commits.Base == base && (commits.Mergeable == nil || *commits.Mergeable) {
 				return ExitPR, "pr_verification", ErrDraftBaseMetadataPending
+			}
+			conflict, err := h.probeDraftGitConflict(ctx, *repo, base, commits.Head)
+			if ctx.Err() != nil {
+				return ExitPR, "pr_verification", ctx.Err()
+			}
+			if err != nil {
+				h.logf("stage=pr_verification status=waiting action=confirm_draft_conflict reason=git_probe_unavailable err=%q", err)
+				return ExitPR, "pr_verification", ErrDraftConflictPending
+			}
+			h.logf("stage=pr_verification status=ok action=probe_draft_conflict base=%s head=%s conflict=%t", base, commits.Head, conflict)
+			if !conflict {
+				if repo.ReviewedPatch != nil && repo.ReviewedPatch.commits.Base != base {
+					return ExitPR, "pr_verification", ErrDraftBaseChanged
+				}
+				h.logf("stage=pr_verification status=waiting action=confirm_draft_conflict reason=current_pair_merges_cleanly")
+				return ExitPR, "pr_verification", ErrDraftConflictPending
 			}
 			if !*commits.Draft {
 				if err := h.ensurePullRequestDraft(ctx, *repo, "pr_verification"); err != nil {

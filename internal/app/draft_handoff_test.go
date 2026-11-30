@@ -176,6 +176,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		largePatch             bool
 		advanceBaseOnRetry     bool
 		staleConflict          string
+		conflictBaseCurrent    bool
 		advanceHeadOnRetry     bool
 		legacyCheckpoint       bool
 		baseMoved              bool
@@ -256,6 +257,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver repair after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR},
 		{name: "repair retained draft despite stale base metadata", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR, staleConflict: "conflicting"},
 		{name: "wait on stale conflict hint for clean retained draft", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR, staleConflict: "clean"},
+		{name: "wait on stale conflict hint after draft base metadata catches up", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR, staleConflict: "clean", conflictBaseCurrent: true},
 		{name: "stop repairs at captured limit after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, repairStillHasFindings: true, delivery: true, wantExit: ExitPR},
 		{name: "restore early readiness while checks are pending", answer: localSuccess, change: true, earlyReady: true},
 		{name: "keep explicit draft after early readiness", answer: localSuccess, change: true, earlyReady: true, keepDraft: true},
@@ -733,8 +735,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.baseMoved {
 							liveBase = "different-base"
 						}
-						return execx.Result{Stdout: fmt.Sprintf(`{"base":%q,"head":%q,"baseRef":"main","headRef":%q,"state":"open","merged":%t,"draft":%t,"mergeable":true}`,
-							liveBase, api.head, branch, tc.mergedDuringEvidence && verifications > 0, draft)}, nil
+						metadataBase, mergeable := liveBase, true
+						if tc.conflictBaseCurrent && liveBase != base && api.head == retainedHead {
+							metadataBase, mergeable = base, false
+						}
+						return execx.Result{Stdout: fmt.Sprintf(`{"base":%q,"head":%q,"baseRef":"main","headRef":%q,"state":"open","merged":%t,"draft":%t,"mergeable":%t}`,
+							metadataBase, api.head, branch, tc.mergedDuringEvidence && verifications > 0, draft, mergeable)}, nil
 					case args == fmt.Sprintf("api repos/acme/repo/pulls/42/reviews/%d", api.review.ID):
 						if !hasGitHubCredential(cmd) {
 							return execx.Result{}, errors.New("private draft review requires authentication")
