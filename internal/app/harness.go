@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -255,8 +256,10 @@ type Harness struct {
 	IssuePRVerification string
 	// IssueChecksPRURL resumes verification on the already published issue PR.
 	IssueChecksPRURL string
-	GitHubCooldown   *githubutil.Cooldown
-	WaitForGitHub    bool
+	// IssueWatchedChecks preserves the scope of a timed-out watch across retries.
+	IssueWatchedChecks *githubutil.WatchedChecks
+	GitHubCooldown     *githubutil.Cooldown
+	WaitForGitHub      bool
 	// SaveIssuePublicationReady checkpoints agent acceptance before publication.
 	SaveIssuePublicationReady func(ready bool, verification string) error
 
@@ -1600,6 +1603,14 @@ checkHeadAttempt:
 		var fallbackHead string
 		// Check propagation and execution share one timing sample for this head.
 		poll := newCheckPoll("checks", repo.PRURL)
+		if repo.IssueClaimBranch {
+			poll.watched = make(map[string]bool)
+			if scope := h.IssueWatchedChecks; scope != nil && scope.Head == checkHead && repo.PRURL == h.IssueChecksPRURL {
+				for _, name := range scope.Names {
+					poll.watched[name] = true
+				}
+			}
+		}
 		poll.refreshMergeability = func(ctx context.Context) error {
 			return h.checkForPRConflict(ctx, *repo, checkHead)
 		}
@@ -1698,7 +1709,15 @@ checkHeadAttempt:
 				)
 				// Both watches query all checks. Required policy is verified separately on the current head.
 				watched, _ := latestCheckSnapshotFromText(checkRes.Stdout)
-				timedOutChecksPassing, timedOutChecksSummary, timedOutChecksErr := h.latestChecksAreAllPassing(ctx, *repo, false, watched.Pending...)
+				scope := watched.Pending
+				if poll.watched != nil {
+					scope = slices.Sorted(maps.Keys(poll.watched))
+				}
+				timedOutChecksPassing, timedOutChecksSummary, timedOutChecksErr := h.latestChecksAreAllPassing(ctx, *repo, false, checkHead, scope...)
+				var wait *WatchedChecksWait
+				if errors.As(timedOutChecksErr, &wait) {
+					return ExitPR, "checks", wait
+				}
 				if timedOutChecksErr != nil {
 					h.logf(
 						"stage=checks status=warn action=watch_timeout_snapshot reason=query_failed repo=%s repo_dir=%s pr_url=%s attempt=%d err=%q",
@@ -2122,6 +2141,7 @@ type prStateView struct {
 	URL            string `json:"url"`
 	Title          string `json:"title"`
 	State          string `json:"state"`
+	Mergeable      string `json:"mergeable"`
 	MergedAt       string `json:"mergedAt"`
 	IsDraft        bool   `json:"isDraft"`
 	BaseRefName    string `json:"baseRefName"`
@@ -6532,6 +6552,11 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 			}
 		}
 		lastPending = res
+		if poll.watched != nil {
+			for _, name := range snapshot.names {
+				poll.watched[name] = true
+			}
+		}
 		poll.waited = true
 		h.suspendWorkspace()
 		delay := poll.delay(h)
@@ -10514,19 +10539,34 @@ func (h Harness) reconcileChecksAfterFailure(ctx context.Context, repo repoWorks
 	return !snapshot.HasFailures && snapshot.AllPassing, snapshot.Summary, nil
 }
 
-func (h Harness) latestChecksAreAllPassing(ctx context.Context, repo repoWorkspace, requiredOnly bool, observedPending ...string) (bool, string, error) {
+func (h Harness) latestChecksAreAllPassing(ctx context.Context, repo repoWorkspace, requiredOnly bool, head string, watched ...string) (bool, string, error) {
 	snapshot, err := h.latestChecks(ctx, repo, requiredOnly)
 	if err != nil && !errors.Is(err, ErrChecksUnavailable) {
 		err = fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 	}
-	if err == nil && repo.IssueClaimBranch && !snapshot.AllPassing && !snapshot.HasFailures {
-		err = fmt.Errorf("%w: current check results are pending or missing", ErrChecksUnavailable)
-	}
-	if snapshot.AllPassing {
-		for _, name := range observedPending {
+	if err == nil && !snapshot.HasFailures {
+		var missing string
+		for _, name := range watched {
 			if !slices.Contains(snapshot.names, name) {
-				return false, snapshot.Summary, fmt.Errorf("%w: previously pending check %q is missing", ErrChecksUnavailable, name)
+				missing = name
+				break
 			}
+		}
+		if head != "" && len(watched) > 0 && (!snapshot.AllPassing || missing != "") {
+			if headErr := h.requireCheckHead(ctx, repo, head); headErr != nil {
+				return false, snapshot.Summary, errors.Join(ErrChecksUnavailable, headErr)
+			}
+			names := append(slices.Clone(watched), snapshot.names...)
+			slices.Sort(names)
+			return false, snapshot.Summary, &WatchedChecksWait{
+				Scope: githubutil.WatchedChecks{Head: head, Names: slices.Compact(names)}, Missing: missing,
+			}
+		}
+		if snapshot.AllPassing && missing != "" {
+			return false, snapshot.Summary, fmt.Errorf("%w: watched check %q is missing", ErrChecksUnavailable, missing)
+		}
+		if repo.IssueClaimBranch && !snapshot.AllPassing {
+			err = fmt.Errorf("%w: current check results are pending or missing", ErrChecksUnavailable)
 		}
 	}
 	return snapshot.AllPassing, snapshot.Summary, err

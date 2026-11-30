@@ -972,6 +972,44 @@ func TestIssueCheckRecoveryWaitsForRateResetThenResubmitsSameClaim(t *testing.T)
 	}
 }
 
+func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		reconcileOrAdmitTestIssue(t.Context(), s)
+		record := completeRecoveryRecord(t, s, localruntime.IssueChecksPending, 1)
+		record.State, record.UnlockPending = localruntime.IssueChecksPending, false
+		record.PRURL = "https://github.com/acme/repo/pull/42"
+		record.WatchedChecks = &githubutil.WatchedChecks{Head: "existing-commits", Names: []string{"CI", "Browser"}}
+		record.NextAttemptAt = time.Now().Add(15 * time.Second)
+		if err := s.IssueClaims.Save(record); err != nil {
+			t.Fatal(err)
+		}
+		f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+		submitted := make(chan config.Config, 1)
+		s.SubmitLocalPrompt = func(_ context.Context, body []byte) (string, error) {
+			var run config.Config
+			if err := json.Unmarshal(body, &run); err != nil {
+				return "", err
+			}
+			submitted <- run
+			return record.RequestID, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.runIssueRecovery(ctx)
+		select {
+		case run := <-submitted:
+			if time.Now().Before(record.NextAttemptAt) || *run.GitHubIssue.Claim != *record.Run.GitHubIssue.Claim ||
+				!reflect.DeepEqual(run.Workflow, record.Run.Workflow) {
+				t.Fatalf("idle recovery submitted early or changed task policy: %+v", run)
+			}
+		case <-time.After(75 * time.Second):
+			t.Fatal("idle recovery missed the scheduled check observation")
+		}
+	})
+}
+
 func TestIssueRecoveryOnlyUnlocksClaimAfterConfirmedMerge(t *testing.T) {
 	t.Parallel()
 	s, f := recoveryServer(t)

@@ -13,6 +13,12 @@ type StatusCheck struct {
 	Conclusion, State, Name, Context string
 }
 
+// WatchedChecks identifies the check scope observed on a retained PR head.
+type WatchedChecks struct {
+	Head  string   `json:"head"`
+	Names []string `json:"names"`
+}
+
 // CommitCheckNames reads both kinds of checks independently of the PR rollup.
 func CommitCheckNames(ctx context.Context, gh ReviewCommand, repo, head string) ([]string, error) {
 	prefix := "repos/" + repo + "/commits/" + url.PathEscape(head)

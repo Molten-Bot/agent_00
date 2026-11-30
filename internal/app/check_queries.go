@@ -383,12 +383,17 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 	if err != nil {
 		return err
 	}
+	var watched []string
+	if scope := h.IssueWatchedChecks; scope != nil && scope.Head == expected && repo.PRURL == h.IssueChecksPRURL {
+		watched = scope.Names
+	}
+	visible := make(map[string]bool, len(watched))
 	passing := make(map[string]bool, len(required))
 	for _, check := range checks {
 		if check.Name == githubutil.ReviewCheckName || check.Context == githubutil.ReviewCheckName {
 			continue
 		}
-		if !ready && !check.IsRequired {
+		if !ready && !check.IsRequired && len(watched) == 0 {
 			continue
 		}
 		name := check.Name
@@ -399,9 +404,10 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		if failed {
 			return fmt.Errorf("check %q failed on the current pull request head", name)
 		}
-		if ready && !passed {
+		if (ready || len(watched) > 0) && !passed {
 			return fmt.Errorf("%w: check %q is still pending on the reviewed head", ErrChecksUnavailable, name)
 		}
+		visible[name] = true
 		if !check.IsRequired {
 			continue
 		}
@@ -409,6 +415,11 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 			passed = passed && previous
 		}
 		passing[name] = passed
+	}
+	for _, name := range watched {
+		if !visible[name] {
+			return fmt.Errorf("%w: watched check %q is missing", ErrChecksUnavailable, name)
+		}
 	}
 	for _, name := range required {
 		if !passing[name] {

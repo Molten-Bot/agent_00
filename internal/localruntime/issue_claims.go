@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
@@ -78,6 +79,8 @@ type IssueClaimRecord struct {
 	CompletedPRVerification string `json:"completedPrVerification,omitempty"`
 
 	PRRecoveryBlocker string `json:"prRecoveryBlocker,omitempty"`
+
+	WatchedChecks *githubutil.WatchedChecks `json:"watchedChecks,omitempty"`
 
 	// Cross-instance workflow recovery must verify this reservation again before dispatch.
 	RequireReservationSHA bool `json:"requireReservationSha,omitempty"`

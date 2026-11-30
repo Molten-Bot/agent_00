@@ -18,6 +18,9 @@ import (
 )
 
 type issueExecutionContextKey struct{}
+
+const watchedChecksRetryDelay = 15 * time.Second
+
 type issueExecution struct {
 	store    *localruntime.IssueClaimStore
 	record   localruntime.IssueClaimRecord
@@ -256,14 +259,26 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 				record.PRURL = result.PRURL
 			}
 			var rate *githubutil.RateLimitError
+			var watched *app.WatchedChecksWait
+			if errors.Is(result.Err, app.ErrWatchedChecksHeadChanged) {
+				record.WatchedChecks = nil
+			}
+			if errors.As(result.Err, &watched) {
+				record.WatchedChecks = &watched.Scope
+			}
 			if errors.As(result.Err, &rate) {
 				record.NextAttemptAt = rate.RetryAt
 				record.Error = fmt.Sprintf("Waiting for GitHub quota. Retry after %s.", rate.RetryAt.UTC().Format(time.RFC3339))
+			} else if state == localruntime.IssueChecksPending && watched != nil && watched.Missing == "" {
+				record.NextAttemptAt = stoppedAt.Add(watchedChecksRetryDelay)
+				record.Error = fmt.Sprintf("Waiting for watched GitHub checks. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
 			} else {
 				record.Failures++
 				record.NextAttemptAt = e.policy.RetryDeadline(stoppedAt, record.ID, record.Failures, result.Err)
 				record.Error = fmt.Sprintf("Waiting for GitHub check verification. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
 			}
+		} else {
+			record.WatchedChecks = nil
 		}
 		if result.ReviewInterrupted && record.PRURL != "" {
 			record.State = localruntime.IssueStateMerged
@@ -323,6 +338,7 @@ func (e *issueExecution) configure(ctx context.Context, h *app.Harness) (context
 	h.GitHubCooldown = e.cooldown
 	if e.record.Outcome == localruntime.IssueChecksPending {
 		h.IssueChecksPRURL = e.record.PRURL
+		h.IssueWatchedChecks = e.record.WatchedChecks
 	}
 	onCheckout := h.OnCheckout
 	h.OnCheckout = func() {

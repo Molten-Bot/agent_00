@@ -27,7 +27,6 @@ var ErrDraftConflictPending = fmt.Errorf("%w: waiting to confirm mergeability ag
 
 type prMergeability struct {
 	prStateView
-	Mergeable string `json:"mergeable"`
 }
 
 func prMergeabilityCommand(repoDir, prURL string) execx.Command {
