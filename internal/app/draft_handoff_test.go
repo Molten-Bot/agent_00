@@ -189,6 +189,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
+		recoverReadyPR         bool
 		pacedDelivery          bool
 		noCI                   bool
 		lateCI                 bool
@@ -229,6 +230,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "deliver after create recovers an existing ready PR", answer: localSuccess, change: true, delivery: true, recoverReadyPR: true},
 		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
 		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
 		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
@@ -341,6 +343,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			api := &reviewAPIStub{t: t}
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
+			var publicationDraftWrites int
+			var createStarted time.Time
+			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
 			var fallbackDispatches, fallbackRechecks int
 			var pacedAt time.Time
@@ -452,12 +457,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					cmd.Args = append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, cmd.Args...)
 					res, err := (execx.OSRunner{}).Run(ctx, cmd)
-					if err == nil && ((tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) && strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
+					// A ready PR opens concurrently after the pre-push lookup.
+					openReadyPR := tc.recoverReadyPR && accepted && api.head == ""
+					if err == nil && (openReadyPR || (tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) &&
+						strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
 						head := git(remote, "rev-parse", branch)
 						if head != api.head {
 							headBeforeRepair, api.head = api.head, head
 						}
 						git(remote, "update-ref", "refs/pull/42/head", api.head)
+						if openReadyPR {
+							draft = false
+						}
 					}
 					return res, err
 				case "codex":
@@ -713,14 +724,22 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{}, nil
 					case strings.HasPrefix(args, "pr create "):
 						creates++
+						createStarted = now
 						if !slices.Contains(cmd.Args, "--draft") || !accepted || savedRequirement != wantRequirement {
 							t.Error("harness published before accepting the verification checkpoint as a draft")
 						}
-						draft = slices.Contains(cmd.Args, "--draft")
-						api.head = git(remote, "rev-parse", branch)
-						if api.head == base {
+						pushedHead := git(remote, "rev-parse", branch)
+						if pushedHead == base {
 							t.Error("draft opened before implementation was committed and pushed")
 						}
+						if tc.recoverReadyPR {
+							if api.head != pushedHead || draft {
+								t.Fatal("create conflict must recover a ready PR on the pushed head")
+							}
+							return execx.Result{Stderr: "a pull request already exists: " + prURL}, errors.New("exit status 1")
+						}
+						draft = slices.Contains(cmd.Args, "--draft")
+						api.head = pushedHead
 						git(remote, "update-ref", "refs/pull/42/head", api.head)
 						return execx.Result{Stdout: prURL}, nil
 					case strings.HasPrefix(args, "api --method POST repos/acme/repo/issues/42/"):
@@ -762,8 +781,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if tc.policyRepair && len(resolvedThreads) != len(threadIDs) {
 								t.Fatal("draft released before its findings were resolved")
 							}
-						} else if !draft {
-							draftRestorations++
+						} else {
+							if creates > 0 && !publicationReported {
+								publicationDraftWrites++
+								// Model the observed write pacing delay without sleeping.
+								now = now.Add(24 * time.Second)
+							}
+							if !draft {
+								draftRestorations++
+							}
 						}
 						draft = slices.Contains(cmd.Args, "--undo")
 						return execx.Result{}, nil
@@ -972,7 +998,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
-					case strings.Contains(args, "api repos/acme/repo/pulls?") && creates > 0:
+					case strings.Contains(args, "api repos/acme/repo/pulls?") && api.head != "":
 						return execx.Result{Stdout: fmt.Sprintf(`[{"html_url":%q,"title":"Issue","state":"open","head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}}]`, prURL, branch)}, nil
 					case strings.HasPrefix(args, "api "):
 						return execx.Result{Stdout: "[]"}, nil
@@ -981,6 +1007,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return execx.Result{}, fmt.Errorf("unexpected command %s %s", cmd.Name, args)
 			})
 			h := New(runner)
+			h.OnIssuePRPublished = func(url string) error {
+				if !publicationReported && !createStarted.IsZero() {
+					wantDraftWrites := 0
+					if tc.recoverReadyPR {
+						wantDraftWrites = 1
+					}
+					if url != prURL || !draft || publicationDraftWrites != wantDraftWrites || draftRestorations != wantDraftWrites {
+						t.Errorf("publication = %q, draft=%t, draft writes=%d, ready-to-draft transitions=%d, want %q, draft=true, draft writes=%d, transitions=%d",
+							url, draft, publicationDraftWrites, draftRestorations, prURL, wantDraftWrites, wantDraftWrites)
+					}
+					t.Logf("simulated create-to-publication time: %s", now.Sub(createStarted))
+				}
+				publicationReported = true
+				return nil
+			}
 			const verificationEstimate = 30 * time.Second
 			const verificationTimingKey = "acme/repo/checks"
 			h.CheckTimings = &CheckTimings{}
