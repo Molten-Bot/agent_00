@@ -188,6 +188,36 @@ func automationServer(t *testing.T, f *automationGitHub) Server {
 	return s
 }
 
+func TestIssueApprovalPolicyBlocksClaimAndSubmission(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		manual bool
+	}{{name: "workflow"}, {name: "manual", manual: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newAutomationGitHub()
+			s := automationServer(t, f)
+			recovery := localruntime.IssueRecoveryConfig{}
+			s.IssueRecovery = &recovery
+			run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, f.issue, "")
+			invalidPolicy := errors.New("fix or restore Codex approval policy file")
+			s.CheckIssueApprovalPolicy = func(context.Context, config.Config) error { return invalidPolicy }
+			settings, err := s.ReviewSettingsStatus(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if id, err := s.claimAndSubmitIssueMode(t.Context(), run, settings, "octocat", s.SubmitLocalPrompt, tc.manual); id != "" || !errors.Is(err, invalidPolicy) {
+				t.Fatalf("expected setup failure before admission, got id=%q err=%v", id, err)
+			}
+			records, err := s.IssueClaims.List()
+			if err != nil || len(records) != 0 || len(f.refs) != 0 || f.branch || len(f.submissions) != 0 {
+				t.Fatalf("invalid policy created a claim, remote ref, or submission: %v", err)
+			}
+		})
+	}
+}
+
 func TestIssueAutomationBacklogRestartAndMetadata(t *testing.T) {
 	t.Parallel()
 	f := newAutomationGitHub()

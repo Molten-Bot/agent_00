@@ -316,6 +316,11 @@ func (s Server) claimAndSubmitIssueMode(ctx context.Context, run config.Config, 
 	if issue.Claim != nil {
 		return "", errIssueRecoveryRequired
 	}
+	if s.CheckIssueApprovalPolicy != nil {
+		if err := s.CheckIssueApprovalPolicy(ctx, run); err != nil {
+			return "", err
+		}
+	}
 	if s.IssueRecovery != nil {
 		return s.admitDurableIssue(ctx, run, settings, login, submit)
 	}
@@ -1113,6 +1118,11 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	}
 	if err := s.applyDefaultExecution(&run); err != nil {
 		return issueRetryResult{}, http.StatusServiceUnavailable, err
+	}
+	if s.CheckIssueApprovalPolicy != nil {
+		if err := s.CheckIssueApprovalPolicy(ctx, run); err != nil {
+			return issueRetryResult{}, http.StatusServiceUnavailable, err
+		}
 	}
 	exclusion := remote.Claim.ExclusionLabel
 	if exclusion == "" && savedRun != nil {

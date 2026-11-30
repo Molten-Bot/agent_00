@@ -382,14 +382,8 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	agentStage := runtimeLogStage(runtime)
 
 	h.logf("stage=preflight status=start")
-	if runtime.Harness == agentruntime.HarnessCodex {
-		home, err := agentruntime.CodexHome(os.Environ())
-		if err == nil {
-			err = agentruntime.CheckCodexRules(home)
-		}
-		if err != nil {
-			return h.fail(ExitPreflight, "preflight", err, "")
-		}
+	if err := runtime.CheckApprovalPolicy(ctx, h.Runner); err != nil {
+		return h.fail(ExitPreflight, "preflight", err, "")
 	}
 	for _, cmd := range preflightCommandsWithRuntime(runtime) {
 		if _, err := h.runCommand(ctx, "preflight", cmd); err != nil {
@@ -1530,6 +1524,7 @@ func (h Harness) checkPublishedPullRequest(
 	}
 	attempt := 0
 	conflictDetected := false
+	var lastFallbackPR, lastFallbackHead string
 checkHeadAttempt:
 	for {
 		tasktiming.Set(ctx, tasktiming.Checks)
@@ -1577,6 +1572,7 @@ checkHeadAttempt:
 			checkSummary string
 		)
 		noReportBudget := maxPRChecksNoReportRetries * prChecksNoReportRetryDelay
+		var fallbackHead string
 		// Check propagation and execution share one timing sample for this head.
 		poll := newCheckPoll("checks", repo.PRURL)
 		poll.refreshMergeability = func(ctx context.Context) error {
@@ -1779,6 +1775,20 @@ checkHeadAttempt:
 				}
 			}
 			if noChecksReported && noReportRetry == 0 && h.IssueChecksPRURL == "" {
+				fallbackHead = checkHead
+				if fallbackHead == "" {
+					var err error
+					fallbackHead, err = h.currentHead(ctx, *repo)
+					if err != nil {
+						return ExitGit, "git", err
+					}
+				}
+			}
+			// Give native checks one polling interval to register before
+			// requesting a paced fallback write.
+			if noChecksReported && noReportRetry == 1 && fallbackHead != "" &&
+				(repo.PRURL != lastFallbackPR || fallbackHead != lastFallbackHead) {
+				lastFallbackPR, lastFallbackHead = repo.PRURL, fallbackHead
 				h.logf(
 					"stage=checks status=start action=workflow_dispatch reason=no_checks_reported repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d",
 					repo.URL,
@@ -1787,7 +1797,17 @@ checkHeadAttempt:
 					defaultCIWorkflowPath,
 					attempt+1,
 				)
-				if _, dispatchErr := h.runCommand(ctx, "checks", workflowDispatchCommand(repo.Dir, repo.Branch)); dispatchErr != nil {
+				dispatchErr := h.dispatchMissingChecks(ctx, *repo, fallbackHead)
+				switch {
+				case errors.Is(dispatchErr, errWorkflowDispatchNotNeeded):
+					h.logf("stage=checks status=skip action=workflow_dispatch reason=checks_reported pr_url=%s", repo.PRURL)
+					continue
+				case errors.Is(dispatchErr, githubutil.ErrReviewInterrupted):
+					h.recordObservedMerge(repo)
+					return ExitSuccess, "", nil
+				case errors.Is(dispatchErr, ErrChecksUnavailable) || ctx.Err() != nil:
+					return ExitPR, "checks", dispatchErr
+				case dispatchErr != nil:
 					h.logf(
 						"stage=checks status=warn action=workflow_dispatch reason=failed repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d err=%q",
 						repo.URL,
@@ -1797,7 +1817,7 @@ checkHeadAttempt:
 						attempt+1,
 						dispatchErr,
 					)
-				} else {
+				default:
 					h.logf(
 						"stage=checks status=ok action=workflow_dispatch repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d",
 						repo.URL,

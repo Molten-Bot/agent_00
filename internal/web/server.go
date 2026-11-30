@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
+	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/library"
@@ -130,6 +131,7 @@ type Server struct {
 	IssueExternalPrerequisiteFromLogs func(requestID, failure string) (reason string, matched bool)
 	IssueRepairs                      *localruntime.IssueRepairStore
 	IssueReady                        func(context.Context) error
+	CheckIssueApprovalPolicy          func(context.Context, config.Config) error
 	issueAutomation                   *issueAutomationState
 	gitHubRepos                       *gitHubRepoCache
 	issueRecoveryWake                 chan struct{}

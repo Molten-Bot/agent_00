@@ -741,6 +741,11 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 			return s.deferIssueRecord(record, err)
 		}
 	}
+	if record.Outcome == "" && s.CheckIssueApprovalPolicy != nil {
+		if err := s.CheckIssueApprovalPolicy(ctx, record.Run); err != nil {
+			return s.deferIssueRecord(record, err)
+		}
+	}
 	lock.Close()
 	lock = nil
 	if record.Outcome == "" {
