@@ -463,6 +463,7 @@ func TestGitHubPollingAndHeadBoundMerge(t *testing.T) {
 	}
 	w := definition("one")
 	w.Merge.DeleteBranch = true
+	w.Merge.RequireApproval = false
 	run := Run{Workflow: w, Item: items[1], PRURL: "https://github.com/acme/repo/pull/2", MergeHead: "abc"}
 	if err = g.Merge(t.Context(), run); !errors.Is(err, githubutil.ErrReviewThreadsPending) {
 		t.Fatalf("merge with unresolved finding = %v", err)

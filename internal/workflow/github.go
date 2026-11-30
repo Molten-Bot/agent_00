@@ -36,15 +36,16 @@ func (g GitHub) command(ctx context.Context, args ...string) (string, error) {
 }
 
 func (g GitHub) commandAfterWriteSlot(ctx context.Context, check func(context.Context) error, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
+	const commandTimeout = 45 * time.Second
 	cmd := execx.Command{Name: "gh", Args: args}
 	var r execx.Result
 	var err error
 	if check == nil {
+		ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+		defer cancel()
 		r, err = g.Cooldown.Run(ctx, g.Runner, cmd, g.Cooldown != nil)
 	} else {
-		r, err = g.Cooldown.RunAfterWriteSlot(ctx, g.Runner, cmd, g.Cooldown != nil, check)
+		r, err = g.Cooldown.RunAfterWriteSlot(ctx, g.Runner, cmd, g.Cooldown != nil, check, commandTimeout)
 	}
 	if err != nil {
 		return "", fmt.Errorf("GitHub %s: %w", args[0], err)
@@ -434,7 +435,12 @@ func (g GitHub) confirmNoCI(ctx context.Context, repo, base string) (bool, error
 	return len(names) == 0 && err == nil, err
 }
 
-var errMergePending = errors.New("GitHub did not confirm the pull request merged")
+var (
+	errMergePending        = errors.New("GitHub did not confirm the pull request merged")
+	errMergeDraft          = errors.New("Waiting for pull request to leave draft")
+	errMergeChecksPending  = errors.New("Waiting for successful checks")
+	errMergeWorkflowPaused = errors.New("Workflow changed or was disabled before merge")
+)
 
 func (g GitHub) CheckReviewBase(ctx context.Context, receipt githubutil.ReviewReceipt) error {
 	return githubutil.VerifyReviewBase(githubutil.WithCaller(ctx, "workflow_review"), g.command, receipt)
@@ -450,7 +456,6 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 		return err
 	}
 	var receipt *githubutil.ReviewReceipt
-	mergeCommand := g.command
 	if r.requiresReview() || appID > 0 {
 		receipt = r.cleanReviewReceipt(r.Outcome)
 		if receipt == nil || receipt.Head != r.MergeHead {
@@ -459,32 +464,30 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 		if r.isDraftHandoff(receipt) && (receipt.Base == "" || receipt.BaseBranch == "") {
 			return githubutil.ErrReviewBaseChanged
 		}
-		if err := githubutil.VerifyPublishedReviewCheck(ctx, g.command, *receipt); err != nil {
+	}
+	checked := false
+	mergeCommand := func(ctx context.Context, args ...string) (string, error) {
+		return g.commandAfterWriteSlot(ctx, func(ctx context.Context) error {
+			err := g.verifyMerge(ctx, r, receipt)
+			checked = err == nil
 			return err
-		}
-		if err := githubutil.VerifyReviewMergeGate(ctx, g.command, *receipt, r.Workflow.Merge.RequireApproval, r.Workflow.Merge.DeleteBranch); err != nil {
-			return err
-		}
-		if receipt.Base != "" || receipt.BaseBranch != "" {
-			mergeCommand = func(ctx context.Context, args ...string) (string, error) {
-				return g.commandAfterWriteSlot(ctx, func(ctx context.Context) error {
-					return githubutil.VerifyReviewBase(ctx, g.command, *receipt)
-				}, args...)
-			}
-		}
-		if !r.Workflow.Merge.DeleteBranch {
-			err := githubutil.MergeReviewedHead(ctx, mergeCommand, *receipt, r.Workflow.Merge.Method)
+		}, args...)
+	}
+	classifyFailure := func(err error) error {
+		if checked {
 			return g.classifyMergeFailure(ctx, receipt, err)
 		}
-	} else if err := githubutil.VerifyReviewThreads(ctx, g.command, r.PRURL, r.MergeHead); err != nil {
 		return err
+	}
+	if receipt != nil && !r.Workflow.Merge.DeleteBranch {
+		return classifyFailure(githubutil.MergeReviewedHead(ctx, mergeCommand, *receipt, r.Workflow.Merge.Method))
 	}
 	args := []string{"pr", "merge", r.PRURL, "--repo", r.Item.Repository, "--" + r.Workflow.Merge.Method, "--match-head-commit", r.MergeHead}
 	if r.Workflow.Merge.DeleteBranch {
 		args = append(args, "--delete-branch")
 	}
 	if _, err = mergeCommand(ctx, args...); err != nil {
-		return g.classifyMergeFailure(ctx, receipt, err)
+		return classifyFailure(err)
 	}
 	raw, err := g.command(ctx, "pr", "view", r.PRURL, "--repo", r.Item.Repository, "--json", "state")
 	if err != nil {
@@ -502,6 +505,49 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 	default:
 		return errors.Join(errMergePending, errAppMergeVerificationPending)
 	}
+}
+
+func (g GitHub) verifyMerge(ctx context.Context, r Run, receipt *githubutil.ReviewReceipt) error {
+	// Merge eligibility can change while another worker holds the write budget.
+	i, err := g.inspect(ctx, r.Item.Repository, r.PRURL, ScanNeeds{Checks: true, Reviews: receipt == nil})
+	switch {
+	case err != nil:
+		return err
+	case i.Merged:
+		return githubutil.ErrReviewInterrupted
+	case !i.Open:
+		return fmt.Errorf("pull request is closed")
+	case i.HeadSHA != r.MergeHead:
+		return githubutil.ErrReviewHeadChanged
+	case i.Draft:
+		return errMergeDraft
+	case i.ReviewDecision == "CHANGES_REQUESTED":
+		return githubutil.ErrReviewChangesRequested
+	case !i.ChecksPassed:
+		return errMergeChecksPending
+	}
+	if receipt == nil {
+		if r.Workflow.Merge.RequireApproval && !i.HumanApproved {
+			return githubutil.ErrReviewApprovalPending
+		}
+		if err := githubutil.VerifyReviewThreads(ctx, g.command, r.PRURL, r.MergeHead); err != nil {
+			return err
+		}
+	} else {
+		if err := githubutil.VerifyPublishedReviewCheck(ctx, g.command, *receipt); err != nil {
+			return err
+		}
+		if err := githubutil.VerifyReviewMergeGate(ctx, g.command, *receipt, r.Workflow.Merge.RequireApproval, r.Workflow.Merge.DeleteBranch); err != nil {
+			return err
+		}
+		if err := githubutil.VerifyReviewBase(ctx, g.command, *receipt); err != nil {
+			return err
+		}
+	}
+	if r.mergeAllowed != nil && !r.mergeAllowed() {
+		return errMergeWorkflowPaused
+	}
+	return nil
 }
 
 func (g GitHub) classifyMergeFailure(ctx context.Context, receipt *githubutil.ReviewReceipt, err error) error {
