@@ -97,21 +97,11 @@ func (s *Server) recordLinkedIssueAppMerge(repository string, pr workflow.Item) 
 		return nil
 	}
 	records, listErr := s.IssueClaims.List()
-	latest := make(map[string]localruntime.IssueClaimRecord)
-	for _, record := range records {
-		issue := record.Run.GitHubIssue
-		if !githubutil.RepositoryMatches(issue.Repository, repo) {
-			continue
-		}
-		key := localruntime.IssueExecutionKey(issue)
-		if previous, exists := latest[key]; !exists || compareIssueTaskAttempts(record, previous) > 0 {
-			latest[key] = record
-		}
-	}
 	var matched bool
 	var problems []error
-	for _, record := range latest {
-		if !strings.EqualFold(s.knownIssuePR(record), pr.URL) {
+	for _, record := range records {
+		if !githubutil.RepositoryMatches(record.Run.GitHubIssue.Repository, repo) ||
+			!strings.EqualFold(s.knownIssuePR(record), pr.URL) {
 			continue
 		}
 		matched = true

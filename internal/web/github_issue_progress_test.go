@@ -323,10 +323,13 @@ func TestRecordIssueMergeFromSeparatePRWorkflow(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, repo, prURL    string
+		retryPRURL           string
 		byApp, observedFirst bool
 		wantMerged           bool
 	}{
 		{name: "app merge", byApp: true, wantMerged: true},
+		{name: "older attempt owns merged PR", retryPRURL: "https://github.com/acme/repo/pull/43", byApp: true, wantMerged: true},
+		{name: "both attempts link to merged PR", retryPRURL: "https://github.com/acme/repo/pull/42", byApp: true, wantMerged: true},
 		{name: "app receipt after observation", byApp: true, observedFirst: true, wantMerged: true},
 		{name: "operator merge", observedFirst: true, wantMerged: true},
 		{name: "same branch different PR", prURL: "https://github.com/acme/repo/pull/43", byApp: true},
@@ -343,6 +346,20 @@ func TestRecordIssueMergeFromSeparatePRWorkflow(t *testing.T) {
 			record.NextAttemptAt = time.Now().Add(time.Hour)
 			if err := s.IssueClaims.Save(record); err != nil {
 				t.Fatal(err)
+			}
+			var retryID string
+			if tc.retryPRURL != "" {
+				retry, err := s.IssueClaims.Load(record.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				retryID = strings.Repeat("b", 32)
+				retry.ID, retry.RequestID, retry.PRURL = retryID, "retry-worker", tc.retryPRURL
+				retry.Run.GitHubIssue.Claim.ID = retryID
+				retry.Run.GitHubIssue.Claim.Attempt++
+				if err := s.IssueClaims.Save(retry); err != nil {
+					t.Fatal(err)
+				}
 			}
 			pr := workflow.Item{URL: record.PRURL, Merged: true, MergedAt: time.Now().UTC(),
 				HeadBranch: record.Run.GitHubIssue.Claim.Branch}
@@ -371,6 +388,17 @@ func TestRecordIssueMergeFromSeparatePRWorkflow(t *testing.T) {
 				got.PRURL != record.PRURL || got.RequestID != record.RequestID || got.ReviewDetail != record.ReviewDetail ||
 				(tc.wantMerged && (got.Outcome != "completed" || !got.PRMergedAt.Equal(pr.MergedAt) || !got.NextAttemptAt.IsZero())) {
 				t.Fatalf("unexpected issue merge receipt: %+v", got)
+			}
+			if retryID != "" {
+				retry, err := s.IssueClaims.Load(retryID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantRetryMerged := tc.retryPRURL == pr.URL
+				if retry.PRURL != tc.retryPRURL || retry.PRMerged() != wantRetryMerged || retry.PRMergedByApp != wantRetryMerged ||
+					(wantRetryMerged && !retry.PRMergedAt.Equal(pr.MergedAt)) {
+					t.Fatalf("unexpected retry merge receipt: %+v", retry)
+				}
 			}
 		})
 	}
