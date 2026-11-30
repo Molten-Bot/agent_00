@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,9 +13,138 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
+func mergedIssueWithIncompleteEvidence(record localruntime.IssueClaimRecord, mergedAt time.Time) localruntime.IssueClaimRecord {
+	record.State, record.Outcome = localruntime.IssueStateMergedUnverified, "completed"
+	record.PRURL = "https://github.com/acme/repo/pull/42"
+	record.PRAlreadyMerged, record.PRMergedAt = true, mergedAt.UTC()
+	record.LabelAdded = false
+	record.VerifiedAt = time.Time{}
+	record.PRVerification = "check draft evidence"
+	record.RunError = "draft verification failed"
+	record.ReviewRequired = true
+	record.ReviewDetail = "Review findings remain in history"
+	return record
+}
+
+func TestIssueRetentionPrunesMergedWorkspaceWithIncompleteEvidence(t *testing.T) {
+	t.Parallel()
+	store, record := lifecycleRecord(t)
+	base := filepath.Dir(store.Root)
+	repairs := &localruntime.IssueRepairStore{Root: filepath.Join(base, "issue-repairs")}
+	now := time.Now()
+	record = mergedIssueWithIncompleteEvidence(record, now.Add(-2*issueEvidenceRetention))
+	record.WorkspaceDir = filepath.Join(base, "issue-workspaces", record.ID)
+	if err := store.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Load(record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logRoot := filepath.Join(base, "logs", ".log")
+	logDir, _ := taskLogDir(logRoot, record.RequestID)
+	checkout := filepath.Join(record.WorkspaceDir, "repo", "cache")
+	evidence := []string{
+		filepath.Join(logDir, logFileName), filepath.Join(logDir, taskTimingLogFileName),
+		filepath.Join(record.WorkspaceDir, "review-pass.pending.json"),
+		filepath.Join(record.WorkspaceDir, "review-repair.json"),
+	}
+	for _, path := range append([]string{checkout}, evidence...) {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := workflow.SaveReviewOutcome(base, record.RequestID, workflow.Outcome{Status: workflow.OutcomeReviewPending}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retainIssueEvidence(t.Context(), store, repairs, logRoot, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(checkout); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("checkout remains after confirmed merge: %v", err)
+	}
+	for _, path := range evidence {
+		if body, err := os.ReadFile(path); err != nil || string(body) != "saved" {
+			t.Errorf("lost audit evidence at %s: %v", path, err)
+		}
+	}
+	if outcome, err := workflow.LoadReviewOutcome(base, record.RequestID); err != nil || outcome.Status != workflow.OutcomeReviewPending {
+		t.Errorf("lost archived review outcome: %v", err)
+	}
+	if after, err := store.Load(record.ID); err != nil || !reflect.DeepEqual(before, after) {
+		t.Errorf("retention changed the persisted claim: %v", err)
+	}
+}
+
+func TestIssueRetentionPrunesWorkspaceInheritedByMergedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		protectAttempt func(*localruntime.IssueClaimRecord)
+	}{
+		{name: "superseded attempt"},
+		{name: "pending verification", protectAttempt: func(record *localruntime.IssueClaimRecord) {
+			record.PRVerification = "pending draft verification"
+		}},
+		{name: "worker termination uncertain", protectAttempt: func(record *localruntime.IssueClaimRecord) {
+			record.ProcessUncertain = true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, previous := lifecycleRecord(t)
+			base := filepath.Dir(store.Root)
+			repairs := &localruntime.IssueRepairStore{Root: filepath.Join(base, "issue-repairs")}
+			logRoot := filepath.Join(base, "logs", ".log")
+			now := time.Now()
+			previous.State, previous.Outcome, previous.LabelAdded = "blocked", "error", false
+			previous.WorkspaceDir = filepath.Join(base, "issue-workspaces", previous.ID)
+			retry := mergedIssueWithIncompleteEvidence(previous, now.Add(-2*issueEvidenceRetention))
+			retry.ID = strings.Repeat("b", 32)
+			retry.RequestID = "issue-" + retry.ID
+			issue, claim := *previous.Run.GitHubIssue, *previous.Run.GitHubIssue.Claim
+			claim.ID = retry.ID
+			claim.Attempt++
+			issue.Claim = &claim
+			retry.Run.GitHubIssue = &issue
+			if tc.protectAttempt != nil {
+				tc.protectAttempt(&previous)
+			}
+			logDir, _ := taskLogDir(logRoot, previous.RequestID)
+			checkout := filepath.Join(previous.WorkspaceDir, "repo", "cache")
+			timing := filepath.Join(logDir, taskTimingLogFileName)
+			for _, path := range []string{checkout, timing} {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, record := range []localruntime.IssueClaimRecord{previous, retry} {
+				if err := store.Save(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := retainIssueEvidence(t.Context(), store, repairs, logRoot, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(checkout); tc.protectAttempt == nil && !errors.Is(err, os.ErrNotExist) ||
+				tc.protectAttempt != nil && err != nil {
+				t.Errorf("checkout stat = %v, want protected=%t", err, tc.protectAttempt != nil)
+			}
+			if body, err := os.ReadFile(timing); err != nil || string(body) != "saved" {
+				t.Errorf("lost prior attempt timing: %v", err)
+			}
+		})
+	}
+}
+
 func TestIssueRetentionBothLayouts(t *testing.T) {
 	t.Parallel()
-	store, fulfilled := lifecycleRecord(t)
+	store, template := lifecycleRecord(t)
 	repairs := &localruntime.IssueRepairStore{Root: t.TempDir()}
 	base := filepath.Dir(store.Root)
 	queue := filepath.Join(base, "issue-queue")
@@ -40,7 +170,7 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 		}
 	}
 	claim := func(ch string, number int, state, outcome, control string) localruntime.IssueClaimRecord {
-		r := fulfilled
+		r := template
 		r.ID = strings.Repeat(ch, 32)
 		r.RequestID = "issue-" + r.ID
 		r.State, r.Outcome, r.Control = state, outcome, control
@@ -55,7 +185,7 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 		return filepath.Join(root, id, "repo", "cache")
 	}
 
-	fulfilled = claim("a", 1, "fulfilled", "completed", "")
+	merged := mergedIssueWithIncompleteEvidence(claim("a", 1, "fulfilled", "completed", ""), now)
 	failed := claim("b", 2, "blocked", "error", "")
 	stopped := claim("c", 3, "blocked", "stopped", "stopped")
 	retrying := claim("d", 4, "retry_wait", "error", "")
@@ -65,10 +195,10 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 	stoppedSuccessor := claim("1", 3, "fulfilled", "completed", "")
 	stoppedSuccessor.Run.GitHubIssue.Claim.Attempt++
 	active := claim("2", 7, "running", "", "")
-	active.WorkspaceDir = filepath.Join(roots[0], fulfilled.ID)
+	active.WorkspaceDir = filepath.Join(roots[0], merged.ID)
 	unresolvedStop := claim("3", 8, "blocked", "stopped", "stopped")
 	unknown := strings.Repeat("9", 32)
-	for _, r := range []localruntime.IssueClaimRecord{fulfilled, failed, stopped, stoppedSuccessor, review, verifying} {
+	for _, r := range []localruntime.IssueClaimRecord{merged, failed, stopped, stoppedSuccessor, review, verifying} {
 		if err := store.Save(r); err != nil {
 			t.Fatal(err)
 		}
@@ -79,7 +209,7 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 		}
 	}
 	for _, root := range roots {
-		for _, id := range []string{fulfilled.ID, failed.ID, stopped.ID, retrying.ID, review.ID, verifying.ID, active.ID, unresolvedStop.ID, unknown} {
+		for _, id := range []string{merged.ID, failed.ID, stopped.ID, retrying.ID, review.ID, verifying.ID, active.ID, unresolvedStop.ID, unknown} {
 			write(cache(root, id))
 		}
 	}
@@ -109,7 +239,7 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 	}
 	for _, root := range roots {
 		check(cache(root, stopped.ID), false)
-		for _, id := range []string{fulfilled.ID, failed.ID, retrying.ID, review.ID, verifying.ID, active.ID, unresolvedStop.ID, unknown} {
+		for _, id := range []string{merged.ID, failed.ID, retrying.ID, review.ID, verifying.ID, active.ID, unresolvedStop.ID, unknown} {
 			check(cache(root, id), true)
 		}
 	}
