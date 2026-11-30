@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -366,9 +367,15 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		return h.fail(ExitConfig, "config", err, "")
 	}
 	if runtime.Harness == agentruntime.HarnessCodex {
-		home, err := agentruntime.CodexHome(os.Environ())
-		if err == nil {
-			err = agentruntime.CheckCodexAuthentication(home)
+		var err error
+		if agentruntime.CodexAPIKeyMode() {
+			err = agentruntime.CheckCodexAPIKey()
+		} else {
+			var home string
+			home, err = agentruntime.CodexHome(os.Environ())
+			if err == nil {
+				err = agentruntime.CheckCodexAuthentication(home)
+			}
 		}
 		if err != nil {
 			return h.fail(ExitAuth, "auth", err, "")
@@ -6287,6 +6294,21 @@ func (h Harness) step(step string) {
 }
 
 func (h Harness) runCommandUnchecked(ctx context.Context, phase string, cmd execx.Command) (result execx.Result, runErr error) {
+	redact := func(text string) string { return text }
+	if agentruntime.CodexAPIKeyMode() {
+		if len(cmd.Env) == 0 {
+			cmd.Env = os.Environ()
+		}
+		cmd.Env = environWithoutKeys(cmd.Env, "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN")
+		if phase == "codex" && cmd.OmitFailureDetails {
+			key, _ := environValue(cmd.Env, "CODEX_API_KEY")
+			if key != "" {
+				redact = func(text string) string { return redactCodexAPIKey(text, key) }
+			}
+		} else {
+			cmd.Env = environWithoutKeys(cmd.Env, "CODEX_API_KEY")
+		}
+	}
 	if os.Getenv(reviewCheckTokenEnv) != "" {
 		if len(cmd.Env) == 0 {
 			cmd.Env = os.Environ()
@@ -6324,6 +6346,7 @@ func (h Harness) runCommandUnchecked(ctx context.Context, phase string, cmd exec
 		var stdoutBuf strings.Builder
 		var stderrBuf strings.Builder
 		streamOnLine := func(stream, line string) {
+			line = redact(line)
 			onLine(stream, line)
 			switch stream {
 			case "stdout":
@@ -6337,12 +6360,14 @@ func (h Harness) runCommandUnchecked(ctx context.Context, phase string, cmd exec
 		finishAgent := tasktiming.StartAgent(ctx)
 		res, err = streamRunner.RunStream(ctx, cmd, streamOnLine)
 		finishAgent()
-		res.Stdout = mergeStreamedOutput(res.Stdout, stdoutBuf.String())
-		res.Stderr = mergeStreamedOutput(res.Stderr, stderrBuf.String())
+		res.Stdout = mergeStreamedOutput(redact(res.Stdout), stdoutBuf.String())
+		res.Stderr = mergeStreamedOutput(redact(res.Stderr), stderrBuf.String())
 	} else {
 		finishAgent := tasktiming.StartAgent(ctx)
 		res, err = h.Runner.Run(ctx, cmd)
 		finishAgent()
+		res.Stdout = redact(res.Stdout)
+		res.Stderr = redact(res.Stderr)
 		output := res
 		if includesHeaders || trace {
 			output.Stdout = ""
@@ -6352,6 +6377,9 @@ func (h Harness) runCommandUnchecked(ctx context.Context, phase string, cmd exec
 	}
 
 	if err != nil {
+		if sanitized := redact(err.Error()); sanitized != err.Error() {
+			err = errors.New(sanitized)
+		}
 		if cmd.Name == "git" && len(cmd.Args) > 0 && cmd.Args[0] == "push" {
 			detail := strings.ToLower(res.Stderr + "\n" + res.Stdout)
 			if strings.Contains(detail, "github push protection") || strings.Contains(detail, "push cannot contain secrets") {
@@ -7532,6 +7560,7 @@ func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentru
 		resume()
 	}()
 	return agentruntime.AcquireCodexSessionWithAdmission(ctx, home, func() {
+		h.logf("stage=codex status=waiting action=acquire_auth_session reason=shared_login_busy")
 		finishTiming = tasktiming.Enter(ctx, tasktiming.CodexSession)
 		resume = h.OnCodexSessionWait()
 	}, func(ctx context.Context) error {
@@ -7545,6 +7574,8 @@ func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentru
 	})
 }
 
+var activeCodexExecutions atomic.Int64
+
 func (h Harness) runCodexWithHeartbeat(
 	ctx context.Context,
 	runtime agentruntime.Runtime,
@@ -7552,6 +7583,7 @@ func (h Harness) runCodexWithHeartbeat(
 	opts codexRunOptions,
 	invocation agentInvocationLogMetadata,
 ) (execx.Result, error) {
+	apiKeyMode := runtime.Harness == agentruntime.HarnessCodex && agentruntime.CodexAPIKeyMode()
 	if h.resolveTaskModel != nil {
 		selection, err := h.resolveTaskModel()
 		if err != nil {
@@ -7559,18 +7591,26 @@ func (h Harness) runCodexWithHeartbeat(
 		}
 		opts.Model, opts.ReasoningEffort = selection.Model, selection.Effort
 	}
+	if apiKeyMode {
+		isolated, cleanup, err := agentruntime.PrepareCodexAPIInvocation(opts, true)
+		if err != nil {
+			return execx.Result{}, err
+		}
+		defer cleanup()
+		opts = isolated
+	}
 	cmd, err := agentCommandWithOptions(runtime, targetDir, prompt, opts)
 	if err != nil {
 		return execx.Result{}, err
 	}
 
-	if runtime.Harness == agentruntime.HarnessCodex {
+	if runtime.Harness == agentruntime.HarnessCodex && !apiKeyMode {
 		home, err := agentruntime.CodexHome(cmd.Env)
 		if err != nil {
 			return execx.Result{}, err
 		}
 		if h.OnCodexSessionWait == nil {
-			h.logf("stage=codex status=waiting action=acquire_auth_session%s", invocation.logFieldsSuffix())
+			h.logf("stage=codex status=waiting action=acquire_auth_session reason=shared_login_slot%s", invocation.logFieldsSuffix())
 		}
 		release, err := h.acquireCodexSession(ctx, home)
 		if err != nil {
@@ -7612,8 +7652,21 @@ func (h Harness) runCodexWithHeartbeat(
 	if invocation.elapsed != nil {
 		defer func() { *invocation.elapsed = time.Since(start) }()
 	}
+	run := func() (execx.Result, error) {
+		if runtime.Harness == agentruntime.HarnessCodex {
+			mode := "device-login"
+			if apiKeyMode {
+				mode = "api-key"
+			}
+			h.logf("event=codex_execution status=start auth_mode=%s active_codex=%d%s", mode, activeCodexExecutions.Add(1), invocation.logFieldsSuffix())
+			defer func() {
+				h.logf("event=codex_execution status=finish auth_mode=%s active_codex=%d%s", mode, activeCodexExecutions.Add(-1), invocation.logFieldsSuffix())
+			}()
+		}
+		return h.runCommand(tasktiming.AgentCommand(runCtx), agentStage, cmd)
+	}
 	go func() {
-		runRes, runErr := h.runCommand(tasktiming.AgentCommand(runCtx), agentStage, cmd)
+		runRes, runErr := run()
 		done <- codexRunResult{res: runRes, err: runErr}
 	}()
 
@@ -7638,7 +7691,12 @@ func (h Harness) runCodexWithHeartbeat(
 				(agentruntime.ClaudeAuthenticationFailure(run.res.Stdout) || agentruntime.ClaudeAuthenticationFailure(run.res.Stderr)) {
 				return run.res, agentruntime.ErrClaudeAuthRequired
 			}
-			if runtime.Harness == agentruntime.HarnessCodex && codexInvocationAuthenticationFailed(run.res, run.err) {
+			if apiKeyMode && codexInvocationAPIKeyRejected(run.res, run.err) {
+				key, _ := environValue(cmd.Env, "CODEX_API_KEY")
+				agentruntime.RecordCodexAPIKeyRejection(key)
+				return execx.Result{}, agentruntime.ErrCodexAPIKeyRejected
+			}
+			if runtime.Harness == agentruntime.HarnessCodex && !apiKeyMode && codexInvocationAuthenticationFailed(run.res, run.err) {
 				home, _ := agentruntime.CodexHome(cmd.Env)
 				stateErr := agentruntime.MarkCodexAuthenticationRequired(home)
 				return run.res, errors.Join(agentruntime.ErrCodexAuthRequired, stateErr)
@@ -7778,6 +7836,40 @@ func codexInvocationAuthenticationFailed(res execx.Result, err error) bool {
 		}
 	}
 	return false
+}
+
+func codexInvocationAPIKeyRejected(res execx.Result, err error) bool {
+	if err == nil {
+		return false
+	}
+	for line := range strings.Lines(res.Stderr) {
+		if strings.HasPrefix(strings.TrimSpace(line), "ERROR:") && agentruntime.CodexAPIKeyRejection(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactCodexAPIKey(text, key string) string {
+	text = strings.ReplaceAll(text, key, "[redacted]")
+	if !agentruntime.CodexAPIKeyRejection(text) {
+		return text
+	}
+	var sanitized strings.Builder
+	for line := range strings.Lines(text) {
+		// Provider rejection diagnostics can include a masked key.
+		diagnostic := strings.TrimSpace(line)
+		if (strings.HasPrefix(diagnostic, "ERROR:") || strings.HasPrefix(diagnostic, "warning: Falling back from WebSockets")) &&
+			agentruntime.CodexAPIKeyRejection(line) {
+			sanitized.WriteString("ERROR: Codex API key rejected (invalid_api_key)")
+			if strings.HasSuffix(line, "\n") {
+				sanitized.WriteByte('\n')
+			}
+		} else {
+			sanitized.WriteString(line)
+		}
+	}
+	return sanitized.String()
 }
 
 func (h Harness) agentStageTimeout() time.Duration {
@@ -9160,6 +9252,9 @@ func prepareAgentIOEnv(runDir string, environ []string) ([]string, error) {
 	// Codex owns persistent auth, configuration, skills and token rotation. Never
 	// clone its auth cache into a task worktree or discard a refreshed generation.
 	environ = environWithoutKeys(environ, reviewCheckTokenEnv)
+	if agentruntime.CodexAPIKeyMode() {
+		environ = environWithoutKeys(environ, "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
+	}
 	codexConfigDir, err := agentruntime.CodexHome(environ)
 	if err != nil {
 		return nil, err

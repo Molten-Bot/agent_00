@@ -515,8 +515,8 @@ does not enable signing; the saved Settings preference still controls it.
 
 ### Persistent Codex authentication
 
-Sign in once through the UI. Login and every Codex task use the same persistent
-`CODEX_HOME` (default `/workspace/config/home/.codex` in Docker). Codex saves
+In device-login mode, sign in once through the UI. Login and Codex tasks share
+the persistent `CODEX_HOME` (default `/workspace/config/home/.codex` in Docker). Codex saves
 rotated tokens there for subsequent tasks; credentials are never copied into
 task worktrees. The Compose configuration volume retains the login across
 container restarts. Mount `/workspace/config` when using plain `docker run` if
@@ -538,6 +538,27 @@ inside the container. Keyring-backed logins should recover through the UI.
 A fresh login clears the blocked credential generation. Existing already-used
 refresh tokens need this one-time recovery after upgrading; persistence cannot
 restore a token that the provider has invalidated.
+
+### Parallel Codex execution with an API key
+
+Set `HARNESS_CODEX_AUTH_MODE=api-key` and provide `OPENAI_API_KEY` through
+the harness environment or your Compose environment. Restart the
+harness and set the worker count to the concurrency you want. API usage is
+billed through the key's OpenAI project. Worker admission, disk and memory,
+and provider limits still apply across all repositories.
+
+Each Codex command gets a fresh private home, uses the key through Codex's
+non-interactive environment authentication, and removes its state after exit.
+The harness copies managed execution rules into that home. It uses the CLI's
+local model catalog and default user configuration, with hooks, plugins,
+connectors, and custom MCP servers disabled. Keep device-login mode for the
+persistent Codex profile and its extensions.
+
+Watch `event=codex_execution` in the harness log. The `active_codex` field counts
+executing Codex task invocations in that harness process, independently of admitted
+workers. In device-login mode, workers waiting on the single shared login show
+**Waiting for Codex session**. In API-key mode, supply a key before tasks can
+start. After a provider rejection, replace the key and restart the harness.
 
 ### Claude authentication diagnostics
 

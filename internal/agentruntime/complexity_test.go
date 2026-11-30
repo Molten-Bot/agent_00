@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ type catalogRunner struct {
 	t           *testing.T
 	reject      bool
 	unavailable bool
+	checkProbe  func(execx.Command)
 }
 
 func (r catalogRunner) Run(_ context.Context, cmd execx.Command) (execx.Result, error) {
@@ -25,6 +28,9 @@ func (r catalogRunner) Run(_ context.Context, cmd execx.Command) (execx.Result, 
 	return execx.Result{Stdout: "cli 1.2.3\n"}, nil
 }
 func (r catalogRunner) RunStream(_ context.Context, cmd execx.Command, line execx.StreamLineHandler) (execx.Result, error) {
+	if r.checkProbe != nil {
+		r.checkProbe(cmd)
+	}
 	if cmd.StdinFile == nil || cmd.Args[0] != "app-server" {
 		r.t.Fatal("expected app-server session")
 	}
@@ -62,6 +68,36 @@ func (r catalogRunner) RunStream(_ context.Context, cmd execx.Command, line exec
 	}
 	line("stdout", `{"id":3,"result":{"data":[{"model":"deep","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}]}]}}`)
 	return execx.Result{}, context.Canceled
+}
+
+func TestCodexAPIKeyModelDiscovery(t *testing.T) {
+	t.Setenv("HARNESS_CODEX_AUTH_MODE", "api-key")
+	t.Setenv("OPENAI_API_KEY", "model-discovery-fixture")
+	persistent := t.TempDir()
+	opts := RunOptions{
+		Env: []string{"CODEX_HOME=" + persistent, "CODEX_API_KEY=ignored", "OPENAI_API_KEY=ignored", "CODEX_ACCESS_TOKEN=ignored"},
+		AcquireCodexSession: func(context.Context, string) (*CodexSession, error) {
+			return nil, errors.New("model discovery tried to acquire the device login")
+		},
+	}
+	var home string
+	runner := catalogRunner{t: t, checkProbe: func(cmd execx.Command) {
+		var err error
+		home, err = CodexHome(cmd.Env)
+		if err != nil || home == persistent || len(cmd.InheritedFiles) != 0 {
+			t.Fatal("probe did not use isolated state")
+		}
+		if strings.Contains(strings.Join(cmd.Env, "\n"), "ignored") {
+			t.Fatal("probe inherited provider credentials")
+		}
+	}}
+	selection, err := Default().ResolveModel(t.Context(), runner, persistent, opts, "easy")
+	if err != nil || selection.Model != "fast" || selection.Effort != "low" {
+		t.Fatalf("model selection = %+v, %v", selection, err)
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("model probe state survived exit: %v", err)
+	}
 }
 
 func TestComplexitySelectionReachesRuntimeCommand(t *testing.T) {

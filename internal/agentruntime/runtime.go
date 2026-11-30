@@ -50,6 +50,7 @@ type RunOptions struct {
 	// otherwise.
 	DisallowedTools  []string
 	DisableWebSearch bool
+	codexAPIKey      bool
 }
 
 // Runtime describes one executable LLM harness runtime.
@@ -503,6 +504,17 @@ func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command
 		args = append([]string{"exec", "--sandbox", "workspace-write"}, args[1:]...)
 		args = append(args, workspaceSandboxArgs(opts)...)
 	}
+	if opts.codexAPIKey {
+		// Keep the provider key out of shell commands and disable extensions
+		// that can launch commands outside the workspace sandbox.
+		args = append(args, "--ephemeral", "-c", `model_provider="openai"`,
+			"-c", `cli_auth_credentials_store="file"`,
+			"-c", `shell_environment_policy.exclude=["CODEX_API_KEY","CODEX_ACCESS_TOKEN","OPENAI_API_KEY"]`)
+		if !readOnly {
+			args = append(args, "-c", "mcp_servers={}", "--disable", "apps", "--disable", "plugins",
+				"--disable", "hooks", "--disable", "browser_use", "--disable", "computer_use")
+		}
+	}
 	if opts.DisableWebSearch {
 		args = append(args, "-c", `web_search="disabled"`)
 	}
@@ -533,10 +545,11 @@ func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command
 	}
 
 	return execx.Command{
-		Dir:   targetDir,
-		Args:  args,
-		Env:   append([]string(nil), opts.Env...),
-		Stdin: prompt,
+		Dir:                targetDir,
+		Args:               args,
+		Env:                append([]string(nil), opts.Env...),
+		Stdin:              prompt,
+		OmitFailureDetails: opts.codexAPIKey,
 	}, nil
 }
 
