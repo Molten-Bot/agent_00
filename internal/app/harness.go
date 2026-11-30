@@ -1436,7 +1436,7 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 		if repo.RequireExistingPR {
 			return ExitPR, "pr", fmt.Errorf("PR feedback target is missing; refusing to create a new pull request")
 		}
-		prURL, err := h.createPullRequestURL(ctx, *repo, cfg, createWorkBranch, headRef, targetRepo)
+		prURL, createdDraft, err := h.createPullRequestURL(ctx, *repo, cfg, createWorkBranch, headRef, targetRepo)
 		if err != nil {
 			if errors.Is(err, errPRCreatePermissionDenied) && repo.PRVerification == "" {
 				if cfg.AssignCreatorEnabled() {
@@ -1459,8 +1459,7 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 		}
 		repo.PRURL = prURL
 		applyPRMetadata = true
-		if repo.PRVerification != "" {
-			// Creation can also recover an already-open pull request.
+		if repo.PRVerification != "" && !createdDraft {
 			if err := h.ensurePullRequestDraft(ctx, *repo, "review"); err != nil {
 				return ExitPR, "pr", err
 			}
@@ -2127,7 +2126,7 @@ func (h Harness) recreatePullRequestIfClosed(ctx context.Context, repo *repoWork
 	if err := h.pushWithSync(ctx, repo, 0, false); err != nil {
 		return false, err
 	}
-	prURL, err := h.createPullRequestURL(ctx, *repo, cfg, true, repoPRHeadRef(*repo), repoPRTargetRepo(*repo))
+	prURL, _, err := h.createPullRequestURL(ctx, *repo, cfg, true, repoPRHeadRef(*repo), repoPRTargetRepo(*repo))
 	if err != nil {
 		return false, err
 	}
@@ -3437,6 +3436,7 @@ func (h Harness) populateNoChangePRURLs(ctx context.Context, repos []repoWorkspa
 	return nil
 }
 
+// createPullRequestURL reports draft creation only when gh returns the new PR URL directly.
 func (h Harness) createPullRequestURL(
 	ctx context.Context,
 	repo repoWorkspace,
@@ -3444,7 +3444,7 @@ func (h Harness) createPullRequestURL(
 	createWorkBranch bool,
 	headRef,
 	targetRepo string,
-) (string, error) {
+) (string, bool, error) {
 	cfg.Draft = cfg.Draft || h.autoDraftForReviewCycle(cfg) || repo.PRVerification != ""
 	var cmd execx.Command
 	if createWorkBranch {
@@ -3461,24 +3461,24 @@ func (h Harness) createPullRequestURL(
 				// An issue worker can release its slot and recover the retained claim.
 				// Other workers wait here, then look for an accepted creation before retrying.
 				if h.ResumeIssueWorkspace || !h.WaitForGitHub || (!rate.Rejected && (!createWorkBranch || repo.BaseBranch == "")) {
-					return "", err
+					return "", false, err
 				}
 				h.logf("stage=pr status=waiting action=github_rate_limit retry_at=%s", rate.RetryAt.UTC().Format(time.RFC3339))
 				if waitErr := waitForGitHubCooldown(ctx, h.GitHubCooldown, rate.RetryAt); waitErr != nil {
-					return "", errors.Join(err, waitErr)
+					return "", false, errors.Join(err, waitErr)
 				}
 				if rate.Rejected {
 					continue
 				}
 				pr, lookupErr := h.lookupPRByRefs(ctx, repo, targetRepo, repo.BaseBranch, "open")
 				if lookupErr != nil {
-					return "", errors.Join(err, lookupErr)
+					return "", false, errors.Join(err, lookupErr)
 				}
 				if pr.URL != "" {
 					if h.OnPRTitle != nil && pr.Title != "" {
 						h.OnPRTitle(pr.URL, pr.Title)
 					}
-					return pr.URL, nil
+					return pr.URL, false, nil
 				}
 				continue
 			}
@@ -3488,7 +3488,7 @@ func (h Harness) createPullRequestURL(
 				err = commandErrorWithDetails("create pull request", cause, prRes, maxGitErrorDetailChars)
 			}
 			if ctx.Err() != nil {
-				return "", err
+				return "", false, err
 			}
 			if existingPRURL, ok := existingPRURLFromCreateFailure(prRes, err); ok {
 				h.logf(
@@ -3501,7 +3501,7 @@ func (h Harness) createPullRequestURL(
 				if h.OnPRTitle != nil {
 					h.reportRecoveredPRTitle(ctx, repo.Dir, existingPRURL)
 				}
-				return existingPRURL, nil
+				return existingPRURL, false, nil
 			}
 
 			retryable := shouldRetryPRCreate(prRes, err)
@@ -3520,7 +3520,7 @@ func (h Harness) createPullRequestURL(
 					if h.OnPRTitle != nil && pr.Title != "" {
 						h.OnPRTitle(pr.URL, pr.Title)
 					}
-					return pr.URL, nil
+					return pr.URL, false, nil
 				}
 				if lookupErr != nil {
 					h.logf(
@@ -3535,9 +3535,9 @@ func (h Harness) createPullRequestURL(
 
 			if !retryable || attempt >= maxPRCreateAttempts {
 				if isPRCreatePermissionDenied(prRes, err) {
-					return "", fmt.Errorf("%w: %v", errPRCreatePermissionDenied, err)
+					return "", false, fmt.Errorf("%w: %v", errPRCreatePermissionDenied, err)
 				}
-				return "", err
+				return "", false, err
 			}
 			h.logf(
 				"stage=pr status=retry reason=transient_create_error repo=%s repo_dir=%s branch=%s retry=%d/%d err=%q",
@@ -3549,20 +3549,21 @@ func (h Harness) createPullRequestURL(
 				err,
 			)
 			if sleepErr := h.Sleep(ctx, prCreateRetryDelay); sleepErr != nil {
-				return "", fmt.Errorf("pr create retry interrupted: %w", sleepErr)
+				return "", false, fmt.Errorf("pr create retry interrupted: %w", sleepErr)
 			}
 			continue
 		}
 
 		prURL := stringsx.FirstNonEmpty(extractFirstURL(prRes.Stdout), extractFirstURL(prRes.Stderr))
+		createdDraft := cfg.Draft && prURL != ""
 		if prURL == "" {
 			var verifyErr error
 			prURL, verifyErr = h.lookupOpenPRURLByHead(ctx, repo)
 			if verifyErr != nil {
-				return "", fmt.Errorf("verify open pull request for repo %s: %w", repo.URL, verifyErr)
+				return "", false, fmt.Errorf("verify open pull request for repo %s: %w", repo.URL, verifyErr)
 			}
 			if prURL == "" {
-				return "", fmt.Errorf("gh pr create did not return a PR URL for repo %s", repo.URL)
+				return "", false, fmt.Errorf("gh pr create did not return a PR URL for repo %s", repo.URL)
 			}
 		}
 		if h.OnPRCreated != nil {
@@ -3570,7 +3571,7 @@ func (h Harness) createPullRequestURL(
 		} else if h.OnPRTitle != nil {
 			h.OnPRTitle(prURL, cfg.PRTitle)
 		}
-		return prURL, nil
+		return prURL, createdDraft, nil
 	}
 }
 

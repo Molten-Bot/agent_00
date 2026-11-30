@@ -184,6 +184,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
+		recoverReadyPR         bool
 		noCI                   bool
 		lateCI                 bool
 		operatorMerge          bool
@@ -222,6 +223,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "deliver after create recovers an existing ready PR", answer: localSuccess, change: true, delivery: true, recoverReadyPR: true},
 		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
@@ -330,6 +332,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			api := &reviewAPIStub{t: t}
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
+			var publicationDraftWrites int
+			var createStarted time.Time
+			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
 			var timeoutPolicyRead, timeoutHeadRead, timeoutMergeabilityRead bool
 			var draftRestorations, reviewerRuns, verificationPolicyReads int
@@ -624,15 +629,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{}, nil
 					case strings.HasPrefix(args, "pr create "):
 						creates++
+						createStarted = now
 						if !slices.Contains(cmd.Args, "--draft") || !accepted || savedRequirement != wantRequirement {
 							t.Error("harness published before accepting the verification checkpoint as a draft")
 						}
-						draft = slices.Contains(cmd.Args, "--draft")
+						draft = !tc.recoverReadyPR && slices.Contains(cmd.Args, "--draft")
 						api.head = git(remote, "rev-parse", branch)
 						if api.head == base {
 							t.Error("draft opened before implementation was committed and pushed")
 						}
 						git(remote, "update-ref", "refs/pull/42/head", api.head)
+						if tc.recoverReadyPR {
+							return execx.Result{Stderr: "a pull request already exists: " + prURL}, errors.New("exit status 1")
+						}
 						return execx.Result{Stdout: prURL}, nil
 					case strings.HasPrefix(args, "api --method POST repos/acme/repo/issues/42/"):
 						if !draft || creates != 1 {
@@ -670,8 +679,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if !draft || verifications == 0 {
 								t.Error("draft released before verification")
 							}
-						} else if !draft {
-							draftRestorations++
+						} else {
+							if creates > 0 && !publicationReported {
+								publicationDraftWrites++
+								// Model the observed write pacing delay without sleeping.
+								now = now.Add(24 * time.Second)
+							}
+							if !draft {
+								draftRestorations++
+							}
 						}
 						draft = slices.Contains(cmd.Args, "--undo")
 						return execx.Result{}, nil
@@ -864,6 +880,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return execx.Result{}, fmt.Errorf("unexpected command %s %s", cmd.Name, args)
 			})
 			h := New(runner)
+			h.OnIssuePRPublished = func(url string) error {
+				if !publicationReported && !createStarted.IsZero() {
+					wantDraftWrites := 0
+					if tc.recoverReadyPR {
+						wantDraftWrites = 1
+					}
+					if url != prURL || !draft || publicationDraftWrites != wantDraftWrites {
+						t.Errorf("publication = %q, draft=%t, draft writes=%d, want %q, draft=true, draft writes=%d",
+							url, draft, publicationDraftWrites, prURL, wantDraftWrites)
+					}
+					t.Logf("simulated create-to-publication time: %s", now.Sub(createStarted))
+				}
+				publicationReported = true
+				return nil
+			}
 			const verificationEstimate = 30 * time.Second
 			const verificationTimingKey = "acme/repo/checks"
 			h.CheckTimings = &CheckTimings{}
