@@ -425,12 +425,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					cmd.Args = append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, cmd.Args...)
 					res, err := (execx.OSRunner{}).Run(ctx, cmd)
-					if err == nil && ((tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) && strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
+					// A ready PR opens concurrently after the pre-push lookup.
+					openReadyPR := tc.recoverReadyPR && accepted && api.head == ""
+					if err == nil && (openReadyPR || (tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) &&
+						strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
 						head := git(remote, "rev-parse", branch)
 						if head != api.head {
 							headBeforeRepair, api.head = api.head, head
 						}
 						git(remote, "update-ref", "refs/pull/42/head", api.head)
+						if openReadyPR {
+							draft = false
+						}
 					}
 					return res, err
 				case "codex":
@@ -633,15 +639,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if !slices.Contains(cmd.Args, "--draft") || !accepted || savedRequirement != wantRequirement {
 							t.Error("harness published before accepting the verification checkpoint as a draft")
 						}
-						draft = !tc.recoverReadyPR && slices.Contains(cmd.Args, "--draft")
-						api.head = git(remote, "rev-parse", branch)
-						if api.head == base {
+						pushedHead := git(remote, "rev-parse", branch)
+						if pushedHead == base {
 							t.Error("draft opened before implementation was committed and pushed")
 						}
-						git(remote, "update-ref", "refs/pull/42/head", api.head)
 						if tc.recoverReadyPR {
+							if api.head != pushedHead || draft {
+								t.Fatal("create conflict must recover a ready PR on the pushed head")
+							}
 							return execx.Result{Stderr: "a pull request already exists: " + prURL}, errors.New("exit status 1")
 						}
+						draft = slices.Contains(cmd.Args, "--draft")
+						api.head = pushedHead
+						git(remote, "update-ref", "refs/pull/42/head", api.head)
 						return execx.Result{Stdout: prURL}, nil
 					case strings.HasPrefix(args, "api --method POST repos/acme/repo/issues/42/"):
 						if !draft || creates != 1 {
@@ -871,7 +881,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
-					case strings.Contains(args, "api repos/acme/repo/pulls?") && creates > 0:
+					case strings.Contains(args, "api repos/acme/repo/pulls?") && api.head != "":
 						return execx.Result{Stdout: fmt.Sprintf(`[{"html_url":%q,"title":"Issue","state":"open","head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}}]`, prURL, branch)}, nil
 					case strings.HasPrefix(args, "api "):
 						return execx.Result{Stdout: "[]"}, nil
@@ -886,9 +896,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if tc.recoverReadyPR {
 						wantDraftWrites = 1
 					}
-					if url != prURL || !draft || publicationDraftWrites != wantDraftWrites {
-						t.Errorf("publication = %q, draft=%t, draft writes=%d, want %q, draft=true, draft writes=%d",
-							url, draft, publicationDraftWrites, prURL, wantDraftWrites)
+					if url != prURL || !draft || publicationDraftWrites != wantDraftWrites || draftRestorations != wantDraftWrites {
+						t.Errorf("publication = %q, draft=%t, draft writes=%d, ready-to-draft transitions=%d, want %q, draft=true, draft writes=%d, transitions=%d",
+							url, draft, publicationDraftWrites, draftRestorations, prURL, wantDraftWrites, wantDraftWrites)
 					}
 					t.Logf("simulated create-to-publication time: %s", now.Sub(createStarted))
 				}
