@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,8 +18,17 @@ import (
 )
 
 func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
-	for _, failure := range []bool{false, true} {
-		t.Run(fmt.Sprintf("cleanup_failure=%t", failure), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		merged, failure, legacyBusy bool
+	}{
+		{name: "verified"},
+		{name: "merged with incomplete evidence", merged: true},
+		{name: "verified with active alternate runtime", legacyBusy: true},
+		{name: "merged with active alternate runtime", merged: true, legacyBusy: true},
+		{name: "cleanup failure", failure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			store, terminal := lifecycleRecord(t)
 			root := filepath.Join(filepath.Dir(store.Root), "issue-workspaces")
@@ -52,7 +62,6 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			}
 			terminal.State, terminal.Outcome, terminal.VerifiedAt = "fulfilled", "completed", now
 			terminal.WorkspaceDir = filepath.Join(root, terminal.ID)
-			seed(terminal)
 			another := func(id string, number int) localruntime.IssueClaimRecord {
 				record := terminal
 				record.ID = strings.Repeat(id, 32)
@@ -72,11 +81,43 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			defer lock.Close()
 
 			retained := another("c", 19)
+			if tc.merged {
+				retained = mergedIssueWithIncompleteEvidence(retained, retained.VerifiedAt)
+			}
 			seed(retained)
 			retry := another("d", 19)
 			retry.WorkspaceDir = retained.WorkspaceDir
 			retry.State, retry.Outcome = localruntime.IssueChecksPending, localruntime.IssueChecksPending
 			save(retry)
+
+			crossLayout := another("1", 22)
+			if tc.merged {
+				crossLayout = mergedIssueWithIncompleteEvidence(crossLayout, crossLayout.VerifiedAt)
+			}
+			seed(crossLayout)
+			legacy := &localruntime.IssueClaimStore{Root: filepath.Join(filepath.Dir(store.Root), "issue-queue", "issue-claims")}
+			legacyRetry := another("2", 22)
+			legacyRetry.WorkspaceDir = filepath.Join(t.TempDir(), "issue-workspaces", crossLayout.ID)
+			legacyRetry.State, legacyRetry.Outcome = localruntime.IssueChecksPending, localruntime.IssueChecksPending
+			if err := legacy.Save(legacyRetry); err != nil {
+				t.Fatal(err)
+			}
+			if tc.legacyBusy {
+				lock, err := legacy.TryControlLock("instance")
+				if err != nil || lock == nil {
+					t.Fatalf("acquire alternate runtime instance lock: %v", err)
+				}
+				defer lock.Close()
+			}
+
+			if tc.merged {
+				terminal = mergedIssueWithIncompleteEvidence(terminal, now)
+			}
+			seed(terminal)
+			before, err := store.Load(terminal.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			outside := t.TempDir()
 			symlinked := another("e", 20)
@@ -101,7 +142,7 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			cleanup := issueCacheReclaimer{
 				claims: store, diskSpace: diskSpace, logf: logf,
 				remove: func(root *os.Root, name string) error {
-					if failure {
+					if tc.failure {
 						return os.ErrPermission
 					}
 					if err := root.RemoveAll(name); err != nil {
@@ -150,10 +191,10 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 					}
 					if strings.Contains(line, "action=reclaim_issue_caches") {
 						reclaimed = true
-						if failure && (!strings.Contains(line, "status=warn") || !strings.Contains(line, "permission denied")) {
+						if tc.failure && (!strings.Contains(line, "status=warn") || !strings.Contains(line, "permission denied")) {
 							t.Fatalf("missing cleanup failure: %s", line)
 						}
-						if !failure && !strings.Contains(line, fmt.Sprintf("reclaimed_bytes=%d", 2*unit)) {
+						if !tc.failure && !strings.Contains(line, fmt.Sprintf("reclaimed_bytes=%d", 2*unit)) {
 							t.Fatalf("missing reclaimed byte count: %s", line)
 						}
 					}
@@ -161,7 +202,7 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 					t.Fatalf("missing queue or reclaim log; queue=%t reclaim=%t", queued, reclaimed)
 				}
 			}
-			if failure {
+			if tc.failure {
 				select {
 				case err := <-done:
 					t.Fatalf("task left the disk queue after cleanup failed: %v", err)
@@ -172,13 +213,13 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 				controller.RecheckQueue()
 			}
 			if err := <-done; err != nil {
-				t.Fatalf("admission = %v, cleanup failure = %t", err, failure)
+				t.Fatalf("admission = %v, cleanup failure = %t", err, tc.failure)
 			}
-			for _, record := range []localruntime.IssueClaimRecord{terminal, active, retained} {
+			for _, record := range []localruntime.IssueClaimRecord{terminal, active, retained, crossLayout} {
 				for _, file := range files {
 					path := filepath.Join(record.WorkspaceDir, file)
 					body, err := os.ReadFile(path)
-					if !failure && record.ID == terminal.ID && (file == npm || file == goBuild) {
+					if !tc.failure && record.ID == terminal.ID && (file == npm || file == goBuild) {
 						if !errors.Is(err, os.ErrNotExist) {
 							t.Fatalf("terminal cache remains at %s: %v", file, err)
 						}
@@ -189,6 +230,9 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			}
 			if body, err := os.ReadFile(sentinel); err != nil || string(body) != "outside" {
 				t.Fatalf("cleanup touched nested symlink target: %v", err)
+			}
+			if after, err := store.Load(terminal.ID); err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("pressure reclaim changed the persisted claim: %v", err)
 			}
 		})
 	}

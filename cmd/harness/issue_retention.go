@@ -26,9 +26,45 @@ type issueRetentionStats struct {
 }
 
 type issueArtifactClaim struct {
-	store   *localruntime.IssueClaimStore
-	key     string
-	expires time.Time // Zero means recovery or audit evidence is still needed.
+	store          *localruntime.IssueClaimStore
+	key            string
+	expires        time.Time
+	pruneWorkspace bool // Allow reclaiming workspace data while keeping audit files.
+}
+
+// A store with no unlock function means the other runtime is active.
+func tryLockOtherIssueRuntime(base string) (*localruntime.IssueClaimStore, func() error, error) {
+	other := filepath.Join(base, "issue-queue")
+	if filepath.Base(base) == "issue-queue" {
+		other = filepath.Dir(base)
+	}
+	info, err := os.Lstat(other)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.IsDir() {
+		return nil, nil, fmt.Errorf("issue queue path %s is not a directory", other)
+	}
+	store := &localruntime.IssueClaimStore{Root: filepath.Join(other, "issue-claims")}
+	journal, err := openIssueArtifactRoot(store.Root)
+	if err != nil {
+		return nil, nil, err
+	}
+	if journal != nil {
+		journal.Close()
+	}
+	// A daemon starting in the other layout takes this lock before reading claims.
+	lock, err := store.TryControlLock("instance")
+	if err != nil {
+		return nil, nil, err
+	}
+	if lock == nil {
+		return store, nil, nil
+	}
+	return store, lock.Close, nil
 }
 
 // Run under the daemon's instance lock and issue admission mutex. The older
@@ -40,40 +76,21 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 	if err != nil {
 		return stats, err
 	}
-	legacy := filepath.Join(base, "issue-queue")
-	if filepath.Base(base) == "issue-queue" {
-		legacy = filepath.Dir(base)
+	legacyClaims, unlock, err := tryLockOtherIssueRuntime(base)
+	if err != nil {
+		return stats, err
 	}
-	legacyClaims := &localruntime.IssueClaimStore{Root: filepath.Join(legacy, "issue-claims")}
+	var legacy string
 	bases := []string{base}
 	stores := []*localruntime.IssueClaimStore{claims}
 	repairStores := []*localruntime.IssueRepairStore{repairs}
 	engines := []*workflow.Engine{engine}
-	info, err := os.Lstat(legacy)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
-		return stats, err
-	case !info.IsDir():
-		return stats, fmt.Errorf("issue queue path %s is not a directory", legacy)
-	default:
-		// With no legacy journal there is no legacy daemon to lock. A daemon
-		// starting there must acquire this same lock before loading any claims.
-		journal, err := openIssueArtifactRoot(legacyClaims.Root)
-		if err != nil {
-			return stats, err
-		}
-		if journal != nil {
-			journal.Close()
-		}
-		lock, err := legacyClaims.TryControlLock("instance")
-		if err != nil {
-			return stats, err
-		}
-		if lock == nil {
+	if legacyClaims != nil {
+		legacy = filepath.Dir(legacyClaims.Root)
+		if unlock == nil {
 			return stats, fmt.Errorf("issue runtime at %s is in use", legacy)
 		}
-		defer lock.Close()
+		defer unlock()
 		bases = append(bases, legacy)
 		stores = append(stores, legacyClaims)
 		repairStores = append(repairStores, &localruntime.IssueRepairStore{Root: filepath.Join(legacy, "issue-repairs")})
@@ -143,34 +160,49 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
 			last := latest[key]
 			ref := issueArtifactClaim{store: store, key: key}
-			if !protectedIssues[key] && !last.VerifiedAt.IsZero() && last.Control == "" && last.Fulfilled() &&
-				!last.UnlockPending && !last.LabelAdded && last.Outcome != workflow.OutcomeReviewPending &&
-				(!last.ReviewRequired || last.ReviewHead != "") && record.PRVerification == "" &&
+			canExpire := !last.VerifiedAt.IsZero() && last.Fulfilled() &&
+				last.Outcome != workflow.OutcomeReviewPending && (!last.ReviewRequired || last.ReviewHead != "")
+			superseded := supersededIssueOutcome(record, last)
+			mergedRetry := last.PRMerged() && last.ExecutionAgentAttempts == nil && superseded
+			pruneSuperseded := false
+			if !protectedIssues[key] && last.Control == "" && !last.UnlockPending && !last.LabelAdded &&
+				record.PRVerification == "" &&
 				!record.UnlockPending && !record.LabelAdded && record.ExecutionAgentAttempts == nil &&
-				(record.Fulfilled() || supersededIssueOutcome(record, last)) {
+				((canExpire && (record.Fulfilled() || superseded)) || mergedRetry) {
 				stopped, err := localruntime.IssueProcessesStopped(record)
 				if err == nil && stopped {
 					pending, err := issueReviewRetained(bases, record, last.ID == record.ID)
 					if err != nil {
 						return stats, err
 					}
-					if !pending {
+					if !pending && canExpire {
 						ref.expires = last.VerifiedAt.Add(issueEvidenceRetention)
+					} else if !pending && mergedRetry {
+						stopped, err := localruntime.IssueProcessesStopped(last)
+						pruneSuperseded = err == nil && stopped
 					}
 				}
 			}
-			workspaceClaims[record.ID] = append(workspaceClaims[record.ID], ref)
+			workspaceRef := ref
+			workspaceRef.pruneWorkspace = pruneSuperseded
+			// A merge ends recovery even when the draft or review is still
+			// incomplete. Keep the audit files and prune the stopped workspace.
+			if ref.expires.IsZero() && record.PRMerged() && record.ExecutionAgentAttempts == nil {
+				stopped, err := localruntime.IssueProcessesStopped(record)
+				workspaceRef.pruneWorkspace = err == nil && stopped
+			}
+			workspaceClaims[record.ID] = append(workspaceClaims[record.ID], workspaceRef)
 			// Retries can reference an earlier ID. Match names in both roots,
 			// including records written with a different absolute mount path.
 			dir, _ := filepath.Abs(record.WorkspaceDir)
 			name, parent := filepath.Base(dir), filepath.Dir(dir)
 			if name != record.ID && filepath.Base(parent) == "issue-workspaces" && issueWorkspaceName.MatchString(name) {
-				if ref.expires.IsZero() {
-					workspaceClaims[name] = append(workspaceClaims[name], ref)
+				if workspaceRef.expires.IsZero() && !workspaceRef.pruneWorkspace {
+					workspaceClaims[name] = append(workspaceClaims[name], workspaceRef)
 				} else {
 					for _, root := range bases {
 						if parent == filepath.Join(root, "issue-workspaces") {
-							workspaceClaims[dir] = append(workspaceClaims[dir], ref)
+							workspaceClaims[dir] = append(workspaceClaims[dir], workspaceRef)
 						}
 					}
 				}
@@ -251,9 +283,13 @@ func withTerminalIssueArtifacts(refs []issueArtifactClaim, clean func(time.Time)
 		return false, nil
 	}
 	var expires time.Time
+	keepAudit := false
 	for _, ref := range refs {
 		if ref.expires.IsZero() {
-			return false, nil
+			if !ref.pruneWorkspace {
+				return false, nil
+			}
+			keepAudit = true
 		}
 		if ref.expires.After(expires) {
 			expires = ref.expires
@@ -273,6 +309,9 @@ func withTerminalIssueArtifacts(refs []issueArtifactClaim, clean func(time.Time)
 		}
 		defer lock.Close()
 		locked[ref.store][ref.key] = true
+	}
+	if keepAudit {
+		expires = time.Time{}
 	}
 	return true, clean(expires)
 }
@@ -302,7 +341,7 @@ func retainIssueWorkspaces(ctx context.Context, base string, claims map[string][
 			if err := workspace.CheckNoMountsWithin(path); err != nil {
 				return err
 			}
-			if !now.Before(expires) {
+			if !expires.IsZero() && !now.Before(expires) {
 				return reclaimIssueArtifact(root, name, stats)
 			}
 			contents, err := fs.ReadDir(root.FS(), name)
@@ -312,12 +351,13 @@ func retainIssueWorkspaces(ctx context.Context, base string, claims map[string][
 			var problems []error
 			keepWorkspace := false
 			for _, child := range contents {
-				if !child.IsDir() && strings.HasPrefix(child.Name(), "review-") &&
-					(strings.HasSuffix(child.Name(), ".receipt.json") || strings.HasSuffix(child.Name(), ".pending.json")) {
+				childName := child.Name()
+				if !child.IsDir() && strings.HasPrefix(childName, "review-") &&
+					(childName == "review-repair.json" || strings.HasSuffix(childName, ".receipt.json") || strings.HasSuffix(childName, ".pending.json")) {
 					keepWorkspace = true
 					continue
 				}
-				problems = append(problems, reclaimIssueArtifact(root, filepath.Join(name, child.Name()), stats))
+				problems = append(problems, reclaimIssueArtifact(root, filepath.Join(name, childName), stats))
 			}
 			if err := errors.Join(problems...); err != nil {
 				return err
