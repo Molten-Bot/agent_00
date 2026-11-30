@@ -32,7 +32,8 @@ type issueArtifactClaim struct {
 	pruneWorkspace bool // Allow reclaiming workspace data while keeping audit files.
 }
 
-func lockOtherIssueRuntime(base string) (*localruntime.IssueClaimStore, func() error, error) {
+// A store with no unlock function means the other runtime is active.
+func tryLockOtherIssueRuntime(base string) (*localruntime.IssueClaimStore, func() error, error) {
 	other := filepath.Join(base, "issue-queue")
 	if filepath.Base(base) == "issue-queue" {
 		other = filepath.Dir(base)
@@ -61,7 +62,7 @@ func lockOtherIssueRuntime(base string) (*localruntime.IssueClaimStore, func() e
 		return nil, nil, err
 	}
 	if lock == nil {
-		return nil, nil, fmt.Errorf("issue runtime at %s is in use", other)
+		return store, nil, nil
 	}
 	return store, lock.Close, nil
 }
@@ -75,7 +76,7 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 	if err != nil {
 		return stats, err
 	}
-	legacyClaims, unlock, err := lockOtherIssueRuntime(base)
+	legacyClaims, unlock, err := tryLockOtherIssueRuntime(base)
 	if err != nil {
 		return stats, err
 	}
@@ -85,8 +86,11 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 	repairStores := []*localruntime.IssueRepairStore{repairs}
 	engines := []*workflow.Engine{engine}
 	if legacyClaims != nil {
-		defer unlock()
 		legacy = filepath.Dir(legacyClaims.Root)
+		if unlock == nil {
+			return stats, fmt.Errorf("issue runtime at %s is in use", legacy)
+		}
+		defer unlock()
 		bases = append(bases, legacy)
 		stores = append(stores, legacyClaims)
 		repairStores = append(repairStores, &localruntime.IssueRepairStore{Root: filepath.Join(legacy, "issue-repairs")})
@@ -156,23 +160,31 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
 			last := latest[key]
 			ref := issueArtifactClaim{store: store, key: key}
-			if !protectedIssues[key] && !last.VerifiedAt.IsZero() && last.Control == "" && last.Fulfilled() &&
-				!last.UnlockPending && !last.LabelAdded && last.Outcome != workflow.OutcomeReviewPending &&
-				(!last.ReviewRequired || last.ReviewHead != "") && record.PRVerification == "" &&
+			canExpire := !last.VerifiedAt.IsZero() && last.Fulfilled() &&
+				last.Outcome != workflow.OutcomeReviewPending && (!last.ReviewRequired || last.ReviewHead != "")
+			superseded := supersededIssueOutcome(record, last)
+			mergedRetry := last.PRMerged() && last.ExecutionAgentAttempts == nil && superseded
+			pruneSuperseded := false
+			if !protectedIssues[key] && last.Control == "" && !last.UnlockPending && !last.LabelAdded &&
+				record.PRVerification == "" &&
 				!record.UnlockPending && !record.LabelAdded && record.ExecutionAgentAttempts == nil &&
-				(record.Fulfilled() || supersededIssueOutcome(record, last)) {
+				((canExpire && (record.Fulfilled() || superseded)) || mergedRetry) {
 				stopped, err := localruntime.IssueProcessesStopped(record)
 				if err == nil && stopped {
 					pending, err := issueReviewRetained(bases, record, last.ID == record.ID)
 					if err != nil {
 						return stats, err
 					}
-					if !pending {
+					if !pending && canExpire {
 						ref.expires = last.VerifiedAt.Add(issueEvidenceRetention)
+					} else if !pending && mergedRetry {
+						stopped, err := localruntime.IssueProcessesStopped(last)
+						pruneSuperseded = err == nil && stopped
 					}
 				}
 			}
 			workspaceRef := ref
+			workspaceRef.pruneWorkspace = pruneSuperseded
 			// A merge ends recovery even when the draft or review is still
 			// incomplete. Keep the audit files and prune the stopped workspace.
 			if ref.expires.IsZero() && record.PRMerged() && record.ExecutionAgentAttempts == nil {
@@ -339,12 +351,13 @@ func retainIssueWorkspaces(ctx context.Context, base string, claims map[string][
 			var problems []error
 			keepWorkspace := false
 			for _, child := range contents {
-				if !child.IsDir() && strings.HasPrefix(child.Name(), "review-") &&
-					(strings.HasSuffix(child.Name(), ".receipt.json") || strings.HasSuffix(child.Name(), ".pending.json")) {
+				childName := child.Name()
+				if !child.IsDir() && strings.HasPrefix(childName, "review-") &&
+					(childName == "review-repair.json" || strings.HasSuffix(childName, ".receipt.json") || strings.HasSuffix(childName, ".pending.json")) {
 					keepWorkspace = true
 					continue
 				}
-				problems = append(problems, reclaimIssueArtifact(root, filepath.Join(name, child.Name()), stats))
+				problems = append(problems, reclaimIssueArtifact(root, filepath.Join(name, childName), stats))
 			}
 			if err := errors.Join(problems...); err != nil {
 				return err

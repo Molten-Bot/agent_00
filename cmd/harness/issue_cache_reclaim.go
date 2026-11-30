@@ -77,14 +77,18 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 	if err != nil {
 		return free, err
 	}
-	// The other runtime layout may still hold a reference to this workspace.
-	other, unlock, err := lockOtherIssueRuntime(filepath.Dir(rootPath))
+	other, unlock, err := tryLockOtherIssueRuntime(filepath.Dir(rootPath))
 	if err != nil {
 		return free, err
 	}
 	var otherRecords []localruntime.IssueClaimRecord
 	if other != nil {
-		defer unlock()
+		if unlock != nil {
+			defer unlock()
+		}
+		// An active runtime creates workspaces in its own layout. A retry can
+		// inherit another layout's workspace only from an existing claim in
+		// its journal, so exclude those references even without the lock.
 		otherRecords, err = other.List()
 		if err != nil {
 			return free, err

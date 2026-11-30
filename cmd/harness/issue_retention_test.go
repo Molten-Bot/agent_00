@@ -47,6 +47,7 @@ func TestIssueRetentionPrunesMergedWorkspaceWithIncompleteEvidence(t *testing.T)
 	evidence := []string{
 		filepath.Join(logDir, logFileName), filepath.Join(logDir, taskTimingLogFileName),
 		filepath.Join(record.WorkspaceDir, "review-pass.pending.json"),
+		filepath.Join(record.WorkspaceDir, "review-repair.json"),
 	}
 	for _, path := range append([]string{checkout}, evidence...) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -75,6 +76,69 @@ func TestIssueRetentionPrunesMergedWorkspaceWithIncompleteEvidence(t *testing.T)
 	}
 	if after, err := store.Load(record.ID); err != nil || !reflect.DeepEqual(before, after) {
 		t.Errorf("retention changed the persisted claim: %v", err)
+	}
+}
+
+func TestIssueRetentionPrunesWorkspaceInheritedByMergedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		protectAttempt func(*localruntime.IssueClaimRecord)
+	}{
+		{name: "superseded attempt"},
+		{name: "pending verification", protectAttempt: func(record *localruntime.IssueClaimRecord) {
+			record.PRVerification = "pending draft verification"
+		}},
+		{name: "worker termination uncertain", protectAttempt: func(record *localruntime.IssueClaimRecord) {
+			record.ProcessUncertain = true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, previous := lifecycleRecord(t)
+			base := filepath.Dir(store.Root)
+			repairs := &localruntime.IssueRepairStore{Root: filepath.Join(base, "issue-repairs")}
+			logRoot := filepath.Join(base, "logs", ".log")
+			now := time.Now()
+			previous.State, previous.Outcome, previous.LabelAdded = "blocked", "error", false
+			previous.WorkspaceDir = filepath.Join(base, "issue-workspaces", previous.ID)
+			retry := mergedIssueWithIncompleteEvidence(previous, now.Add(-2*issueEvidenceRetention))
+			retry.ID = strings.Repeat("b", 32)
+			retry.RequestID = "issue-" + retry.ID
+			issue, claim := *previous.Run.GitHubIssue, *previous.Run.GitHubIssue.Claim
+			claim.ID = retry.ID
+			claim.Attempt++
+			issue.Claim = &claim
+			retry.Run.GitHubIssue = &issue
+			if tc.protectAttempt != nil {
+				tc.protectAttempt(&previous)
+			}
+			logDir, _ := taskLogDir(logRoot, previous.RequestID)
+			checkout := filepath.Join(previous.WorkspaceDir, "repo", "cache")
+			timing := filepath.Join(logDir, taskTimingLogFileName)
+			for _, path := range []string{checkout, timing} {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, record := range []localruntime.IssueClaimRecord{previous, retry} {
+				if err := store.Save(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := retainIssueEvidence(t.Context(), store, repairs, logRoot, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(checkout); tc.protectAttempt == nil && !errors.Is(err, os.ErrNotExist) ||
+				tc.protectAttempt != nil && err != nil {
+				t.Errorf("checkout stat = %v, want protected=%t", err, tc.protectAttempt != nil)
+			}
+			if body, err := os.ReadFile(timing); err != nil || string(body) != "saved" {
+				t.Errorf("lost prior attempt timing: %v", err)
+			}
+		})
 	}
 }
 

@@ -19,11 +19,13 @@ import (
 
 func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		merged, failure bool
+		name                        string
+		merged, failure, legacyBusy bool
 	}{
 		{name: "verified"},
 		{name: "merged with incomplete evidence", merged: true},
+		{name: "verified with active alternate runtime", legacyBusy: true},
+		{name: "merged with active alternate runtime", merged: true, legacyBusy: true},
 		{name: "cleanup failure", failure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,10 +97,17 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			seed(crossLayout)
 			legacy := &localruntime.IssueClaimStore{Root: filepath.Join(filepath.Dir(store.Root), "issue-queue", "issue-claims")}
 			legacyRetry := another("2", 22)
-			legacyRetry.WorkspaceDir = crossLayout.WorkspaceDir
+			legacyRetry.WorkspaceDir = filepath.Join(t.TempDir(), "issue-workspaces", crossLayout.ID)
 			legacyRetry.State, legacyRetry.Outcome = localruntime.IssueChecksPending, localruntime.IssueChecksPending
 			if err := legacy.Save(legacyRetry); err != nil {
 				t.Fatal(err)
+			}
+			if tc.legacyBusy {
+				lock, err := legacy.TryControlLock("instance")
+				if err != nil || lock == nil {
+					t.Fatalf("acquire alternate runtime instance lock: %v", err)
+				}
+				defer lock.Close()
 			}
 
 			if tc.merged {
