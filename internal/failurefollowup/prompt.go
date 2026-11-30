@@ -557,7 +557,8 @@ func NonRemediableFailureReason(err error) string {
 	// The harness joins log persistence errors to the original run error before
 	// storing it. Keep that suffix out of the report used to identify blockers.
 	report, _, _ := strings.Cut(text, "\npersist task logs: ")
-	if agentruntime.CodexAuthenticationFailure(report) {
+	if errors.Is(err, agentruntime.ErrCodexAPIKeyMissing) || errors.Is(err, agentruntime.ErrCodexAPIKeyRejected) ||
+		agentruntime.CodexAuthenticationFailure(report) {
 		return "codex authentication required"
 	}
 	if isUnreachableCoverageTargetFailure(report) {

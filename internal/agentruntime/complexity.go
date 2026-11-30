@@ -30,6 +30,15 @@ func (r Runtime) ResolveModel(ctx context.Context, runner execx.Runner, dir stri
 	if !ValidComplexity(level) {
 		return selection, fmt.Errorf("unknown task complexity %q", level)
 	}
+	apiKey := r.Harness == HarnessCodex && CodexAPIKeyMode()
+	if apiKey {
+		isolated, cleanup, err := PrepareCodexAPIInvocation(opts, false)
+		if err != nil {
+			return selection, err
+		}
+		defer cleanup()
+		opts = isolated
+	}
 	cmd := execx.Command{Name: r.Command, Dir: dir, Env: opts.Env, Args: []string{"--version"}}
 	versionCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	res, err := runner.Run(versionCtx, cmd)
@@ -60,23 +69,25 @@ func (r Runtime) ResolveModel(ctx context.Context, runner execx.Runner, dir stri
 	if !ok {
 		return selection, nil
 	}
-	home, err := CodexHome(opts.Env)
-	if err != nil {
-		return selection, err
+	if !apiKey {
+		home, err := CodexHome(opts.Env)
+		if err != nil {
+			return selection, err
+		}
+		acquire := opts.AcquireCodexSession
+		if acquire == nil {
+			acquire = AcquireCodexSession
+		}
+		lock, err := acquire(ctx, home)
+		if err != nil {
+			return selection, err
+		}
+		defer lock.Release()
+		if err := CheckCodexAuthentication(home); err != nil {
+			return selection, err
+		}
+		cmd.InheritedFiles = lock.ChildFiles()
 	}
-	acquire := opts.AcquireCodexSession
-	if acquire == nil {
-		acquire = AcquireCodexSession
-	}
-	lock, err := acquire(ctx, home)
-	if err != nil {
-		return selection, err
-	}
-	defer lock.Release()
-	if err := CheckCodexAuthentication(home); err != nil {
-		return selection, err
-	}
-	cmd.InheritedFiles = lock.ChildFiles()
 	models, available, err := codexModels(ctx, stream, cmd)
 	if err != nil || !available {
 		return selection, err

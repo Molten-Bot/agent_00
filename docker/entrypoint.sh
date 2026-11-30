@@ -235,7 +235,7 @@ else
     fi
 fi
 
-if [ "${OPENAI_API_KEY:-}" != "" ] && command -v codex >/dev/null 2>&1; then
+if [ "${HARNESS_CODEX_AUTH_MODE:-}" != 'api-key' ] && [ "${OPENAI_API_KEY:-}" != "" ] && command -v codex >/dev/null 2>&1; then
     if ! printf '%s' "${OPENAI_API_KEY}" | codex login --with-api-key >/dev/null 2>&1; then
         echo "warning: codex login with OPENAI_API_KEY failed; continuing" >&2
     fi

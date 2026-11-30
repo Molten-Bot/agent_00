@@ -103,6 +103,9 @@ func newCodexAuthGateWithConfig(
 		g.mu.Unlock()
 		return g
 	}
+	if agentruntime.CodexAPIKeyMode() {
+		return g
+	}
 
 	ready, probeMessage, probeErr := g.probe(ctx)
 	autoStartDeviceAuth := false
@@ -149,6 +152,9 @@ func (g *codexAuthGate) Status(ctx context.Context) (web.AgentAuthState, error) 
 
 	if blocked, state := g.githubTokenRequirementState(); blocked {
 		return state, nil
+	}
+	if agentruntime.CodexAPIKeyMode() {
+		return g.apiKeyStatus(), nil
 	}
 
 	if err := g.updateAuthenticationFailure(); err != nil {
@@ -228,6 +234,9 @@ func (g *codexAuthGate) startDeviceAuth(ctx context.Context, reauthenticate bool
 	}
 	if blocked, state := g.githubTokenRequirementState(); blocked {
 		return state, fmt.Errorf("github token is required")
+	}
+	if agentruntime.CodexAPIKeyMode() {
+		return g.apiKeyStatus(), nil
 	}
 
 	if err := g.updateAuthenticationFailure(); err != nil {
@@ -362,6 +371,9 @@ func (g *codexAuthGate) Verify(ctx context.Context) (web.AgentAuthState, error) 
 
 	if blocked, state := g.githubTokenRequirementState(); blocked {
 		return state, nil
+	}
+	if agentruntime.CodexAPIKeyMode() {
+		return g.apiKeyStatus(), nil
 	}
 
 	// A local login-status probe can still report the previous cached login.
@@ -524,6 +536,20 @@ func (g *codexAuthGate) waitDeviceAuth(cmd *exec.Cmd, tempDir string) {
 		g.message = "Device authorization did not complete. Click Done to retry."
 		g.updatedAt = time.Now().UTC()
 	}
+}
+
+func (g *codexAuthGate) apiKeyStatus() web.AgentAuthState {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ready, state, message := true, "ready", "Codex API-key mode configured. Parallel execution is subject to worker and provider capacity."
+	if err := agentruntime.CheckCodexAPIKey(); err != nil {
+		ready, state, message = false, "error", err.Error()
+	}
+	if g.ready != ready || g.state != state || g.message != message {
+		g.ready, g.state, g.message = ready, state, message
+		g.updatedAt = time.Now().UTC()
+	}
+	return g.snapshotLocked()
 }
 
 func (g *codexAuthGate) probe(ctx context.Context) (bool, string, error) {

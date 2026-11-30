@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -21,6 +22,8 @@ const (
 )
 
 var errPRMergeConflict = errors.New("pull request has merge conflicts")
+
+var ErrDraftConflictPending = fmt.Errorf("%w: waiting to confirm mergeability against the current draft base and head", ErrReviewPending)
 
 type prMergeability struct {
 	prStateView
@@ -113,6 +116,38 @@ func (h Harness) checkForPRConflict(ctx context.Context, repo repoWorkspace, exp
 	return nil
 }
 
+// Fetch the named refs so both objects are available and the probe cannot use
+// a stale local checkout or a stale GitHub head. merge-tree leaves the branch,
+// index and worktree untouched.
+func (h Harness) probeDraftGitConflict(ctx context.Context, repo repoWorkspace, base, head string) (bool, error) {
+	for _, ref := range []struct{ remote, branch, oid string }{
+		{publishRemoteOrigin, repo.BaseBranch, base},
+		{repoPushRemote(repo), repo.Branch, head},
+	} {
+		if _, err := h.runCommand(ctx, "pr_verification", fetchBranchFromRemoteCommand(repo.Dir, ref.remote, "refs/heads/"+ref.branch)); err != nil {
+			return false, fmt.Errorf("fetch draft conflict probe ref: %w", err)
+		}
+		res, err := h.runCommand(ctx, "pr_verification", gitCommand(repo.Dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}"))
+		if err != nil {
+			return false, fmt.Errorf("read fetched draft conflict probe commit: %w", err)
+		}
+		if strings.TrimSpace(res.Stdout) != ref.oid {
+			return false, errors.New("published base or head moved before the Git conflict probe")
+		}
+	}
+	cmd := gitCommand(repo.Dir, "merge-tree", "--write-tree", "--", head, base)
+	cmd.StdoutWriter = io.Discard
+	_, err := h.runCommand(ctx, "pr_verification", cmd)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var exit interface{ ExitCode() int }
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return true, nil
+	}
+	return false, err
+}
+
 func (h Harness) ensurePullRequestMergeable(
 	ctx context.Context, cfg config.Config, repo *repoWorkspace,
 	runtime agentruntime.Runtime, codexDir string, codexOpts codexRunOptions,
@@ -131,9 +166,13 @@ func (h Harness) ensurePullRequestMergeable(
 		return ExitPR, "pr", err
 	}
 	if pullRequestStateIsOpen(state.prStateView) && state.Mergeable == "CONFLICTING" {
+		baseBranch := normalizeBranchRef(state.BaseRefName)
+		if baseBranch == "" || normalizeBranchRef(state.HeadRefName) != normalizeBranchRef(repo.Branch) || baseBranch == normalizeBranchRef(repo.Branch) {
+			return ExitGit, "git", fmt.Errorf("cannot repair pull request conflicts: invalid base or mismatched head branch")
+		}
 		if repo.PRVerification != "" {
-			// A conflict reported for a lagging PR snapshot cannot establish
-			// that the published base conflicts with this head.
+			// GitHub can report stale mergeability even after the base SHA
+			// catches up. Confirm the published pair before starting repair.
 			commits, err := h.readDraftPatchState(ctx, *repo)
 			if errors.Is(err, githubutil.ErrReviewInterrupted) {
 				h.recordObservedMerge(repo)
@@ -146,20 +185,37 @@ func (h Harness) ensurePullRequestMergeable(
 			if err != nil {
 				return ExitPR, "pr_verification", err
 			}
-			if commits.Base != base && repo.ReviewedPatch != nil && repo.ReviewedPatch.commits.Base != base {
-				return ExitPR, "pr_verification", ErrDraftBaseChanged
-			}
-			if commits.Base != base || commits.Head != state.HeadRefOID || commits.Mergeable == nil || *commits.Mergeable {
+			if commits.Head != state.HeadRefOID || baseBranch != repo.BaseBranch {
 				return ExitPR, "pr_verification", ErrDraftBaseMetadataPending
+			}
+			if commits.Base == base && (commits.Mergeable == nil || *commits.Mergeable) {
+				return ExitPR, "pr_verification", ErrDraftBaseMetadataPending
+			}
+			conflict, err := h.probeDraftGitConflict(ctx, *repo, base, commits.Head)
+			if ctx.Err() != nil {
+				return ExitPR, "pr_verification", ctx.Err()
+			}
+			if err != nil {
+				h.logf("stage=pr_verification status=waiting action=confirm_draft_conflict reason=git_probe_unavailable err=%q", err)
+				return ExitPR, "pr_verification", ErrDraftConflictPending
+			}
+			h.logf("stage=pr_verification status=ok action=probe_draft_conflict base=%s head=%s conflict=%t", base, commits.Head, conflict)
+			if !conflict {
+				if repo.ReviewedPatch != nil && repo.ReviewedPatch.commits.Base != base {
+					return ExitPR, "pr_verification", ErrDraftBaseChanged
+				}
+				h.logf("stage=pr_verification status=waiting action=confirm_draft_conflict reason=current_pair_merges_cleanly")
+				return ExitPR, "pr_verification", ErrDraftConflictPending
+			}
+			if !*commits.Draft {
+				if err := h.ensurePullRequestDraft(ctx, *repo, "pr_verification"); err != nil {
+					return ExitPR, "pr_verification", err
+				}
 			}
 		}
 		repairStarted := time.Now()
 		h.logf("stage=merge_conflict status=start action=detect pr_url=%s repo_dir=%s head=%s base_branch=%s",
 			repo.PRURL, repo.RelDir, state.HeadRefOID, state.BaseRefName)
-		base := normalizeBranchRef(state.BaseRefName)
-		if base == "" || normalizeBranchRef(state.HeadRefName) != normalizeBranchRef(repo.Branch) || base == normalizeBranchRef(repo.Branch) {
-			return ExitGit, "git", fmt.Errorf("cannot repair pull request conflicts: invalid base or mismatched head branch")
-		}
 		if repo.MergeConflictRepairs >= maxPRConflictRepairs {
 			return ExitPR, "pr", fmt.Errorf("pull request still has merge conflicts after %d repairs", repo.MergeConflictRepairs)
 		}
@@ -174,7 +230,7 @@ func (h Harness) ensurePullRequestMergeable(
 		}
 		// Use the PR's actual target and push to its existing branch.
 		syncRepo := *repo
-		syncRepo.BaseBranch = base
+		syncRepo.BaseBranch = baseBranch
 		syncRepo.CreateWorkBranch = true
 		if code, stage, err := h.syncGeneratedWorkBranchWithBase(ctx, &syncRepo, runtime, codexDir, codexOpts, codexBasePrompt, agentsPath, cfg.ResponseMode, codexTargetLabel, agentStage); err != nil {
 			return code, stage, err

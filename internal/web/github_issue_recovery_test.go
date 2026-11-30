@@ -913,7 +913,7 @@ func TestIssueRecoveryRetriesUnlockAndAdmissionAfterRestart(t *testing.T) {
 
 func TestLabeledIssueDraftVerificationRetryKeepsWorkflowPolicy(t *testing.T) {
 	t.Parallel()
-	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata"} {
+	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata", "worker ambiguous conflict"} {
 		t.Run(outcome, func(t *testing.T) {
 			testLabeledIssueDraftVerificationRetry(t, outcome)
 		})
@@ -1239,7 +1239,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		t.Fatal(err)
 	}
 	refresh := outcome == "stale base" || outcome == "legacy receipt"
-	workerRefresh := outcome == "worker stale base" || outcome == "worker stale PR metadata"
+	workerRefresh := outcome == "worker stale base" || outcome == "worker stale PR metadata" || outcome == "worker ambiguous conflict"
 	workerOutcome := outcome
 	if refresh {
 		workerOutcome = "completed"
@@ -1265,8 +1265,11 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		previous.Run.Workflow.ResumePRURL = ""
 		previous.PriorRunFailures = 1
 		failure := app.ErrDraftBaseChanged
-		if outcome == "worker stale PR metadata" {
+		switch outcome {
+		case "worker stale PR metadata":
 			failure = app.ErrDraftBaseMetadataPending
+		case "worker ambiguous conflict":
+			failure = app.ErrDraftConflictPending
 		}
 		previous.RunError = "pr_verification: " + failure.Error()
 	}
