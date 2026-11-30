@@ -1117,7 +1117,7 @@ verifyReviewedMergeability:
 		if errors.Is(err, ErrDraftBaseChanged) && refreshDraftBase() {
 			goto reviewCurrentHead
 		}
-		if errors.Is(err, ErrDraftBaseChanged) || errors.Is(err, ErrDraftBaseMetadataPending) {
+		if errors.Is(err, ErrDraftBaseChanged) || errors.Is(err, ErrDraftBaseMetadataPending) || errors.Is(err, ErrDraftConflictPending) {
 			repo.ReviewReceipt = nil
 		}
 		return exitCode, stage, err
