@@ -270,7 +270,7 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 	if err := e.AcceptTimingAttempt(id, requestID, "retry", acceptedAt); err != nil {
 		t.Fatal(err)
 	}
-	tasktiming.Accepted(ctx, acceptedAt)
+	tasktiming.Accepted(ctx, acceptedAt, time.Time{})
 	tick(t, e)
 	spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
 	if err != nil || len(spans) != 2 || spans[0].Attempt != id || spans[0].EndedAt == nil ||

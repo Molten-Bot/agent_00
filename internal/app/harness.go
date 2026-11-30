@@ -382,14 +382,8 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	agentStage := runtimeLogStage(runtime)
 
 	h.logf("stage=preflight status=start")
-	if runtime.Harness == agentruntime.HarnessCodex {
-		home, err := agentruntime.CodexHome(os.Environ())
-		if err == nil {
-			err = agentruntime.CheckCodexRules(home)
-		}
-		if err != nil {
-			return h.fail(ExitPreflight, "preflight", err, "")
-		}
+	if err := runtime.CheckApprovalPolicy(ctx, h.Runner); err != nil {
+		return h.fail(ExitPreflight, "preflight", err, "")
 	}
 	for _, cmd := range preflightCommandsWithRuntime(runtime) {
 		if _, err := h.runCommand(ctx, "preflight", cmd); err != nil {
@@ -1530,6 +1524,7 @@ func (h Harness) checkPublishedPullRequest(
 	}
 	attempt := 0
 	conflictDetected := false
+	var lastFallbackPR, lastFallbackHead string
 checkHeadAttempt:
 	for {
 		tasktiming.Set(ctx, tasktiming.Checks)
@@ -1577,6 +1572,7 @@ checkHeadAttempt:
 			checkSummary string
 		)
 		noReportBudget := maxPRChecksNoReportRetries * prChecksNoReportRetryDelay
+		var fallbackHead string
 		// Check propagation and execution share one timing sample for this head.
 		poll := newCheckPoll("checks", repo.PRURL)
 		poll.refreshMergeability = func(ctx context.Context) error {
@@ -1779,6 +1775,20 @@ checkHeadAttempt:
 				}
 			}
 			if noChecksReported && noReportRetry == 0 && h.IssueChecksPRURL == "" {
+				fallbackHead = checkHead
+				if fallbackHead == "" {
+					var err error
+					fallbackHead, err = h.currentHead(ctx, *repo)
+					if err != nil {
+						return ExitGit, "git", err
+					}
+				}
+			}
+			// Give native checks one polling interval to register before
+			// requesting a paced fallback write.
+			if noChecksReported && noReportRetry == 1 && fallbackHead != "" &&
+				(repo.PRURL != lastFallbackPR || fallbackHead != lastFallbackHead) {
+				lastFallbackPR, lastFallbackHead = repo.PRURL, fallbackHead
 				h.logf(
 					"stage=checks status=start action=workflow_dispatch reason=no_checks_reported repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d",
 					repo.URL,
@@ -1787,7 +1797,17 @@ checkHeadAttempt:
 					defaultCIWorkflowPath,
 					attempt+1,
 				)
-				if _, dispatchErr := h.runCommand(ctx, "checks", workflowDispatchCommand(repo.Dir, repo.Branch)); dispatchErr != nil {
+				dispatchErr := h.dispatchMissingChecks(ctx, *repo, fallbackHead)
+				switch {
+				case errors.Is(dispatchErr, errWorkflowDispatchNotNeeded):
+					h.logf("stage=checks status=skip action=workflow_dispatch reason=checks_reported pr_url=%s", repo.PRURL)
+					continue
+				case errors.Is(dispatchErr, githubutil.ErrReviewInterrupted):
+					h.recordObservedMerge(repo)
+					return ExitSuccess, "", nil
+				case errors.Is(dispatchErr, ErrChecksUnavailable) || ctx.Err() != nil:
+					return ExitPR, "checks", dispatchErr
+				case dispatchErr != nil:
 					h.logf(
 						"stage=checks status=warn action=workflow_dispatch reason=failed repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d err=%q",
 						repo.URL,
@@ -1797,7 +1817,7 @@ checkHeadAttempt:
 						attempt+1,
 						dispatchErr,
 					)
-				} else {
+				default:
 					h.logf(
 						"stage=checks status=ok action=workflow_dispatch repo=%s repo_dir=%s branch=%s workflow=%s attempt=%d",
 						repo.URL,
@@ -5300,7 +5320,7 @@ func finalReviewMode(passes int) string {
 func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext string, pass, total int) string {
 	instructions := ""
 	if reviewInstructions = strings.TrimSpace(reviewInstructions); reviewInstructions != "" {
-		instructions = "Apply the captured review instructions to the current diff on every pass. " +
+		instructions = "Apply the captured review instructions as acceptance criteria for the current diff on every pass. Apply each criterion where its stated conditions match the diff. " +
 			"The captured review instructions take precedence over the original task prompt and PR description when they conflict. " +
 			"Report concrete, actionable violations of the captured instructions as findings even if the change implements the original task as written. " +
 			"Keep the bundled skill's read-only and structured-output requirements.\n\n" +
@@ -5328,7 +5348,7 @@ func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []
 	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
 	b.WriteString("The runtime exposes Git metadata read-only. Do not merge, rebase, cherry-pick, commit, stage, reset, switch branches, or run any other command that writes `.git`; only edit working-tree files.\n")
 	b.WriteString("When a finding calls for deleting a file, remove it directly from the worktree using a filesystem operation such as `rm -- <path>` or your editing tool's file deletion. Do not use `git rm` or otherwise modify the index.\n")
-	b.WriteString("Run relevant local validation without weakening tests or checks. Leave edits and deletions unstaged. The harness stages, commits, and pushes repairs to the existing pull request.\n\n")
+	b.WriteString("Run relevant local validation without weakening tests or checks or recreating generated files this pass removed. Leave edits and deletions unstaged. The harness stages, commits, and pushes repairs to the existing pull request.\n\n")
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
 	b.WriteString(indentedPromptBlock(originalPrompt, "(not available)"))
@@ -7505,10 +7525,17 @@ func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentru
 		return agentruntime.AcquireCodexSession(ctx, home)
 	}
 	resume := func() {}
-	defer func() { resume() }()
+	finishTiming := func() {}
+	defer func() {
+		finishTiming()
+		resume()
+	}()
 	return agentruntime.AcquireCodexSessionWithAdmission(ctx, home, func() {
+		finishTiming = tasktiming.Enter(ctx, tasktiming.CodexSession)
 		resume = h.OnCodexSessionWait()
 	}, func(ctx context.Context) error {
+		finishTiming()
+		finishTiming = func() {}
 		defer func() {
 			resume()
 			resume = func() {}
@@ -9158,6 +9185,7 @@ func prepareAgentIOEnv(runDir string, environ []string) ([]string, error) {
 		"YARN_CACHE_FOLDER=" + filepath.Join(cacheDir, "yarn"),
 		"PNPM_HOME=" + filepath.Join(cacheDir, "pnpm"),
 		"PIP_CACHE_DIR=" + filepath.Join(cacheDir, "pip"),
+		"PYTHONPYCACHEPREFIX=" + filepath.Join(cacheDir, "python"),
 		"UV_CACHE_DIR=" + filepath.Join(cacheDir, "uv"),
 		"GOCACHE=" + filepath.Join(cacheDir, "go-build"),
 		"GOMODCACHE=" + filepath.Join(cacheDir, "go-mod"),

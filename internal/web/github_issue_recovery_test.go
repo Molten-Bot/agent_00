@@ -913,7 +913,7 @@ func TestIssueRecoveryRetriesUnlockAndAdmissionAfterRestart(t *testing.T) {
 
 func TestLabeledIssueDraftVerificationRetryKeepsWorkflowPolicy(t *testing.T) {
 	t.Parallel()
-	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt"} {
+	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata"} {
 		t.Run(outcome, func(t *testing.T) {
 			testLabeledIssueDraftVerificationRetry(t, outcome)
 		})
@@ -1239,9 +1239,12 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		t.Fatal(err)
 	}
 	refresh := outcome == "stale base" || outcome == "legacy receipt"
+	workerRefresh := outcome == "worker stale base" || outcome == "worker stale PR metadata"
 	workerOutcome := outcome
 	if refresh {
 		workerOutcome = "completed"
+	} else if workerRefresh {
+		workerOutcome = workflow.OutcomeReviewPending
 	}
 	previous := completeRecoveryRecord(t, s, workerOutcome, 1)
 	previous.PublicationReady, previous.CheckoutComplete = true, true
@@ -1251,14 +1254,23 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	previous.Run.Workflow.ResumePRURL = prURL
 	const verificationFailure = "pr_verification: draft verification did not pass"
 	status := "failed"
-	if outcome == workflow.OutcomeReviewPending {
+	if workerOutcome == workflow.OutcomeReviewPending {
 		status = workflow.OutcomeReviewPending
 		previous.PRURL = prURL
 	}
 	if outcome == "error" || outcome == workflow.OutcomeReviewPending {
 		previous.RunError = verificationFailure
 	}
-	taskOutcome := workflow.Outcome{Status: status, PRURL: prURL, Reason: verificationFailure, ReviewRequired: true}
+	if workerRefresh {
+		previous.Run.Workflow.ResumePRURL = ""
+		previous.PriorRunFailures = 1
+		failure := app.ErrDraftBaseChanged
+		if outcome == "worker stale PR metadata" {
+			failure = app.ErrDraftBaseMetadataPending
+		}
+		previous.RunError = "pr_verification: " + failure.Error()
+	}
+	taskOutcome := workflow.Outcome{Status: status, PRURL: prURL, Reason: previous.FailureDetail(), ReviewRequired: true}
 	wantVerification := previous.PRVerification
 	if refresh {
 		previous.PRURL = prURL
@@ -1340,6 +1352,9 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		}
 	} else if err != nil || retained.Outcome != previous.Outcome || retained.RunError != previous.RunError || current.PriorRunFailures != issueRunFailures(retained) {
 		t.Fatalf("verification retry lost the prior attempt outcome: %+v, %v", retained, err)
+	}
+	if workerRefresh && (retry.ResumePRURL != prURL || current.PriorRunFailures != previous.PriorRunFailures) {
+		t.Fatalf("draft evidence retry lost the published PR or charged a new run failure: %+v", current)
 	}
 	if tasks := s.Broker.TaskList(); len(tasks) != 1 || tasks[0].RequestID != previous.RequestID ||
 		tasks[0].Status != "pending" || tasks[0].Error != "" || tasks[0].ExitCode != 0 {

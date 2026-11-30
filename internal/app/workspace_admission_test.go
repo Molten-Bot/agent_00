@@ -3,12 +3,14 @@ package app
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
@@ -162,16 +164,23 @@ func TestCodexWaitYieldsWorkerToPostCheckVerification(t *testing.T) {
 				return func() {}
 			}
 			reviewer.AcquireWorkspace = func(ctx context.Context) (err error) {
+				defer tasktiming.Enter(ctx, tasktiming.Queue)()
 				reviewSlot, err = admit(ctx, "synthetic-review", reviewerDir, 0)
 				return err
 			}
+			var timing strings.Builder
+			reviewCtx := tasktiming.WithRecorder(ctx, "reviewer", "first", time.Now, func(format string, args ...any) {
+				fmt.Fprintf(&timing, format+"\n", args...)
+			})
 			go func() {
+				tasktiming.Set(reviewCtx, tasktiming.Review)
 				var err error
 				if discovery {
-					_, err = reviewer.lazyTaskModel(ctx, runtime, reviewerDir, opts, "easy", "review", "resolve_reviewer_model")()
+					_, err = reviewer.lazyTaskModel(reviewCtx, runtime, reviewerDir, opts, "easy", "review", "resolve_reviewer_model")()
 				} else {
-					_, err = reviewer.runCodexWithHeartbeat(ctx, runtime, reviewerDir, "review", opts, agentInvocationLogMetadata{})
+					_, err = reviewer.runCodexWithHeartbeat(reviewCtx, runtime, reviewerDir, "review", opts, agentInvocationLogMetadata{})
 				}
+				tasktiming.Set(reviewCtx, "")
 				if reviewSlot != nil {
 					reviewSlot()
 				}
@@ -210,6 +219,11 @@ func TestCodexWaitYieldsWorkerToPostCheckVerification(t *testing.T) {
 			close(finishP1)
 			if got := receive(reviewerDone); got != "<nil>" {
 				t.Fatal(got)
+			}
+			spans, err := tasktiming.Read(ctx, strings.NewReader(timing.String()), "reviewer")
+			if err != nil || len(spans) < 5 || spans[0].Stage != tasktiming.Review || spans[1].Stage != tasktiming.CodexSession ||
+				spans[1].WallMS == nil || spans[1].AgentMS != nil || spans[3].Stage != tasktiming.Queue {
+				t.Fatalf("reviewer timing did not separate credentials and workspace wait: %+v, err = %v", spans, err)
 			}
 		})
 	}

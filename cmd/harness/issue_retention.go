@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
@@ -30,6 +32,7 @@ type issueArtifactClaim struct {
 	key            string
 	expires        time.Time
 	pruneWorkspace bool // Allow reclaiming workspace data while keeping audit files.
+	publishedHead  string
 }
 
 // A store with no unlock function means the other runtime is active.
@@ -100,40 +103,9 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 	workspaceClaims := map[string][]issueArtifactClaim{}
 	logClaims := map[string][]issueArtifactClaim{}
 	reviewClaims := map[string][]issueArtifactClaim{}
-	protectedRuns := map[string]bool{}
-	for _, engine := range engines {
-		if engine == nil {
-			continue
-		}
-		runs, err := engine.Runs()
-		if err != nil {
-			return stats, fmt.Errorf("read workflow recovery state: %w", err)
-		}
-		for _, run := range runs {
-			protectedRuns[run.ID] = true
-			if run.RequestID != "" {
-				protectedRuns[run.RequestID] = true
-			}
-		}
-	}
-	settledRepairs := map[string]bool{}
-	repairSources := map[string]bool{}
-	for _, store := range repairStores {
-		repairs, err := store.List()
-		if err != nil {
-			return stats, err
-		}
-		for _, repair := range repairs {
-			settled := repair.State == "completed" || isSkippedRolloutRepair(repair) ||
-				(repair.State == "blocked" && repair.Error == issueRepairSourceFulfilledReason)
-			if previous, exists := settledRepairs[repair.RequestID]; exists {
-				settled = settled && previous
-			}
-			settledRepairs[repair.RequestID] = settled
-			if !settled {
-				repairSources[repair.SourceClaimID] = true
-			}
-		}
+	protection, err := loadIssueArtifactProtection(repairStores, engines)
+	if err != nil {
+		return stats, err
 	}
 	for _, store := range stores {
 		records, err := store.List()
@@ -144,15 +116,10 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 		protectedIssues := map[string]bool{}
 		for _, record := range records {
 			key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
-			old := latest[key]
-			if old.ID == "" || record.Run.GitHubIssue.Claim.Attempt > old.Run.GitHubIssue.Claim.Attempt ||
-				(record.Run.GitHubIssue.Claim.Attempt == old.Run.GitHubIssue.Claim.Attempt && record.UpdatedAt.After(old.UpdatedAt)) {
+			if newerIssueArtifactClaim(record, latest[key]) {
 				latest[key] = record
 			}
-			policy := record.Run.Workflow
-			if (record.RepairRequestID != "" && !settledRepairs[record.RepairRequestID]) ||
-				repairSources[record.ID] || protectedRuns[record.RequestID] ||
-				(policy != nil && protectedRuns[policy.EventID]) {
+			if protection.protects(record) {
 				protectedIssues[key] = true
 			}
 		}
@@ -165,9 +132,7 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			superseded := supersededIssueOutcome(record, last)
 			mergedRetry := last.PRMerged() && last.ExecutionAgentAttempts == nil && superseded
 			pruneSuperseded := false
-			if !protectedIssues[key] && last.Control == "" && !last.UnlockPending && !last.LabelAdded &&
-				record.PRVerification == "" &&
-				!record.UnlockPending && !record.LabelAdded && record.ExecutionAgentAttempts == nil &&
+			if !protectedIssues[key] && issueArtifactLifecycleClear(record, last) &&
 				((canExpire && (record.Fulfilled() || superseded)) || mergedRetry) {
 				stopped, err := localruntime.IssueProcessesStopped(record)
 				if err == nil && stopped {
@@ -185,6 +150,9 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			}
 			workspaceRef := ref
 			workspaceRef.pruneWorkspace = pruneSuperseded
+			if last.PRURL != "" {
+				workspaceRef.publishedHead = last.ReviewHead
+			}
 			// A merge ends recovery even when the draft or review is still
 			// incomplete. Keep the audit files and prune the stopped workspace.
 			if ref.expires.IsZero() && record.PRMerged() && record.ExecutionAgentAttempts == nil {
@@ -197,14 +165,13 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			dir, _ := filepath.Abs(record.WorkspaceDir)
 			name, parent := filepath.Base(dir), filepath.Dir(dir)
 			if name != record.ID && filepath.Base(parent) == "issue-workspaces" && issueWorkspaceName.MatchString(name) {
-				if workspaceRef.expires.IsZero() && !workspaceRef.pruneWorkspace {
+				knownRoot := slices.Contains(bases, filepath.Dir(parent))
+				switch {
+				case workspaceRef.expires.IsZero() && (!workspaceRef.pruneWorkspace || !knownRoot):
+					// Recovery and audit protection follow the ID after a mount move.
 					workspaceClaims[name] = append(workspaceClaims[name], workspaceRef)
-				} else {
-					for _, root := range bases {
-						if parent == filepath.Join(root, "issue-workspaces") {
-							workspaceClaims[dir] = append(workspaceClaims[dir], workspaceRef)
-						}
-					}
+				case knownRoot:
+					workspaceClaims[dir] = append(workspaceClaims[dir], workspaceRef)
 				}
 			}
 			if path, ok := taskLogDir(".", record.RequestID); ok && path != fallbackLogSubdir {
@@ -239,6 +206,69 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 		}
 	}
 	return stats, errors.Join(problems...)
+}
+
+type issueArtifactProtection struct {
+	protectedRuns  map[string]bool
+	settledRepairs map[string]bool
+	repairSources  map[string]bool
+}
+
+func (p issueArtifactProtection) protects(record localruntime.IssueClaimRecord) bool {
+	policy := record.Run.Workflow
+	return (record.RepairRequestID != "" && !p.settledRepairs[record.RepairRequestID]) ||
+		p.repairSources[record.ID] || p.protectedRuns[record.RequestID] ||
+		(policy != nil && p.protectedRuns[policy.EventID])
+}
+
+func loadIssueArtifactProtection(repairStores []*localruntime.IssueRepairStore, engines []*workflow.Engine) (issueArtifactProtection, error) {
+	protectedRuns := map[string]bool{}
+	for _, engine := range engines {
+		if engine == nil {
+			continue
+		}
+		runs, err := engine.Runs()
+		if err != nil {
+			return issueArtifactProtection{}, fmt.Errorf("read workflow recovery state: %w", err)
+		}
+		for _, run := range runs {
+			protectedRuns[run.ID] = true
+			if run.RequestID != "" {
+				protectedRuns[run.RequestID] = true
+			}
+		}
+	}
+	settledRepairs := map[string]bool{}
+	repairSources := map[string]bool{}
+	for _, store := range repairStores {
+		repairs, err := store.List()
+		if err != nil {
+			return issueArtifactProtection{}, err
+		}
+		for _, repair := range repairs {
+			settled := repair.State == "completed" || isSkippedRolloutRepair(repair) ||
+				(repair.State == "blocked" && repair.Error == issueRepairSourceFulfilledReason)
+			if previous, exists := settledRepairs[repair.RequestID]; exists {
+				settled = settled && previous
+			}
+			settledRepairs[repair.RequestID] = settled
+			if !settled {
+				repairSources[repair.SourceClaimID] = true
+			}
+		}
+	}
+	return issueArtifactProtection{protectedRuns: protectedRuns, settledRepairs: settledRepairs, repairSources: repairSources}, nil
+}
+
+func newerIssueArtifactClaim(record, old localruntime.IssueClaimRecord) bool {
+	attempt := record.Run.GitHubIssue.Claim.Attempt
+	return old.ID == "" || attempt > old.Run.GitHubIssue.Claim.Attempt ||
+		(attempt == old.Run.GitHubIssue.Claim.Attempt && record.UpdatedAt.After(old.UpdatedAt))
+}
+
+func issueArtifactLifecycleClear(record, last localruntime.IssueClaimRecord) bool {
+	return last.Control == "" && !last.UnlockPending && !last.LabelAdded &&
+		record.PRVerification == "" && !record.UnlockPending && !record.LabelAdded && record.ExecutionAgentAttempts == nil
 }
 
 func issueReviewRetained(bases []string, record localruntime.IssueClaimRecord, latest bool) (bool, error) {
@@ -341,6 +371,10 @@ func retainIssueWorkspaces(ctx context.Context, base string, claims map[string][
 			if err := workspace.CheckNoMountsWithin(path); err != nil {
 				return err
 			}
+			if !issueCheckoutReproducible(ctx, root, name, refs) {
+				stats.protected++
+				return pruneIssueCaches(ctx, root, name, stats)
+			}
 			if !expires.IsZero() && !now.Before(expires) {
 				return reclaimIssueArtifact(root, name, stats)
 			}
@@ -373,6 +407,92 @@ func retainIssueWorkspaces(ctx context.Context, base string, claims map[string][
 		if !cleaned {
 			stats.protected++
 		}
+	}
+	return errors.Join(problems...)
+}
+
+// A terminal PR settles delivery. A checkout can still hold independent local
+// work, so require positive publication evidence before deleting it.
+func issueCheckoutReproducible(ctx context.Context, root *os.Root, name string, refs []issueArtifactClaim) bool {
+	checkout := filepath.Join(name, "repo")
+	info, err := root.Lstat(checkout)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	gitDir, err := root.Lstat(filepath.Join(checkout, ".git"))
+	if err != nil || !gitDir.IsDir() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var env []string
+	for _, value := range os.Environ() {
+		if !strings.HasPrefix(value, "GIT_") {
+			env = append(env, value)
+		}
+	}
+	env = append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull, "GIT_NO_REPLACE_OBJECTS=1")
+	git := func(args ...string) (string, error) {
+		res, err := (execx.OSRunner{}).Run(ctx, execx.Command{
+			Name: "git", Dir: filepath.Join(root.Name(), checkout), Env: env,
+			Args: append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false"}, args...),
+		})
+		return strings.TrimSpace(res.Stdout), err
+	}
+	head, err := git("rev-parse", "--verify", "HEAD")
+	if err != nil || head == "" {
+		return false
+	}
+	published := false
+	for _, ref := range refs {
+		published = published || ref.publishedHead == head
+	}
+	if !published {
+		return false
+	}
+	status, err := git("status", "--porcelain=v1", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
+	if err != nil || status != "" {
+		return false
+	}
+	index, err := git("ls-files", "-v")
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(index, "\n") {
+		// Git status deliberately ignores skip-worktree and assume-unchanged paths.
+		if line != "" && (line[0] == 'S' || (line[0] >= 'a' && line[0] <= 'z')) {
+			return false
+		}
+	}
+	localRefs, err := git("for-each-ref", "--no-merged=HEAD", "--format=%(refname)")
+	if err != nil {
+		return false
+	}
+	for ref := range strings.SplitSeq(localRefs, "\n") {
+		if ref != "" && !strings.HasPrefix(ref, "refs/remotes/") {
+			return false
+		}
+	}
+	stash, err := git("for-each-ref", "--format=%(refname)", "refs/stash")
+	return err == nil && stash == ""
+}
+
+func pruneIssueCaches(ctx context.Context, root *os.Root, name string, stats *issueRetentionStats) error {
+	var problems []error
+	for _, rel := range issueCachePaths(name) {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := checkIssueCachePath(root, rel); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			problems = append(problems, err)
+			continue
+		}
+		problems = append(problems, reclaimIssueArtifact(root, rel, stats))
 	}
 	return errors.Join(problems...)
 }

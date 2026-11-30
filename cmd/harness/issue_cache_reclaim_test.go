@@ -14,16 +14,19 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
 func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 	for _, tc := range []struct {
-		name                        string
-		merged, failure, legacyBusy bool
+		name                                          string
+		merged, inherited, moved, failure, legacyBusy bool
 	}{
 		{name: "verified"},
 		{name: "merged with incomplete evidence", merged: true},
+		{name: "merged retry with inherited workspace", merged: true, inherited: true},
+		{name: "merged retry with moved inherited workspace", merged: true, inherited: true, moved: true},
 		{name: "verified with active alternate runtime", legacyBusy: true},
 		{name: "merged with active alternate runtime", merged: true, legacyBusy: true},
 		{name: "cleanup failure", failure: true},
@@ -51,7 +54,7 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 				t.Helper()
 				save(record)
 				for _, file := range files {
-					path := filepath.Join(record.WorkspaceDir, file)
+					path := filepath.Join(root, filepath.Base(record.WorkspaceDir), file)
 					if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 						t.Fatal(err)
 					}
@@ -110,6 +113,19 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 				defer lock.Close()
 			}
 
+			workspaceOwnerID := terminal.ID
+			if tc.inherited {
+				previous := terminal
+				previous.State, previous.Outcome = "blocked", "stopped"
+				previous.LabelAdded, previous.Control = false, "stopped"
+				previous.VerifiedAt = time.Time{}
+				if tc.moved {
+					previous.WorkspaceDir = filepath.Join(t.TempDir(), "issue-workspaces", workspaceOwnerID)
+				}
+				save(previous)
+				terminal = inheritedIssueRetry(previous, "3")
+				terminal.Control = ""
+			}
 			if tc.merged {
 				terminal = mergedIssueWithIncompleteEvidence(terminal, now)
 			}
@@ -129,7 +145,7 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			if err := os.WriteFile(sentinel, []byte("outside"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink(outside, filepath.Join(terminal.WorkspaceDir, filepath.Dir(npm), "outside")); err != nil {
+			if err := os.Symlink(outside, filepath.Join(root, workspaceOwnerID, filepath.Dir(npm), "outside")); err != nil {
 				t.Fatal(err)
 			}
 
@@ -217,7 +233,7 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			}
 			for _, record := range []localruntime.IssueClaimRecord{terminal, active, retained, crossLayout} {
 				for _, file := range files {
-					path := filepath.Join(record.WorkspaceDir, file)
+					path := filepath.Join(root, filepath.Base(record.WorkspaceDir), file)
 					body, err := os.ReadFile(path)
 					if !tc.failure && record.ID == terminal.ID && (file == npm || file == goBuild) {
 						if !errors.Is(err, os.ErrNotExist) {
@@ -233,6 +249,95 @@ func TestIssueCacheReclaimUnblocksWorkspaceAdmission(t *testing.T) {
 			}
 			if after, err := store.Load(terminal.ID); err != nil || !reflect.DeepEqual(before, after) {
 				t.Fatalf("pressure reclaim changed the persisted claim: %v", err)
+			}
+			if tc.inherited {
+				if previous, err := store.Load(workspaceOwnerID); err != nil || previous.Outcome != "stopped" {
+					t.Fatalf("lost stopped attempt receipt: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestIssueCacheReclaimProtectsSupersededAttemptsWithRecoveryEvidence(t *testing.T) {
+	for _, guard := range []string{
+		"draft verification", "uncertain process", "review writeback", "unsettled repair", "workflow recovery", "newer attempt",
+		"uncertain process after mount move", "existing saved path", "alternate runtime path",
+	} {
+		t.Run(guard, func(t *testing.T) {
+			t.Parallel()
+			store, previous := lifecycleRecord(t)
+			base := filepath.Dir(store.Root)
+			previous.State, previous.Outcome, previous.LabelAdded = "blocked", "error", false
+			previous.WorkspaceDir = filepath.Join(base, "issue-workspaces", previous.ID)
+			retry := mergedIssueWithIncompleteEvidence(inheritedIssueRetry(previous, "b"), time.Now())
+			switch guard {
+			case "draft verification":
+				previous.PRVerification = "pending draft verification"
+			case "uncertain process":
+				previous.ProcessUncertain = true
+			case "uncertain process after mount move":
+				previous.ProcessUncertain = true
+				retry.WorkspaceDir = filepath.Join(t.TempDir(), "issue-workspaces", previous.ID)
+			case "existing saved path":
+				retry.WorkspaceDir = filepath.Join(t.TempDir(), "issue-workspaces", previous.ID)
+				if err := os.MkdirAll(retry.WorkspaceDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "alternate runtime path":
+				alternate := filepath.Join(base, "issue-queue")
+				if err := os.MkdirAll(alternate, 0700); err != nil {
+					t.Fatal(err)
+				}
+				retry.WorkspaceDir = filepath.Join(alternate, "issue-workspaces", previous.ID)
+			case "review writeback":
+				if err := workflow.SaveReviewOutcome(base, previous.RequestID, workflow.Outcome{Status: workflow.OutcomeReviewPending}); err != nil {
+					t.Fatal(err)
+				}
+			case "unsettled repair":
+				repairs := &localruntime.IssueRepairStore{Root: filepath.Join(base, "issue-repairs")}
+				repair := localruntime.IssueRepairRecord{ID: strings.Repeat("c", 32), SourceClaimID: previous.ID, State: "pending"}
+				if err := repairs.Save(repair); err != nil {
+					t.Fatal(err)
+				}
+			case "workflow recovery":
+				state := fmt.Sprintf(`{"version":2,"observations":{},"baselines":{},"runs":[{"requestId":%q}]}`, previous.RequestID)
+				if err := os.WriteFile(filepath.Join(base, "workflow-state.json"), []byte(state), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "newer attempt":
+				newer := inheritedIssueRetry(previous, "c")
+				newer.Run.GitHubIssue.Claim.Attempt++
+				newer.WorkspaceDir = ""
+				if err := store.Save(newer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, record := range []localruntime.IssueClaimRecord{previous, retry} {
+				if err := store.Save(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cache := filepath.Join(previous.WorkspaceDir, workspace.AgentIODirName, "cache", "go-build")
+			if err := os.MkdirAll(cache, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cleanup := issueCacheReclaimer{
+				claims:    store,
+				diskSpace: func(string) (string, uint64, uint64, error) { return "disk", 1, 4, nil },
+				remove:    (*os.Root).RemoveAll,
+				logf:      t.Logf,
+			}
+			free, err := cleanup.reclaimCaches(t.Context(), base, "disk", 1, 2)
+			if strings.HasPrefix(guard, "uncertain process") {
+				if err == nil || !strings.Contains(err.Error(), "termination requires explicit confirmation") {
+					t.Fatalf("missing process diagnostic: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(cache); free != 1 || err != nil {
+				t.Fatalf("protected cache changed: free=%d stat=%v", free, err)
 			}
 		})
 	}
