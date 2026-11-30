@@ -8310,6 +8310,19 @@ html[data-hover-mode="off"] .task-fullscreen-toggle:hover {
 
 /* Settings design: selected options and review intensity follow the active theme. */
 .review-settings-automation { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.review-settings-automation > .complexity-slider,
+#settings-github-rate {
+  grid-column: 1 / -1;
+}
+.review-settings-automation > .complexity-slider {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--surface-control-border);
+}
+#settings-github-rate {
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--surface-control-border);
+}
 .selectable-option {
   display: flex;
   align-items: center;

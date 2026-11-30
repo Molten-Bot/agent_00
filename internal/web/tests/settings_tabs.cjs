@@ -1434,6 +1434,35 @@ test('default complexity starts at Standard and saves on close', async t => {
   assert.equal(writes.at(-1).default_complexity, 'easy');
 });
 
+test('Features separates full-width complexity and GitHub status from feature toggles', async t => {
+  const { page } = await openSettings(t, { configurePage: async page => {
+    await page.route('**/api/status', route => route.fulfill({
+      json: {
+        tasks: [], events: [], repositories: [], stats: {}, resources: {},
+        github_rate: { core: { remaining: 4711, limit: 5000, resetAt: '2026-11-29T12:31:21Z' } },
+      },
+    }));
+  }});
+  await select(page, 'automation');
+  const panel = page.locator('#settings-panel-automation');
+  const quota = panel.getByRole('status');
+  await expect(quota).toContainText('GitHub REST quota: 4711 of 5000 requests left');
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const complexity = await panel.locator('.complexity-slider').boundingBox();
+    const buttons = panel.locator('.selectable-option');
+    const first = await buttons.first().boundingBox();
+    const second = await buttons.nth(1).boundingBox();
+    const last = await buttons.last().boundingBox();
+    const status = await quota.boundingBox();
+    const panelWidth = second.x + second.width - first.x;
+    assert.equal(complexity.width, panelWidth);
+    assert.equal(status.width, panelWidth);
+    assert.ok(complexity.y + complexity.height < first.y);
+    assert.ok(last.y + last.height < status.y);
+  }
+});
+
 async function openTaskRuntime(t, options = {}) {
   const { page } = await openSettings(t, {
     ...options,
