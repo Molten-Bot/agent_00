@@ -266,7 +266,7 @@ func TestClaimedIssueRefusesCollisionRenameAndKeepsPRBase(t *testing.T) {
 	if err := h.renameWorkBranchForRemoteCollision(context.Background(), &repo, "origin"); err == nil || calls != 0 {
 		t.Fatal("reserved branch collision invoked rename")
 	}
-	if _, err := h.createPullRequestURL(context.Background(), repo, sampleConfig(), true, repo.Branch, ""); err != nil {
+	if _, _, err := h.createPullRequestURL(context.Background(), repo, sampleConfig(), true, repo.Branch, ""); err != nil {
 		t.Fatal(err)
 	}
 }

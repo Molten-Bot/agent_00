@@ -805,7 +805,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 			},
 		}}
 		h := New(fake)
-		prURL, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
+		prURL, _, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
 		if err != nil || prURL != "https://github.com/acme/repo/pull/3" {
 			t.Fatalf("createPullRequestURL() = (%q, %v), want pull/3 reuse", prURL, err)
 		}
@@ -841,7 +841,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 		h.OnPRTitle = func(url, title string) {
 			t.Errorf("OnPRTitle(%q, %q) called after title lookup failed", url, title)
 		}
-		got, err := h.createPullRequestURL(context.Background(), repo, cfg, true, repo.Branch, "")
+		got, _, err := h.createPullRequestURL(context.Background(), repo, cfg, true, repo.Branch, "")
 		if err != nil || got != prURL {
 			t.Fatalf("createPullRequestURL() = (%q, %v), want (%q, nil)", got, err, prURL)
 		}
@@ -857,6 +857,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 	t.Run("transient failure falls back to lookup success", func(t *testing.T) {
 		t.Parallel()
 		cfg := sampleConfig()
+		cfg.Draft = true
 		repo := repoWorkspace{Dir: "/repo", URL: cfg.RepoURL, Branch: "agent00-topic", BaseBranch: "main",
 			PRHeadOwner: "fork", PRTargetRepo: "acme/repo"}
 		fake := &fakeRunner{t: t, exps: []expectedRun{
@@ -871,9 +872,9 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 			},
 		}}
 		h := New(fake)
-		prURL, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "fork:agent00-topic", "acme/repo")
-		if err != nil || prURL != "https://github.com/acme/repo/pull/4" {
-			t.Fatalf("createPullRequestURL() = (%q, %v), want pull/4 via lookup fallback", prURL, err)
+		prURL, createdDraft, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "fork:agent00-topic", "acme/repo")
+		if err != nil || createdDraft || prURL != "https://github.com/acme/repo/pull/4" {
+			t.Fatalf("createPullRequestURL() = (%q, %t, %v), want pull/4 via lookup fallback", prURL, createdDraft, err)
 		}
 		if len(fake.exps) != 0 {
 			t.Fatalf("unconsumed expectations: %d", len(fake.exps))
@@ -892,7 +893,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 		}}
 		h := New(fake)
 		h.Sleep = func(context.Context, time.Duration) error { return nil }
-		got, err := h.createPullRequestURL(t.Context(), repo, cfg, false, repo.Branch, "")
+		got, _, err := h.createPullRequestURL(t.Context(), repo, cfg, false, repo.Branch, "")
 		if err != nil || got != prURL || len(fake.exps) != 0 {
 			t.Fatalf("createPullRequestURL() = (%q, %v), want (%q, nil), unconsumed expectations: %d", got, err, prURL, len(fake.exps))
 		}
@@ -910,7 +911,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 			},
 		}}
 		h := New(fake)
-		_, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
+		_, _, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
 		if !errors.Is(err, errPRCreatePermissionDenied) {
 			t.Fatalf("createPullRequestURL() err = %v, want errPRCreatePermissionDenied", err)
 		}
@@ -934,7 +935,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 			err: fmt.Errorf("run gh %v: %w (%s)", cmd.Args, exitErr, detail),
 		}}}
 		h := New(fake)
-		prURL, err := h.createPullRequestURL(t.Context(), repo, cfg, true, repo.Branch, "")
+		prURL, _, err := h.createPullRequestURL(t.Context(), repo, cfg, true, repo.Branch, "")
 		if prURL != "" || !errors.Is(err, exitErr) || errors.Is(err, errPRCreatePermissionDenied) {
 			t.Fatalf("createPullRequestURL() = (%q, %v), want validation error", prURL, err)
 		}
@@ -954,7 +955,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 			},
 		}}
 		h := New(fake)
-		prURL, err := h.createPullRequestURL(context.Background(), repo, cfg, false, "agent00-topic", "acme/repo")
+		prURL, _, err := h.createPullRequestURL(context.Background(), repo, cfg, false, "agent00-topic", "acme/repo")
 		if err != nil || prURL != "https://github.com/acme/repo/pull/5" {
 			t.Fatalf("createPullRequestURL() = (%q, %v), want pull/5", prURL, err)
 		}
@@ -963,6 +964,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 	t.Run("success with no URL in output falls back to lookup", func(t *testing.T) {
 		t.Parallel()
 		cfg := sampleConfig()
+		cfg.Draft = true
 		repo := repoWorkspace{Dir: "/repo", URL: cfg.RepoURL, Branch: "agent00-topic", BaseBranch: "main"}
 		fake := &fakeRunner{t: t, exps: []expectedRun{
 			{cmd: prCreateWithOptionsCommand(repo.Dir, cfg, repo.BaseBranch, "agent00-topic", "")},
@@ -973,9 +975,9 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 			},
 		}}
 		h := New(fake)
-		prURL, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
-		if err != nil || prURL != "https://github.com/acme/repo/pull/6" {
-			t.Fatalf("createPullRequestURL() = (%q, %v), want pull/6 via post-create lookup", prURL, err)
+		prURL, createdDraft, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
+		if err != nil || createdDraft || prURL != "https://github.com/acme/repo/pull/6" {
+			t.Fatalf("createPullRequestURL() = (%q, %t, %v), want pull/6 via post-create lookup", prURL, createdDraft, err)
 		}
 	})
 
@@ -988,7 +990,7 @@ func TestH1CovCreatePullRequestURL(t *testing.T) {
 			{cmd: remoteBranchExistsOnRemoteCommand(repo.Dir, publishRemoteOrigin, repo.Branch), res: execx.Result{Stdout: ""}},
 		}}
 		h := New(fake)
-		_, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
+		_, _, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "agent00-topic", "")
 		if err == nil || !strings.Contains(err.Error(), "did not return a PR URL") {
 			t.Fatalf("createPullRequestURL() err = %v, want missing-URL error", err)
 		}
