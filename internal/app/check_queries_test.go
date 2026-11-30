@@ -12,6 +12,46 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 )
 
+func TestDispatchMissingChecksRechecksCurrentHead(t *testing.T) {
+	t.Parallel()
+	repo := repoWorkspace{Dir: "/repo", PRURL: "https://github.com/acme/repo/pull/42", Branch: "task", BaseBranch: "main"}
+	const head = "abc123"
+	for _, tc := range []struct {
+		name, state, prHead, checks string
+		wantErr                     error
+	}{
+		{name: "pending check", state: "OPEN", prHead: head, checks: `[{"name":"CI"}]`, wantErr: errWorkflowDispatchNotNeeded},
+		{name: "passing check", state: "OPEN", prHead: head, checks: `[{"name":"CI","conclusion":"SUCCESS"}]`, wantErr: errWorkflowDispatchNotNeeded},
+		{name: "failing status", state: "OPEN", prHead: head, checks: `[{"context":"CI","state":"FAILURE"}]`, wantErr: errWorkflowDispatchNotNeeded},
+		{name: "review check only", state: "OPEN", prHead: head, checks: fmt.Sprintf(`[{"name":%q}]`, githubutil.ReviewCheckName)},
+		{name: "head changed", state: "OPEN", prHead: "new-head", wantErr: errCheckHeadMismatch},
+		{name: "closed", state: "CLOSED", prHead: head, wantErr: ErrChecksUnavailable},
+		{name: "merged", state: "MERGED", prHead: head, wantErr: githubutil.ErrReviewInterrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeRunner{t: t, exps: []expectedRun{
+				{cmd: prStateViewCommand(repo.Dir, repo.PRURL, "id"),
+					res: execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","state":%q,"baseRefName":"main","headRefName":"task","headRefOid":%q}`, tc.state, tc.prHead)}},
+			}}
+			if tc.checks != "" {
+				fake.exps = append(fake.exps, expectedRun{cmd: fallbackCheckRollupCommand(repo.Dir),
+					res: execx.Result{Stdout: checkRollupPageJSON(repo.Branch, head, head, tc.checks, false, "")}})
+			}
+			if tc.wantErr == nil {
+				fake.exps = append(fake.exps, expectedRun{cmd: workflowDispatchCommand(repo.Dir, repo.Branch)})
+			}
+			h := New(fake)
+			if err := h.dispatchMissingChecks(t.Context(), repo, head); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("fallback dispatch error = %v, want %v", err, tc.wantErr)
+			}
+			if len(fake.exps) != 0 {
+				t.Fatalf("unconsumed expectations: %d", len(fake.exps))
+			}
+		})
+	}
+}
+
 func TestCheckQueryHonorsSharedRateLimitDeadline(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Second)
