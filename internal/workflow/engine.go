@@ -300,7 +300,7 @@ type Engine struct {
 	RecordMerge         func(Run, time.Time) error
 	// IssueTaskStopped checks the issue claim for a stopped workflow event ID.
 	IssueTaskStopped func(string) bool
-	// RecordIssueMerge saves the merge before pruning an issue activation.
+	// RecordIssueMerge saves the merge before pruning an issue or app-merged PR activation.
 	RecordIssueMerge func(previous Run, pr Item, mergedByApp bool) error
 	// MemoryPressure defers background ticks while host memory is exhausted.
 	MemoryPressure func() bool
@@ -852,6 +852,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 	stale := false
 	var mergedPR Item
 	mergedByApp := false
+	recordIssueReceipt := func() bool { return r.Item.Kind == "issue" || (r.Item.Kind == "pr" && mergedByApp) }
 	// The issue claim and workflow journal are separate writes. Preserve the
 	// GitHub result and the prior review state before updating the claim.
 	checkpointMerge := func(receipt *mergeReceipt, byApp bool) error {
@@ -883,7 +884,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				stale = true
 				return errJournalUnchanged
 			}
-			if r.Status == "merged" && r.Item.Kind == "issue" {
+			if r.Status == "merged" && recordIssueReceipt() {
 				previous := *current
 				if r.Outcome != nil && r.Outcome.ReviewInterrupted {
 					previous.Outcome = r.Outcome
@@ -910,7 +911,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				mergedAt = mergedPR.MergedAt
 			}
 			r.GitHubRetryAt = time.Time{}
-			if r.Item.Kind == "issue" && original.ObservedMerge == nil &&
+			if recordIssueReceipt() && original.ObservedMerge == nil &&
 				(original.AppMerge == nil || original.AppMerge.PendingVerification) {
 				receipt := &mergeReceipt{Title: mergedPR.Title, MergedAt: mergedPR.MergedAt}
 				if err := checkpointMerge(receipt, mergedByApp); err != nil || stale {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/stringsx"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
@@ -59,6 +60,12 @@ func (s *Server) RecordIssueMerge(run workflow.Run, pr workflow.Item, mergedByAp
 	if s.IssueClaims == nil {
 		return nil
 	}
+	if run.Item.Kind == "pr" {
+		if !mergedByApp {
+			return nil
+		}
+		return s.recordLinkedIssueAppMerge(run.Item.Repository, pr)
+	}
 	records, listErr := s.IssueClaims.List()
 	var latest localruntime.IssueClaimRecord
 	for _, record := range records {
@@ -82,6 +89,36 @@ func (s *Server) RecordIssueMerge(run workflow.Run, pr workflow.Item, mergedByAp
 		return nil
 	}
 	return s.saveMergedIssuePR(latest, issuePullRequest{URL: pr.URL, Title: pr.Title, MergedAt: pr.MergedAt}, run.Reason, mergedByApp)
+}
+
+func (s *Server) recordLinkedIssueAppMerge(repository string, pr workflow.Item) error {
+	repo := githubutil.PullRequestRepository(pr.URL)
+	if repo == "" || !githubutil.RepositoryMatches(repository, repo) {
+		return nil
+	}
+	records, listErr := s.IssueClaims.List()
+	var matched bool
+	var problems []error
+	for _, record := range records {
+		if !githubutil.RepositoryMatches(record.Run.GitHubIssue.Repository, repo) ||
+			!strings.EqualFold(s.knownIssuePR(record), pr.URL) {
+			continue
+		}
+		matched = true
+		if record.PRMerged() && record.PRMergedByApp &&
+			(pr.MergedAt.IsZero() || record.PRMergedAt.Equal(pr.MergedAt)) {
+			continue
+		}
+		if err := s.saveMergedIssuePR(record, issuePullRequest{URL: pr.URL, Title: pr.Title, MergedAt: pr.MergedAt}, "", true); err != nil {
+			problems = append(problems, err)
+		} else {
+			s.WakeIssueRecovery()
+		}
+	}
+	if !matched {
+		return listErr
+	}
+	return errors.Join(problems...)
 }
 
 func issueTaskID(issue *config.GitHubIssueConfig, policy *config.WorkflowRunConfig) string {
