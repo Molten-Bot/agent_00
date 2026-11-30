@@ -184,6 +184,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
+		separatePRWorkflow     bool
 		noCI                   bool
 		lateCI                 bool
 		operatorMerge          bool
@@ -222,6 +223,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
+		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
 		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
@@ -854,6 +857,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								mergeable = "UNKNOWN"
 							}
 						}
+						if merged {
+							fileEvidence += `,"mergedAt":"2026-11-25T12:00:00Z"`
+						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
 					case strings.Contains(args, "api repos/acme/repo/pulls?") && creates > 0:
 						return execx.Result{Stdout: fmt.Sprintf(`[{"html_url":%q,"title":"Issue","state":"open","head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}}]`, prURL, branch)}, nil
@@ -968,7 +974,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 
 			var delivery *workflow.Engine
 			var activation workflow.Run
+			var terminalDelivery workflow.Run
 			var dispatches, mergeReceipts int
+			receiptWriteErr := errors.New("temporary issue claim write failure")
 			if tc.delivery {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
@@ -982,18 +990,40 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				})
 				delivery.RecordIssueMerge = func(run workflow.Run, pr workflow.Item, byApp bool) error {
 					mergeReceipts++
-					if !merged || !pr.Merged || byApp == tc.operatorMerge || run.ID != activation.ID || run.RequestID != "issue-task" || pr.URL != prURL {
+					requestID := "issue-task"
+					if tc.separatePRWorkflow {
+						requestID = "pr-review"
+						if run.Item.Kind != "pr" || cfg.Workflow.EventID == run.ID || pr.MergedAt.IsZero() {
+							t.Fatalf("bad cross-workflow merge receipt: run=%+v, PR=%+v", run, pr)
+						}
+					}
+					if !merged || !pr.Merged || byApp == tc.operatorMerge || run.ID != activation.ID || run.RequestID != requestID || pr.URL != prURL {
 						t.Fatalf("bad merge receipt: run=%s, PR=%+v, byApp=%t", run.ID, pr, byApp)
+					}
+					if tc.separatePRWorkflow && mergeReceipts == 1 {
+						return receiptWriteErr
 					}
 					return nil
 				}
-				if err := delivery.Tick(t.Context()); err != nil || dispatches != 1 {
-					t.Fatalf("issue dispatches=%d: %v", dispatches, err)
+				if tc.separatePRWorkflow {
+					policy := workflow.ExecutionPolicy{ReviewCycles: passes, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy"}}
+					cfg.Workflow = policy.Snapshot()
+					delivery.RecordMerge = func(run workflow.Run, mergedAt time.Time) error {
+						terminalDelivery = run
+						if mergedAt.IsZero() {
+							t.Fatal("merged workflow lost GitHub timestamp")
+						}
+						return nil
+					}
+				} else {
+					if err := delivery.Tick(t.Context()); err != nil || dispatches != 1 {
+						t.Fatalf("issue dispatches=%d: %v", dispatches, err)
+					}
+					policy := activation.ReviewPolicy()
+					cfg.Workflow = &config.WorkflowRunConfig{ID: activation.Workflow.ID, EventID: activation.ID,
+						DefaultApplied: true, PolicyHash: activation.Workflow.ExecutionPolicyHash(),
+						ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent}
 				}
-				policy := activation.ReviewPolicy()
-				cfg.Workflow = &config.WorkflowRunConfig{ID: activation.Workflow.ID, EventID: activation.ID,
-					DefaultApplied: true, PolicyHash: activation.Workflow.ExecutionPolicyHash(),
-					ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent}
 			}
 			timingCtx := tasktiming.WithRecorder(t.Context(), "task", "attempt", func() time.Time { return now },
 				func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
@@ -1278,6 +1308,41 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				outcome := workflow.Outcome{Status: "succeeded", PRURL: result.PRURL,
 					ReviewReceipt: result.ReviewReceipt, ReviewRequired: result.ReviewRequired, PendingReviewGate: result.PendingReviewGate}
+				if tc.separatePRWorkflow {
+					doc, err := delivery.Store.Load()
+					if err != nil {
+						t.Fatal(err)
+					}
+					review := &doc.Workflows[0]
+					review.ID, review.Trigger.Event, review.Task.Kind = "pr-review", "pr.ready", "review"
+					if _, err := delivery.Store.Save(doc); err != nil {
+						t.Fatal(err)
+					}
+					delivery.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) {
+						if merged {
+							return nil, nil
+						}
+						return []workflow.Item{{Kind: "pr", Number: 42, Repository: "acme/repo", URL: prURL,
+							Open: true, Draft: draft, HeadBranch: branch, HeadSHA: api.head}}, nil
+					}
+					delivery.Submit = func(_ context.Context, run workflow.Run) (string, error) {
+						dispatches++
+						activation = run
+						return "pr-review", nil
+					}
+					if err := delivery.Tick(t.Context()); err != nil || dispatches != 1 {
+						t.Fatalf("PR workflow dispatches=%d: %v", dispatches, err)
+					}
+					reviewCfg := config.Config{Workflow: &config.WorkflowRunConfig{PolicyHash: activation.Workflow.ExecutionPolicyHash(), DefaultApplied: true,
+						ReviewAgent: activation.ReviewPolicy().ReviewAgent}}
+					prepared := &preparedReviewContext{Metadata: reviewPRMetadata{URL: prURL, HeadRefOID: api.head, State: "OPEN"}}
+					receipt, err := h.publishSubmittedReview(t.Context(), reviewCfg, repoWorkspace{}, prepared, t.TempDir(),
+						1, 0, reviewOutcome{Status: "clean", MergeReady: true}, "", nil)
+					if err != nil || !receipt.Clean() || api.posts != wantReviews+1 || receipt.Head != result.ReviewReceipt.Head {
+						t.Fatalf("separate workflow did not publish a clean review of the ready head: %+v (%v)", receipt, err)
+					}
+					outcome.ReviewReceipt = &receipt
+				}
 				if tc.deliveryRefresh == "legacy" {
 					legacy := *outcome.ReviewReceipt
 					legacy.Base, legacy.BaseBranch = "", ""
@@ -1384,14 +1449,28 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				} else {
 					mergeChecksReady = true
 				}
+				wantReceipts := 1
+				if tc.separatePRWorkflow && tc.operatorMerge {
+					wantReceipts = 0
+				} else if tc.separatePRWorkflow {
+					wantReceipts = 2
+					if err := delivery.Tick(t.Context()); !errors.Is(err, receiptWriteErr) {
+						runs, _ := delivery.Runs()
+						t.Fatalf("expected initial receipt write failure: %v, runs=%+v", err, runs)
+					}
+				}
 				for range 2 {
 					if err := delivery.Tick(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if dispatches != 1 || merges != wantMerges || mergeReceipts != 1 {
+				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.separatePRWorkflow && (terminalDelivery.ID != activation.ID || terminalDelivery.Status != "merged" ||
+					(terminalDelivery.Reason == "Pull request merged") == tc.operatorMerge) {
+					t.Fatalf("wrong merge source for the PR workflow: %+v", terminalDelivery)
 				}
 			}
 			if tc.readyDuringVerifier && (draftRestorations != 1 || reviewerRuns != 1) {

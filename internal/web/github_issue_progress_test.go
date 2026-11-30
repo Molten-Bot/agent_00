@@ -319,6 +319,63 @@ func TestRecordIssueMergeUpdatesLatestMatchingAttempt(t *testing.T) {
 	}
 }
 
+func TestRecordIssueMergeFromSeparatePRWorkflow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, repo, prURL    string
+		byApp, observedFirst bool
+		wantMerged           bool
+	}{
+		{name: "app merge", byApp: true, wantMerged: true},
+		{name: "app receipt after observation", byApp: true, observedFirst: true, wantMerged: true},
+		{name: "operator merge", observedFirst: true, wantMerged: true},
+		{name: "same branch different PR", prURL: "https://github.com/acme/repo/pull/43", byApp: true},
+		{name: "same PR number different repo", repo: "acme/other", prURL: "https://github.com/acme/other/pull/42", byApp: true},
+		{name: "workflow repository mismatch", repo: "acme/other", byApp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := recoveryServer(t)
+			reconcileOrAdmitTestIssue(t.Context(), s)
+			record := completeRecoveryRecord(t, s, "completed", 1)
+			record.Run.Workflow = &config.WorkflowRunConfig{ID: config.DefaultExecutionWorkflowID}
+			record.PRURL = "https://github.com/acme/repo/pull/42"
+			record.ReviewDetail = "Original issue review history"
+			record.NextAttemptAt = time.Now().Add(time.Hour)
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			pr := workflow.Item{URL: record.PRURL, Merged: true, MergedAt: time.Now().UTC(),
+				HeadBranch: record.Run.GitHubIssue.Claim.Branch}
+			if tc.observedFirst {
+				if err := s.saveMergedIssuePR(record, issuePullRequest{URL: pr.URL, MergedAt: pr.MergedAt}, "", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.prURL != "" {
+				pr.URL = tc.prURL
+			}
+			repo := tc.repo
+			if repo == "" {
+				repo = "Acme/Repo"
+			}
+			run := workflow.Run{ID: "pr-activation", RequestID: "pr-worker",
+				Item: workflow.Item{Kind: "pr", Repository: repo}}
+			if err := s.RecordIssueMerge(run, pr, tc.byApp); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.IssueClaims.Load(record.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.PRMerged() != tc.wantMerged || got.PRMergedByApp != (tc.wantMerged && tc.byApp) ||
+				got.PRURL != record.PRURL || got.RequestID != record.RequestID || got.ReviewDetail != record.ReviewDetail ||
+				(tc.wantMerged && (got.Outcome != "completed" || !got.PRMergedAt.Equal(pr.MergedAt) || !got.NextAttemptAt.IsZero())) {
+				t.Fatalf("unexpected issue merge receipt: %+v", got)
+			}
+		})
+	}
+}
+
 func TestWorkflowMergeObservationSurvivesRestartWithoutPRLookup(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"app merge", "external merge"} {
