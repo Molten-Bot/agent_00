@@ -15,6 +15,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
 func TestCodexAPIKeyExecution(t *testing.T) {
@@ -51,6 +52,7 @@ test "$1" = exec
 test -z "${OPENAI_API_KEY:-}${CODEX_ACCESS_TOKEN:-}${CODEX_SQLITE_HOME:-}"
 test ! -e "$CODEX_HOME/auth.json"
 test "$(cat "$CODEX_HOME/rules/default.rules")" = '# fixture rule'
+printf '%s\n' 'invocation-auth-fixture' > "$CODEX_HOME/auth.json"
 cat > /dev/null
 printf '%s\n%s\n' "$$" "$CODEX_HOME" > "$TMPDIR/started"
 while [ ! -e "$TMPDIR/finish" ]; do sleep 0.01; done
@@ -126,6 +128,10 @@ esac
 			}
 			if pids[task.pid] || homes[task.home] || task.home == persistent {
 				t.Fatal("fixtures shared process or invocation state")
+			}
+			wantParent := filepath.Join(filepath.Dir(task.repo), workspace.AgentIODirName, "config")
+			if filepath.Dir(task.home) != wantParent {
+				t.Fatalf("invocation home = %q, want a private directory under %q", task.home, wantParent)
 			}
 			pids[task.pid], homes[task.home] = true, true
 		}

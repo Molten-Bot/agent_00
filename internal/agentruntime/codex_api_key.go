@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
 var (
@@ -65,7 +67,26 @@ func PrepareCodexAPIInvocation(opts RunOptions, forExecution bool) (RunOptions, 
 	if err != nil {
 		return opts, nil, err
 	}
-	home, err := os.MkdirTemp("", "agent00-codex-invocation-")
+	var parent string
+	if root := strings.TrimSpace(opts.WorkspaceDir); root != "" {
+		absolute, err := resolveSandboxPath(root)
+		if err != nil {
+			return opts, nil, fmt.Errorf("resolve agent workspace: %w", err)
+		}
+		// Keep invocation state inside the sandbox's task-local IO root.
+		parent = filepath.Join(absolute, workspace.AgentIODirName, "config")
+		resolved, err := resolveSandboxPath(parent)
+		if err != nil {
+			return opts, nil, fmt.Errorf("resolve Codex invocation parent: %w", err)
+		}
+		if resolved != parent {
+			return opts, nil, fmt.Errorf("Codex invocation parent must not be a symlink")
+		}
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return opts, nil, fmt.Errorf("prepare Codex invocation parent: %w", err)
+		}
+	}
+	home, err := os.MkdirTemp(parent, "agent00-codex-invocation-")
 	if err != nil {
 		return opts, nil, fmt.Errorf("prepare isolated Codex home: %w", err)
 	}
