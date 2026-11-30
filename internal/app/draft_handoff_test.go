@@ -1038,6 +1038,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var delivery *workflow.Engine
 			var activation workflow.Run
 			var dispatches, mergeReceipts int
+			taskID := "task"
 			if tc.delivery {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
@@ -1051,26 +1052,31 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				})
 				delivery.RecordIssueMerge = func(run workflow.Run, pr workflow.Item, byApp bool) error {
 					mergeReceipts++
-					if !merged || !pr.Merged || byApp == tc.operatorMerge || run.ID != activation.ID || run.RequestID != "issue-task" || pr.URL != prURL {
-						t.Fatalf("bad merge receipt: run=%s, PR=%+v, byApp=%t", run.ID, pr, byApp)
+					if !merged || !pr.Merged || byApp == tc.operatorMerge || run.ID != activation.ID || run.RequestID != taskID || pr.URL != prURL {
+						t.Fatalf("bad merge receipt: run=%s, task=%q (want %q), PR=%+v, byApp=%t", run.ID, run.RequestID, taskID, pr, byApp)
 					}
 					return nil
 				}
 				if err := delivery.Tick(t.Context()); err != nil || dispatches != 1 {
 					t.Fatalf("issue dispatches=%d: %v", dispatches, err)
 				}
+				runs, err := delivery.Runs()
+				if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID == "" {
+					t.Fatalf("expected one dispatched issue task: runs=%+v, err=%v", runs, err)
+				}
+				taskID = runs[0].RequestID
 				policy := activation.ReviewPolicy()
 				cfg.Workflow = &config.WorkflowRunConfig{ID: activation.Workflow.ID, EventID: activation.ID,
 					DefaultApplied: true, PolicyHash: activation.Workflow.ExecutionPolicyHash(),
 					ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent}
 			}
-			timingCtx := tasktiming.WithRecorder(t.Context(), "task", "attempt", func() time.Time { return now },
+			timingCtx := tasktiming.WithRecorder(t.Context(), taskID, "attempt", func() time.Time { return now },
 				func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
 			tasktiming.Set(timingCtx, tasktiming.App)
 			result := h.Run(timingCtx, cfg)
 			tasktiming.Set(timingCtx, "")
 			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread {
-				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), "task")
+				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1378,6 +1384,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if (tc.concurrentDelivery || tc.policyRepair) && (ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
 				}
+				if tc.policyRepair {
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID || runs[0].PRURL != prURL {
+						t.Fatalf("repaired draft lost task %q before merge: runs=%+v, err=%v", taskID, runs, err)
+					}
+				}
 				if tc.deliveryRefresh != "" {
 					if tc.deliveryRefresh == "waiting" || tc.deliveryRefresh == "legacy" {
 						advanceBase()
@@ -1427,7 +1439,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatal(err)
 					}
 					runs, err := delivery.Runs()
-					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != "issue-task" ||
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
 						runs[0].Outcome == nil || runs[0].Outcome.Status != workflow.OutcomeReviewPending ||
 						!runs[0].Outcome.DraftReviewRefresh || runs[0].Outcome.ReviewReceipt != nil ||
 						runs[0].Outcome.PendingReviewGate != nil || runs[0].MergeHead != "" || merges != 0 || mergeReceipts != 0 {
