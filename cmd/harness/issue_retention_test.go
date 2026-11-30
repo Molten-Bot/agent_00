@@ -26,6 +26,18 @@ func mergedIssueWithIncompleteEvidence(record localruntime.IssueClaimRecord, mer
 	return record
 }
 
+func inheritedIssueRetry(previous localruntime.IssueClaimRecord, id string) localruntime.IssueClaimRecord {
+	retry := previous
+	retry.ID = strings.Repeat(id, 32)
+	retry.RequestID = "issue-" + retry.ID
+	issue, claim := *previous.Run.GitHubIssue, *previous.Run.GitHubIssue.Claim
+	claim.ID = retry.ID
+	claim.Attempt++
+	issue.Claim = &claim
+	retry.Run.GitHubIssue = &issue
+	return retry
+}
+
 func TestIssueRetentionPrunesMergedWorkspaceWithIncompleteEvidence(t *testing.T) {
 	t.Parallel()
 	store, record := lifecycleRecord(t)
@@ -101,14 +113,7 @@ func TestIssueRetentionPrunesWorkspaceInheritedByMergedRetry(t *testing.T) {
 			now := time.Now()
 			previous.State, previous.Outcome, previous.LabelAdded = "blocked", "error", false
 			previous.WorkspaceDir = filepath.Join(base, "issue-workspaces", previous.ID)
-			retry := mergedIssueWithIncompleteEvidence(previous, now.Add(-2*issueEvidenceRetention))
-			retry.ID = strings.Repeat("b", 32)
-			retry.RequestID = "issue-" + retry.ID
-			issue, claim := *previous.Run.GitHubIssue, *previous.Run.GitHubIssue.Claim
-			claim.ID = retry.ID
-			claim.Attempt++
-			issue.Claim = &claim
-			retry.Run.GitHubIssue = &issue
+			retry := mergedIssueWithIncompleteEvidence(inheritedIssueRetry(previous, "b"), now.Add(-2*issueEvidenceRetention))
 			if tc.protectAttempt != nil {
 				tc.protectAttempt(&previous)
 			}
@@ -139,6 +144,44 @@ func TestIssueRetentionPrunesWorkspaceInheritedByMergedRetry(t *testing.T) {
 				t.Errorf("lost prior attempt timing: %v", err)
 			}
 		})
+	}
+}
+
+func TestIssueRetentionPreservesInheritedAuditAfterMountMove(t *testing.T) {
+	t.Parallel()
+	store, owner := lifecycleRecord(t)
+	base := filepath.Dir(store.Root)
+	repairs := &localruntime.IssueRepairStore{Root: filepath.Join(base, "issue-repairs")}
+	now := time.Now()
+	owner.State, owner.Outcome, owner.LabelAdded = "fulfilled", "completed", false
+	owner.VerifiedAt = now.Add(-2 * issueEvidenceRetention)
+	owner.WorkspaceDir = filepath.Join(base, "issue-workspaces", owner.ID)
+	retry := mergedIssueWithIncompleteEvidence(inheritedIssueRetry(owner, "b"), now)
+	retry.Run.GitHubIssue.Number++ // Independent recovery chain sharing the directory.
+	retry.WorkspaceDir = filepath.Join(t.TempDir(), "issue-workspaces", owner.ID)
+	for _, record := range []localruntime.IssueClaimRecord{owner, retry} {
+		if err := store.Save(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkpoint := filepath.Join(owner.WorkspaceDir, "review-repair.json")
+	checkout := filepath.Join(owner.WorkspaceDir, "repo", "tracked.go")
+	for _, path := range []string{checkpoint, checkout} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("evidence"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := retainIssueEvidence(t.Context(), store, repairs, "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(checkout); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("checkout remains after pruning: %v", err)
+	}
+	if body, err := os.ReadFile(checkpoint); err != nil || string(body) != "evidence" {
+		t.Errorf("lost inherited audit checkpoint: %v", err)
 	}
 }
 

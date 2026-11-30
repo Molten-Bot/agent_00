@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
@@ -77,12 +78,15 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 	if err != nil {
 		return free, err
 	}
-	other, unlock, err := tryLockOtherIssueRuntime(filepath.Dir(rootPath))
+	base := filepath.Dir(rootPath)
+	bases := []string{base}
+	other, unlock, err := tryLockOtherIssueRuntime(base)
 	if err != nil {
 		return free, err
 	}
 	var otherRecords []localruntime.IssueClaimRecord
 	if other != nil {
+		bases = append(bases, filepath.Dir(other.Root))
 		if unlock != nil {
 			defer unlock()
 		}
@@ -122,7 +126,7 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 			continue // Let the cross-journal retention sweep handle shared data.
 		}
 		visited[dir] = true
-		free, err = r.reclaimWorkspace(ctx, root, name, dir, path, device, free, targetFree, record)
+		free, err = r.reclaimWorkspace(ctx, root, bases, name, dir, path, device, free, targetFree, record)
 		if err != nil {
 			problems = append(problems, fmt.Errorf("claim %s: %w", record.ID, err))
 		}
@@ -152,7 +156,7 @@ func canReclaimIssueCaches(record localruntime.IssueClaimRecord) bool {
 		record.Outcome != localruntime.IssueChecksPending
 }
 
-func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root, name, dir, path, device string, free, targetFree uint64, record localruntime.IssueClaimRecord) (uint64, error) {
+func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root, bases []string, name, dir, path, device string, free, targetFree uint64, record localruntime.IssueClaimRecord) (uint64, error) {
 	key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
 	lock, err := r.claims.TryControlLock(key)
 	if err != nil || lock == nil {
@@ -176,12 +180,25 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 		return free, err
 	}
 	found := false
+	var attempts, predecessors []localruntime.IssueClaimRecord
+	var latest localruntime.IssueClaimRecord
 	for _, current := range records {
+		sameIssue := localruntime.IssueExecutionKey(current.Run.GitHubIssue) == key
+		if sameIssue {
+			attempts = append(attempts, current)
+			if newerIssueArtifactClaim(current, latest) {
+				latest = current
+			}
+		}
 		if !referencesIssueWorkspace(current, name) {
 			continue
 		}
-		if !canReclaimIssueCaches(current) || localruntime.IssueExecutionKey(current.Run.GitHubIssue) != key {
+		if !sameIssue {
 			return free, nil
+		}
+		if !canReclaimIssueCaches(current) {
+			predecessors = append(predecessors, current)
+			continue
 		}
 		stopped, err := localruntime.IssueProcessesStopped(current)
 		if err != nil || !stopped {
@@ -194,6 +211,12 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 	}
 	if !found {
 		return free, nil
+	}
+	if len(predecessors) > 0 {
+		ok, err := canReclaimSupersededIssueCaches(bases, dir, attempts, predecessors, latest)
+		if err != nil || !ok {
+			return free, err
+		}
 	}
 
 	var problems []error
@@ -237,6 +260,39 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 		free = after
 	}
 	return free, errors.Join(problems...)
+}
+
+func canReclaimSupersededIssueCaches(bases []string, dir string, attempts, predecessors []localruntime.IssueClaimRecord, latest localruntime.IssueClaimRecord) (bool, error) {
+	latestDir, err := filepath.Abs(latest.WorkspaceDir)
+	if err != nil || latestDir != dir || !latest.PRMerged() || !canReclaimIssueCaches(latest) {
+		return false, nil
+	}
+	for _, previous := range predecessors {
+		if previous.Version != 2 || !supersededIssueOutcome(previous, latest) || !issueArtifactLifecycleClear(previous, latest) {
+			return false, nil
+		}
+		stopped, err := localruntime.IssueProcessesStopped(previous)
+		if err != nil || !stopped {
+			return false, err
+		}
+		pending, err := issueReviewRetained(bases, previous, false)
+		if err != nil || pending {
+			return false, err
+		}
+	}
+	// Read the same durable recovery state as retention, including the other
+	// layout. Pressure reclaim runs even when the workflow engine is offline.
+	var repairStores []*localruntime.IssueRepairStore
+	var engines []*workflow.Engine
+	for _, base := range bases {
+		repairStores = append(repairStores, &localruntime.IssueRepairStore{Root: filepath.Join(base, "issue-repairs")})
+		engines = append(engines, &workflow.Engine{StatePath: filepath.Join(base, "workflow-state.json")})
+	}
+	protection, err := loadIssueArtifactProtection(repairStores, engines)
+	if err != nil {
+		return false, err
+	}
+	return !slices.ContainsFunc(attempts, protection.protects), nil
 }
 
 func checkIssueCachePath(root *os.Root, rel string) error {
