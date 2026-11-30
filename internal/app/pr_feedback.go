@@ -20,7 +20,7 @@ var prFeedbackRequestPattern = regexp.MustCompile(`(?i)\b(fix|resolve|address)\b
 var prFeedbackSubjectPattern = regexp.MustCompile(`(?i)\b(comments?|feedback|findings)\b|\bfix (this|the) (pr|pull request)\b`)
 
 func normalizeLibraryReviewTarget(cfg *config.Config) error {
-	if cfg.Review != nil || !isReviewOnlyRun(*cfg) {
+	if cfg.Review != nil || !IsReviewOnlyRun(*cfg) {
 		return nil
 	}
 	prURL := pullRequestURLFromPrompt(cfg.Prompt)

@@ -217,9 +217,9 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 			var err error
 			if tc.ready {
 				repo.BaseBranch, repo.Branch = "", ""
-				err = h.confirmHeadChecks(t.Context(), repo, "current", true)
+				err = h.confirmHeadChecks(t.Context(), &repo, "current", true)
 			} else {
-				err = h.confirmCurrentRequiredChecks(t.Context(), repo, "current")
+				err = h.confirmHeadChecks(t.Context(), &repo, "current", false)
 			}
 			if (err != nil) != (tc.want != "") || (err != nil && !strings.Contains(err.Error(), tc.want)) ||
 				errors.Is(err, ErrChecksUnavailable) != tc.unavailable {

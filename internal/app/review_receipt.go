@@ -255,6 +255,13 @@ func (h Harness) publishSubmittedReview(
 	if err := saveReviewJournal(final, receipt); err != nil {
 		return receipt, fmt.Errorf("persist submitted review receipt: %w", err)
 	}
+	timing := repo.ReviewChecks
+	if submittedAt, err := time.Parse(time.RFC3339Nano, submitted.SubmittedAt); err == nil &&
+		timing.head == head && !timing.greenAt.IsZero() && !timing.observedAt.Before(timing.greenAt) && !submittedAt.Before(timing.greenAt) {
+		h.logf("stage=review status=ok action=record_review_latency head=%s review_id=%d checks_green_at=%s review_submitted_at=%s ci_wake_ms=%d green_to_review_ms=%d",
+			head, receipt.ReviewID, timing.greenAt.UTC().Format(time.RFC3339Nano), submittedAt.UTC().Format(time.RFC3339Nano),
+			timing.observedAt.Sub(timing.greenAt).Milliseconds(), submittedAt.Sub(timing.greenAt).Milliseconds())
+	}
 	return receipt, nil
 }
 
@@ -488,7 +495,7 @@ func (h Harness) resumeReviewGate(ctx context.Context, repo repoWorkspace, recei
 	}
 	if gate.MarkReady {
 		if gate.VerifyHeadChecks {
-			if err := h.confirmHeadChecks(ctx, repo, receipt.Head, true); err != nil {
+			if err := h.confirmHeadChecks(ctx, &repo, receipt.Head, true); err != nil {
 				return errors.Join(ErrReviewPending, err)
 			}
 		}

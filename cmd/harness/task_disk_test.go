@@ -145,6 +145,7 @@ func TestTaskWorkspaceLeaseReleasesAndReadmitsAfterRemoteWait(t *testing.T) {
 		scheduler: scheduler, requestID: record.RequestID, disk: disk,
 		handle: &localTaskHandle{running: true}, logf: logf, release: release, onState: h.OnTaskState,
 	}
+	lease.disk.Review = true
 	lease.reportState("running")
 	lease.yield("waiting_for_codex_session")
 	assertState("waiting_for_codex_session", "pending")

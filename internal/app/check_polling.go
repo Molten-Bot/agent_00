@@ -75,6 +75,18 @@ type checkPoll struct {
 	refreshMergeability func(context.Context) error
 }
 
+type reviewContinuationKey struct{}
+
+// IsReviewContinuation reports whether admission is for published PR review work.
+func IsReviewContinuation(ctx context.Context) bool {
+	review, _ := ctx.Value(reviewContinuationKey{}).(bool)
+	return review
+}
+
+func reviewContinuation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reviewContinuationKey{}, true)
+}
+
 func newCheckPoll(stage, prURL string) checkPoll {
 	target := strings.ToLower(githubutil.PullRequestRepository(prURL))
 	var key string
@@ -103,8 +115,8 @@ func (p checkPoll) report(h Harness, action, head string, pending []string, refr
 	if !refreshed.IsZero() {
 		refresh = refreshed.UTC().Format(time.RFC3339)
 	}
-	h.logf("stage=%s status=waiting action=%s reviewed_head=%q pending_checks=%q next_poll_s=%d last_github_refresh=%q",
-		p.stage, action, head, strings.Join(pending, ", "), int(delay.Seconds()), refresh)
+	h.logf("stage=%s status=waiting action=%s reviewed_head=%q pending_checks=%q next_poll_s=%d elapsed_ms=%d last_github_refresh=%q",
+		p.stage, action, head, strings.Join(pending, ", "), int(delay.Seconds()), time.Since(p.started).Milliseconds(), refresh)
 }
 
 func (h Harness) suspendWorkspace() {
@@ -126,7 +138,7 @@ func (h Harness) requireWorkspace(ctx context.Context) error {
 // Check a retained PR from outside its checkout before disk admission. This
 // defers work while CI is pending or has yet to report. The regular path verifies
 // branches, the checked-out head, and all required gates before proceeding.
-func (h Harness) waitForResumedChecks(ctx context.Context, prURL string) (merged bool, err error) {
+func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observation *reviewCheckTiming) (merged bool, err error) {
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
 	poll := newCheckPoll("checks", prURL)
 	timeout := h.prChecksWatchTimeout()
@@ -278,6 +290,9 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string) (merged
 			}
 			if (len(names) == 0 && bucket != "pending") || (len(visible) == 0 && bucket == "fail") {
 				// Let the normal check path handle a dispatch failure with no checks.
+				if passed, _ := githubutil.CIStatus(pr.StatusCheckRollup); passed && bucket != "fail" {
+					*observation = reviewCheckTiming{head: pr.HeadRefOID, observedAt: h.Now()}
+				}
 				if poll.waited {
 					poll.finish(h, false)
 				}

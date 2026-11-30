@@ -177,10 +177,12 @@ func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 		return nil
 	}
 	defer tasktiming.Enter(ctx, tasktiming.Queue)()
-	l.logf("task status=queued request_id=%s action=wait_for_workspace", l.requestID)
+	started := time.Now()
+	disk := l.disk
+	disk.Review = disk.Review || app.IsReviewContinuation(ctx)
+	l.logf("task status=queued request_id=%s action=wait_for_workspace review=%t", l.requestID, disk.Review)
 	l.handle.SetRunning(false)
 	l.reportState("queued")
-	disk := l.disk
 	if l.history != nil {
 		disk.RequiredBytes = localTaskDiskRequirement(l.history, l.diskKey, disk.ExistingDir)
 	}
@@ -207,7 +209,7 @@ func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 		}
 		l.release = release
 		l.handle.SetRunning(true)
-		l.logf("task status=admitted request_id=%s action=resume_workspace", l.requestID)
+		l.logf("task status=admitted request_id=%s action=resume_workspace review=%t elapsed_ms=%d", l.requestID, disk.Review, time.Since(started).Milliseconds())
 		l.reportState("running")
 		return nil
 	}

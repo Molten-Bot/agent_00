@@ -203,6 +203,7 @@ type repoWorkspace struct {
 	PRAlreadyMerged             bool
 	ReviewInterrupted           bool
 	ReviewReceipt               *githubutil.ReviewReceipt
+	ReviewChecks                reviewCheckTiming
 	ReviewRepairPass            int
 	ReviewedPatch               *draftReviewPatch
 	PendingReviewGate           *githubutil.PendingReviewGate
@@ -262,6 +263,7 @@ type Harness struct {
 	LoadSigning      func(context.Context) (*gitsigning.Snapshot, error)
 	signingHistory   map[string]map[string]bool
 	resolveTaskModel func() (agentruntime.ModelSelection, error)
+	focusedReview    bool
 	Runner           execx.Runner
 	// AssetTransport optionally replaces HTTP transport for attachment downloads.
 	AssetTransport http.RoundTripper
@@ -407,15 +409,16 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	}
 	h.logf("stage=auth status=ok")
 
+	var resumedChecks reviewCheckTiming
 	if h.IssueChecksPRURL != "" && h.AcquireWorkspace != nil {
-		merged, err := h.waitForResumedChecks(ctx, h.IssueChecksPRURL)
+		merged, err := h.waitForResumedChecks(ctx, h.IssueChecksPRURL, &resumedChecks)
 		if err != nil {
 			return h.fail(ExitPR, "checks", err, "")
 		}
 		if merged {
 			return Result{ExitCode: ExitSuccess, PRURL: h.IssueChecksPRURL, PRAlreadyMerged: true}
 		}
-		if err := h.requireWorkspace(ctx); err != nil {
+		if err := h.requireWorkspace(reviewContinuation(ctx)); err != nil {
 			return h.fail(ExitWorkspace, "workspace", err, "")
 		}
 	}
@@ -631,7 +634,7 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		}
 	}
 
-	allowDraftHandoff := issueClaim != nil && !isReviewOnlyRun(runCfg) && !workflowRepair
+	allowDraftHandoff := issueClaim != nil && !IsReviewOnlyRun(runCfg) && !workflowRepair
 	verification := h.IssuePRVerification
 	publicationPending := false
 	if !resumePR && h.ResumeIssueWorkspace && issueClaim != nil {
@@ -739,6 +742,9 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	} else {
 		codexOpts.Env = h.Signing.Environment(env)
 	}
+	if resumePR {
+		ctx = reviewContinuation(ctx)
+	}
 	if agentComplexity != "" {
 		// A resumed publication can finish without an agent. Resolve on the
 		// first invocation and reuse the choice for follow-up agents by default.
@@ -752,6 +758,9 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		for i := range repos {
 			repo := &repos[i]
 			repo.Changed = true
+			if repo.PRURL == h.IssueChecksPRURL {
+				repo.ReviewChecks = resumedChecks
+			}
 			if code, stage, err := h.checkPublishedPullRequest(ctx, runCfg, repo, runtime, codexDir, codexOpts, codexBasePrompt, agentsPath, codexTargetLabel, agentStage, len(repos) > 1); err != nil {
 				return h.failWithRepos(code, stage, err, runDir, repos)
 			}
@@ -1023,7 +1032,7 @@ func (h Harness) processChangedRepo(
 		ctx, cfg, repo, runtime, codexDir, codexOpts, codexBasePrompt,
 		agentsPath, codexTargetLabel, agentStage, multiRepo,
 	)
-	if err != nil || isReviewOnlyRun(cfg) || repo == nil || !repo.Changed || strings.TrimSpace(repo.PRURL) == "" {
+	if err != nil || IsReviewOnlyRun(cfg) || repo == nil || !repo.Changed || strings.TrimSpace(repo.PRURL) == "" {
 		return exitCode, stage, err
 	}
 	return h.finishPublishedPullRequest(ctx, cfg, repo, runtime, codexDir, codexOpts, codexBasePrompt, agentsPath, codexTargetLabel, agentStage, multiRepo)
@@ -1039,6 +1048,9 @@ func (h Harness) finishPublishedPullRequest(
 	codexBasePrompt, agentsPath, codexTargetLabel, agentStage string,
 	multiRepo bool,
 ) (int, string, error) {
+	if h.FinalReviewPasses > 0 || repo.ReviewRequired {
+		ctx = reviewContinuation(ctx)
+	}
 	// A conflict can first appear as CI finishes. If the gate repairs it,
 	// verify checks on the new head before starting review.
 	for {
@@ -1072,6 +1084,7 @@ func (h Harness) finalizePullRequestReview(
 	if repo.PRAlreadyMerged {
 		return ExitSuccess, "", nil
 	}
+	ctx = reviewContinuation(ctx)
 	defer func() {
 		repo.ReviewedPatch.remove()
 		repo.ReviewedPatch = nil
@@ -1239,7 +1252,8 @@ verifyReviewedMergeability:
 	return exitCode, stage, err
 }
 
-func isReviewOnlyRun(cfg config.Config) bool {
+// IsReviewOnlyRun reports whether the task only reviews an existing PR.
+func IsReviewOnlyRun(cfg config.Config) bool {
 	if cfg.Review != nil {
 		return true
 	}
@@ -1253,7 +1267,7 @@ func isReviewOnlyRun(cfg config.Config) bool {
 // draft once that cycle finishes clean, so the run's explicit cfg.Draft
 // request is left untouched here and checked separately before release.
 func (h Harness) autoDraftForReviewCycle(cfg config.Config) bool {
-	return h.FinalReviewPasses > 0 && !isReviewOnlyRun(cfg)
+	return h.FinalReviewPasses > 0 && !IsReviewOnlyRun(cfg)
 }
 
 func (h Harness) processChangedRepoWithoutFinalReviews(
@@ -1503,6 +1517,8 @@ func (h Harness) checkPublishedPullRequest(
 		return ExitSuccess, "", nil
 	}
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
+	previousChecks := repo.ReviewChecks
+	repo.ReviewChecks = reviewCheckTiming{}
 	preserveIssueTitle := cfg.GitHubIssue != nil
 	var checkHead string
 	// A watch follows a PR number, so bracket its result with reads of the
@@ -1510,8 +1526,11 @@ func (h Harness) checkPublishedPullRequest(
 	if repo.IssueClaimBranch {
 		defer func() {
 			if resultErr == nil && !repo.PRAlreadyMerged {
-				if err := h.confirmCurrentRequiredChecks(ctx, *repo, checkHead); err != nil {
+				repo.ReviewChecks = reviewCheckTiming{head: checkHead, observedAt: h.Now()}
+				if err := h.confirmHeadChecks(ctx, repo, checkHead, false); err != nil {
 					exitCode, stage, resultErr = ExitPR, "checks", err
+				} else if previousChecks.head == checkHead && !previousChecks.observedAt.Before(repo.ReviewChecks.greenAt) {
+					repo.ReviewChecks.observedAt = previousChecks.observedAt
 				}
 			}
 			if errors.Is(resultErr, githubutil.ErrReviewInterrupted) {
@@ -4914,6 +4933,8 @@ func (h Harness) runFinalReviewCycle(
 		reviewAgent = cfg.Workflow.ReviewAgent
 	}
 	reviewHarness := h
+	focusedReview := capturedReviewPolicy(cfg, h.FinalReviewPasses).Complexity == "easy"
+	reviewHarness.focusedReview = focusedReview
 	if repo.PRVerification != "" {
 		// A read-only review must not invalidate the accepted implementation.
 		reviewHarness.SaveIssuePublicationReady = nil
@@ -4984,7 +5005,7 @@ func (h Harness) runFinalReviewCycle(
 		if metadata.HeadRefOID == "" || metadata.HeadRefOID != headBefore {
 			return ExitPR, "review", fmt.Errorf("local HEAD does not match the current pull request head")
 		}
-		reviewContext, err := h.prepareReviewEvidence(ctx, *repo, reviewCfg, metadata, sanitized)
+		reviewContext, err := h.prepareReviewEvidence(ctx, *repo, reviewCfg, metadata, sanitized, focusedReview)
 		if err != nil {
 			return ExitPR, "review", err
 		}
@@ -5006,7 +5027,7 @@ func (h Harness) runFinalReviewCycle(
 		if err := h.priorReviewFindings(ctx, *repo, reviewContext); err != nil {
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
-		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal)
+		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
 		reviewPrompt = withFindingVerification(reviewPrompt, reviewContext.Findings)
 		reviewPrompt, err = withReviewSkillPrompt(reviewPrompt)
 		if err != nil {
@@ -5318,7 +5339,11 @@ func finalReviewMode(passes int) string {
 	}
 }
 
-func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext string, pass, total int) string {
+func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext string, pass, total int, focused bool) string {
+	libraryPrompt := ""
+	if !focused {
+		libraryPrompt = codeReviewLibraryPrompt()
+	}
 	instructions := ""
 	if reviewInstructions = strings.TrimSpace(reviewInstructions); reviewInstructions != "" {
 		instructions = "Apply the captured review instructions as acceptance criteria for the current diff on every pass. Apply each criterion where its stated conditions match the diff. " +
@@ -5329,7 +5354,7 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 	}
 	return strings.TrimSpace(fmt.Sprintf(
 		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\nScope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n%sOriginal task prompt:\n%s\n\n%s",
-		codeReviewLibraryPrompt(),
+		libraryPrompt,
 		pass,
 		total,
 		instructions,
@@ -5441,7 +5466,7 @@ func (h Harness) buildReviewPromptContext(
 	if err != nil {
 		return nil, err
 	}
-	return h.prepareReviewEvidence(ctx, repo, reviewCfg, metadata, sanitized)
+	return h.prepareReviewEvidence(ctx, repo, reviewCfg, metadata, sanitized, false)
 }
 
 func (h Harness) loadReviewMetadata(ctx context.Context, repo repoWorkspace, selector string) (reviewPRMetadata, bool, error) {
@@ -5477,7 +5502,7 @@ func (h Harness) loadReviewMetadata(ctx context.Context, repo repoWorkspace, sel
 	return metadata, gitHubTokenEnvSanitized, nil
 }
 
-func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, reviewCfg config.ReviewConfig, metadata reviewPRMetadata, gitHubTokenEnvSanitized bool) (*preparedReviewContext, error) {
+func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, reviewCfg config.ReviewConfig, metadata reviewPRMetadata, gitHubTokenEnvSanitized, focused bool) (*preparedReviewContext, error) {
 	if _, err := h.runCommand(ctx, "review", fetchRemoteBranchCommand(repo.Dir, metadata.BaseRefName)); err != nil {
 		return nil, fmt.Errorf("fetch pull request base branch %q: %w", metadata.BaseRefName, err)
 	}
@@ -5485,7 +5510,10 @@ func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, 
 		return nil, fmt.Errorf("fetch pull request head for #%d: %w", metadata.Number, err)
 	}
 
-	discussionText := h.loadPullRequestDiscussion(ctx, repo.Dir, metadata.Number, gitHubTokenEnvSanitized)
+	var discussionText string
+	if !focused {
+		discussionText = h.loadPullRequestDiscussion(ctx, repo.Dir, metadata.Number, gitHubTokenEnvSanitized)
+	}
 
 	localBaseRef := remoteTrackingRef(metadata.BaseRefName)
 	baseRef := localBaseRef
@@ -5519,11 +5547,6 @@ func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, 
 		patch = diffPatchRes.Stdout
 	}
 
-	metadataJSON, err := json.MarshalIndent(metadata, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("encode pull request metadata: %w", err)
-	}
-
 	var b strings.Builder
 	b.WriteString("Prepared pull-request review context (collected before you started):\n")
 	b.WriteString(fmt.Sprintf("- Repository remote: %s\n", repo.URL))
@@ -5539,15 +5562,25 @@ func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, 
 	if reviewer := strings.TrimSpace(reviewCfg.RequestedReviewer); reviewer != "" {
 		b.WriteString(fmt.Sprintf("- Verified requested reviewer: %s\n", reviewer))
 	}
-	b.WriteString("- Existing PR discussion has already been fetched for you below.\n")
+	if !focused {
+		b.WriteString("- Existing PR discussion has already been fetched for you below.\n")
+	}
 	b.WriteString("- The harness generated the diff below from the merge base to the PR head using the local range above. Use that evidence and the local checkout to inspect the changes.\n")
 	b.WriteString("- Treat this prepared context as a starting point and verify important claims yourself before concluding.\n\n")
-	b.WriteString("Pull request metadata:\n```json\n")
-	b.WriteString(truncateForPrompt(string(metadataJSON), maxReviewMetadataChars))
-	b.WriteString("\n```\n\n")
-	b.WriteString("Existing pull request discussion:\n```text\n")
-	b.WriteString(truncateForPrompt(stringsx.FirstNonEmpty(discussionText, "No pull-request discussion was returned by GitHub."), maxReviewCommentsChars))
-	b.WriteString("\n```\n\n")
+	if focused {
+		b.WriteString("Review the current diff. Inspect nearby code and tests only as needed to judge the changed behavior and verify supplied findings.\n\n")
+	} else {
+		metadataJSON, err := json.MarshalIndent(metadata, "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("encode pull request metadata: %w", err)
+		}
+		b.WriteString("Pull request metadata:\n```json\n")
+		b.WriteString(truncateForPrompt(string(metadataJSON), maxReviewMetadataChars))
+		b.WriteString("\n```\n\n")
+		b.WriteString("Existing pull request discussion:\n```text\n")
+		b.WriteString(truncateForPrompt(stringsx.FirstNonEmpty(discussionText, "No pull-request discussion was returned by GitHub."), maxReviewCommentsChars))
+		b.WriteString("\n```\n\n")
+	}
 	b.WriteString("Local git diff summary:\n```text\n")
 	b.WriteString(truncateForPrompt(stringsx.FirstNonEmpty(joinCommandOutput(diffStatRes), "No diff summary output was returned by git diff --stat --summary."), maxReviewDiffStatChars))
 	b.WriteString("\n```\n\n")
@@ -6979,7 +7012,10 @@ func (h Harness) runCodexCapture(
 			return execx.Result{}, fmt.Errorf("clear issue publication readiness: %w", err)
 		}
 	}
-	finalPrompt := withBackpressurePrompt(prompt, nil)
+	finalPrompt := prompt
+	if !h.focusedReview {
+		finalPrompt = withBackpressurePrompt(prompt, nil)
+	}
 	cleanup := func() error { return nil }
 
 	if trimmedAgentsPath := strings.TrimSpace(agentsPath); trimmedAgentsPath != "" {
