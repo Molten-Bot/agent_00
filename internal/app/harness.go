@@ -1430,7 +1430,7 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 		if repo.RequireExistingPR {
 			return ExitPR, "pr", fmt.Errorf("PR feedback target is missing; refusing to create a new pull request")
 		}
-		prURL, err := h.createPullRequestURL(ctx, *repo, cfg, createWorkBranch, headRef, targetRepo)
+		prURL, createdDraft, err := h.createPullRequestURL(ctx, *repo, cfg, createWorkBranch, headRef, targetRepo)
 		if err != nil {
 			if errors.Is(err, errPRCreatePermissionDenied) && repo.PRVerification == "" {
 				if cfg.AssignCreatorEnabled() {
@@ -1453,8 +1453,7 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 		}
 		repo.PRURL = prURL
 		applyPRMetadata = true
-		if repo.PRVerification != "" {
-			// Creation can also recover an already-open pull request.
+		if repo.PRVerification != "" && !createdDraft {
 			if err := h.ensurePullRequestDraft(ctx, *repo, "review"); err != nil {
 				return ExitPR, "pr", err
 			}
@@ -2147,7 +2146,7 @@ func (h Harness) recreatePullRequestIfClosed(ctx context.Context, repo *repoWork
 	if err := h.pushWithSync(ctx, repo, 0, false); err != nil {
 		return false, err
 	}
-	prURL, err := h.createPullRequestURL(ctx, *repo, cfg, true, repoPRHeadRef(*repo), repoPRTargetRepo(*repo))
+	prURL, _, err := h.createPullRequestURL(ctx, *repo, cfg, true, repoPRHeadRef(*repo), repoPRTargetRepo(*repo))
 	if err != nil {
 		return false, err
 	}
@@ -3457,6 +3456,7 @@ func (h Harness) populateNoChangePRURLs(ctx context.Context, repos []repoWorkspa
 	return nil
 }
 
+// createPullRequestURL reports draft creation only when gh returns the new PR URL directly.
 func (h Harness) createPullRequestURL(
 	ctx context.Context,
 	repo repoWorkspace,
@@ -3464,7 +3464,7 @@ func (h Harness) createPullRequestURL(
 	createWorkBranch bool,
 	headRef,
 	targetRepo string,
-) (string, error) {
+) (string, bool, error) {
 	cfg.Draft = cfg.Draft || h.autoDraftForReviewCycle(cfg) || repo.PRVerification != ""
 	var cmd execx.Command
 	if createWorkBranch {
@@ -3481,24 +3481,24 @@ func (h Harness) createPullRequestURL(
 				// An issue worker can release its slot and recover the retained claim.
 				// Other workers wait here, then look for an accepted creation before retrying.
 				if h.ResumeIssueWorkspace || !h.WaitForGitHub || (!rate.Rejected && (!createWorkBranch || repo.BaseBranch == "")) {
-					return "", err
+					return "", false, err
 				}
 				h.logf("stage=pr status=waiting action=github_rate_limit retry_at=%s", rate.RetryAt.UTC().Format(time.RFC3339))
 				if waitErr := waitForGitHubCooldown(ctx, h.GitHubCooldown, rate.RetryAt); waitErr != nil {
-					return "", errors.Join(err, waitErr)
+					return "", false, errors.Join(err, waitErr)
 				}
 				if rate.Rejected {
 					continue
 				}
 				pr, lookupErr := h.lookupPRByRefs(ctx, repo, targetRepo, repo.BaseBranch, "open")
 				if lookupErr != nil {
-					return "", errors.Join(err, lookupErr)
+					return "", false, errors.Join(err, lookupErr)
 				}
 				if pr.URL != "" {
 					if h.OnPRTitle != nil && pr.Title != "" {
 						h.OnPRTitle(pr.URL, pr.Title)
 					}
-					return pr.URL, nil
+					return pr.URL, false, nil
 				}
 				continue
 			}
@@ -3508,7 +3508,7 @@ func (h Harness) createPullRequestURL(
 				err = commandErrorWithDetails("create pull request", cause, prRes, maxGitErrorDetailChars)
 			}
 			if ctx.Err() != nil {
-				return "", err
+				return "", false, err
 			}
 			if existingPRURL, ok := existingPRURLFromCreateFailure(prRes, err); ok {
 				h.logf(
@@ -3521,7 +3521,7 @@ func (h Harness) createPullRequestURL(
 				if h.OnPRTitle != nil {
 					h.reportRecoveredPRTitle(ctx, repo.Dir, existingPRURL)
 				}
-				return existingPRURL, nil
+				return existingPRURL, false, nil
 			}
 
 			retryable := shouldRetryPRCreate(prRes, err)
@@ -3540,7 +3540,7 @@ func (h Harness) createPullRequestURL(
 					if h.OnPRTitle != nil && pr.Title != "" {
 						h.OnPRTitle(pr.URL, pr.Title)
 					}
-					return pr.URL, nil
+					return pr.URL, false, nil
 				}
 				if lookupErr != nil {
 					h.logf(
@@ -3555,9 +3555,9 @@ func (h Harness) createPullRequestURL(
 
 			if !retryable || attempt >= maxPRCreateAttempts {
 				if isPRCreatePermissionDenied(prRes, err) {
-					return "", fmt.Errorf("%w: %v", errPRCreatePermissionDenied, err)
+					return "", false, fmt.Errorf("%w: %v", errPRCreatePermissionDenied, err)
 				}
-				return "", err
+				return "", false, err
 			}
 			h.logf(
 				"stage=pr status=retry reason=transient_create_error repo=%s repo_dir=%s branch=%s retry=%d/%d err=%q",
@@ -3569,20 +3569,21 @@ func (h Harness) createPullRequestURL(
 				err,
 			)
 			if sleepErr := h.Sleep(ctx, prCreateRetryDelay); sleepErr != nil {
-				return "", fmt.Errorf("pr create retry interrupted: %w", sleepErr)
+				return "", false, fmt.Errorf("pr create retry interrupted: %w", sleepErr)
 			}
 			continue
 		}
 
 		prURL := stringsx.FirstNonEmpty(extractFirstURL(prRes.Stdout), extractFirstURL(prRes.Stderr))
+		createdDraft := cfg.Draft && prURL != ""
 		if prURL == "" {
 			var verifyErr error
 			prURL, verifyErr = h.lookupOpenPRURLByHead(ctx, repo)
 			if verifyErr != nil {
-				return "", fmt.Errorf("verify open pull request for repo %s: %w", repo.URL, verifyErr)
+				return "", false, fmt.Errorf("verify open pull request for repo %s: %w", repo.URL, verifyErr)
 			}
 			if prURL == "" {
-				return "", fmt.Errorf("gh pr create did not return a PR URL for repo %s", repo.URL)
+				return "", false, fmt.Errorf("gh pr create did not return a PR URL for repo %s", repo.URL)
 			}
 		}
 		if h.OnPRCreated != nil {
@@ -3590,7 +3591,7 @@ func (h Harness) createPullRequestURL(
 		} else if h.OnPRTitle != nil {
 			h.OnPRTitle(prURL, cfg.PRTitle)
 		}
-		return prURL, nil
+		return prURL, createdDraft, nil
 	}
 }
 
@@ -5320,8 +5321,11 @@ func finalReviewMode(passes int) string {
 func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext string, pass, total int) string {
 	instructions := ""
 	if reviewInstructions = strings.TrimSpace(reviewInstructions); reviewInstructions != "" {
-		instructions = "Review agent instructions:\n" + reviewInstructions + "\n\n" +
-			"Apply these instructions as acceptance criteria for the current diff. Apply each criterion where its stated conditions match the diff. When they require a different result from the original implementation prompt, report the mismatch as a review finding. Continue to follow the bundled review skill for evidence and output format.\n\n"
+		instructions = "Apply the captured review instructions as acceptance criteria for the current diff on every pass. Apply each criterion where its stated conditions match the diff. " +
+			"The captured review instructions take precedence over the original task prompt and PR description when they conflict. " +
+			"Report concrete, actionable violations of the captured instructions as findings even if the change implements the original task as written. " +
+			"Keep the bundled skill's read-only and structured-output requirements.\n\n" +
+			"Captured review instructions:\n" + reviewInstructions + "\n\n"
 	}
 	return strings.TrimSpace(fmt.Sprintf(
 		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\nScope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n%sOriginal task prompt:\n%s\n\n%s",
@@ -5341,14 +5345,11 @@ func finalReviewCommentBody(outcome reviewOutcome, pass, total int) string {
 
 func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
 	var b strings.Builder
-	b.WriteString(resolvePRCommentsLibraryPrompt())
-	b.WriteString(fmt.Sprintf("\n\nAutomated review repair pass %d/%d.\n", pass, total))
-	b.WriteString("For this automated pass, the isolated findings below are the complete repair input. Do not independently collect, act on, or broaden the change to other PR comments or earlier pass findings.\n")
-	b.WriteString("Update the existing pull request branch; do not create a new pull request or change branches.\n")
+	fmt.Fprintf(&b, "Automated review repair pass %d/%d.\n\n", pass, total)
+	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
 	b.WriteString("The runtime exposes Git metadata read-only. Do not merge, rebase, cherry-pick, commit, stage, reset, switch branches, or run any other command that writes `.git`; only edit working-tree files.\n")
-	b.WriteString("Remove unwanted files directly from the working tree without `git rm`. Run validation without recreating any generated files that this pass removes. The harness stages additions, edits, and deletions.\n")
-	b.WriteString("Apply the isolated findings when they require a different result from the original implementation prompt.\n")
-	b.WriteString("Do not commit or push; leave the verified changes for the harness.\n\n")
+	b.WriteString("When a finding calls for deleting a file, remove it directly from the worktree using a filesystem operation such as `rm -- <path>` or your editing tool's file deletion. Do not use `git rm` or otherwise modify the index.\n")
+	b.WriteString("Run relevant local validation without weakening tests or checks or recreating generated files this pass removed. Leave edits and deletions unstaged. The harness stages, commits, and pushes repairs to the existing pull request.\n\n")
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
 	b.WriteString(indentedPromptBlock(originalPrompt, "(not available)"))
@@ -10288,16 +10289,6 @@ func codeReviewLibraryPrompt() string {
 		}
 	}
 	return "Perform a read-only pull request review. Prioritize correctness, security, regressions, and missing tests. Return a structured clean, findings, or blocked outcome."
-}
-
-func resolvePRCommentsLibraryPrompt() string {
-	catalog, err := library.LoadCustomizedCatalog(library.DefaultDir)
-	if err == nil {
-		if task, ok := catalog.Task(resolvePRCommentsLibraryTaskName); ok && strings.TrimSpace(task.Prompt) != "" {
-			return strings.TrimSpace(task.Prompt)
-		}
-	}
-	return "Modify the existing pull request branch to resolve the supplied review findings with the smallest coherent diff. Preserve unrelated work and validate the result."
 }
 
 func mergeMainLibraryPrompt() string {

@@ -6526,7 +6526,7 @@ func TestCreatePullRequestURLAutoDraftsWhenFinalReviewCycleActive(t *testing.T) 
 	h := New(fake)
 	h.FinalReviewPasses = 1
 
-	prURL, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "topic-branch", "")
+	prURL, _, err := h.createPullRequestURL(context.Background(), repo, cfg, true, "topic-branch", "")
 	if err != nil {
 		t.Fatalf("createPullRequestURL() err = %v, want nil", err)
 	}

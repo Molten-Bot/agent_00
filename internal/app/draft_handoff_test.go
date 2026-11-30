@@ -139,7 +139,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		prURL        = "https://github.com/acme/repo/pull/42"
 		requirement  = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
 		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
-		reviewPolicy = "Require repaired output in work.txt and remove generated.tmp."
+		policyTask   = "Replace work.txt with exactly PENDING and a newline."
+		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
+		generated    = "generated.txt"
+		reviewPolicy = "Require repaired output in work.txt and remove " + generated + "."
 	)
 	for _, tc := range []struct {
 		name, answer           string
@@ -182,10 +185,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		deliveryRefresh        string
 		mergedAtReview         string
 		repair                 bool
+		policyRepair           bool
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
 		separatePRWorkflow     bool
+		recoverReadyPR         bool
 		pacedDelivery          bool
 		noCI                   bool
 		lateCI                 bool
@@ -228,12 +233,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
 		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
 		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
+		{name: "deliver after create recovers an existing ready PR", answer: localSuccess, change: true, delivery: true, recoverReadyPR: true},
 		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
 		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
 		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
+		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
@@ -339,6 +346,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			api := &reviewAPIStub{t: t}
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
+			var publicationDraftWrites int
+			var createStarted time.Time
+			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
 			var fallbackDispatches, fallbackRechecks int
 			var pacedAt time.Time
@@ -348,7 +358,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var repairs, repairHeadReads, merges int
 			var headBeforeRepair string
 			var merged, mergeChecksReady, refreshedDelivery bool
-			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness"
+			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
 			var lastWait string
@@ -363,7 +373,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var baseWaits int
 			var retainedHead string
 			var originalReview githubutil.SubmittedReview
-			var resolvedThreads int
+			var originalComments []inlineReviewFinding
+			threadIDs := []string{"thread"}
+			wantPostsAtResolution := 3
+			repairedLine := "implemented with repair"
+			verifiedPatchLine := "+implemented"
+			if tc.policyRepair {
+				threadIDs = append(threadIDs, "generated-thread")
+				wantPostsAtResolution = 2
+				repairedLine = "VERIFIED"
+				verifiedPatchLine = "+VERIFIED"
+			}
+			resolvedThreads := map[string]bool{}
 			advanceBase := func() {
 				if err := os.WriteFile(filepath.Join(seed, "concurrent.txt"), []byte("delivered concurrently\n"), 0o600); err != nil {
 					t.Fatal(err)
@@ -398,23 +419,30 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				switch {
 				case verifyThread && originalReview.ID > 0 && cmd.Name == "gh" && strings.Contains(args, "reviewThreads(first:100"):
-					return execx.Result{Stdout: fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"state":"OPEN","headRefOid":%q,"reviewThreads":{"nodes":[
-						{"id":"thread","isResolved":%t,"comments":{"totalCount":1,"nodes":[{"id":"finding","body":"Incorrect output","path":"work.txt","originalLine":1,"viewerDidAuthor":true,
-						"pullRequestReview":{"id":"review","body":%q,"state":"COMMENTED","submittedAt":"2026-11-25T12:00:00Z","viewerDidAuthor":true,"commit":{"oid":%q}}}]}}
-						],"pageInfo":{"hasNextPage":false}}}}}}`, api.head, resolvedThreads == 1, originalReview.Body, originalReview.Head)}, nil
-				case verifyThread && cmd.Name == "gh" && strings.Contains(args, "resolveReviewThread(input:"):
-					if api.posts != 3 || !draft || resolvedThreads != 0 || !slices.Contains(cmd.Args, "id=thread") {
-						t.Fatal("thread resolution must follow the refreshed review and draft verification")
+					var nodes []string
+					for i, comment := range originalComments {
+						id := threadIDs[i]
+						nodes = append(nodes, fmt.Sprintf(`{"id":%q,"isResolved":%t,"comments":{"totalCount":1,"nodes":[{"id":%q,"body":%q,"path":%q,"originalLine":%d,"viewerDidAuthor":true,
+						"pullRequestReview":{"id":"review","body":%q,"state":"COMMENTED","submittedAt":"2026-11-25T12:00:00Z","viewerDidAuthor":true,"commit":{"oid":%q}}}]}}`,
+							id, resolvedThreads[id], "finding-"+id, comment.Body, comment.Path, comment.Line, originalReview.Body, originalReview.Head))
 					}
-					resolvedThreads++
-					return execx.Result{Stdout: `{"data":{"resolveReviewThread":{"thread":{"id":"thread","isResolved":true}}}}`}, nil
+					return execx.Result{Stdout: fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"state":"OPEN","headRefOid":%q,"reviewThreads":{"nodes":[%s],"pageInfo":{"hasNextPage":false}}}}}}`, api.head, strings.Join(nodes, ","))}, nil
+				case verifyThread && cmd.Name == "gh" && strings.Contains(args, "resolveReviewThread(input:"):
+					for _, id := range threadIDs {
+						if api.posts == wantPostsAtResolution && draft && verifications > 0 && !resolvedThreads[id] && slices.Contains(cmd.Args, "id="+id) {
+							resolvedThreads[id] = true
+							return execx.Result{Stdout: fmt.Sprintf(`{"data":{"resolveReviewThread":{"thread":{"id":%q,"isResolved":true}}}}`, id)}, nil
+						}
+					}
+					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
 					if verifyThread && api.posts == 1 && originalReview.ID == 0 {
-						if len(api.comments) != 1 {
-							t.Fatal("expected the original inline finding")
+						if len(api.comments) != len(threadIDs) {
+							t.Fatalf("original inline findings = %v, want %d", api.comments, len(threadIDs))
 						}
 						originalReview = api.review
+						originalComments = api.comments
 					}
 					return res, err
 				}
@@ -432,12 +460,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					cmd.Args = append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, cmd.Args...)
 					res, err := (execx.OSRunner{}).Run(ctx, cmd)
-					if err == nil && ((tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) && strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
+					// A ready PR opens concurrently after the pre-push lookup.
+					openReadyPR := tc.recoverReadyPR && accepted && api.head == ""
+					if err == nil && (openReadyPR || (tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) &&
+						strings.HasPrefix(args, "push ") && !slices.Contains(cmd.Args, "--dry-run") {
 						head := git(remote, "rev-parse", branch)
 						if head != api.head {
 							headBeforeRepair, api.head = api.head, head
 						}
 						git(remote, "update-ref", "refs/pull/42/head", api.head)
+						if openReadyPR {
+							draft = false
+						}
 					}
 					return res, err
 				case "codex":
@@ -467,7 +501,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							!strings.Contains(cmd.Stdin, `"commit_id":"`+api.head+`"`) ||
 							!strings.Contains(cmd.Stdin, api.review.URL) || !strings.Contains(cmd.Stdin, "No material issues found.") ||
 							(!tc.noCI && len(tc.checkRollups) == 0 && !strings.Contains(cmd.Stdin, `"conclusion":"SUCCESS"`)) || !strings.Contains(cmd.Stdin, `"path":"work.txt"`) ||
-							(!tc.largePatch && !strings.Contains(cmd.Stdin, "+implemented")) {
+							(!tc.largePatch && !strings.Contains(cmd.Stdin, verifiedPatchLine)) || (tc.policyRepair && strings.Contains(cmd.Stdin, generated)) {
 							t.Error("verification started before draft and submitted evidence were available")
 						}
 						if tc.largePatch {
@@ -533,20 +567,28 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "No fix available."}, nil
 					case tc.repair && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
-						if tc.concurrentDelivery {
-							if !strings.Contains(cmd.Stdin, "Remove unwanted files directly from the working tree without `git rm`") ||
-								!strings.Contains(cmd.Stdin, "Apply the isolated findings when they require a different result") {
-								t.Fatal("repair was offered no worktree-only way to apply the isolated findings")
+						if tc.policyRepair || tc.concurrentDelivery {
+							for _, want := range []string{"findings take precedence over the original task prompt", "using a filesystem operation such as `rm -- <path>`", "Do not use `git rm`", "The harness stages"} {
+								if !strings.Contains(cmd.Stdin, want) {
+									return execx.Result{}, fmt.Errorf("review repair prompt missing %q", want)
+								}
 							}
-							if err := os.Remove(filepath.Join(cmd.Dir, "generated.tmp")); err != nil {
+							if tc.policyRepair {
+								for _, want := range []string{"Replace PENDING with VERIFIED", "Remove the unwanted generated file", generated + ":1"} {
+									if !strings.Contains(cmd.Stdin, want) {
+										return execx.Result{}, fmt.Errorf("review repair prompt missing %q", want)
+									}
+								}
+							}
+							if err := os.Remove(filepath.Join(cmd.Dir, generated)); err != nil {
 								return execx.Result{}, err
 							}
 						}
-						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte("implemented with repair\n"), 0o600)
+						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedLine+"\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
 						if tc.concurrentDelivery && (!strings.Contains(cmd.Stdin, reviewPolicy) ||
-							!strings.Contains(cmd.Stdin, "When they require a different result from the original implementation prompt, report the mismatch")) {
+							!strings.Contains(cmd.Stdin, "Apply each criterion where its stated conditions match the diff")) {
 							t.Fatal("reviewer did not receive the captured acceptance criteria and their precedence")
 						}
 						if tc.timeoutSnapshot != "" && !(timeoutPolicyRead && timeoutHeadRead && timeoutMergeabilityRead) {
@@ -559,17 +601,36 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if !strings.Contains(cmd.Stdin, `- Local base branch ref: "refs/remotes/origin/main"`) || !strings.Contains(cmd.Stdin, wantRange) {
 							t.Errorf("draft reviewer did not receive the fetched base ref and commit range %s", wantRange)
 						}
+						if tc.policyRepair {
+							for _, want := range []string{policyTask, policyReview, "review instructions take precedence over the original task prompt"} {
+								if !strings.Contains(cmd.Stdin, want) {
+									t.Errorf("captured reviewer prompt missing %q", want)
+								}
+							}
+							if reviewerRuns == 1 {
+								if !strings.Contains(cmd.Stdin, "+PENDING\n") || !strings.Contains(cmd.Stdin, "+++ b/"+generated) {
+									t.Fatal("first review must see PENDING and the unwanted file in the published diff")
+								}
+								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Replace PENDING with VERIFIED"},{"severity":"medium","path":"generated.txt","line":1,"title":"Remove the unwanted generated file"}]}`}, nil
+							}
+							if strings.Contains(cmd.Stdin, "+PENDING\n") || strings.Contains(cmd.Stdin, "+++ b/"+generated) {
+								t.Fatal("unrepaired content reached the confirmation review")
+							}
+						}
 						if tc.findings || tc.repairStillHasFindings || (tc.repair && reviewerRuns == 1) {
 							if tc.concurrentDelivery {
-								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output","body":"Correct the output and remove generated.tmp directly from the worktree."}]}`}, nil
+								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output","body":"Correct the output and remove generated.txt directly from the worktree."}]}`}, nil
 							}
 							return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output"}]}`}, nil
 						}
 						if verifyThread {
-							if !strings.Contains(cmd.Stdin, `"thread":`) || !strings.Contains(cmd.Stdin, "+implemented with repair") {
-								t.Fatal("clean review must verify the original finding on the repaired head")
+							for _, id := range threadIDs {
+								if !strings.Contains(cmd.Stdin, strconv.Quote(id)+":") || !strings.Contains(cmd.Stdin, "+"+repairedLine+"\n") {
+									t.Fatal("clean review must verify the original findings on the repaired head")
+								}
 							}
-							return execx.Result{Stdout: `{"status":"clean","mergeReady":true,"findings":[],"verifiedThreadIds":["thread"]}`}, nil
+							data, err := json.Marshal(reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs})
+							return execx.Result{Stdout: string(data)}, err
 						}
 						return execx.Result{Stdout: cleanReviewOutput}, nil
 					default:
@@ -579,6 +640,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if tc.change {
 							content := "implemented\n"
+							if tc.policyRepair {
+								if !strings.Contains(cmd.Stdin, policyTask) {
+									t.Fatal("implementation missed its original task")
+								}
+								content = "PENDING\n"
+								if err := os.WriteFile(filepath.Join(cmd.Dir, generated), []byte("unwanted output\n"), 0o600); err != nil {
+									return execx.Result{}, err
+								}
+							}
 							if tc.largePatch {
 								content += strings.Repeat("extra line\n", 5000) + "last line of evidence\n"
 							}
@@ -586,7 +656,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, err
 							}
 							if tc.concurrentDelivery {
-								if err := os.WriteFile(filepath.Join(cmd.Dir, "generated.tmp"), []byte("generated\n"), 0o600); err != nil {
+								if err := os.WriteFile(filepath.Join(cmd.Dir, "generated.txt"), []byte("generated\n"), 0o600); err != nil {
 									return execx.Result{}, err
 								}
 							}
@@ -624,7 +694,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if !mergeChecksReady || merged || draft || ready == 0 || verifications != wantVerifications ||
 							api.review.Head != api.head || !slices.Contains(cmd.Args, "sha="+api.head) ||
-							(tc.deliveryRefresh != "" && !refreshedDelivery) || (verifyThread && resolvedThreads != 1) {
+							(tc.deliveryRefresh != "" && !refreshedDelivery) || (verifyThread && len(resolvedThreads) != len(threadIDs)) {
 							t.Fatal("merge must follow draft verification, readiness, and clean review of the published head")
 						}
 						merges++
@@ -657,14 +727,22 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{}, nil
 					case strings.HasPrefix(args, "pr create "):
 						creates++
+						createStarted = now
 						if !slices.Contains(cmd.Args, "--draft") || !accepted || savedRequirement != wantRequirement {
 							t.Error("harness published before accepting the verification checkpoint as a draft")
 						}
-						draft = slices.Contains(cmd.Args, "--draft")
-						api.head = git(remote, "rev-parse", branch)
-						if api.head == base {
+						pushedHead := git(remote, "rev-parse", branch)
+						if pushedHead == base {
 							t.Error("draft opened before implementation was committed and pushed")
 						}
+						if tc.recoverReadyPR {
+							if api.head != pushedHead || draft {
+								t.Fatal("create conflict must recover a ready PR on the pushed head")
+							}
+							return execx.Result{Stderr: "a pull request already exists: " + prURL}, errors.New("exit status 1")
+						}
+						draft = slices.Contains(cmd.Args, "--draft")
+						api.head = pushedHead
 						git(remote, "update-ref", "refs/pull/42/head", api.head)
 						return execx.Result{Stdout: prURL}, nil
 					case strings.HasPrefix(args, "api --method POST repos/acme/repo/issues/42/"):
@@ -703,8 +781,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if !draft || verifications == 0 {
 								t.Error("draft released before verification")
 							}
-						} else if !draft {
-							draftRestorations++
+							if tc.policyRepair && len(resolvedThreads) != len(threadIDs) {
+								t.Fatal("draft released before its findings were resolved")
+							}
+						} else {
+							if creates > 0 && !publicationReported {
+								publicationDraftWrites++
+								// Model the observed write pacing delay without sleeping.
+								now = now.Add(24 * time.Second)
+							}
+							if !draft {
+								draftRestorations++
+							}
 						}
 						draft = slices.Contains(cmd.Args, "--undo")
 						return execx.Result{}, nil
@@ -916,7 +1004,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							fileEvidence += `,"mergedAt":"2026-11-25T12:00:00Z"`
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
-					case strings.Contains(args, "api repos/acme/repo/pulls?") && creates > 0:
+					case strings.Contains(args, "api repos/acme/repo/pulls?") && api.head != "":
 						return execx.Result{Stdout: fmt.Sprintf(`[{"html_url":%q,"title":"Issue","state":"open","head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}}]`, prURL, branch)}, nil
 					case strings.HasPrefix(args, "api "):
 						return execx.Result{Stdout: "[]"}, nil
@@ -925,6 +1013,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return execx.Result{}, fmt.Errorf("unexpected command %s %s", cmd.Name, args)
 			})
 			h := New(runner)
+			h.OnIssuePRPublished = func(url string) error {
+				if !publicationReported && !createStarted.IsZero() {
+					wantDraftWrites := 0
+					if tc.recoverReadyPR {
+						wantDraftWrites = 1
+					}
+					if url != prURL || !draft || publicationDraftWrites != wantDraftWrites || draftRestorations != wantDraftWrites {
+						t.Errorf("publication = %q, draft=%t, draft writes=%d, ready-to-draft transitions=%d, want %q, draft=true, draft writes=%d, transitions=%d",
+							url, draft, publicationDraftWrites, draftRestorations, prURL, wantDraftWrites, wantDraftWrites)
+					}
+					t.Logf("simulated create-to-publication time: %s", now.Sub(createStarted))
+				}
+				publicationReported = true
+				return nil
+			}
 			const verificationEstimate = 30 * time.Second
 			const verificationTimingKey = "acme/repo/checks"
 			h.CheckTimings = &CheckTimings{}
@@ -1023,6 +1126,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return nil
 			}
 			cfg := sampleConfig()
+			reviewInstructions := ""
+			if tc.policyRepair {
+				cfg.Prompt = policyTask
+				reviewInstructions = policyReview
+			}
 			cfg.Draft = tc.keepDraft
 			cfg.RepoURL, cfg.TargetSubdir = repoURL, ""
 			cfg.GitHubIssue = &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, URL: "https://github.com/acme/repo/issues/17",
@@ -1047,6 +1155,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var terminalDelivery workflow.Run
 			var dispatches, mergeReceipts int
 			receiptWriteErr := errors.New("temporary issue claim write failure")
+			taskID := "task"
 			if tc.delivery {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
@@ -1054,7 +1163,6 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if tc.repair {
 					passes = 1
 				}
-				var reviewInstructions string
 				if tc.concurrentDelivery {
 					cfg.Prompt = "Write implemented to work.txt."
 					reviewInstructions = reviewPolicy
@@ -1065,7 +1173,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				})
 				delivery.RecordIssueMerge = func(run workflow.Run, pr workflow.Item, byApp bool) error {
 					mergeReceipts++
-					requestID := "issue-task"
+					requestID := taskID
 					if tc.separatePRWorkflow {
 						requestID = "pr-review"
 						if run.Item.Kind != "pr" || cfg.Workflow.EventID == run.ID || pr.MergedAt.IsZero() {
@@ -1073,7 +1181,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 					}
 					if !merged || !pr.Merged || byApp == tc.operatorMerge || run.ID != activation.ID || run.RequestID != requestID || pr.URL != prURL {
-						t.Fatalf("bad merge receipt: run=%s, PR=%+v, byApp=%t", run.ID, pr, byApp)
+						t.Fatalf("bad merge receipt: run=%s, task=%q (want %q), PR=%+v, byApp=%t", run.ID, run.RequestID, requestID, pr, byApp)
 					}
 					if tc.separatePRWorkflow && mergeReceipts == 1 {
 						return receiptWriteErr
@@ -1094,6 +1202,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if err := delivery.Tick(t.Context()); err != nil || dispatches != 1 {
 						t.Fatalf("issue dispatches=%d: %v", dispatches, err)
 					}
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID == "" {
+						t.Fatalf("expected one dispatched issue task: runs=%+v, err=%v", runs, err)
+					}
+					taskID = runs[0].RequestID
 					policy := activation.ReviewPolicy()
 					cfg.Workflow = &config.WorkflowRunConfig{ID: activation.Workflow.ID, EventID: activation.ID,
 						DefaultApplied: true, PolicyHash: activation.Workflow.ExecutionPolicyHash(),
@@ -1101,7 +1214,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			run := func(ctx context.Context) Result {
-				timingCtx := tasktiming.WithRecorder(ctx, "task", "attempt", func() time.Time { return now },
+				timingCtx := tasktiming.WithRecorder(ctx, taskID, "attempt", func() time.Time { return now },
 					func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
 				tasktiming.Set(timingCtx, tasktiming.App)
 				defer tasktiming.Set(timingCtx, "")
@@ -1136,7 +1249,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread {
-				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), "task")
+				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1402,10 +1515,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			if tc.concurrentDelivery {
-				if got := git(remote, "ls-tree", "--name-only", headBeforeRepair, "generated.tmp"); got != "generated.tmp" {
+				if got := git(remote, "ls-tree", "--name-only", headBeforeRepair, "generated.txt"); got != "generated.txt" {
 					t.Fatal("implementation did not publish the generated file on the original head")
 				}
-				if got := git(remote, "ls-tree", "--name-only", api.head, "generated.tmp"); got != "" {
+				if got := git(remote, "ls-tree", "--name-only", api.head, "generated.txt"); got != "" {
 					t.Fatal("harness did not publish the working-tree deletion on the repaired head")
 				}
 			}
@@ -1415,6 +1528,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if delivery != nil {
 				if tc.repair && (repairs != 1 || reviewerRuns != wantReviews || result.ReviewReceipt.Pass != 2) {
 					t.Fatalf("repair continuation lost its fix budget: repairs=%d, reviews=%d, receipt=%+v", repairs, reviewerRuns, result.ReviewReceipt)
+				}
+				if tc.policyRepair {
+					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" || api.head == originalReview.Head ||
+						git(remote, "rev-parse", branch) != api.head || git(remote, "ls-tree", "--name-only", api.head) != "work.txt" ||
+						git(remote, "show", api.head+":work.txt") != "VERIFIED" || watchReads != 2 {
+						t.Fatalf("captured repair did not publish and check the expected head: policy=%+v, original=%s, repaired=%s, check runs=%d", policy, originalReview.Head, api.head, watchReads)
+					}
 				}
 				if tc.repairHeadLag == 1 && waits != 1 {
 					t.Fatalf("expected one in-place head propagation wait, got %d", waits)
@@ -1477,8 +1597,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Tick(t.Context()); err != nil || merges != 0 {
 					t.Fatalf("merge ran before GitHub reported passing checks: merges=%d, err=%v", merges, err)
 				}
-				if tc.concurrentDelivery && (ready != 1 || draft || resolvedThreads != 1) {
+				if (tc.concurrentDelivery || tc.policyRepair) && (ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
+				}
+				if tc.policyRepair {
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID || runs[0].PRURL != prURL {
+						t.Fatalf("repaired draft lost task %q before merge: runs=%+v, err=%v", taskID, runs, err)
+					}
 				}
 				if tc.pacedDelivery {
 					synctest.Test(t, func(t *testing.T) {
@@ -1534,7 +1660,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						retryAt := start.Add(56 * time.Second)
 						if err != nil || len(runs) != 1 || runs[0].Status != "waiting" || !runs[0].GitHubRetryAt.Equal(retryAt) ||
 							runs[0].Reason != "Waiting for the shared GitHub write budget" || runs[0].ID != activation.ID ||
-							runs[0].RequestID != "issue-task" || runs[0].MergeHead != api.head || runs[0].MergeRequested || runs[0].AppMerge != nil ||
+							runs[0].RequestID != taskID || runs[0].MergeHead != api.head || runs[0].MergeRequested || runs[0].AppMerge != nil ||
 							runs[0].Outcome == nil || runs[0].Outcome.ReviewReceipt == nil ||
 							runs[0].Outcome.ReviewReceipt.ReviewID != result.ReviewReceipt.ReviewID ||
 							runs[0].Outcome.ReviewReceipt.Pass != 2 || runs[0].Outcome.ReviewReceipt.Policy.FixPasses != 1 ||
@@ -1615,7 +1741,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatal(err)
 					}
 					runs, err := delivery.Runs()
-					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != "issue-task" ||
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
 						runs[0].Outcome == nil || runs[0].Outcome.Status != workflow.OutcomeReviewPending ||
 						!runs[0].Outcome.DraftReviewRefresh || runs[0].Outcome.ReviewReceipt != nil ||
 						runs[0].Outcome.PendingReviewGate != nil || runs[0].MergeHead != "" || merges != 0 || mergeReceipts != 0 {
@@ -1700,6 +1826,7 @@ func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, 
 		Trigger: workflow.Trigger{Event: "issue.opened"}, Filters: workflow.Filters{Mode: "all"},
 		Task:  workflow.Task{Kind: "implement", Instructions: "Update work.txt.", IssueLinkMode: "reference"},
 		Merge: workflow.Merge{Enabled: true, Method: "squash"}}
+	definition.ReviewAgent.Instructions = reviewInstructions
 	store := &workflow.Store{Path: filepath.Join(root, "workflows.json")}
 	if err := store.Initialize(workflow.Document{Version: workflow.Version, DefaultExecution: &policy, Workflows: []workflow.Definition{definition}}); err != nil {
 		t.Fatal(err)
