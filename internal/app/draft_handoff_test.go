@@ -434,6 +434,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 			var timing strings.Builder
+			logTiming := func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) }
 			var greenAt time.Time
 			var reviewLatency string
 			var reviewContention *draftReviewContention
@@ -1319,6 +1320,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					dispatches++
 					activation = run
 				})
+				delivery.TimingLog = logTiming
 				delivery.RecordIssueMerge = func(run workflow.Run, pr workflow.Item, byApp bool) error {
 					mergeReceipts++
 					requestID := taskID
@@ -1362,8 +1364,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			run := func(ctx context.Context) Result {
-				timingCtx := tasktiming.WithRecorder(ctx, taskID, "attempt", func() time.Time { return now },
-					func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
+				timingCtx := tasktiming.WithRecorder(ctx, taskID, "attempt", func() time.Time { return now }, logTiming)
+				tasktiming.Accepted(timingCtx, now, now.Add(-time.Second))
 				tasktiming.Set(timingCtx, tasktiming.App)
 				defer tasktiming.Set(timingCtx, "")
 				if tc.reviewContention {
@@ -1435,7 +1437,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				order := []tasktiming.Stage{tasktiming.Implementation, tasktiming.Publication, tasktiming.Checks,
+				order := []tasktiming.Stage{tasktiming.IssueAdmission, tasktiming.Implementation, tasktiming.Publication, tasktiming.Checks,
 					tasktiming.Review, tasktiming.Repair, tasktiming.Publication, tasktiming.Checks, tasktiming.Review,
 					tasktiming.Verification, tasktiming.Checks, tasktiming.Verification, tasktiming.Ready}
 				next := 0
@@ -2014,6 +2016,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.policyRepair && !tc.queuedReviewBase {
+					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.ContainsFunc(spans, func(span tasktiming.Span) bool {
+						return span.Stage == tasktiming.Merge && span.EndedAt != nil && span.WallMS != nil
+					}) {
+						t.Fatalf("confirmed merge missing completed timing span:\n%s", timing.String())
+					}
 				}
 				if tc.separatePRWorkflow && (terminalDelivery.ID != activation.ID || terminalDelivery.Status != "merged" ||
 					(terminalDelivery.Reason == "Pull request merged") == tc.operatorMerge) {

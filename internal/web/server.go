@@ -97,6 +97,7 @@ type Server struct {
 	SubmitLocalPrompt       func(context.Context, []byte) (string, error)
 	SubmitTaskRerun         func(context.Context, string, []byte, bool) (string, error)
 	CloseTask               func(context.Context, string) error
+	CleanupMergedTask       func(context.Context, string) error
 	PauseTask               func(context.Context, string) error
 	RunTask                 func(context.Context, string) error
 	ForceRunTask            func(context.Context, string) error

@@ -1064,7 +1064,7 @@ func (s Server) finishMergedIssue(ctx context.Context, record localruntime.Issue
 		task.PRURL = record.PRURL
 		s.Broker.RecordReleaseFromTask(task, mergedAt)
 		if err := s.Broker.MarkTaskPRMerged(record.RequestID, mergedAt); err == nil && record.Fulfilled() {
-			cleanupMergedTask(ctx, s.Broker, s.CloseTask, s.logf, task)
+			cleanupMergedTask(ctx, s.Broker, s.CleanupMergedTask, s.logf, task)
 		}
 	}
 	defer func() {
