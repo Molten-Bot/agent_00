@@ -262,7 +262,7 @@ type Harness struct {
 	Signing          *gitsigning.Snapshot
 	LoadSigning      func(context.Context) (*gitsigning.Snapshot, error)
 	signingHistory   map[string]map[string]bool
-	resolveTaskModel func() (agentruntime.ModelSelection, error)
+	resolveTaskModel func(context.Context) (agentruntime.ModelSelection, error)
 	focusedReview    bool
 	Runner           execx.Runner
 	// AssetTransport optionally replaces HTTP transport for attachment downloads.
@@ -418,7 +418,13 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		if merged {
 			return Result{ExitCode: ExitSuccess, PRURL: h.IssueChecksPRURL, PRAlreadyMerged: true}
 		}
-		if err := h.requireWorkspace(reviewContinuation(ctx)); err != nil {
+		admissionCtx := ctx
+		// The preflight also returns for failed checks and conflicts that need
+		// repair. Only a green head with a review gate earns priority here.
+		if resumedChecks.head != "" && (h.FinalReviewPasses > 0 || h.IssuePRVerification != "") {
+			admissionCtx = reviewContinuation(ctx)
+		}
+		if err := h.requireWorkspace(admissionCtx); err != nil {
 			return h.fail(ExitWorkspace, "workspace", err, "")
 		}
 	}
@@ -742,13 +748,10 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	} else {
 		codexOpts.Env = h.Signing.Environment(env)
 	}
-	if resumePR {
-		ctx = reviewContinuation(ctx)
-	}
 	if agentComplexity != "" {
 		// A resumed publication can finish without an agent. Resolve on the
 		// first invocation and reuse the choice for follow-up agents by default.
-		h.resolveTaskModel = h.lazyTaskModel(ctx, runtime, codexDir, codexOpts, agentComplexity, agentStage, "resolve_model")
+		h.resolveTaskModel = h.lazyTaskModel(runtime, codexDir, codexOpts, agentComplexity, agentStage, "resolve_model")
 	}
 	if !reviewRun {
 		codexBasePrompt = withBackpressurePrompt(codexBasePrompt, h.collectBackpressureRequirements(repos, cfg.TargetSubdir))
@@ -1048,9 +1051,6 @@ func (h Harness) finishPublishedPullRequest(
 	codexBasePrompt, agentsPath, codexTargetLabel, agentStage string,
 	multiRepo bool,
 ) (int, string, error) {
-	if h.FinalReviewPasses > 0 || repo.ReviewRequired {
-		ctx = reviewContinuation(ctx)
-	}
 	// A conflict can first appear as CI finishes. If the gate repairs it,
 	// verify checks on the new head before starting review.
 	for {
@@ -1084,7 +1084,6 @@ func (h Harness) finalizePullRequestReview(
 	if repo.PRAlreadyMerged {
 		return ExitSuccess, "", nil
 	}
-	ctx = reviewContinuation(ctx)
 	defer func() {
 		repo.ReviewedPatch.remove()
 		repo.ReviewedPatch = nil
@@ -1170,6 +1169,7 @@ verifyReviewedMergeability:
 		}
 		return ExitSuccess, "", nil
 	}
+	reviewCtx := reviewContinuation(ctx)
 	if repo.ReviewReceipt == nil {
 		return ExitPR, "review", fmt.Errorf("waiting for a submitted clean review receipt")
 	}
@@ -1178,7 +1178,7 @@ verifyReviewedMergeability:
 		h.step("pr_verification")
 		evidence, err := h.waitForDraftVerificationEvidence(ctx, *repo)
 		if err == nil {
-			if err := h.requireWorkspace(ctx); err != nil {
+			if err := h.requireWorkspace(reviewCtx); err != nil {
 				return ExitWorkspace, "workspace", err
 			}
 			if repo.ReviewReceipt.Pass > 1 {
@@ -1187,7 +1187,7 @@ verifyReviewedMergeability:
 		}
 		if err == nil {
 			h.logf("stage=pr_verification status=start action=verify_handoff")
-			err = h.verifyDraftHandoff(ctx, *repo, runtime, codexOpts, evidence)
+			err = h.verifyDraftHandoff(reviewCtx, *repo, runtime, codexOpts, evidence)
 		}
 		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
@@ -1195,7 +1195,7 @@ verifyReviewedMergeability:
 			_, err = h.waitForDraftVerificationEvidence(ctx, *repo)
 		}
 		if err == nil {
-			err = h.confirmDraftPatchCommits(ctx, *repo)
+			err = h.confirmDraftPatchCommits(reviewCtx, *repo)
 		}
 		if errors.Is(err, errPRMergeConflict) {
 			draftConflictObserved = true
@@ -1221,7 +1221,7 @@ verifyReviewedMergeability:
 		h.logf("stage=pr_verification status=ok")
 	}
 	if repo.ReviewReceipt.Pass > 1 || repo.PRVerification != "" {
-		if err := h.requireWorkspace(ctx); err != nil {
+		if err := h.requireWorkspace(reviewCtx); err != nil {
 			return ExitWorkspace, "workspace", err
 		}
 		if err := h.confirmPublishedReviewHead(ctx, *repo, repo.ReviewReceipt.Head); err != nil {
@@ -4953,11 +4953,12 @@ func (h Harness) runFinalReviewCycle(
 	// FinalReviewPasses (either a clean confirmation or the exhausted-passes
 	// error); a redundant bound would leave an unreachable statement after
 	// the loop for Go's terminating-statement check to flag.
+	reviewCtx := reviewContinuation(ctx)
 	defer tasktiming.Enter(ctx, tasktiming.Review)()
 	firstPass := repo.ReviewRepairPass + 1
 	for pass := firstPass; ; pass++ {
 		tasktiming.Set(ctx, tasktiming.Review)
-		if err := h.requireWorkspace(ctx); err != nil {
+		if err := h.requireWorkspace(reviewCtx); err != nil {
 			return ExitWorkspace, "workspace", err
 		}
 		patch.remove()
@@ -5044,11 +5045,11 @@ func (h Harness) runFinalReviewCycle(
 			}
 		}
 		if pass == firstPass && reviewAgent.Complexity != "" {
-			reviewHarness.resolveTaskModel = h.lazyTaskModel(ctx, runtime, repo.Dir, reviewOpts, reviewAgent.Complexity, "review", "resolve_review_model")
+			reviewHarness.resolveTaskModel = h.lazyTaskModel(runtime, repo.Dir, reviewOpts, reviewAgent.Complexity, "review", "resolve_review_model")
 		}
 		invocation := newAgentInvocationLogMetadata(runtime, "review", pass, repo.RelDir, repo.RelDir, repo.RelDir)
 		reviewRes, err := reviewHarness.runCodexCapture(
-			ctx,
+			reviewCtx,
 			runtime,
 			repo.Dir,
 			reviewPrompt,
@@ -7545,16 +7546,22 @@ func promptPathForCodex(targetDir, path string) string {
 	return rel
 }
 
-func (h Harness) lazyTaskModel(ctx context.Context, runtime agentruntime.Runtime, dir string, opts codexRunOptions, complexity, stage, action string) func() (agentruntime.ModelSelection, error) {
-	return sync.OnceValues(func() (agentruntime.ModelSelection, error) {
-		opts.AcquireCodexSession = h.acquireCodexSession
-		selection, err := runtime.ResolveModel(ctx, h.Runner, dir, opts, complexity)
-		if err != nil {
-			return selection, fmt.Errorf("resolve %s task complexity: %w", complexity, err)
-		}
-		h.logf("stage=%s status=ok action=%s complexity=%s model=%q cli_version=%q resolution=%s reasoning_effort=%q", stage, action, complexity, selection.Model, selection.Version, selection.Source, selection.Effort)
-		return selection, nil
-	})
+func (h Harness) lazyTaskModel(runtime agentruntime.Runtime, dir string, opts codexRunOptions, complexity, stage, action string) func(context.Context) (agentruntime.ModelSelection, error) {
+	var once sync.Once
+	var selection agentruntime.ModelSelection
+	var err error
+	return func(ctx context.Context) (agentruntime.ModelSelection, error) {
+		once.Do(func() {
+			opts.AcquireCodexSession = h.acquireCodexSession
+			selection, err = runtime.ResolveModel(ctx, h.Runner, dir, opts, complexity)
+			if err != nil {
+				err = fmt.Errorf("resolve %s task complexity: %w", complexity, err)
+				return
+			}
+			h.logf("stage=%s status=ok action=%s complexity=%s model=%q cli_version=%q resolution=%s reasoning_effort=%q", stage, action, complexity, selection.Model, selection.Version, selection.Source, selection.Effort)
+		})
+		return selection, err
+	}
 }
 
 func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentruntime.CodexSession, error) {
@@ -7589,7 +7596,7 @@ func (h Harness) runCodexWithHeartbeat(
 	invocation agentInvocationLogMetadata,
 ) (execx.Result, error) {
 	if h.resolveTaskModel != nil {
-		selection, err := h.resolveTaskModel()
+		selection, err := h.resolveTaskModel(ctx)
 		if err != nil {
 			return execx.Result{}, err
 		}

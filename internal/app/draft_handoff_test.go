@@ -163,6 +163,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		checkAfterVerification bool
 		keepDraft              bool
 		watchOutages           int
+		resumeCheckConclusion  string
 		timeoutSnapshot        string
 		wantCIRemediation      bool
 		evidenceOutage         bool
@@ -222,6 +223,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			timeoutSnapshot: `[]`},
 		{name: "checks watch recovers within the same run", answer: localSuccess, change: true, watchOutages: 1},
 		{name: "checks resume on the published draft", answer: localSuccess, change: true, watchOutages: 3, wantExit: ExitPR},
+		{name: "green resumed checks earn review admission", answer: localSuccess, change: true, delivery: true,
+			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "SUCCESS"},
+		{name: "failed resumed checks enter at ordinary priority", answer: localSuccess, change: true, delivery: true,
+			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "FAILURE"},
 		{name: "draft evidence resumes with a fresh review on the new head", answer: localSuccess, change: true, evidenceOutage: true, wantExit: ExitPR},
 		{name: "standard handoff requires a passing verdict", answer: "Draft handoff: " + draftHandoffStandard, change: true, verifierBlocked: true, wantExit: ExitPR},
 		{name: "missing current-head checks", answer: localSuccess, change: true, checkRollups: []string{"null", "null"}, wantExit: ExitPR,
@@ -354,6 +359,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var createStarted time.Time
 			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
+			var resumeCheckReads int
+			var resumedCheckPending bool
+			var resumeAdmissions []bool
 			var fallbackDispatches, fallbackRechecks int
 			var pacedAt time.Time
 			var fallbackHead string
@@ -911,6 +919,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
 						}
 						watchReads++
+						if resumeCheckReads > 0 && !resumedCheckPending {
+							resumedCheckPending = true
+							return execx.Result{Stdout: "CI\tpending\n"}, pendingCheckExit{}
+						}
 						if tc.reviewContention && watchReads == 1 {
 							return execx.Result{Stdout: "CI\tpending\n"}, pendingCheckExit{}
 						}
@@ -961,6 +973,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						fileEvidence := ""
 						rollup := `[{"name":"CI","conclusion":"SUCCESS"}]`
+						if tc.resumeCheckConclusion != "" && commandsEqual(cmd, prStateViewCommand("", prURL, "statusCheckRollup", "id", "mergeable")) {
+							if workspaceHeld {
+								t.Fatal("resumed preflight polled inside workspace admission")
+							}
+							resumeCheckReads++
+							rollup = `[{"name":"CI","status":"IN_PROGRESS"}]`
+							if resumeCheckReads > 1 {
+								rollup = fmt.Sprintf(`[{"name":"CI","conclusion":%q}]`, tc.resumeCheckConclusion)
+							}
+						}
 						if tc.timeoutSnapshot != "" {
 							rollup = `[{"name":"CI","conclusion":"SUCCESS"},{"name":"Browser","conclusion":"SUCCESS"}]`
 						} else if tc.noCI {
@@ -1076,6 +1098,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if mergeSeenDuringRepair {
 					t.Fatal("repair cycle requested disk after observing a merge")
 				}
+				if resumeCheckReads > 0 && !workspaceHeld {
+					resumeAdmissions = append(resumeAdmissions, IsReviewContinuation(ctx))
+				}
 				if tc.reviewContention {
 					defer tasktiming.Enter(ctx, tasktiming.Queue)()
 					if !workspaceHeld && reviewContention.sessionWaits > 0 {
@@ -1117,6 +1142,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				now = now.Add(delay)
 				waits++
+				if resumeCheckReads > 0 && workspaceHeld {
+					t.Fatal("resumed check wait kept workspace admission")
+				}
 				if tc.reviewContention && waits == 1 {
 					if workspaceHeld {
 						t.Fatal("CI wait kept workspace admission")
@@ -1177,7 +1205,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return nil
 			}
 			t.Cleanup(func() {
-				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && !tc.reviewContention && got != verificationEstimate {
+				if got := h.CheckTimings.average(verificationTimingKey); tc.fallbackCI == "" && !tc.reviewContention && tc.resumeCheckConclusion == "" && got != verificationEstimate {
 					t.Errorf("draft evidence wait changed build estimate to %v, want %v", got, verificationEstimate)
 				}
 			})
@@ -1228,7 +1256,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair || tc.reviewContention {
+				if tc.repair || tc.reviewContention || tc.resumeCheckConclusion != "" {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -1581,9 +1609,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if repairRetry {
 					h.Workspace.NewGUID = func() string { return "retry-run" }
 				}
+				if tc.resumeCheckConclusion != "" {
+					h.ReleaseWorkspace()
+				}
 				result = h.Run(t.Context(), cfg)
 				if tc.retry {
 					wantVerifications++
+				}
+			}
+			if tc.resumeCheckConclusion != "" {
+				want := []bool{tc.resumeCheckConclusion == "SUCCESS", true}
+				if resumeCheckReads != 2 || !resumedCheckPending || !slices.Equal(resumeAdmissions, want) {
+					t.Fatalf("resumed preflight reads=%d, pending=%t, review priority by admission=%v, want %v",
+						resumeCheckReads, resumedCheckPending, resumeAdmissions, want)
 				}
 			}
 			if tc.repairStillHasFindings {

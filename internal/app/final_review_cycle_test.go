@@ -762,7 +762,7 @@ func TestAppManagedMergeAfterIndependentReviewAndRepair(t *testing.T) {
 	h.FinalReviewPasses = 10
 	h.PRChecksWatchTimeout = -1
 	h.Sleep = func(context.Context, time.Duration) error { return nil }
-	h.resolveTaskModel = func() (agentruntime.ModelSelection, error) {
+	h.resolveTaskModel = func(context.Context) (agentruntime.ModelSelection, error) {
 		return agentruntime.ModelSelection{Model: "sonnet"}, nil
 	}
 	runtime, err := agentruntime.Resolve(agentruntime.HarnessClaude, "")

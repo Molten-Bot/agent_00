@@ -176,7 +176,7 @@ func TestCodexWaitYieldsWorkerToPostCheckVerification(t *testing.T) {
 				tasktiming.Set(reviewCtx, tasktiming.Review)
 				var err error
 				if discovery {
-					_, err = reviewer.lazyTaskModel(reviewCtx, runtime, reviewerDir, opts, "easy", "review", "resolve_reviewer_model")()
+					_, err = reviewer.lazyTaskModel(runtime, reviewerDir, opts, "easy", "review", "resolve_reviewer_model")(reviewCtx)
 				} else {
 					_, err = reviewer.runCodexWithHeartbeat(reviewCtx, runtime, reviewerDir, "review", opts, agentInvocationLogMetadata{})
 				}
