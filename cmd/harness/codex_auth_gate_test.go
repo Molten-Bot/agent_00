@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -33,6 +34,32 @@ func (s *authGateRunnerStub) Run(ctx context.Context, cmd execx.Command) (execx.
 
 func codexGitHubReadyInitCfg() localruntime.InitConfig {
 	return localruntime.InitConfig{GitHubToken: "github_token_ready"}
+}
+
+func TestCodexAPIKeyAuthGate(t *testing.T) {
+	t.Setenv("HARNESS_CODEX_AUTH_MODE", "api-key")
+	t.Setenv("OPENAI_API_KEY", "")
+	runner := &authGateRunnerStub{}
+	gate := newCodexAuthGateWithConfig(t.Context(), runner, "", "", localruntime.InitConfig{}, false, nil)
+	if state, err := gate.Status(t.Context()); err != nil || state.Ready || state.Message != agentruntime.ErrCodexAPIKeyMissing.Error() {
+		t.Fatalf("missing key state = %+v, %v", state, err)
+	}
+	key := "fixture-auth-gate-" + rand.Text()
+	t.Setenv("OPENAI_API_KEY", key)
+	if state, err := gate.Verify(t.Context()); err != nil || !state.Ready {
+		t.Fatalf("configured key state = %+v, %v", state, err)
+	}
+	agentruntime.RecordCodexAPIKeyRejection(key)
+	if state, err := gate.Reauthenticate(t.Context()); err != nil || state.Ready || state.Message != agentruntime.ErrCodexAPIKeyRejected.Error() {
+		t.Fatalf("rejected key state = %+v, %v", state, err)
+	}
+	t.Setenv("OPENAI_API_KEY", "fixture-auth-gate-replacement")
+	if state, err := gate.Status(t.Context()); err != nil || !state.Ready || state.DeviceCode != "" {
+		t.Fatalf("replacement key state = %+v, %v", state, err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatal("API-key mode invoked the device-login CLI")
+	}
 }
 
 func TestCodexAuthGateNilReceiversReturnReady(t *testing.T) {
