@@ -244,7 +244,7 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 				return t.RequestID
 			}
 		}
-		return ""
+		return server.ReconcileWorkflowIssue(event)
 	}
 	server.Workflows = engine
 	_ = ctx // The caller starts polling after server callbacks are configured.

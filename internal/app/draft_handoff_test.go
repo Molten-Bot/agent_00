@@ -195,6 +195,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
+		implementationRetry    bool
 		separatePRWorkflow     bool
 		recoverReadyPR         bool
 		pacedDelivery          bool
@@ -228,6 +229,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "checks resume on the published draft", answer: localSuccess, change: true, watchOutages: 3, wantExit: ExitPR},
 		{name: "green resumed checks earn review admission", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "SUCCESS"},
+		{name: "merge after an implementation retry and restart", answer: localSuccess, change: true, delivery: true, implementationRetry: true},
 		{name: "failed resumed checks enter at ordinary priority", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "FAILURE"},
 		{name: "draft evidence resumes with a fresh review on the new head", answer: localSuccess, change: true, evidenceOutage: true, wantExit: ExitPR},
@@ -700,6 +702,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: cleanReviewOutput}, nil
 					default:
 						implementations++
+						if tc.implementationRetry && implementations == 1 {
+							return execx.Result{}, errors.New("implementation failed before publication")
+						}
 						if !strings.Contains(cmd.Stdin, draftHandoffInstructions) {
 							t.Error("implementation prompt omitted draft handoff contract")
 						}
@@ -1308,7 +1313,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair || tc.reviewContention || tc.resumeCheckConclusion != "" {
+				if tc.repair || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.implementationRetry {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -1330,6 +1335,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if !merged || !pr.Merged || byApp == tc.operatorMerge || run.ID != activation.ID || run.RequestID != requestID || pr.URL != prURL {
 						t.Fatalf("bad merge receipt: run=%s, task=%q (want %q), PR=%+v, byApp=%t", run.ID, run.RequestID, requestID, pr, byApp)
+					}
+					if tc.implementationRetry && pr.MergedAt.IsZero() {
+						t.Fatal("recovered issue merge receipt lost the GitHub timestamp")
 					}
 					if tc.separatePRWorkflow && mergeReceipts == 1 {
 						return receiptWriteErr
@@ -1361,8 +1369,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent}
 				}
 			}
+			timingAttempt := "attempt"
 			run := func(ctx context.Context) Result {
-				timingCtx := tasktiming.WithRecorder(ctx, taskID, "attempt", func() time.Time { return now },
+				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now },
 					func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
 				tasktiming.Set(timingCtx, tasktiming.App)
 				defer tasktiming.Set(timingCtx, "")
@@ -1373,6 +1382,51 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					defer reviewContention.releaseWorkspace()
 				}
 				return h.Run(timingCtx, cfg)
+			}
+			wantImplementations := 1
+			if tc.implementationRetry {
+				failed := run(t.Context())
+				if failed.ExitCode != ExitCodex || failed.Err == nil || failed.PRURL != "" || creates != 0 || api.posts != 0 ||
+					failed.WorkspaceDir == "" || git(remote, "rev-parse", branch) != base {
+					t.Fatalf("first implementation must fail before publication: %+v", failed)
+				}
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: "failed", Reason: failed.Err.Error()}); err != nil {
+					t.Fatal(err)
+				}
+				// Restart after the failure is durable but before the next tick retires it.
+				original := activation
+				delivery = &workflow.Engine{
+					Store: delivery.Store, StatePath: delivery.StatePath, Enabled: delivery.Enabled, Allowed: delivery.Allowed,
+					Fetch: delivery.Fetch, Submit: delivery.Submit, Status: delivery.Status,
+					InspectPR: delivery.InspectPR, InspectPRState: delivery.InspectPRState, Merge: delivery.Merge,
+					CheckReviewBase: delivery.CheckReviewBase, FinishReview: delivery.FinishReview, RecordIssueMerge: delivery.RecordIssueMerge,
+					RecordMerge: func(run workflow.Run, _ time.Time) error {
+						terminalDelivery = run
+						return nil
+					},
+				}
+				const successor = "implementation-successor"
+				if err := delivery.PrepareIssueRecovery(cfg.Workflow.ID, cfg.Workflow.PolicyHash, successor, original.ID, original.Item, workflow.CapturedExecution(cfg.Workflow)); err != nil {
+					t.Fatal(err)
+				}
+				runs, err := delivery.Runs()
+				if err != nil || len(runs) != 1 || runs[0].ID != successor || runs[0].RetryOf != original.ID ||
+					runs[0].StartedAt == nil || !runs[0].StartedAt.Equal(*original.StartedAt) {
+					t.Fatalf("successor did not retain one activation and its original start: %+v, %v", runs, err)
+				}
+				activation = runs[0]
+				delivery.Reconcile = func(id string) string {
+					if id == successor {
+						return taskID
+					}
+					return ""
+				}
+				cfg.Workflow.EventID = successor
+				cfg.GitHubIssue.Claim.Attempt++
+				h.IssueCheckoutComplete = true
+				workspaceHeld = true
+				timingAttempt = "retry-attempt"
+				wantImplementations++
 			}
 			var result Result
 			if tc.fallbackCI == "" {
@@ -1707,7 +1761,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantReady = 0
 			}
 			if result.Err != nil || result.PRURL != prURL || !result.ReviewRequired || result.ReviewReceipt == nil || !result.PRVerificationPassed ||
-				implementations != 1 || creates != 1 || api.posts != wantReviews || result.ReviewReceipt.Head != api.head || result.ReviewReceipt.Base != base ||
+				implementations != wantImplementations || creates != 1 || api.posts != wantReviews || result.ReviewReceipt.Head != api.head || result.ReviewReceipt.Base != base ||
 				verifications != wantVerifications || ready != wantReady || draft != (wantReady == 0) {
 				t.Fatalf("implementation/create/review/verify/ready = %d/%d/%d/%d/%d, draft=%t, result=%+v",
 					implementations, creates, api.posts, verifications, ready, draft, result)
@@ -2018,6 +2072,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if tc.separatePRWorkflow && (terminalDelivery.ID != activation.ID || terminalDelivery.Status != "merged" ||
 					(terminalDelivery.Reason == "Pull request merged") == tc.operatorMerge) {
 					t.Fatalf("wrong merge source for the PR workflow: %+v", terminalDelivery)
+				}
+				if tc.implementationRetry && (terminalDelivery.ID != activation.ID || terminalDelivery.Status != "merged" ||
+					terminalDelivery.Reason != "Pull request merged" || result.WorkspaceDir != h.IssueWorkspaceDir ||
+					git(remote, "rev-parse", branch) != api.head || watchReads == 0 || !result.ReviewReceipt.Clean() ||
+					result.ReviewReceipt.Pass != 1 || result.ReviewReceipt.Policy.FixPasses != 1 || result.ReviewReceipt.Policy.Complexity != "easy") {
+					t.Fatalf("recovered implementation did not deliver the verified head: run=%+v, result=%+v", terminalDelivery, result)
 				}
 			}
 			if tc.readyDuringVerifier && (draftRestorations != 1 || reviewerRuns != 1) {

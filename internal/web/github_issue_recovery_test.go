@@ -1195,6 +1195,149 @@ func TestMergedIssueStopsCodexWaitAndReleasesReservation(t *testing.T) {
 	}
 }
 
+func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"failure recorded", "activation retired", "no workflow outcome"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			s, f := recoveryServer(t)
+			engine := s.Workflows
+			doc, err := engine.Store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &doc.Workflows[0]
+			w.Trigger = workflow.Trigger{Event: "issue.labeled", Value: "ready"}
+			w.IncludeBacklog, w.Merge.Enabled = true, true
+			doc.DefaultExecution.ReviewCycles = 1
+			doc.DefaultExecution.ReviewAgent.Complexity = "easy"
+			doc, err = engine.Store.Save(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+			now := started
+			engine.Now = func() time.Time { return now }
+			engine.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) {
+				return []workflow.Item{{Kind: "issue", Repository: w.Repository, Number: f.issue.Number, URL: f.issue.URL, Open: true, Labels: []string{"ready"}}}, nil
+			}
+			engine.Status = func(string) workflow.Outcome { return workflow.Outcome{Status: "running"} }
+			engine.Submit = func(ctx context.Context, r workflow.Run) (string, error) {
+				run := issueRunConfig(GitHubRepo{FullName: w.Repository, DefaultBranch: "main"}, f.issue, r.Workflow.Task.IssueLinkMode)
+				p := r.ReviewPolicy()
+				run.Workflow = &config.WorkflowRunConfig{ID: r.Workflow.ID, EventID: r.ID, PolicyHash: r.Workflow.ExecutionPolicyHash(),
+					DefaultApplied: true, ReviewCycles: p.ReviewCycles, ReviewAgent: p.ReviewAgent}
+				return s.SubmitWorkflowRun(ctx, run, s.SubmitLocalPrompt)
+			}
+			if err := engine.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			previous := completeRecoveryRecord(t, s, "error", 1)
+			previous.CheckoutComplete, previous.WorkspaceDir = true, t.TempDir()
+			previous.Failures = 1
+			if err := s.IssueClaims.Save(previous); err != nil {
+				t.Fatal(err)
+			}
+			prior := previous.Run.Workflow
+			if phase != "no workflow outcome" {
+				if err := engine.Complete(prior.EventID, workflow.Outcome{Status: "failed"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if phase == "activation retired" {
+				if err := engine.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if runs, err := engine.Runs(); err != nil || len(runs) != 0 {
+					t.Fatalf("expected retired activation, got %+v, %v", runs, err)
+				}
+			}
+			before := s.withIssueTasks(Snapshot{})
+			if len(before.Tasks) != 1 || before.Tasks[0].TaskID == "" {
+				t.Fatalf("expected one visible issue task: %+v", before.Tasks)
+			}
+			doc.DefaultExecution.ReviewCycles = 4
+			doc.DefaultExecution.ReviewAgent.Complexity = "advanced"
+			if _, err := engine.Store.Save(doc); err != nil {
+				t.Fatal(err)
+			}
+			restart := func() *workflow.Engine {
+				s.Broker = NewBroker()
+				s.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
+				s.Workflows = &workflow.Engine{Store: engine.Store, StatePath: engine.StatePath, Enabled: engine.Enabled, Allowed: engine.Allowed,
+					Now: engine.Now, Fetch: engine.Fetch, Submit: engine.Submit, Status: engine.Status, Reconcile: s.ReconcileWorkflowIssue}
+				return s.Workflows
+			}
+			now = now.Add(time.Minute)
+			engine = restart()
+			if err := s.ReconcileIssueWork(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if waiting := latestRecoveryRecord(t, s); waiting.ID != previous.ID || waiting.State != "retry_wait" || waiting.NextAttemptAt.IsZero() || len(f.submissions) != 1 {
+				t.Fatalf("failed attempt did not back off: %+v, submissions=%d", waiting, len(f.submissions))
+			}
+			expireIssueRetry(t, s, previous.ID)
+			if err := s.ReconcileIssueWork(ctx); err != nil {
+				t.Fatal(err)
+			}
+			current := latestRecoveryRecord(t, s)
+			want := *prior
+			want.EventID = current.Run.Workflow.EventID
+			if current.ID == previous.ID || want.EventID == prior.EventID || !reflect.DeepEqual(current.Run.Workflow, &want) ||
+				current.Run.GitHubIssue.Claim.Branch != previous.Run.GitHubIssue.Claim.Branch || current.WorkspaceDir != previous.WorkspaceDir ||
+				!current.CheckoutComplete || current.AgentAttempts != 1 || current.PriorRunFailures != 1 || current.Failures != 1 || len(f.submissions) != 2 {
+				t.Fatalf("automatic retry lost its captured work: %+v, submissions=%d", current, len(f.submissions))
+			}
+			got := s.withIssueTasks(Snapshot{})
+			if len(got.Tasks) != 1 || got.Tasks[0].TaskID != before.Tasks[0].TaskID || len(got.Tasks[0].IssueAttempts) != 2 {
+				t.Fatalf("retry changed visible task identity: %+v", got.Tasks)
+			}
+
+			// Worker admitted, coordinator has yet to observe its request ID.
+			engine = restart()
+			if err := engine.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			runs, err := engine.Runs()
+			if err != nil || len(runs) != 1 || runs[0].ID != want.EventID || runs[0].RetryOf != prior.EventID ||
+				runs[0].RequestID != current.RequestID || runs[0].StartedAt == nil || !runs[0].StartedAt.Equal(started) ||
+				!runs[0].Workflow.Merge.Enabled || runs[0].ReviewPolicy().ReviewCycles != 1 || len(f.submissions) != 2 {
+				t.Fatalf("restart lost the recovered activation: %+v, submissions=%d, err=%v", runs, len(f.submissions), err)
+			}
+			const prURL = "https://github.com/acme/repo/pull/42"
+			receipt := recoveredWorkflowReview(runs[0].Workflow, prURL)
+			receipt.Base, receipt.BaseBranch = "base", "main"
+			receipt.Policy.FixPasses, receipt.Policy.Complexity = 1, "easy"
+			current.Phase, current.State, current.Outcome = "submitted", "fulfilled", "completed"
+			current.PRURL, current.ReviewHead, current.VerifiedAt = prURL, receipt.Head, now
+			if err := s.IssueClaims.Save(current); err != nil {
+				t.Fatal(err)
+			}
+			engine.RecordIssueMerge = s.RecordIssueMerge
+			merges := 0
+			engine.InspectPR = func(context.Context, string, string) (workflow.Item, error) {
+				return workflow.Item{Open: merges == 0, Merged: merges > 0, MergedAt: now, ChecksPassed: true, HeadSHA: receipt.Head}, nil
+			}
+			engine.Merge = func(context.Context, workflow.Run) error { merges++; return nil }
+			if err := engine.Complete(want.EventID, workflow.Outcome{Status: "succeeded", PRURL: prURL, ReviewRequired: true, ReviewReceipt: receipt}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := engine.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			merged := latestRecoveryRecord(t, s)
+			final := s.withIssueTasks(Snapshot{})
+			if merges != 1 || len(f.submissions) != 2 || !merged.PRMergedByApp || !merged.PRMergedAt.Equal(now) ||
+				len(final.Tasks) != 1 || final.Tasks[0].TaskID != before.Tasks[0].TaskID ||
+				final.Tasks[0].Status != "merged" || final.Tasks[0].PRURL != prURL {
+				t.Fatalf("retry must merge once and update the original task: merges=%d, claim=%+v, tasks=%+v", merges, merged, final.Tasks)
+			}
+		})
+	}
+}
+
 func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	t.Helper()
 	s, f := recoveryServer(t)

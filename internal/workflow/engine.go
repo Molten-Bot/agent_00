@@ -1669,9 +1669,9 @@ func (e *Engine) ObserveIssueMerge(id, requestID, prURL string, mergedAt time.Ti
 	return err
 }
 
-// PrepareIssueRecovery retains the original event and merge policy before an
-// explicit recovery can enqueue a worker. Older journals dropped the run when
-// admission failed, even though the issue store retained the event and policy.
+// PrepareIssueRecovery reserves an activation with the original merge policy
+// before issue recovery enqueues a worker. For a retry, the caller has confirmed
+// that the prior worker stopped and that its claim can be retried.
 func (e *Engine) PrepareIssueRecovery(workflowID, policy, eventID, retryOf string, item Item, execution *ExecutionPolicy) error {
 	if eventID == "" || policy == "" {
 		return fmt.Errorf("issue recovery requires a saved workflow event and policy")
@@ -1701,19 +1701,31 @@ func (e *Engine) PrepareIssueRecovery(workflowID, policy, eventID, retryOf strin
 				priorEvent = eventID
 			}
 			startedAt := s.retryStart(priorEvent, now)
-			// Recovery can arrive before a tick consumes the recorded outcome.
+			// Recovery can arrive before a tick retires the failed activation,
+			// or after an interrupted worker exited without recording an outcome.
 			previous := s.run(retryOf)
-			resumesReview := previous != nil && previous.hasPendingReview() && !e.submitting[previous.ID] &&
-				(previous.Status == awaitingReview || previous.Status == "running" || previous.Status == "failed") &&
+			sameIssue := previous != nil && previous.Item.Kind == "issue" && !e.submitting[previous.ID] &&
 				previous.Workflow.ID == workflowID && previous.Workflow.ExecutionPolicyHash() == policy &&
 				CanonicalRepository(previous.Item.Repository) == CanonicalRepository(item.Repository) && previous.Item.Number == item.Number
-			if resumesReview {
-				previous.Status, previous.Reason, previous.UpdatedAt = "completed", "Review resumed by issue recovery", now
+			retired := false
+			if sameIssue {
+				switch {
+				case previous.hasPendingReview() && (previous.Status == awaitingReview || previous.Status == "running" || previous.Status == "failed"):
+					previous.Reason = "Review resumed by issue recovery"
+					retired = true
+				case previous.LinkedPRURL() == "" && (previous.Outcome == nil || previous.Outcome.Status == "failed") &&
+					(previous.Status == "running" || previous.Status == "dispatching" || previous.Status == "pending_issue"):
+					previous.Reason = "Implementation resumed by issue recovery"
+					retired = true
+				}
+				if retired {
+					previous.Status, previous.UpdatedAt = "completed", now
+				}
 			}
 			if s.busy(item) {
 				return fmt.Errorf("issue already has an active workflow run")
 			}
-			if resumesReview {
+			if retired {
 				previous.closeTimingWait(e.TimingLog, now)
 			}
 			s.Runs = append(s.Runs, Run{ID: eventID, RetryOf: retryOf, Workflow: w, Execution: execution, Item: item, Status: "pending_issue", Reason: "Waiting for issue claim recovery", StartedAt: &startedAt, UpdatedAt: now})

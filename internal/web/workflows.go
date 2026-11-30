@@ -11,6 +11,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
+	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
@@ -135,6 +136,25 @@ func (s Server) prepareWorkflowIssueRecovery(run config.Config, retryOf string) 
 		workflow.Item{Kind: "issue", Repository: issue.Repository, Number: issue.Number, Title: issue.Title, URL: issue.URL, Open: true},
 		workflow.CapturedExecution(run.Workflow))
 }
+
+// ReconcileWorkflowIssue restores a worker binding if the daemon stopped
+// before the coordinator observed it in the in-memory broker.
+func (s Server) ReconcileWorkflowIssue(eventID string) string {
+	if s.IssueClaims == nil || eventID == "" {
+		return ""
+	}
+	records, _ := s.IssueClaims.List()
+	var latest localruntime.IssueClaimRecord
+	for _, record := range records {
+		if record.RequestID != "" && record.Run.Workflow != nil && record.Run.Workflow.EventID == eventID &&
+			(record.Phase == "submitted" || !record.StartedAt.IsZero() || !record.StoppedAt.IsZero()) &&
+			(latest.ID == "" || compareIssueTaskAttempts(record, latest) > 0) {
+			latest = record
+		}
+	}
+	return latest.RequestID
+}
+
 func (s Server) workflowIssueSettings(run config.Config) (ReviewSettingsState, bool, error) {
 	if run.Workflow.IsDefaultExecution() && s.ReviewSettingsStatus != nil {
 		// Manual issue claims keep their saved policy and follow the GitHub
