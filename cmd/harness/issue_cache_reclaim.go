@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -110,13 +109,8 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 		if !canReclaimIssueCaches(record) {
 			continue
 		}
-		dir, err := filepath.Abs(record.WorkspaceDir)
-		if err != nil || filepath.Dir(dir) != rootPath || visited[dir] {
-			continue
-		}
-		name := filepath.Base(dir)
-		id, err := hex.DecodeString(name)
-		if err != nil || len(id) != 16 {
+		name := issueCacheWorkspaceName(bases, record.WorkspaceDir)
+		if name == "" || visited[name] {
 			continue
 		}
 		shared := slices.ContainsFunc(otherRecords, func(other localruntime.IssueClaimRecord) bool {
@@ -125,13 +119,36 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 		if shared {
 			continue // Let the cross-journal retention sweep handle shared data.
 		}
-		visited[dir] = true
-		free, err = r.reclaimWorkspace(ctx, root, bases, name, dir, path, device, free, targetFree, record)
+		visited[name] = true
+		free, err = r.reclaimWorkspace(ctx, root, bases, name, path, device, free, targetFree, record)
 		if err != nil {
 			problems = append(problems, fmt.Errorf("claim %s: %w", record.ID, err))
 		}
 	}
 	return free, errors.Join(problems...)
+}
+
+// A missing workspace under a former mount can be found by its ID in the
+// current runtime's root. A path in the alternate layout belongs to that runtime.
+func issueCacheWorkspaceName(bases []string, savedDir string) string {
+	dir, err := filepath.Abs(savedDir)
+	if savedDir == "" || err != nil {
+		return ""
+	}
+	name, parent := filepath.Base(dir), filepath.Dir(dir)
+	if filepath.Base(parent) != "issue-workspaces" || !issueWorkspaceName.MatchString(name) {
+		return ""
+	}
+	if filepath.Dir(parent) == bases[0] {
+		return name
+	}
+	if !filepath.IsAbs(savedDir) || slices.Contains(bases[1:], filepath.Dir(parent)) {
+		return ""
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return name
+	}
+	return ""
 }
 
 // Match IDs and inherited workspace names across mount paths.
@@ -156,7 +173,7 @@ func canReclaimIssueCaches(record localruntime.IssueClaimRecord) bool {
 		record.Outcome != localruntime.IssueChecksPending
 }
 
-func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root, bases []string, name, dir, path, device string, free, targetFree uint64, record localruntime.IssueClaimRecord) (uint64, error) {
+func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root, bases []string, name, path, device string, free, targetFree uint64, record localruntime.IssueClaimRecord) (uint64, error) {
 	key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
 	lock, err := r.claims.TryControlLock(key)
 	if err != nil || lock == nil {
@@ -205,15 +222,14 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 			return free, err
 		}
 		if current.ID == record.ID {
-			currentDir, err := filepath.Abs(current.WorkspaceDir)
-			found = err == nil && currentDir == dir
+			found = issueCacheWorkspaceName(bases, current.WorkspaceDir) == name
 		}
 	}
 	if !found {
 		return free, nil
 	}
 	if len(predecessors) > 0 {
-		ok, err := canReclaimSupersededIssueCaches(bases, dir, attempts, predecessors, latest)
+		ok, err := canReclaimSupersededIssueCaches(bases, name, attempts, predecessors, latest)
 		if err != nil || !ok {
 			return free, err
 		}
@@ -262,9 +278,8 @@ func (r issueCacheReclaimer) reclaimWorkspace(ctx context.Context, root *os.Root
 	return free, errors.Join(problems...)
 }
 
-func canReclaimSupersededIssueCaches(bases []string, dir string, attempts, predecessors []localruntime.IssueClaimRecord, latest localruntime.IssueClaimRecord) (bool, error) {
-	latestDir, err := filepath.Abs(latest.WorkspaceDir)
-	if err != nil || latestDir != dir || !latest.PRMerged() || !canReclaimIssueCaches(latest) {
+func canReclaimSupersededIssueCaches(bases []string, name string, attempts, predecessors []localruntime.IssueClaimRecord, latest localruntime.IssueClaimRecord) (bool, error) {
+	if !latest.PRMerged() || !canReclaimIssueCaches(latest) || issueCacheWorkspaceName(bases, latest.WorkspaceDir) != name {
 		return false, nil
 	}
 	for _, previous := range predecessors {
