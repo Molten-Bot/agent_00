@@ -382,14 +382,8 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	agentStage := runtimeLogStage(runtime)
 
 	h.logf("stage=preflight status=start")
-	if runtime.Harness == agentruntime.HarnessCodex {
-		home, err := agentruntime.CodexHome(os.Environ())
-		if err == nil {
-			err = agentruntime.CheckCodexRules(home)
-		}
-		if err != nil {
-			return h.fail(ExitPreflight, "preflight", err, "")
-		}
+	if err := runtime.CheckApprovalPolicy(ctx, h.Runner); err != nil {
+		return h.fail(ExitPreflight, "preflight", err, "")
 	}
 	for _, cmd := range preflightCommandsWithRuntime(runtime) {
 		if _, err := h.runCommand(ctx, "preflight", cmd); err != nil {
