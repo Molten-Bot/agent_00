@@ -8501,7 +8501,7 @@ html[data-hover-mode="off"] .task-fullscreen-toggle:hover {
   }
   .page-bottom-dock .prompt-mode-mobile-label {
     display: block;
-    font-size: 11px;
+    font-size: clamp(10px, 3vw, 11px);
     line-height: 1.2;
     font-weight: 600;
   }

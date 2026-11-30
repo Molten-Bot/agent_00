@@ -553,9 +553,10 @@ test('chat toggle marks the experimental chat tab unavailable immediately and pe
 });
 
 test('json toggle marks the experimental JSON tab unavailable immediately and persists on reload', async t => {
-  const { page, writes } = await openSettings(t);
+  const { page, writes } = await openSettings(t, { initialSettings: { ...defaults, workflow_enabled: true } });
   assert.equal(await page.locator('#review-settings-json-enabled').isChecked(), false);
   assert.equal(await page.locator('#prompt-mode-json').getAttribute('aria-disabled'), 'true');
+  assert.equal(await page.locator('#prompt-mode-json').isVisible(), false);
   await select(page, 'automation');
   await toggle(page, 'review-settings-json-enabled');
   assert.equal(await page.locator('#prompt-mode-json').getAttribute('aria-disabled'), 'false');
@@ -567,6 +568,7 @@ test('json toggle marks the experimental JSON tab unavailable immediately and pe
   assert.equal(await page.locator('#review-settings-json-enabled').isChecked(), true);
   assert.equal(await page.locator('#prompt-mode-json').getAttribute('aria-disabled'), 'false');
   await close(page);
+  await expect(page.locator('#workflow-dock-link + #prompt-mode-json + .prompt-mode-divider + #task-view-dock-link')).toBeVisible();
   await page.locator('#prompt-mode-json').click();
   await page.waitForFunction(() => document.body.dataset.promptMode === 'json');
 });
@@ -886,12 +888,7 @@ test('GitHub Issues renders inside Studio and uses the configured link mode', as
   assert.equal(await page.locator('#github-issues-state').count(), 0);
   assert.equal(await page.locator('#github-issues-dock-link [data-lucide="folder-kanban"]').count(), 1);
   assert.equal(await page.locator('#github-issues-dock-link').isVisible(), true);
-  assert.deepEqual(await page.evaluate(() => {
-    const root = document.querySelector('.prompt-mode-tabs-dock');
-    const ids = ['prompt-mode-library', 'github-issues-dock-link', 'task-view-dock-link'];
-    return ids.map(id => Array.from(root.children).findIndex(node => node.id === id));
-  }), [2, 3, 6]);
-  assert.equal(await page.locator('#workflow-dock-link + .prompt-mode-divider').count(), 1);
+  assert.equal(await page.locator('#prompt-mode-library + #github-issues-dock-link + #workflow-dock-link').count(), 1);
   assert.equal(await page.locator('#prompt-visibility-toggle').count(), 0);
   const title = page.locator('#prompt-panel-title .prompt-title-mode.active');
   const titleWidth = await title.evaluate(node => node.getBoundingClientRect().width);
