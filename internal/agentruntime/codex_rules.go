@@ -52,15 +52,25 @@ func (r Runtime) CheckApprovalPolicy(ctx context.Context, runner execx.Runner) e
 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	// The help subcommand reports unknown commands explicitly. With --help,
+	// Codex can fall back to top-level help if execpolicy is absent.
 	help, err := runner.Run(ctx, execx.Command{
-		Name: r.Command, Args: []string{"execpolicy", "check", "--help"}, OmitFailureDetails: true,
+		Name: r.Command, Args: []string{"help", "execpolicy", "check"}, OmitFailureDetails: true,
 	})
 	if ctx.Err() != nil {
 		return fmt.Errorf("probe Codex approval policy validator: %w", ctx.Err())
 	}
-	// Some older CLIs print top-level help for an unknown command.
-	if err != nil || !strings.Contains(help.Stdout, "execpolicy check") || !strings.Contains(help.Stdout, "--rules") {
-		return nil
+	if err != nil {
+		for line := range strings.Lines(help.Stderr) {
+			switch strings.TrimSpace(line) {
+			case "error: unrecognized subcommand 'execpolicy'", "error: unrecognized subcommand 'check'":
+				return nil
+			}
+		}
+		return fmt.Errorf("probe Codex approval policy validator: %w", err)
+	}
+	if !strings.Contains(help.Stdout, "execpolicy check") || !strings.Contains(help.Stdout, "--rules") {
+		return fmt.Errorf("probe Codex approval policy validator: unexpected help output")
 	}
 	for _, path := range paths {
 		// The last argument is only evaluated against the rules. Codex does

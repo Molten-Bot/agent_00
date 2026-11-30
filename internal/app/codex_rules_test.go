@@ -47,7 +47,7 @@ func TestRunRejectsMalformedCodexRulesBeforeWorkspace(t *testing.T) {
 	cfg.AgentCommand = "custom-codex"
 	runner := &fakeRunner{t: t, exps: []expectedRun{
 		{
-			cmd: execx.Command{Name: cfg.AgentCommand, Args: []string{"execpolicy", "check", "--help"}},
+			cmd: execx.Command{Name: cfg.AgentCommand, Args: []string{"help", "execpolicy", "check"}},
 			res: execx.Result{Stdout: "Usage: codex execpolicy check --rules <PATH> <COMMAND>..."},
 		},
 		{

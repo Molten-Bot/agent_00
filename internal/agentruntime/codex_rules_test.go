@@ -40,14 +40,37 @@ func TestCheckApprovalPolicy(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
+			name: "older CLI without check", filename: "default.rules",
+			contents:  "prefix_rule(pattern=[\"git\"], decision=\n",
+			help:      execx.Result{Stderr: "error: unrecognized subcommand 'check'\n\nUsage: codex execpolicy [OPTIONS] <COMMAND>"},
+			helpErr:   errors.New("exit status 2"),
+			wantCalls: 1,
+		},
+		{
 			name: "top-level help", filename: "default.rules",
 			contents:  "prefix_rule(pattern=[\"git\"], decision=\n",
 			help:      execx.Result{Stdout: "Usage: codex [OPTIONS] [PROMPT]"},
 			wantCalls: 1,
+			wantError: "probe Codex approval policy validator: unexpected help output",
+		},
+		{
+			name: "probe launch failure", filename: "default.rules",
+			contents:  "prefix_rule(pattern=[\"git\"], decision=\n",
+			helpErr:   os.ErrPermission,
+			wantCalls: 1,
+			wantError: "probe Codex approval policy validator: permission denied",
+		},
+		{
+			name: "probe exits with unrelated error", filename: "default.rules",
+			contents:  "prefix_rule(pattern=[\"git\"], decision=\n",
+			help:      execx.Result{Stderr: "error: unrecognized subcommand 'other'\nPrivate policy content"},
+			helpErr:   errors.New("exit status 2"),
+			wantCalls: 1,
+			wantError: "probe Codex approval policy validator: exit status 2",
 		},
 		{
 			name: "corrupt", filename: "default.rules",
-			contents: "# Policy\n\n\x00\x00\n# Private policy content\n", wantError: ":3 contains a NUL byte",
+			contents: "# Policy\n\n\x00\x00\n# Private policy content\n", wantError: "<path>:3 contains a NUL byte",
 		},
 		{name: "backup ignored", filename: "default.rules.backup", contents: "\x00"},
 	} {
@@ -68,7 +91,7 @@ func TestCheckApprovalPolicy(t *testing.T) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Fatal("unbounded policy check")
 				}
-				if slices.Equal(cmd.Args, []string{"execpolicy", "check", "--help"}) {
+				if slices.Equal(cmd.Args, []string{"help", "execpolicy", "check"}) {
 					return tc.help, tc.helpErr
 				}
 				if !slices.Equal(cmd.Args, []string{"execpolicy", "check", "--rules", path, "--", "agent00-policy-validation"}) {
@@ -77,11 +100,12 @@ func TestCheckApprovalPolicy(t *testing.T) {
 				return execx.Result{}, nil
 			})
 			err := Default().CheckApprovalPolicy(t.Context(), runner)
-			if (err != nil) != (tc.wantError != "") {
+			wantError := strings.ReplaceAll(tc.wantError, "<path>", path)
+			if (err != nil) != (wantError != "") {
 				t.Fatalf("CheckApprovalPolicy() = %v", err)
 			}
-			if err != nil && (!strings.Contains(err.Error(), path+tc.wantError) || strings.Contains(err.Error(), "Private policy content")) {
-				t.Fatalf("error must identify line without leaking rules: %v", err)
+			if err != nil && (!strings.Contains(err.Error(), wantError) || strings.Contains(err.Error(), "Private policy content")) {
+				t.Fatalf("expected diagnostic %q without leaking rules, got %v", wantError, err)
 			}
 			if calls != tc.wantCalls {
 				t.Fatalf("validator calls = %d, want %d", calls, tc.wantCalls)
