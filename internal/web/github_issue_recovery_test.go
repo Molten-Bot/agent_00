@@ -996,8 +996,16 @@ func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
 			return record.RequestID, nil
 		}
 		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		go s.runIssueRecovery(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.runIssueRecovery(ctx)
+		}()
+		defer func() {
+			// Reconciliation can still write to the claim store after submission.
+			cancel()
+			<-done
+		}()
 		select {
 		case run := <-submitted:
 			if time.Now().Before(record.NextAttemptAt) || *run.GitHubIssue.Claim != *record.Run.GitHubIssue.Claim ||
@@ -1006,6 +1014,12 @@ func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
 			}
 		case <-time.After(75 * time.Second):
 			t.Fatal("idle recovery missed the scheduled check observation")
+		}
+		synctest.Wait()
+		records, err := s.IssueClaims.List()
+		if err != nil || len(records) != 1 || records[0].RequestID != record.RequestID || records[0].PRURL != record.PRURL ||
+			!reflect.DeepEqual(records[0].WatchedChecks, record.WatchedChecks) {
+			t.Fatalf("idle recovery did not preserve task, PR, and watched checks: %+v, err=%v", records, err)
 		}
 	})
 }
