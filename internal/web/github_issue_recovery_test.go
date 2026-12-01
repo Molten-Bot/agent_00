@@ -327,13 +327,13 @@ func TestExplicitIssueRecoveryUsesPersistentOwner(t *testing.T) {
 				if err := engine.Complete(prior.EventID, workflow.Outcome{Status: "failed"}); !errors.Is(err, workflow.ErrActivationNotFound) {
 					t.Fatalf("stale completion reached retry: %v", err)
 				}
-				engine.Reconcile = func(id string) string {
+				engine.Reconcile = func(id string) (string, error) {
 					for i, submission := range f.submissions {
 						if submission.Workflow.EventID == id {
-							return fmt.Sprintf("request-%d", i+1)
+							return fmt.Sprintf("request-%d", i+1), nil
 						}
 					}
-					return ""
+					return "", nil
 				}
 				engine.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) { return nil, nil }
 				engine.Status = func(id string) workflow.Outcome {
@@ -1019,7 +1019,7 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 				t.Fatal(err)
 			}
 			engine.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) { return nil, nil }
-			engine.Reconcile = func(string) string { return record.RequestID }
+			engine.Reconcile = func(string) (string, error) { return record.RequestID, nil }
 			if err := engine.Complete(policy.EventID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: prURL}); err != nil {
 				t.Fatal(err)
 			}
@@ -1295,6 +1295,23 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 
 			// Worker admitted, coordinator has yet to observe its request ID.
 			engine = restart()
+			if phase == "activation retired" {
+				corrupt := filepath.Join(s.IssueClaims.Root, strings.Repeat("c", 32)+".json")
+				if err := os.WriteFile(corrupt, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				var syntaxErr *json.SyntaxError
+				if err := engine.Tick(ctx); !errors.As(err, &syntaxErr) || !strings.Contains(err.Error(), filepath.Base(corrupt)) {
+					t.Fatalf("workflow tick did not report unreadable claim: %v", err)
+				}
+				if runs, err := engine.Runs(); err != nil || len(runs) != 1 || runs[0].ID != want.EventID ||
+					runs[0].Status != "pending_issue" || runs[0].RequestID != "" {
+					t.Fatalf("claim read failure changed the pending activation: %+v, %v", runs, err)
+				}
+				if err := os.Remove(corrupt); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := engine.Tick(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -1510,11 +1527,11 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	if err != nil || len(runs) != 1 || runs[0].ID != retry.EventID || runs[0].RetryOf != prior.EventID {
 		t.Fatalf("retry workflow journal = %+v, %v", runs, err)
 	}
-	engine.Reconcile = func(id string) string {
+	engine.Reconcile = func(id string) (string, error) {
 		if id == retry.EventID {
-			return current.RequestID
+			return current.RequestID, nil
 		}
-		return ""
+		return "", nil
 	}
 	engine.CheckReviewBase = nil
 	receipt := recoveredWorkflowReview(*w, prURL)

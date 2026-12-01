@@ -414,7 +414,7 @@ func TestUncertainSubmissionNeverAutomaticallyRetries(t *testing.T) {
 	if *count != 1 {
 		t.Fatal("uncertain dispatch duplicated")
 	}
-	e.Reconcile = func(string) string { return "original-task" }
+	e.Reconcile = func(string) (string, error) { return "original-task", nil }
 	tick(t, e)
 	runs, _ := e.Runs()
 	if runs[0].RequestID != "original-task" {

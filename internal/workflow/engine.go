@@ -286,7 +286,7 @@ type Engine struct {
 	Fetch     func(context.Context, string, ScanNeeds) ([]Item, error)
 	Submit    func(context.Context, Run) (string, error)
 	Status    func(string) Outcome
-	Reconcile func(string) string
+	Reconcile func(string) (string, error)
 	InspectPR func(context.Context, string, string) (Item, error)
 	Merge     func(context.Context, Run) error
 	Logf      func(string, ...any)
@@ -1113,7 +1113,11 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 	}
 	if r.Status == "dispatching" || r.Status == "pending_issue" {
 		if r.RequestID == "" && e.Reconcile != nil {
-			r.RequestID = e.Reconcile(r.ID)
+			requestID, err := e.Reconcile(r.ID)
+			if err != nil {
+				return fmt.Errorf("reconcile workflow activation %s: %w", r.ID, err)
+			}
+			r.RequestID = requestID
 		}
 		if r.RequestID == "" && r.Outcome == nil {
 			if r.Status == "dispatching" {

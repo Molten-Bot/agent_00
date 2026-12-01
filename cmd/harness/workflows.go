@@ -233,7 +233,7 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 		}
 		return workflow.Outcome{Status: "running", Reason: "Task history unavailable"}
 	}
-	engine.Reconcile = func(event string) string {
+	engine.Reconcile = func(event string) (string, error) {
 		for _, t := range broker.TaskList() {
 			data, ok := broker.TaskRunConfig(t.RequestID)
 			if !ok {
@@ -241,7 +241,7 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 			}
 			var c config.Config
 			if json.Unmarshal(data, &c) == nil && c.Workflow != nil && c.Workflow.EventID == event {
-				return t.RequestID
+				return t.RequestID, nil
 			}
 		}
 		return server.ReconcileWorkflowIssue(event)

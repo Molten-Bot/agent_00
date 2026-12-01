@@ -1415,11 +1415,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("successor did not retain one activation and its original start: %+v, %v", runs, err)
 				}
 				activation = runs[0]
-				delivery.Reconcile = func(id string) string {
+				delivery.Reconcile = func(id string) (string, error) {
 					if id == successor {
-						return taskID
+						return taskID, nil
 					}
-					return ""
+					return "", nil
 				}
 				cfg.Workflow.EventID = successor
 				cfg.GitHubIssue.Claim.Attempt++

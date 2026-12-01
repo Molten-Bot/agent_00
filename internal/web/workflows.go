@@ -139,11 +139,14 @@ func (s Server) prepareWorkflowIssueRecovery(run config.Config, retryOf string) 
 
 // ReconcileWorkflowIssue restores a worker binding if the daemon stopped
 // before the coordinator observed it in the in-memory broker.
-func (s Server) ReconcileWorkflowIssue(eventID string) string {
+func (s Server) ReconcileWorkflowIssue(eventID string) (string, error) {
 	if s.IssueClaims == nil || eventID == "" {
-		return ""
+		return "", nil
 	}
-	records, _ := s.IssueClaims.List()
+	records, err := s.IssueClaims.List()
+	if err != nil {
+		return "", fmt.Errorf("list issue claims: %w", err)
+	}
 	var latest localruntime.IssueClaimRecord
 	for _, record := range records {
 		if record.RequestID != "" && record.Run.Workflow != nil && record.Run.Workflow.EventID == eventID &&
@@ -152,7 +155,7 @@ func (s Server) ReconcileWorkflowIssue(eventID string) string {
 			latest = record
 		}
 	}
-	return latest.RequestID
+	return latest.RequestID, nil
 }
 
 func (s Server) workflowIssueSettings(run config.Config) (ReviewSettingsState, bool, error) {
