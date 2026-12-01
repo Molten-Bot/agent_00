@@ -1,12 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,6 +30,7 @@ import (
 )
 
 var draftHandoffTimingOutput = flag.String("draft-handoff-timing-output", "", "export the repaired issue handoff for the serve-mode timing test")
+var draftHandoffSnapshotProbe = flag.String("draft-handoff-snapshot-probe", "", "probe the task snapshot at each recovery transition")
 
 func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 	t.Parallel()
@@ -190,6 +193,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		advanceHeadOnRetry     bool
 		legacyCheckpoint       bool
 		baseMoved              bool
+		recoverBaseMetadata    bool
 		baseMovedAfterEvidence bool
 		publishedBaseMoved     bool
 		staleMergeableBase     bool
@@ -324,6 +328,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "verify complete large patch offline", answer: localSuccess, change: true, largePatch: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "PR base metadata lags the live ref", answer: localSuccess, change: true, baseMoved: true, wantExit: ExitPR,
 			wantEvidenceError: "waiting for pull request metadata to match the published draft"},
+		{name: "deliver after base metadata recovery", answer: localSuccess, change: true, delivery: true, repair: true,
+			recoverBaseMetadata: true, wantExit: ExitPR},
 		{name: "base changed during offline verification", answer: localSuccess, change: true, baseMovedAfterEvidence: true, wantExit: ExitPR},
 		{name: "published base moves while PR metadata is stale", answer: localSuccess, change: true, publishedBaseMoved: true},
 		{name: "ready an unchanged mergeable head with stale base metadata", answer: localSuccess, change: true, repair: true, staleMergeableBase: true},
@@ -407,6 +413,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			mergeSeenDuringRepair := false
 			var lastWait string
 			var draft, accepted, metadataRetry bool
+			var metadataRecovered bool
 			savedResume := ""
 			labels := []string{"existing label"}
 			assignees := []string{"creator"}
@@ -766,7 +773,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						published := git(remote, "rev-parse", "main")
 						// These cases model disagreement between Git and GitHub's
 						// live ref, which must still block review or verification.
-						if tc.baseMoved || tc.baseMovedAfterEvidence || tc.concurrentDelivery ||
+						if tc.baseMoved || tc.recoverBaseMetadata || tc.baseMovedAfterEvidence || tc.concurrentDelivery ||
 							tc.publishedBaseMoved || tc.queuedReviewBase || tc.staleConflict != "" {
 							published = liveBase
 						}
@@ -807,7 +814,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if !hasGitHubCredential(cmd) {
 							return execx.Result{}, errors.New("private draft commit metadata requires authentication")
 						}
-						if tc.baseMoved && api.posts > 0 {
+						if (tc.baseMoved && api.posts > 0) || (tc.recoverBaseMetadata && api.posts == 2 && !metadataRecovered) {
 							liveBase = "different-base"
 						}
 						metadataBase, mergeable := liveBase, true
@@ -1367,6 +1374,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			cfg.RepoURL, cfg.TargetSubdir = repoURL, ""
 			cfg.GitHubIssue = &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, URL: "https://github.com/acme/repo/issues/17",
 				Claim: &config.GitHubIssueClaim{ID: "claim", Branch: branch, BaseBranch: "main", ExclusionLabel: "claimed", Attempt: 1}}
+			if tc.recoverBaseMetadata {
+				cfg.GitHubIssue.Claim.ID = strings.Repeat("a", 32)
+			}
 			if tc.metadataError != "" {
 				cfg.Workflow = &config.WorkflowRunConfig{ID: "route", EventID: "route-event", PRAssignee: "maintainer", PRLabels: []string{"tracking", "priority, high"}}
 			}
@@ -1456,6 +1466,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			timingAttempt := "attempt"
+			probe := func(state, outcome, status, failure string) {
+				t.Helper()
+				if !tc.recoverBaseMetadata || *draftHandoffSnapshotProbe == "" {
+					return
+				}
+				record := localruntime.IssueClaimRecord{
+					Version: 2, ID: cfg.GitHubIssue.Claim.ID, RequestID: taskID, Run: cfg,
+					Phase: "submitted", State: state, Outcome: outcome, PRURL: prURL, RunError: failure,
+				}
+				line := fmt.Sprintf("task status=%s request_id=%s pr_url=%s err=%q", status, taskID, prURL, failure)
+				if status == "" {
+					line = ""
+				}
+				probeDraftHandoffSnapshot(t, delivery.StatePath, record, line)
+			}
 			run := func(ctx context.Context) Result {
 				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now }, logTiming)
 				tasktiming.Accepted(timingCtx, now, now.Add(-time.Second))
@@ -1602,6 +1627,35 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if result.ExitCode != tc.wantExit {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
 			}
+			if tc.recoverBaseMetadata {
+				if !errors.Is(result.Err, ErrDraftBaseMetadataPending) || result.PRURL != prURL || !draft || ready != 0 ||
+					repairs != 1 || api.posts != 2 || verifications != 0 {
+					t.Fatalf("expected a repaired draft waiting for metadata: %+v", result)
+				}
+				head := api.head
+				failure := result.Err.Error()
+				probe("running", "", "start", "")
+				probe("running", "", "error", failure)
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeReviewPending, PRURL: prURL, Reason: failure}); err != nil {
+					t.Fatal(err)
+				}
+				if err := delivery.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				probe("verifying", workflow.OutcomeReviewPending, "", failure)
+				metadataRecovered, liveBase = true, base
+				h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = true, accepted, savedRequirement
+				cfg.GitHubIssue.Claim.ID = strings.Repeat("b", 32)
+				cfg.GitHubIssue.Claim.Attempt++
+				cfg.Workflow.ResumePRURL = prURL
+				probe("running", "", "start", "")
+				result = run(t.Context())
+				if result.Err != nil || result.ReviewReceipt == nil || result.ReviewReceipt.Head != head ||
+					result.ReviewReceipt.Policy.FixPasses != 1 || result.ReviewReceipt.Pass != 2 ||
+					repairs != 1 || reviewerRuns != 2 || !result.PRVerificationPassed {
+					t.Fatalf("recovery lost the repaired head, review, or remaining budget: %+v", result)
+				}
+			}
 			if tc.watchedWake {
 				retain := func(priorReviews int) string {
 					t.Helper()
@@ -1695,7 +1749,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
-			if tc.wantExit != ExitSuccess && !tc.watchedWake && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
+			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
 			}
 			repairRetry := tc.repairHeadLag == 6
@@ -2226,6 +2280,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
+				if tc.recoverBaseMetadata {
+					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || confirmedMerge.Run.RequestID != taskID {
+						t.Fatalf("metadata recovery lost its terminal app merge receipt: %+v", confirmedMerge)
+					}
+					probe(localruntime.IssueStateMerged, "completed", "", "")
+				}
 				if tc.policyRepair && !tc.queuedReviewBase {
 					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
 					if err != nil {
@@ -2276,6 +2336,32 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The app fixture owns the scripted GitHub and workflow state. The web test
+// reads each snapshot while this request holds the fixture at the transition.
+func probeDraftHandoffSnapshot(t *testing.T, statePath string, record localruntime.IssueClaimRecord, line string) {
+	t.Helper()
+	body, err := json.Marshal(struct {
+		StatePath string
+		Record    localruntime.IssueClaimRecord
+		Line      string
+	}{statePath, record, line})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, *draftHandoffSnapshotProbe, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("snapshot probe returned %s", resp.Status)
 	}
 }
 

@@ -177,6 +177,8 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		latest := attempts[len(attempts)-1]
 		requestID := stringsx.FirstNonEmpty(latest.RequestID, "issue-"+latest.ID)
 		task, live := byRequest[requestID]
+		workerError := task.Error
+		attemptErrorPending := live && task.Status == "error" && latest.ExecutionAgentAttempts != nil
 		task.CanRerun = task.CanRerun && isCompletedTaskStatus(task.Status)
 		if !live && (latest.Version != 2 || s.Broker.issueTaskClosed(requestID, latest.ID)) {
 			continue
@@ -294,6 +296,12 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		case task.IssueState == "blocked":
 			task.Status = "error"
 			task.Error = stringsx.FirstNonEmpty(latest.PRRecoveryBlocker, latest.Error, latest.RunError, task.Error)
+		case attemptErrorPending:
+			// The worker reported its attempt error, but still owes the claim
+			// an outcome. Keep the task active until recovery or completion is saved.
+			task.Status, task.Error, task.ExitCode = "running", "", 0
+			task.CanRerun = false
+			task.DeleteScope = nil
 		}
 		// Check the projected lifecycle, including a workflow merge receipt,
 		// before retaining the task. Worker outcomes can outlive the worker.
@@ -316,16 +324,21 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		for i, attempt := range attempts {
 			stage := attempt.Step
 			status := stringsx.FirstNonEmpty(attempt.Outcome, attempt.State, attempt.Phase)
+			failure := attempt.FailureDetail()
 			if i == len(attempts)-1 && live {
 				stage = stringsx.FirstNonEmpty(stage, task.Stage)
 				status = stringsx.FirstNonEmpty(attempt.Outcome, task.Status, status)
+				if attemptErrorPending {
+					status = "error"
+					failure = stringsx.FirstNonEmpty(workerError, failure)
+				}
 			}
 			if i == len(attempts)-1 {
 				attempt.ReviewDetail = latest.ReviewDetail
 			}
 			entry := issueTaskAttempt{
 				Number: attempt.Run.GitHubIssue.Claim.Attempt, RequestID: attempt.RequestID,
-				Status: status, Stage: stage, Stages: attempt.Stages, Error: attempt.FailureDetail(), Detail: attempt.Error,
+				Status: status, Stage: stage, Stages: attempt.Stages, Error: failure, Detail: attempt.Error,
 				ReviewDetail: attempt.ReviewDetail,
 			}
 			if attempt.RequestID != requestID {
