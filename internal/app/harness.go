@@ -387,7 +387,7 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 			var home string
 			home, err = agentruntime.CodexHome(os.Environ())
 			if err == nil {
-				err = agentruntime.CheckCodexAuthentication(home)
+				_, err = agentruntime.SignedInHomes(home)
 			}
 		}
 		if err != nil {
@@ -7668,7 +7668,7 @@ func (h Harness) lazyTaskModel(runtime agentruntime.Runtime, dir string, opts co
 
 func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentruntime.CodexSession, error) {
 	if h.OnCodexSessionWait == nil || h.AcquireWorkspace == nil {
-		return agentruntime.AcquireCodexSession(ctx, home)
+		return agentruntime.AcquireSignedInSession(ctx, home, nil, nil)
 	}
 	resume := func() {}
 	finishTiming := func() {}
@@ -7676,7 +7676,7 @@ func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentru
 		finishTiming()
 		resume()
 	}()
-	return agentruntime.AcquireCodexSessionWithAdmission(ctx, home, func() {
+	return agentruntime.AcquireSignedInSession(ctx, home, func() {
 		h.logf("stage=codex status=waiting action=acquire_auth_session reason=shared_login_busy")
 		finishTiming = tasktiming.Enter(ctx, tasktiming.CodexSession)
 		resume = h.OnCodexSessionWait()
@@ -7716,13 +7716,9 @@ func (h Harness) runCodexWithHeartbeat(
 		defer cleanup()
 		opts = isolated
 	}
-	cmd, err := agentCommandWithOptions(runtime, targetDir, prompt, opts)
-	if err != nil {
-		return execx.Result{}, err
-	}
-
+	var session *agentruntime.CodexSession
 	if runtime.Harness == agentruntime.HarnessCodex && !apiKeyMode {
-		home, err := agentruntime.CodexHome(cmd.Env)
+		home, err := agentruntime.CodexHome(opts.Env)
 		if err != nil {
 			return execx.Result{}, err
 		}
@@ -7734,18 +7730,25 @@ func (h Harness) runCodexWithHeartbeat(
 			return execx.Result{}, err
 		}
 		defer release.Release()
-		cmd.InheritedFiles = release.ChildFiles()
+		session = release
+		home = release.Home()
 		if err := agentruntime.CheckCodexAuthentication(home); err != nil {
 			return execx.Result{}, err
 		}
-		// Resolve relative CODEX_HOME against the harness cwd, not the repo cwd.
-		env := cmd.Env
-		if len(env) == 0 {
-			env = os.Environ()
+		if os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != "" {
+			opts.Env = session.Environment(opts.Env)
 		}
-		cmd.Env = environWithOverrides(env, "CODEX_HOME="+home)
 	}
 
+	cmd, err := agentCommandWithOptions(runtime, targetDir, prompt, opts)
+	if err != nil {
+		return execx.Result{}, err
+	}
+
+	if session != nil {
+		cmd.Env = session.Environment(cmd.Env)
+		cmd.InheritedFiles = session.ChildFiles()
+	}
 	runCtx := ctx
 	agentStage := runtimeLogStage(runtime)
 	if timeout := h.agentStageTimeout(); timeout > 0 {
