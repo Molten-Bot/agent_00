@@ -56,8 +56,12 @@ func (e *Engine) DispatchInput(ctx context.Context, w Definition, input config.C
 
 func (r Run) InputConfig(input config.Config) config.Config {
 	w, policy := r.Workflow, r.ReviewPolicy()
+	original := input.Prompt
+	if instructions := strings.TrimSpace(w.Task.Instructions); instructions != "" {
+		original, _ = strings.CutSuffix(original, config.InputWorkflowInstructionsSeparator+instructions)
+	}
 	input.Workflow = &config.WorkflowRunConfig{
-		ID: w.ID, Name: w.Name, EventID: r.ID, Instructions: input.Prompt,
+		ID: w.ID, Name: w.Name, EventID: r.ID, Instructions: input.Prompt, OriginalInputPrompt: original,
 		DefaultApplied: true, ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent,
 		PRAssignee: w.Task.PRAssignee, PRLabels: w.Task.PRLabels, PolicyHash: w.ExecutionPolicyHash(),
 	}

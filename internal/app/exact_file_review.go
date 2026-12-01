@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/Molten-Bot/agent_00/internal/config"
 )
 
 // Accept a standalone directive with an explicit literal and line ending.
@@ -15,9 +17,23 @@ import (
 var exactFileDirective = regexp.MustCompile(
 	"(?i)^(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
 		" (?:containing|with) exactly (?:(?:the single|a single|one) line )?" +
-		"(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|(?:(?:the )?literal word )?([a-z0-9_-]+))" +
+		"(?:(?:the )?literal word )?(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|([a-z0-9_-]+))" +
 		" (?:followed by|and) (lf|crlf|(?:a )?(?:final |trailing )?newline)\\.?$",
 )
+
+func exactFileTaskPrompt(cfg config.Config) string {
+	if w := cfg.Workflow; w != nil {
+		if w.OriginalInputPrompt != "" {
+			return w.OriginalInputPrompt
+		}
+		// Older app runs saved the combined prompt in the workflow snapshot.
+		if cfg.GitHubIssue == nil && w.DefaultApplied && !w.IsDefaultExecution() && w.Instructions == cfg.Prompt {
+			prompt, _, _ := strings.Cut(cfg.Prompt, config.InputWorkflowInstructionsSeparator)
+			return prompt
+		}
+	}
+	return cfg.Prompt
+}
 
 func (h Harness) exactFileFinding(ctx context.Context, repo repoWorkspace, head, prompt, targetSubdir string) (*reviewFinding, error) {
 	match := exactFileDirective.FindStringSubmatch(strings.TrimSpace(prompt))

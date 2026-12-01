@@ -149,10 +149,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		prURL        = "https://github.com/acme/repo/pull/42"
 		requirement  = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
 		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
-		policyTask   = "Replace work.txt with exactly PENDING and a newline."
+		policyTask   = "Replace work.txt. Its complete content must be PENDING followed by one LF."
 		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
 		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
 		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
+		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by LF."
+		taskExtra    = "Keep this change focused."
+		reviewExtra  = "Verify tests."
 		exactContent = "JSON\n"
 		exactFinding = "Restore the exact file content specified in the original task"
 		generated    = "generated.txt"
@@ -213,6 +216,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyRepair           bool
 		exactInitial           string
 		exactPrompt            string
+		exactWorkflow          bool
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
@@ -286,7 +290,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "repair exact task content before merge", answer: localSuccess, change: true, repair: true, exactInitial: `{"status":"ok"}` + "\n", delivery: true},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
 		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
-		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true, exactInitial: exactContent, delivery: true},
+		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
+			exactInitial: `{"status":"verified"}` + "\n", exactPrompt: literalTask, exactWorkflow: true, delivery: true},
+		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true,
+			exactInitial: exactContent, exactPrompt: literalTask, exactWorkflow: true, delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
@@ -766,6 +773,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if !strings.Contains(cmd.Stdin, want) {
 									return execx.Result{}, fmt.Errorf("review prompt missing %q", want)
 								}
+							}
+							if tc.exactWorkflow && (!strings.Contains(cmd.Stdin, taskExtra) || !strings.Contains(cmd.Stdin, reviewExtra)) {
+								t.Fatal("reviewer lost captured workflow instructions")
 							}
 							if workBytes(api.head) != exactContent {
 								data, err := json.Marshal(reviewOutcome{Status: "clean", MergeReady: true,
@@ -1474,6 +1484,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.exactInitial != "" {
 				cfg.Prompt = tc.exactPrompt
 			}
+			if tc.exactWorkflow {
+				cfg.Prompt += config.InputWorkflowInstructionsSeparator + taskExtra
+				reviewInstructions = reviewExtra
+			}
 			if tc.policyRepair {
 				cfg.Prompt = policyTask
 				reviewInstructions = policyReview
@@ -1571,6 +1585,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					cfg.Workflow = &config.WorkflowRunConfig{ID: activation.Workflow.ID, EventID: activation.ID,
 						DefaultApplied: true, PolicyHash: activation.Workflow.ExecutionPolicyHash(),
 						ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent}
+					if tc.exactWorkflow {
+						cfg.Workflow.OriginalInputPrompt = tc.exactPrompt
+					}
 				}
 			}
 			timingAttempt := "attempt"
