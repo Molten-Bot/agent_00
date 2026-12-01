@@ -1104,6 +1104,7 @@ test('Studio shows pending draft verification on the same issue task', async t =
     task_id: 'issue-verification', request_id: 'issue-run', issue_title: 'Update issue implementation',
     status: 'running', stage: 'pr_verification', stage_status: 'waiting', issue_state: 'running',
     started_at: now, updated_at: now,
+    github_issue_url: 'https://github.com/example/project/issues/42',
     pr_url: 'https://github.com/example/project/pull/43',
     issue_attempts: [{ number: 1, request_id: 'issue-run', status: 'running', stage: 'pr_verification' }],
   };
@@ -1149,9 +1150,14 @@ test('Studio shows pending draft verification on the same issue task', async t =
 
   await update({
     status: 'pending', execution_state: 'waiting_for_codex_session',
-    issue_state: 'waiting_for_codex_session',
+    issue_state: 'waiting_for_codex_session', pr_url: '',
   });
-  await progress.getByText('Waiting for Codex session').waitFor();
+  const status = task.locator('.task-meta > div').last();
+  await status.getByText('Waiting for Codex Session', { exact: true }).waitFor();
+  assert.equal(await task.getByText('Waiting for Codex Session', { exact: true }).count(), 1);
+  assert.equal(await task.getByText('View issue', { exact: true }).count(), 0);
+  const issueLink = task.locator('.task-footer').getByRole('link', { name: 'Open issue on GitHub.' });
+  assert.equal(await issueLink.getAttribute('href'), first.github_issue_url);
   assert.equal(await progress.evaluate(node => node.classList.contains('is-running')), false);
 
   await update({
@@ -1160,6 +1166,7 @@ test('Studio shows pending draft verification on the same issue task', async t =
   });
   await progress.and(page.locator('.is-running')).waitFor();
   await progress.getByText('Agent running').waitFor();
+  assert.equal(await task.getByText('Waiting for Codex Session', { exact: true }).count(), 0);
   assert.equal(await progress.locator('.task-progress-wait').count(), 0);
 
   await update({
