@@ -390,11 +390,11 @@ func TestWorkflowRecoversPreviouslyClaimedIssue(t *testing.T) {
 				}
 			}
 
-			engine.Reconcile = func(id string) string {
+			engine.Reconcile = func(id string) (string, error) {
 				if id == run.Workflow.EventID {
-					return record.RequestID
+					return record.RequestID, nil
 				}
-				return ""
+				return "", nil
 			}
 			const prURL = "https://github.com/acme/repo/pull/42"
 			if err := engine.Complete(event, workflow.Outcome{Status: "succeeded", PRURL: prURL}); err != nil {
