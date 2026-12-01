@@ -4644,6 +4644,18 @@ select.prompt-control {
   white-space: nowrap;
 }
 
+.task-meta > .task-timing-status {
+  display: flex;
+  align-items: flex-end;
+  column-gap: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.task-inline-status {
+  white-space: nowrap;
+}
+
 .task-runtime-complexity button {
   display: grid;
   place-items: center;
