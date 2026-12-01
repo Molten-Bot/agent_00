@@ -285,3 +285,68 @@ func TestIndependentSignedInSlots(t *testing.T) {
 		t.Fatal("accepted a copied login")
 	}
 }
+
+func TestSessionWaitersRetainOrderAcrossReadmission(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	holder, err := AcquireCodexSession(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquired := make(chan int, 5)
+	readmitting := make(chan struct{})
+	resume := make(chan struct{})
+	start := time.Now()
+	startWaiter := func(id int) {
+		yielded := make(chan struct{})
+		go func() {
+			lease, err := AcquireCodexSessionWithAdmission(ctx, home, func() { close(yielded) }, func(ctx context.Context) error {
+				t.Logf("waiter %d readmission at %v", id, time.Since(start))
+				if id == 0 {
+					close(readmitting)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return
+			}
+			t.Logf("waiter %d acquired at %v", id, time.Since(start))
+			acquired <- id
+			lease.Release()
+		}()
+		select {
+		case <-yielded:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	for i := range 3 {
+		startWaiter(i)
+	}
+	holder.Release()
+	select {
+	case <-readmitting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	startWaiter(3)
+	startWaiter(4)
+	close(resume)
+	for want := range 5 {
+		select {
+		case got := <-acquired:
+			if got != want {
+				t.Fatalf("got waiter %d, want %d", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}

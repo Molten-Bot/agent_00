@@ -541,7 +541,7 @@ restore a token that the provider has invalidated.
 
 ### Parallel Codex execution with device login
 
-For three workers, sign in independently in three persistent Codex homes.
+For four workers, sign in independently in four persistent Codex homes.
 Keep the primary login in the usual home. For each additional home, set
 `CODEX_HOME` to its absolute path and run `codex login --device-auth`
 with file-backed credential storage. Keep the homes in private directories
@@ -550,8 +550,8 @@ Copying an existing login can invalidate its rotating refresh token.
 
 Set `HARNESS_CODEX_EXTRA_HOMES` in the service environment to the extra
 paths, separated by the OS path-list separator (for example,
-`/srv/codex/second:/srv/codex/third` on Linux). Restart the service with
-three workers. The startup event `codex_capacity` reports the worker limit
+`/srv/codex/second:/srv/codex/third:/srv/codex/fourth` on Linux). Restart the service with
+four workers. Prompt Studio shows effective Codex capacity before submission. The startup event `codex_capacity` reports the worker limit
 and effective signed-in slots. In pool mode, each eligible home needs its
 own file-backed device login. A task or model probe leases one home at a
 time. When all eligible homes are busy, the task waits for a session.

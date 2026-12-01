@@ -142,6 +142,7 @@ type Server struct {
 
 // AgentAuthState describes current runtime agent-auth readiness and device flow hints.
 type AgentAuthState struct {
+	Capacity             string            `json:"capacity,omitempty"`
 	Harness              string            `json:"harness,omitempty"`
 	Required             bool              `json:"required"`
 	Ready                bool              `json:"ready"`
