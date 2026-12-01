@@ -399,7 +399,7 @@ test('changing an issue filter shows a loading icon while results update', async
   assert.equal(await page.locator('#github-issues-count').innerText(), '0');
 });
 
-test('starting an issue leaves browsing available while GitHub admission runs', async t => {
+test('issue start continues across navigation and reload while GitHub admission runs', async t => {
   const page = await openIssue(t, assignedIssue);
   const errors = [];
   page.on('console', message => {
@@ -421,17 +421,30 @@ test('starting an issue leaves browsing available while GitHub admission runs', 
 
   const start = page.getByRole('button', { name: 'Start task' });
   const status = page.locator('.github-issue-task-status');
+  const pending = 'Start requested. You can leave while it queues. Find it in Current Work once queued.';
   await start.click();
-  await expect(status).toHaveText('Start requested. Checking GitHub in the background…');
+  await expect(status).toHaveText(pending);
   await expect(start).toBeDisabled();
+  await page.locator('#prompt-mode-builder').click();
+  await expect(page).toHaveURL(/#studio-builder$/);
+  await expect(status).toBeHidden();
+  await page.reload();
+  await page.locator('#github-issues-dock-link').click();
+  await page.getByRole('button', { name: /Move assignees and timestamps/ }).click();
+  await expect(status).toHaveText(pending);
+  await expect(start).toBeDisabled();
+  assert.equal(starts, 1, 'reopening checks the existing receipt');
   await page.locator('[data-branch-filter="with"]').click();
   await page.getByRole('button', { name: /Nobody owns this yet/ }).click();
   await expect(page.locator('.github-issue-detail-title')).toHaveText(unassignedIssue.title);
   await expect(start).toBeEnabled();
-  await page.getByRole('button', { name: /Move assignees and timestamps/ }).click();
-  await expect(status).toHaveText('Start requested. Checking GitHub in the background…');
-  await expect(start).toBeDisabled();
+  const failedReceipt = page.waitForResponse(response =>
+    response.url().endsWith('/issue-starts/start-receipt') && response.status() === 409
+  );
   result = { status: 409, json: { ok: false, error: 'Issue is already reserved.', recoveryRequired: true } };
+  await failedReceipt;
+  await expect(status).toBeEmpty();
+  await page.getByRole('button', { name: /Move assignees and timestamps/ }).click();
   await expect(status).toHaveText('Could not start task. Issue is already reserved.');
   await expect(page.getByRole('button', { name: 'Recover / retry' })).toBeEnabled();
   await expect(start).toBeEnabled();

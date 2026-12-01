@@ -649,7 +649,7 @@
     start.type = "button";
     start.className = "prompt-action-button prompt-submit github-issue-start";
     setStartButtonContent(start, "Start task");
-    start.addEventListener("click", () => void submitTask(issue, repo, buildTaskPrompt(issue)));
+    start.addEventListener("click", () => void submitTask(issue, repo));
     actionEnd.append(start);
     actions.append(actionEnd);
     task.appendChild(actions);
@@ -660,7 +660,16 @@
       start.hidden = true;
       showRecoveryAction(actions, issue, repo);
     }
-    if (!recoveryReason || issueStarts.get(actions.dataset.issueKey)?.pending) {
+    const key = actions.dataset.issueKey;
+    if (!issueStarts.has(key)) {
+      let receiptID;
+      try { receiptID = sessionStorage.getItem(issueStartStorageKey(key)); } catch (_error) { /* Ignore unavailable storage. */ }
+      if (receiptID) {
+        void submitTask(issue, repo, receiptID);
+        return;
+      }
+    }
+    if (!recoveryReason || issueStarts.get(key)?.pending) {
       renderIssueStart(actions, issue, repo);
     }
   }
@@ -695,6 +704,10 @@
 
   function issueKey(issue, repo) {
     return `${String(repo?.full_name || "").toLowerCase()}#${issue.number}`;
+  }
+
+  function issueStartStorageKey(key) {
+    return `hubui.githubIssueStart.v1:${key}`;
   }
 
   function renderIssueStart(actions, issue, repo) {
@@ -735,44 +748,51 @@
     return null;
   }
 
-  async function submitTask(issue, repo, prompt) {
+  async function submitTask(issue, repo, receiptID = "") {
     const key = issueKey(issue, repo);
     const previousStart = issueStarts.get(key);
     if (previousStart?.pending || previousStart?.locked) return;
     const actions = () => detail.querySelector(".github-issue-task-actions");
-    const repoName = String(repo?.full_name || "").trim();
-    const repoURL = String(repo?.html_url || (repoName ? `https://github.com/${repoName}` : "")).trim();
-    if (!repoName || !repoURL || !String(prompt || "").trim()) {
-      actions().querySelector(".github-issue-task-status").textContent = "Repository and task prompt are required.";
-      track("github_issue_task_validation_failed", issueAnalyticsParams(repo, { validation_error: "missing_input" }));
-      return;
-    }
     const update = (start) => {
       issueStarts.set(key, start);
       renderIssueStart(actions(), issue, repo);
     };
-    update({ pending: true, message: "Requesting task start…" });
     const analyticsParams = issueAnalyticsParams(repo);
-    track("github_issue_task_started", analyticsParams);
     try {
-      let body = await requestJSON("/api/local-prompt", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Agent-Task-Source": "github_issues", Prefer: "respond-async" },
-        body: JSON.stringify({
-          repo: repoURL,
-          baseBranch: String(repo.default_branch || "").trim(),
-          prompt: String(prompt).trim(),
-          githubIssue: {
-            repository: repoName,
-            number: issue.number,
-            url: issue.url,
-            linkMode: githubIssueLinkMode,
-          },
-        }),
-      });
-      if (body.submission_id) {
-        update({ pending: true, message: "Start requested. Checking GitHub in the background…" });
-        body = await waitForIssueStart(body.submission_id);
+      let body;
+      if (!receiptID) {
+        const repoName = String(repo?.full_name || "").trim();
+        const repoURL = String(repo?.html_url || (repoName ? `https://github.com/${repoName}` : "")).trim();
+        if (!repoName || !repoURL) {
+          update({ message: "Repository is required." });
+          track("github_issue_task_validation_failed", { ...analyticsParams, validation_error: "missing_input" });
+          return;
+        }
+        update({ pending: true, message: "Requesting task start…" });
+        track("github_issue_task_started", analyticsParams);
+        body = await requestJSON("/api/local-prompt", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Agent-Task-Source": "github_issues", Prefer: "respond-async" },
+          body: JSON.stringify({
+            repo: repoURL,
+            baseBranch: String(repo.default_branch || "").trim(),
+            prompt: buildTaskPrompt(issue),
+            githubIssue: {
+              repository: repoName,
+              number: issue.number,
+              url: issue.url,
+              linkMode: githubIssueLinkMode,
+            },
+          }),
+        });
+        receiptID = body.submission_id;
+        if (receiptID) {
+          try { sessionStorage.setItem(issueStartStorageKey(key), receiptID); } catch (_error) { /* Ignore unavailable storage. */ }
+        }
+      }
+      if (receiptID) {
+        update({ pending: true, message: "Start requested. You can leave while it queues. Find it in Current Work once queued." });
+        body = await waitForIssueStart(receiptID);
         if (!body) {
           update({ message: "Start status unavailable. Check Current Work before starting again." });
           return;
@@ -796,6 +816,10 @@
         recoveryRequired: error.body?.recoveryRequired,
       });
       track("github_issue_task_failed", analyticsParams);
+    } finally {
+      if (receiptID) {
+        try { sessionStorage.removeItem(issueStartStorageKey(key)); } catch (_error) { /* Ignore unavailable storage. */ }
+      }
     }
   }
 
