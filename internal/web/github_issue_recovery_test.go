@@ -1218,6 +1218,8 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 			started := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
 			now := started
 			engine.Now = func() time.Time { return now }
+			// Use the same clock to record the merge and age it in task history.
+			s.Broker.now = engine.Now
 			engine.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) {
 				return []workflow.Item{{Kind: "issue", Repository: w.Repository, Number: f.issue.Number, URL: f.issue.URL, Open: true, Labels: []string{"ready"}}}, nil
 			}
@@ -1263,6 +1265,7 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 			}
 			restart := func() *workflow.Engine {
 				s.Broker = NewBroker()
+				s.Broker.now = engine.Now
 				s.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
 				s.Workflows = &workflow.Engine{Store: engine.Store, StatePath: engine.StatePath, Enabled: engine.Enabled, Allowed: engine.Allowed,
 					Now: engine.Now, Fetch: engine.Fetch, Submit: engine.Submit, Status: engine.Status, Reconcile: s.ReconcileWorkflowIssue}
@@ -1346,10 +1349,13 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 			}
 			merged := latestRecoveryRecord(t, s)
 			final := s.withIssueTasks(Snapshot{})
-			if merges != 1 || len(f.submissions) != 2 || !merged.PRMergedByApp || !merged.PRMergedAt.Equal(now) ||
-				len(final.Tasks) != 1 || final.Tasks[0].TaskID != before.Tasks[0].TaskID ||
-				final.Tasks[0].Status != "merged" || final.Tasks[0].PRURL != prURL {
-				t.Fatalf("retry must merge once and update the original task: merges=%d, claim=%+v, tasks=%+v", merges, merged, final.Tasks)
+			if merges != 1 || len(f.submissions) != 2 || !merged.PRMergedByApp || !merged.PRMergedAt.Equal(now) {
+				t.Fatalf("retry must merge once and persist the receipt: merges=%d, submissions=%d, byApp=%t, mergedAt=%v", merges, len(f.submissions), merged.PRMergedByApp, merged.PRMergedAt)
+			}
+			if len(final.Tasks) != 1 || final.Tasks[0].TaskID != before.Tasks[0].TaskID ||
+				final.Tasks[0].Status != "merged" || final.Tasks[0].PRURL != prURL ||
+				final.Tasks[0].HistoryCompletedAt != formatTimeOrEmpty(now) || len(final.Tasks[0].IssueAttempts) != 2 {
+				t.Fatalf("merge must complete the original task and retain both attempts: %+v", final.Tasks)
 			}
 		})
 	}
