@@ -115,6 +115,30 @@ test('Merge method slider saves keyboard and icon selections', async t => {
  assert.equal(await slider.getAttribute('aria-valuetext'),'Rebase');
  assert.equal(await selected.textContent(),'Rebase');
 });
+test('Concurrent tasks slider defaults to three and saves within the selected workflow', async t => {
+ const {page,getDocument}=await openEditor(t);
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues',exact:true}).click();
+ await waitForSaved(page);
+ const slider=page.getByRole('slider',{name:'Concurrent tasks'});
+ assert.equal(await slider.inputValue(),'3');
+ assert.equal(getDocument().workflows[0].taskCap,3);
+ delete getDocument().workflows[0].taskCap; // Simulate a saved workflow from before the cap.
+ await page.reload();
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues, acme/repo, Paused',exact:true}).click();
+ assert.equal(await slider.inputValue(),'3');
+ await slider.press('Home');
+ await waitForSaved(page);
+ assert.equal(getDocument().workflows[0].taskCap,1);
+ await slider.press('End');
+ await waitForSaved(page);
+ assert.equal(getDocument().workflows[0].taskCap,64);
+ await page.reload();
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues, acme/repo, Paused',exact:true}).click();
+ assert.equal(await slider.inputValue(),'64');
+});
 test('Agent task updates its SVG when the active harness changes',async t=>{
  let finishAuth;
  const auth=new Promise(resolve=>{finishAuth=resolve});

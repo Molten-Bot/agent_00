@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"time"
@@ -83,6 +84,12 @@ func (e *Engine) tickSchedule(ctx context.Context, w Definition, execution *Exec
 		item := Item{Repository: w.Repository, Kind: "schedule", Title: w.Name}
 		if !due || active || s.busy(item) {
 			return nil
+		}
+		if err := e.checkTaskCap(s, w.ID); err != nil {
+			if errors.Is(err, ErrTaskCapReached) {
+				return nil
+			}
+			return err
 		}
 		occurrence := cursor.NextRunAt
 		cursor.NextRunAt = now.Add(time.Duration(math.Round(w.Trigger.IntervalHours*60)) * time.Minute)

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Molten-Bot/agent_00/internal/config"
 )
 
 func TestBundledTemplatesMatchWorkflowContract(t *testing.T) {
@@ -59,7 +61,7 @@ func TestBundledTemplatesMatchWorkflowContract(t *testing.T) {
 			tick(t, e)
 			w := doc.Workflows[0]
 			if IsInputEvent(w.Trigger.Event) {
-				if _, err := e.DispatchInput(t.Context(), w, func(r Run) (string, error) { return e.Submit(t.Context(), r) }); err != nil {
+				if _, err := e.DispatchInput(t.Context(), w, config.Config{}, func(r Run) (string, error) { return e.Submit(t.Context(), r) }); err != nil {
 					t.Fatal(err)
 				}
 			} else if w.Trigger.Event == "schedule" {

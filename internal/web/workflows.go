@@ -132,7 +132,21 @@ func (s Server) SubmitWorkflowRun(ctx context.Context, run config.Config, submit
 
 func (s Server) prepareWorkflowIssueRecovery(run config.Config, retryOf string) error {
 	issue := run.GitHubIssue
-	return s.Workflows.PrepareIssueRecovery(run.Workflow.ID, run.Workflow.PolicyHash, run.Workflow.EventID, retryOf,
+	policyHash := run.Workflow.PolicyHash
+	if policyHash == "" && retryOf == "" {
+		// Older initial claims predate the saved policy hash.
+		doc, err := s.Workflows.Store.Load()
+		if err != nil {
+			return err
+		}
+		for _, w := range doc.Workflows {
+			if w.ID == run.Workflow.ID {
+				policyHash = w.ExecutionPolicyHash()
+				break
+			}
+		}
+	}
+	return s.Workflows.PrepareIssueRecovery(run.Workflow.ID, policyHash, run.Workflow.EventID, retryOf,
 		workflow.Item{Kind: "issue", Repository: issue.Repository, Number: issue.Number, Title: issue.Title, URL: issue.URL, Open: true},
 		workflow.CapturedExecution(run.Workflow))
 }
@@ -148,12 +162,22 @@ func (s Server) ReconcileWorkflowIssue(eventID string) (string, error) {
 		return "", fmt.Errorf("list issue claims: %w", err)
 	}
 	var latest localruntime.IssueClaimRecord
+	pending := false
 	for _, record := range records {
-		if record.RequestID != "" && record.Run.Workflow != nil && record.Run.Workflow.EventID == eventID &&
+		if record.Run.Workflow == nil || record.Run.Workflow.EventID != eventID {
+			continue
+		}
+		if record.Outcome == "" && record.State != "blocked" && record.Control == "" {
+			pending = true
+		}
+		if record.RequestID != "" &&
 			(record.Phase == "submitted" || !record.StartedAt.IsZero() || !record.StoppedAt.IsZero()) &&
 			(latest.ID == "" || compareIssueTaskAttempts(record, latest) > 0) {
 			latest = record
 		}
+	}
+	if latest.RequestID == "" && pending {
+		return "", workflow.ErrIssueAdmissionPending
 	}
 	return latest.RequestID, nil
 }

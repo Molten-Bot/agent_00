@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Molten-Bot/agent_00/internal/config"
 )
 
 // The callback stays blocked until release or test cancellation.
@@ -39,7 +41,7 @@ func TestCompletionAndInputDuringPausedFetch(t *testing.T) {
 	input.Trigger = Trigger{Event: "app.prompt"}
 	e, _, count := testEngine(t, scheduledDefinition(), w, input)
 	var first Run
-	if _, err := e.DispatchInput(t.Context(), input, func(r Run) (string, error) { first = r; return "first", nil }); err != nil {
+	if _, err := e.DispatchInput(t.Context(), input, config.Config{}, func(r Run) (string, error) { first = r; return "first", nil }); err != nil {
 		t.Fatal(err)
 	}
 	wait, entered, release := blockPoll(t)
@@ -62,7 +64,7 @@ func TestCompletionAndInputDuringPausedFetch(t *testing.T) {
 			err = e.Complete(first.ID, Outcome{Status: "succeeded"})
 		}
 		if err == nil {
-			_, err = e.DispatchInput(t.Context(), input, func(r Run) (string, error) {
+			_, err = e.DispatchInput(t.Context(), input, config.Config{}, func(r Run) (string, error) {
 				second = r
 				return "second", e.Complete(r.ID, Outcome{Status: "failed", Reason: "during submit"})
 			})

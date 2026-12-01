@@ -410,6 +410,7 @@ func TestUncertainSubmissionNeverAutomaticallyRetries(t *testing.T) {
 	s.Runs[0].Status = "dispatching"
 	s.Runs[0].RequestID = ""
 	writeAtomic(e.StatePath, s)
+	e.Reconcile = func(string) (string, error) { return "", ErrIssueAdmissionPending }
 	tick(t, e)
 	if *count != 1 {
 		t.Fatal("uncertain dispatch duplicated")

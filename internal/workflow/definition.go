@@ -82,6 +82,7 @@ type Definition struct {
 	Repository     string                   `json:"repository"`
 	Enabled        bool                     `json:"enabled"`
 	IncludeBacklog bool                     `json:"includeBacklog"`
+	TaskCap        *int                     `json:"taskCap,omitempty"`
 	Trigger        Trigger                  `json:"trigger"`
 	Filters        Filters                  `json:"filters"`
 	Task           Task                     `json:"task"`
@@ -90,6 +91,14 @@ type Definition struct {
 	Merge          Merge                    `json:"merge"`
 	Positions      map[string]Position      `json:"positions,omitempty"`
 }
+
+func (w Definition) taskLimit() int {
+	if w.TaskCap == nil {
+		return 3
+	}
+	return *w.TaskCap
+}
+
 type Position struct {
 	X float64 `json:"x"`
 	Y float64 `json:"y"`
@@ -237,6 +246,9 @@ func (w Definition) Validate() error {
 	}
 	if w.Task.Complexity != "" && !agentruntime.ValidComplexity(w.Task.Complexity) {
 		return fmt.Errorf("task complexity must be easy, standard, or advanced")
+	}
+	if limit := w.taskLimit(); limit < 1 || limit > 64 {
+		return fmt.Errorf("workflow task cap must be between 1 and 64")
 	}
 	if w.ReviewCycles < 0 || w.ReviewCycles > 10 {
 		return fmt.Errorf("review cycles must be between 0 and 10")
