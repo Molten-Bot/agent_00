@@ -150,10 +150,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
 		generated    = "generated.txt"
 		reviewPolicy = "Require repaired output in work.txt and remove " + generated + "."
+		deletionTask = "Delete work.txt only."
 	)
 	for _, tc := range []struct {
 		name, answer           string
 		change                 bool
+		deleteFile             bool
 		agentErr               error
 		retry                  bool
 		metadataError          string
@@ -252,6 +254,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "deliver implementation worktree deletion", answer: "Draft handoff: " + draftHandoffStandard, change: true, deleteFile: true, delivery: true},
 		{name: "admit Easy review ahead of queued implementations", answer: localSuccess, change: true, delivery: true, reviewContention: true},
 		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
 		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
@@ -413,6 +416,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantPostsAtResolution := 3
 			repairedLine := "implemented with repair"
 			verifiedPatchLine := "+implemented"
+			if tc.deleteFile {
+				verifiedPatchLine = "+++ /dev/null\n@@ -1 +0,0 @@\n-base"
+			}
 			if tc.staleConflict != "" || tc.watchedWake {
 				wantPostsAtResolution = 2
 			}
@@ -723,6 +729,34 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if !strings.Contains(cmd.Stdin, draftHandoffInstructions) {
 							t.Error("implementation prompt omitted draft handoff contract")
+						}
+						if tc.deleteFile {
+							for _, want := range []string{deletionTask, "Git metadata read-only", "`rm -- <path>`", "Do not use `git rm`", "modify Git's index", "The harness stages your edits and deletions"} {
+								if !strings.Contains(cmd.Stdin, want) {
+									t.Fatalf("implementation prompt missing %q", want)
+								}
+							}
+							// Model the sandbox boundary for the scripted implementation only.
+							metadata := filepath.Join(cmd.Dir, ".git")
+							info, err := os.Stat(metadata)
+							if err != nil {
+								return execx.Result{}, err
+							}
+							if err := os.Chmod(metadata, info.Mode().Perm()&^0o222); err != nil {
+								return execx.Result{}, err
+							}
+							defer func() {
+								if err := os.Chmod(metadata, info.Mode().Perm()); err != nil {
+									t.Errorf("restore Git metadata permissions for publication: %v", err)
+								}
+							}()
+							if err := os.Remove(filepath.Join(cmd.Dir, "work.txt")); err != nil {
+								return execx.Result{}, err
+							}
+							if got := git(cmd.Dir, "diff", "--cached", "--name-status"); got != "" {
+								t.Fatalf("implementation left staged changes: %q", got)
+							}
+							return execx.Result{Stdout: tc.answer}, nil
 						}
 						if tc.change {
 							content := "implemented\n"
@@ -1113,7 +1147,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								head = "new-head"
 							}
 							additions := 1
-							if tc.largePatch {
+							if tc.deleteFile {
+								additions = 0
+							} else if tc.largePatch {
 								additions = 5002
 							}
 							files := []string{fmt.Sprintf(`{"path":"work.txt","additions":%d,"deletions":1}`, additions)}
@@ -1336,6 +1372,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			cfg := sampleConfig()
 			reviewInstructions := ""
+			if tc.deleteFile {
+				cfg.Prompt = deletionTask
+			}
 			if tc.policyRepair {
 				cfg.Prompt = policyTask
 				reviewInstructions = policyReview
@@ -1897,6 +1936,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if !refreshLogged || baseWaits != 1 || retainedHead != api.head || reviewerRuns != wantReviews {
 					t.Fatalf("base refresh changed head or skipped review: refresh=%t, metadata waits=%d, retained head=%s, reviews=%d, result=%+v",
 						refreshLogged, baseWaits, retainedHead, reviewerRuns, result)
+				}
+			}
+			if tc.deleteFile {
+				if head := git(remote, "rev-parse", branch); head != api.head {
+					t.Fatalf("published head = %s, reviewed head = %s", head, api.head)
+				}
+				if got := git(remote, "diff", "--name-status", base, api.head); got != "D\twork.txt" {
+					t.Fatalf("published diff = %q, want only the work.txt deletion", got)
 				}
 			}
 			if tc.concurrentDelivery {
