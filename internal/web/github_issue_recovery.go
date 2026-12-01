@@ -211,7 +211,7 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 			if record.Run.Workflow != nil && !record.RemoteRecorded && issue.Claim.Attempt == 1 {
 				return "", s.blockIssueClaim(record, errWorkflowIssueRecovery)
 			}
-			return "", s.blockIssueClaim(record, fmt.Errorf("claim belongs to another attempt; explicit recovery required"))
+			return "", s.blockIssueClaim(record, fmt.Errorf("claim belongs to another attempt: %w", localruntime.ErrIssueOwnershipChanged))
 		}
 		if err := s.publishIssueAttempt(ctx, issue, record.ReservationSHA, record.InstanceID); err != nil {
 			// An accepted mutation can lose its response. Confirm the exact tag.
@@ -221,7 +221,7 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 			}
 		}
 	} else if remote.InstanceID != record.InstanceID {
-		return "", s.blockIssueClaim(record, fmt.Errorf("claim owner mismatch"))
+		return "", s.blockIssueClaim(record, fmt.Errorf("claim owner mismatch: %w", localruntime.ErrIssueOwnershipChanged))
 	}
 	record.RemoteRecorded = true
 	if err := s.IssueClaims.Save(record); err != nil {
@@ -794,6 +794,12 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 				ref = issue.Claim.Branch
 			}
 			record.ReservationSHA, err = s.issueBranchSHA(ctx, issue.Repository, ref)
+			if errors.Is(err, errIssueBranchNotFound) {
+				if record.BranchReserved {
+					return s.deferIssueRecord(record, missingReservedIssueRef(ref))
+				}
+				return s.deferIssueRecord(record, fmt.Errorf("%w: base branch %q not found; restore it before retrying", app.ErrIssueBranchRecovery, ref))
+			}
 			if err != nil {
 				return s.deferIssueRecord(record, err)
 			}
