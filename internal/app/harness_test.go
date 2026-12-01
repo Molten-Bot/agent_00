@@ -6609,6 +6609,9 @@ func TestAgentCommandWithOptionsUsesConfiguredRuntime(t *testing.T) {
 	if got, want := claudeCmd.Stdin, withCompletionGatePrompt(prompt); got != want {
 		t.Fatalf("claude stdin = %q, want completion-gated prompt", got)
 	}
+	if !strings.Contains(claudeCmd.Stdin, worktreeEditInstruction) {
+		t.Fatal("Claude implementation prompt omitted worktree editing guidance")
+	}
 
 	claudeImageCmd, err := agentCommandWithOptions(claudeRuntime, targetDir, prompt, codexRunOptions{
 		ImagePaths:   []string{"x.png"},
@@ -9021,7 +9024,7 @@ func TestWithCompletionGatePromptIncludesAgentRuntimeGuidance(t *testing.T) {
 	}
 }
 
-func TestAgentCommandWithOptionsOmitsQualityTargetForReadOnlyReview(t *testing.T) {
+func TestAgentCommandWithOptionsOmitsImplementationGuidanceForReadOnlyReview(t *testing.T) {
 	t.Parallel()
 
 	readOnly, err := agentCommandWithOptions(
@@ -9033,8 +9036,8 @@ func TestAgentCommandWithOptionsOmitsQualityTargetForReadOnlyReview(t *testing.T
 	if err != nil {
 		t.Fatalf("agentCommandWithOptions(read-only) error = %v", err)
 	}
-	if strings.Contains(readOnly.Stdin, measuredQualityTargetInstruction) {
-		t.Fatalf("read-only review prompt unexpectedly requires quality-target changes: %q", readOnly.Stdin)
+	if strings.Contains(readOnly.Stdin, measuredQualityTargetInstruction) || strings.Contains(readOnly.Stdin, worktreeEditInstruction) {
+		t.Fatalf("read-only review prompt contains implementation guidance: %q", readOnly.Stdin)
 	}
 
 	implementation, err := agentCommandWithOptions(
