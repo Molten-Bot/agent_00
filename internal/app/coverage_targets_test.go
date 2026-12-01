@@ -985,7 +985,7 @@ func TestLatestChecksAreAllPassing(t *testing.T) {
 			{cmd: prChecksJSONCommand(repo.Dir, repo.PRURL, true), res: execx.Result{Stdout: snapshot}},
 		}}
 		h := New(fake)
-		allPassing, _, err := h.latestChecksAreAllPassing(context.Background(), repo, true)
+		allPassing, _, err := h.latestChecksAreAllPassing(context.Background(), repo, true, "")
 		if err != nil {
 			t.Fatalf("latestChecksAreAllPassing() err = %v", err)
 		}
@@ -1003,7 +1003,7 @@ func TestLatestChecksAreAllPassing(t *testing.T) {
 			{cmd: prChecksJSONCommand(repo.Dir, repo.PRURL, false), res: execx.Result{Stdout: snapshot}},
 		}}
 		h := New(fake)
-		allPassing, _, err := h.latestChecksAreAllPassing(context.Background(), repo, false)
+		allPassing, _, err := h.latestChecksAreAllPassing(context.Background(), repo, false, "")
 		if err != nil {
 			t.Fatalf("latestChecksAreAllPassing() err = %v", err)
 		}
@@ -1026,7 +1026,7 @@ func TestLatestChecksAreAllPassing(t *testing.T) {
 			{cmd: prChecksTextCommand(repo.Dir, repo.PRURL, true), res: execx.Result{Stdout: checkOutput}},
 		}}
 		h := New(fake)
-		allPassing, _, err := h.latestChecksAreAllPassing(context.Background(), repo, true)
+		allPassing, _, err := h.latestChecksAreAllPassing(context.Background(), repo, true, "")
 		if err != nil {
 			t.Fatalf("latestChecksAreAllPassing() err = %v", err)
 		}
@@ -1042,7 +1042,7 @@ func TestLatestChecksAreAllPassing(t *testing.T) {
 			{cmd: prChecksJSONCommand(repo.Dir, repo.PRURL, true), err: errors.New("network unreachable")},
 		}}
 		h := New(fake)
-		_, _, err := h.latestChecksAreAllPassing(context.Background(), repo, true)
+		_, _, err := h.latestChecksAreAllPassing(context.Background(), repo, true, "")
 		if err == nil || !strings.Contains(err.Error(), "network unreachable") {
 			t.Fatalf("latestChecksAreAllPassing() err = %v, want network error", err)
 		}

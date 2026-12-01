@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -73,7 +74,35 @@ type checkPoll struct {
 	started             time.Time
 	waited              bool
 	refreshMergeability func(context.Context) error
+	watched             map[string]bool
 }
+
+// WatchedChecksWait retains the evidence scope after a bounded check watch.
+type WatchedChecksWait struct {
+	Scope   githubutil.WatchedChecks
+	Missing string
+	Cause   error
+}
+
+func (e *WatchedChecksWait) Error() string {
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	if e.Missing != "" {
+		return fmt.Sprintf("watched check %q is missing", e.Missing)
+	}
+	return "waiting for watched GitHub checks"
+}
+
+func (e *WatchedChecksWait) Unwrap() error {
+	if e.Cause != nil {
+		return errors.Join(ErrChecksUnavailable, e.Cause)
+	}
+	return ErrChecksUnavailable
+}
+
+// ErrWatchedChecksHeadChanged invalidates a retained check scope.
+var ErrWatchedChecksHeadChanged = fmt.Errorf("%w: watched pull request head changed", ErrChecksUnavailable)
 
 type reviewContinuationKey struct{}
 
@@ -140,6 +169,9 @@ func (h Harness) requireWorkspace(ctx context.Context) error {
 // branches, the checked-out head, and all required gates before proceeding.
 func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observation *reviewCheckTiming) (merged bool, err error) {
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
+	if h.IssueWatchedChecks != nil {
+		return h.observeWatchedChecks(ctx, prURL, *h.IssueWatchedChecks, observation)
+	}
 	poll := newCheckPoll("checks", prURL)
 	timeout := h.prChecksWatchTimeout()
 	resumeDeadline := poll.started.Add(timeout)
@@ -321,6 +353,87 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 			return false, err
 		}
 	}
+}
+
+// Observe the full watched scope once, before workspace admission. A healthy
+// wait returns to issue recovery so it can schedule the next observation.
+func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope githubutil.WatchedChecks, observation *reviewCheckTiming) (bool, error) {
+	state, err := h.readCheckPRState(ctx, prStateViewCommand("", prURL, "id", "mergeable"))
+	if err != nil {
+		return false, err
+	}
+	if err := checkHeadMatches(state, scope.Head); err != nil {
+		if errors.Is(err, githubutil.ErrReviewInterrupted) {
+			return true, nil
+		}
+		if errors.Is(err, errCheckHeadMismatch) && state.HeadRefOID != "" {
+			return false, ErrWatchedChecksHeadChanged
+		}
+		return false, err
+	}
+	if state.BaseRefName == "" || state.HeadRefName == "" {
+		return false, fmt.Errorf("%w: resumed pull request branches were missing", ErrChecksUnavailable)
+	}
+	switch state.Mergeable {
+	case "CONFLICTING":
+		return false, nil
+	case "UNKNOWN":
+		return false, fmt.Errorf("%w: pull request mergeability is unknown", ErrChecksUnavailable)
+	}
+	repo := repoWorkspace{PRURL: prURL, BaseBranch: state.BaseRefName, Branch: state.HeadRefName}
+	checks, err := h.readPRCheckRollup(ctx, repo, state.ID, scope.Head)
+	if errors.Is(err, githubutil.ErrReviewInterrupted) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	visible := make(map[string]bool, len(checks))
+	var pending, failed bool
+	for _, check := range checks {
+		if check.Name == githubutil.ReviewCheckName || check.Context == githubutil.ReviewCheckName {
+			continue
+		}
+		if name := stringsx.FirstNonEmpty(check.Name, check.Context); name != "" {
+			visible[name] = visible[name] || check.IsRequired
+			passed, failure := githubutil.CIStatus([]githubutil.StatusCheck{check.StatusCheck})
+			pending = pending || (!passed && !failure)
+			failed = failed || failure
+		}
+	}
+	for _, name := range scope.Names {
+		if _, ok := visible[name]; !ok {
+			return false, fmt.Errorf("%w: watched check %q is missing", ErrChecksUnavailable, name)
+		}
+	}
+	scope.Names = slices.Sorted(maps.Keys(visible))
+	if pending {
+		if failed {
+			return false, fmt.Errorf("%w: watched checks are pending with failures", ErrChecksUnavailable)
+		}
+		return false, &WatchedChecksWait{Scope: scope}
+	}
+	bucket, _, err := h.readWorkflowDispatchResult(ctx, repo, scope.Head)
+	if err != nil {
+		return false, err
+	}
+	if bucket == "pending" {
+		return false, &WatchedChecksWait{Scope: scope}
+	}
+	required, err := h.requiredCIStatusChecks(ctx, repo, false)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range required {
+		if !visible[name] {
+			return false, fmt.Errorf("%w: required check %q is missing from the current head", ErrChecksUnavailable, name)
+		}
+	}
+	if !failed && bucket != "fail" {
+		*observation = reviewCheckTiming{head: scope.Head, greenAt: checksGreenAt(checks), observedAt: h.Now()}
+	}
+	// The normal path still handles failures, conflicts and current branch policy.
+	return false, nil
 }
 
 // After the propagation wait, reconcile missing results with the paginated PR

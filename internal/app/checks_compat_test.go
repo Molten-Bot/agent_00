@@ -38,7 +38,7 @@ func TestChecksSnapshotOldGitHubCLI(t *testing.T) {
 					query := h.reconcileChecksAfterFailure
 					if !reconcile {
 						query = func(ctx context.Context, repo repoWorkspace, requiredOnly bool) (bool, string, error) {
-							return h.latestChecksAreAllPassing(ctx, repo, requiredOnly)
+							return h.latestChecksAreAllPassing(ctx, repo, requiredOnly, "")
 						}
 					}
 					passing, summary, err := query(context.Background(), repo, required)

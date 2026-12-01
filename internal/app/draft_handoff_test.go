@@ -170,6 +170,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		watchOutages           int
 		resumeCheckConclusion  string
 		timeoutSnapshot        string
+		watchedWake            bool
 		wantCIRemediation      bool
 		evidenceOutage         bool
 		checkRollups           []string
@@ -230,6 +231,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			timeoutSnapshot: `[{"name":"CI","bucket":"pass"}]`},
 		{name: "unprotected checks are empty at watch timeout", answer: localSuccess, change: true, wantExit: ExitPR,
 			timeoutSnapshot: `[]`},
+		{name: "resume initial watched head after timeout", answer: localSuccess, change: true, delivery: true, watchedWake: true, wantExit: ExitPR},
+		{name: "resume repaired watched head after an earlier timeout", answer: localSuccess, change: true, delivery: true, repair: true, watchedWake: true, wantExit: ExitPR},
 		{name: "checks watch recovers within the same run", answer: localSuccess, change: true, watchOutages: 1},
 		{name: "checks resume on the published draft", answer: localSuccess, change: true, watchOutages: 3, wantExit: ExitPR},
 		{name: "green resumed checks earn review admission", answer: localSuccess, change: true, delivery: true,
@@ -373,6 +376,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var createStarted time.Time
 			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
+			var greenWatchedHead string
+			var partialWatchedRollup, watchedTimeoutSleeping bool
+			var watchedObservations int
 			var resumeCheckReads int
 			var resumedCheckPending bool
 			var resumeAdmissions []bool
@@ -386,7 +392,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var watchedHeads []string
 			var headBeforeRepair string
 			var merged, mergeChecksReady, refreshedDelivery bool
-			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != ""
+			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
+				(tc.watchedWake && tc.repair)
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
 			var lastWait string
@@ -406,7 +413,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantPostsAtResolution := 3
 			repairedLine := "implemented with repair"
 			verifiedPatchLine := "+implemented"
-			if tc.staleConflict != "" {
+			if tc.staleConflict != "" || tc.watchedWake {
 				wantPostsAtResolution = 2
 			}
 			if tc.policyRepair {
@@ -465,6 +472,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("metadata mutation preceded saved retry target")
 				}
 				switch {
+				case tc.watchedWake && cmd.Name == "gh" && strings.HasPrefix(args, "workflow run "):
+					t.Fatal("retained native checks triggered a duplicate CI dispatch")
 				case verifyThread && originalReview.ID > 0 && cmd.Name == "gh" && strings.Contains(args, "reviewThreads(first:100"):
 					var nodes []string
 					for i, comment := range originalComments {
@@ -909,6 +918,23 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
+						if tc.watchedWake {
+							browser := `,{"name":"Browser","conclusion":"SUCCESS"}`
+							if cmd.Dir == "" && verifications == 0 {
+								watchedObservations++
+								if workspaceHeld {
+									t.Fatal("retained check observation acquired workspace")
+								}
+							}
+							switch {
+							case partialWatchedRollup:
+								browser = ""
+							case greenWatchedHead != api.head:
+								browser = `,{"name":"Browser","conclusion":null}`
+							}
+							checks := `[{"name":"CI","conclusion":"SUCCESS","isRequired":true}` + browser + "]"
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, checks, false, "")}, nil
+						}
 						if tc.reviewContention {
 							checks := fmt.Sprintf(`[{"name":"CI","conclusion":"SUCCESS","isRequired":true,"completedAt":%q}]`, greenAt.Format(time.RFC3339))
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, checks, false, "")}, nil
@@ -952,6 +978,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{}, nil
 					case strings.HasPrefix(args, "pr checks "):
+						if tc.watchedWake {
+							if slices.Contains(cmd.Args, "--json") {
+								timeoutSnapshots++
+								if repairs > 0 {
+									return execx.Result{}, errors.New("check snapshot unavailable")
+								}
+								return execx.Result{Stdout: `[{"name":"CI","bucket":"pass"},{"name":"Browser","bucket":"pending"}]`}, nil
+							}
+							watchReads++
+							if greenWatchedHead == api.head {
+								return execx.Result{Stdout: "CI\tpass\nBrowser\tpass\n"}, nil
+							}
+							watchedTimeoutSleeping = true
+							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
+						}
 						if tc.timeoutSnapshot != "" {
 							if slices.Contains(cmd.Args, "--required") {
 								t.Error("all-checks timeout queried required checks only")
@@ -1035,7 +1076,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								rollup = fmt.Sprintf(`[{"name":"CI","conclusion":%q}]`, tc.resumeCheckConclusion)
 							}
 						}
-						if tc.timeoutSnapshot != "" {
+						if tc.timeoutSnapshot != "" || tc.watchedWake {
 							rollup = `[{"name":"CI","conclusion":"SUCCESS"},{"name":"Browser","conclusion":"SUCCESS"}]`
 						} else if tc.noCI {
 							rollup = "[]"
@@ -1203,6 +1244,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				now = now.Add(delay)
 				waits++
+				if watchedTimeoutSleeping {
+					watchedTimeoutSleeping = false
+					if workspaceHeld {
+						t.Fatal("bounded watch kept workspace admission")
+					}
+					return errPRChecksWatchTimeout
+				}
 				if resumeCheckReads > 0 && workspaceHeld {
 					t.Fatal("resumed check wait kept workspace admission")
 				}
@@ -1326,7 +1374,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.implementationRetry {
+				if tc.repair || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -1531,6 +1579,69 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if result.ExitCode != tc.wantExit {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
 			}
+			if tc.watchedWake {
+				retain := func(priorReviews int) string {
+					t.Helper()
+					var wait *WatchedChecksWait
+					if !errors.As(result.Err, &wait) || wait.Missing != "" || wait.Scope.Head != api.head ||
+						!slices.Equal(wait.Scope.Names, []string{"Browser", "CI"}) || result.PRURL != prURL ||
+						workspaceHeld || !draft || reviewerRuns != priorReviews || api.posts != priorReviews || ready != 0 {
+						t.Fatalf("watch did not retain the current draft and its full check scope: %+v, wait=%+v", result, wait)
+					}
+					if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: prURL}); err != nil {
+						t.Fatal(err)
+					}
+					if err := delivery.Tick(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
+						runs[0].Status != workflow.OutcomeChecksPending || runs[0].PRURL != prURL || dispatches != 1 || merges != 0 {
+						t.Fatalf("check watch lost task %q or its draft: %+v, err=%v", taskID, runs, err)
+					}
+					h.IssueChecksPRURL, h.IssueWatchedChecks = prURL, &wait.Scope
+					h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = true, accepted, savedRequirement
+					return wait.Scope.Head
+				}
+				initialHead := retain(0)
+				pending := run(t.Context())
+				var wait *WatchedChecksWait
+				if !errors.As(pending.Err, &wait) || wait.Missing != "" || workspaceHeld || reviewerRuns != 0 || watchReads != 1 {
+					t.Fatalf("single pending observation ran workspace work: %+v", pending)
+				}
+				partialWatchedRollup = true
+				partial := run(t.Context())
+				if !errors.Is(partial.Err, ErrChecksUnavailable) || !strings.Contains(partial.Err.Error(), `watched check "Browser" is missing`) ||
+					workspaceHeld || reviewerRuns != 0 || watchReads != 1 {
+					t.Fatalf("partial green rollup released the draft: %+v", partial)
+				}
+				partialWatchedRollup = false
+				greenWatchedHead = initialHead
+				result = run(t.Context())
+				if tc.repair {
+					repairedHead := retain(1)
+					if repairedHead == initialHead || repairs != 1 || timeoutSnapshots != 2 {
+						t.Fatalf("repair did not retain a fresh head: initial=%s repaired=%s repairs=%d timeouts=%d",
+							initialHead, repairedHead, repairs, timeoutSnapshots)
+					}
+					partialWatchedRollup = true
+					partial := run(t.Context())
+					if !errors.Is(partial.Err, ErrChecksUnavailable) || !strings.Contains(partial.Err.Error(), `watched check "Browser" is missing`) ||
+						workspaceHeld || reviewerRuns != 1 || ready != 0 {
+						t.Fatalf("partial green rollup released the repaired draft: %+v", partial)
+					}
+					partialWatchedRollup = false
+					greenWatchedHead = repairedHead
+					result = run(t.Context())
+				}
+				wantObservations := 3
+				if tc.repair {
+					wantObservations += 2
+				}
+				if watchedObservations != wantObservations {
+					t.Fatalf("retained observations = %d, want %d", watchedObservations, wantObservations)
+				}
+			}
 			if !tc.change || tc.wantExit == ExitCodex {
 				if creates != 0 || accepted || git(remote, "rev-parse", branch) != base || result.NoChanges != !tc.change {
 					t.Fatalf("unaccepted work was published or no-change result lost: %+v", result)
@@ -1561,7 +1672,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
-			if tc.wantExit != ExitSuccess && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
+			if tc.wantExit != ExitSuccess && !tc.watchedWake && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
 			}
 			repairRetry := tc.repairHeadLag == 6
@@ -1814,7 +1925,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			if delivery != nil {
-				if tc.repair && (repairs != 1 || reviewerRuns != wantReviews || result.ReviewReceipt.Pass != 2) {
+				if tc.repair && (repairs != 1 || reviewerRuns != wantReviews || result.ReviewReceipt.Pass != 2 ||
+					(tc.watchedWake && result.ReviewReceipt.Policy.FixPasses != 1)) {
 					t.Fatalf("repair continuation lost its fix budget: repairs=%d, reviews=%d, receipt=%+v", repairs, reviewerRuns, result.ReviewReceipt)
 				}
 				if tc.policyRepair {
@@ -1889,7 +2001,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Tick(t.Context()); err != nil || merges != 0 {
 					t.Fatalf("merge ran before GitHub reported passing checks: merges=%d, err=%v", merges, err)
 				}
-				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "") && (ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
+				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "" || (tc.watchedWake && tc.repair)) &&
+					(ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
 				}
 				if tc.policyRepair || tc.staleConflict != "" {

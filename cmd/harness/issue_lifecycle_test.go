@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/app"
@@ -357,6 +358,101 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	if err != nil || got.NextAttemptAt.Sub(got.StoppedAt) != 2*time.Second || got.Failures != 1 || got.UnlockPending ||
 		got.AgentAttempts != record.AgentAttempts || got.PRURL != prURL {
 		t.Fatalf("persistent failure did not use bounded backoff: %+v, %v", got, err)
+	}
+}
+
+func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store, record := lifecycleRecord(t)
+		record.CheckoutComplete, record.PublicationReady = true, true
+		record.AgentAttempts, record.Failures = 1, 3
+		if err := store.Save(record); err != nil {
+			t.Fatal(err)
+		}
+		policy := localruntime.IssueRecoveryConfig{}.Defaults()
+		prURL := "https://github.com/acme/repo/pull/42"
+		start := func() *issueExecution {
+			t.Helper()
+			work, _, err := prepareIssueExecution(store, record.Run, policy)
+			if err != nil || work == nil {
+				t.Fatalf("prepare retained execution: work=%v, err=%v", work, err)
+			}
+			return work
+		}
+		work := start()
+		for _, head := range []string{"initial-head", "repaired-head"} {
+			scope := githubutil.WatchedChecks{Head: head, Names: []string{"Browser", "CI"}}
+			result := app.Result{PRURL: prURL, Err: &app.WatchedChecksWait{Scope: scope}}
+			if err := work.finish(t.Context(), localruntime.IssueChecksPending, result, nil); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load(record.ID)
+			if err != nil || saved.NextAttemptAt.Sub(saved.StoppedAt) != 15*time.Second ||
+				!saved.NextAttemptAt.Before(policy.RetryDeadline(saved.StoppedAt, saved.ID, saved.Failures+1, nil)) ||
+				saved.Failures != record.Failures || saved.AgentAttempts != record.AgentAttempts ||
+				saved.PRURL != prURL || saved.UnlockPending || !saved.LabelAdded || !reflect.DeepEqual(saved.WatchedChecks, &scope) {
+				t.Fatalf("healthy wait used failure backoff or lost retained state: %+v, err=%v", saved, err)
+			}
+			time.Sleep(14 * time.Second)
+			if early, request, err := prepareIssueExecution(store, record.Run, policy); err != nil || early != nil || request != record.RequestID {
+				t.Fatalf("retry before scheduled observation: work=%v, request=%q, err=%v", early, request, err)
+			}
+			time.Sleep(time.Second)
+			work = start()
+			h := app.Harness{}
+			_, done := work.configure(t.Context(), &h)
+			done()
+			if h.IssueChecksPRURL != prURL || !reflect.DeepEqual(h.IssueWatchedChecks, &scope) || work.record.RequestID != record.RequestID {
+				t.Fatalf("resumed execution lost task, PR or watched scope: %+v", work.record)
+			}
+		}
+		if err := work.finish(t.Context(), localruntime.IssueChecksPending, app.Result{Err: app.ErrWatchedChecksHeadChanged}, nil); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := store.Load(record.ID)
+		if err != nil || saved.WatchedChecks != nil || saved.Failures != record.Failures+1 ||
+			!saved.NextAttemptAt.Equal(policy.RetryDeadline(saved.StoppedAt, saved.ID, saved.Failures, nil)) {
+			t.Fatalf("stale head did not discard scope and back off: %+v, err=%v", saved, err)
+		}
+	})
+}
+
+func TestWatchedIssueChecksSnapshotErrorPreservesScope(t *testing.T) {
+	t.Parallel()
+	for _, quota := range []bool{false, true} {
+		t.Run(fmt.Sprintf("quota=%t", quota), func(t *testing.T) {
+			store, record := lifecycleRecord(t)
+			policy := localruntime.IssueRecoveryConfig{}.Defaults()
+			work, _, err := prepareIssueExecution(store, record.Run, policy)
+			if err != nil || work == nil {
+				t.Fatalf("prepare issue execution: work=%v, err=%v", work, err)
+			}
+			scope := githubutil.WatchedChecks{Head: "repaired-head", Names: []string{"Browser", "CI"}}
+			cause := errors.New("check snapshot unavailable")
+			retryAt := time.Now().Add(time.Hour)
+			if quota {
+				cause = &githubutil.RateLimitError{Cause: cause, RetryAt: retryAt}
+			}
+			result := app.Result{PRURL: "https://github.com/acme/repo/pull/42", Err: &app.WatchedChecksWait{Scope: scope, Cause: cause}}
+			if err := work.finish(t.Context(), localruntime.IssueChecksPending, result, nil); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load(record.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFailures := record.Failures + 1
+			if quota {
+				wantFailures = record.Failures
+			} else {
+				retryAt = policy.RetryDeadline(saved.StoppedAt, saved.ID, wantFailures, cause)
+			}
+			if saved.Failures != wantFailures || !saved.NextAttemptAt.Equal(retryAt) ||
+				saved.PRURL != result.PRURL || !reflect.DeepEqual(saved.WatchedChecks, &scope) {
+				t.Fatalf("failed snapshot lost scope or used wrong retry deadline: %+v", saved)
+			}
+		})
 	}
 }
 
