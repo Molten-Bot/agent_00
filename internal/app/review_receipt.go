@@ -293,7 +293,7 @@ func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch,
 
 // A resumed verification can reuse a clean review on the same published head.
 // The review write journal is already tied to the retained issue workspace.
-func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.ReviewPolicy, maxPass int, patch *draftReviewPatch) (*githubutil.ReviewReceipt, error) {
+func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.ReviewPolicy, maxPass int, patch *draftReviewPatch, exactFileScope exactFileReviewScope) (*githubutil.ReviewReceipt, error) {
 	entries, err := os.ReadDir(runDir)
 	if err != nil {
 		return nil, err
@@ -312,7 +312,7 @@ func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.Revie
 			continue
 		}
 		key := strings.TrimSuffix(strings.TrimPrefix(name, "review-"), ".receipt.json")
-		if key != reviewJournalKey(receipt, patch, exactFileReviewUnchanged) || receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
+		if key != reviewJournalKey(receipt, patch, exactFileScope) || receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
 			receipt.PRURL != prURL || receipt.Head != head || receipt.Run != filepath.Base(runDir) ||
 			receipt.Policy.Hash != policy.Hash || receipt.Policy.Complexity != policy.Complexity ||
 			receipt.Policy.FixPasses != policy.FixPasses || receipt.Pass < 1 || receipt.Pass > maxPass {

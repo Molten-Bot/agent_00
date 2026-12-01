@@ -224,6 +224,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactWorkflow          bool
 		exactPolicy            string
 		exactLater             bool
+		exactReviewBlocked     bool
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
@@ -301,12 +302,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "repair later exact file directive before merge", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactPrompt: "Write first.txt with exactly base followed by LF. " + exactTask,
 			exactLater: true, delivery: true},
+		{name: "repair exact bytes when reviewer inspection is blocked", answer: localSuccess, change: true,
+			repair: true, exactInitial: "wrong\n", exactReviewBlocked: true, delivery: true},
 		{name: "repair original bytes that conflict with composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "deliver composed review policy bytes with a single clean review", answer: localSuccess, change: true,
 			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
+		{name: "retry verification with retained clean review for composed policy bytes", answer: localSuccess, change: true,
+			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: policyOverride, retry: true, delivery: true, wantExit: ExitPR},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
 		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
 		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
@@ -767,6 +772,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedLine+"\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						if tc.retry && tc.exactPolicy != "" && reviewerRuns > 1 {
+							return execx.Result{}, errors.New("reviewer unavailable during verification retry")
+						}
 						if tc.reviewContention {
 							if !workspaceHeld || cmd.Dir != filepath.Join(root, "issue-workspace", "repo") ||
 								!strings.Contains(cmd.Stdin, "+implemented\n") ||
@@ -821,6 +829,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
 							if workBytes(api.head) != repairedLine+"\n" {
+								if tc.exactReviewBlocked {
+									return execx.Result{Stdout: `{"status":"blocked","mergeReady":false,"summary":"Unable to complete inspection."}`}, nil
+								}
 								outcome := struct {
 									reviewOutcome
 									Override string `json:"exactFilePolicyOverride,omitempty"`
@@ -937,6 +948,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stderr: "HTTP 405: Base branch was modified"}, errors.New("exit status 1")
 						}
 						wantVerifications := 1
+						if tc.retry {
+							wantVerifications++
+						}
 						if refreshedDelivery {
 							wantVerifications++
 						}
@@ -2274,8 +2288,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			if delivery != nil {
 				if tc.exactInitial != "" {
+					wantWatchReads := wantReviews
+					if tc.retry {
+						wantWatchReads++
+					}
 					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" ||
-						reviewerRuns != wantReviews || watchReads != wantReviews || workBytes(api.head) != repairedLine+"\n" ||
+						reviewerRuns != wantReviews || watchReads != wantWatchReads || workBytes(api.head) != repairedLine+"\n" ||
 						git(remote, "rev-parse", branch) != api.head {
 						t.Fatalf("exact requirement did not deliver the expected reviewed head: policy=%+v, reads=%d, reviews=%d, head=%s", policy, watchReads, reviewerRuns, api.head)
 					}
@@ -2820,7 +2838,7 @@ func TestSavedReviewRequiresSameBaseAndPatch(t *testing.T) {
 	}{{"base", "reviewed change", true}, {"new-base", "reviewed change", false}, {"base", "different change", false}} {
 		patch.commits.Base = tc.base
 		patch.digest = sha256.Sum256([]byte(tc.text))
-		got, err := savedCleanReviewReceipt(dir, r.PRURL, r.Head, r.Policy, 1, &patch)
+		got, err := savedCleanReviewReceipt(dir, r.PRURL, r.Head, r.Policy, 1, &patch, exactFileReviewUnchanged)
 		if err != nil || (got != nil) != tc.want {
 			t.Fatalf("base=%s patch=%s reused=%t err=%v", tc.base, tc.text, got != nil, err)
 		}

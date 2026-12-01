@@ -5088,9 +5088,9 @@ func (h Harness) runFinalReviewCycle(
 				return ExitGit, "review", err
 			}
 		}
-		if reviewContext.ExactFileScope == exactFileReviewUnchanged && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
+		if len(exactFindings) == 0 && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
-			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)
+			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch, reviewContext.ExactFileScope)
 			if err != nil {
 				return ExitPR, "review", fmt.Errorf("load retained clean review: %w", err)
 			}
@@ -5173,11 +5173,11 @@ func (h Harness) runFinalReviewCycle(
 				repo.PRURL,
 			)
 		}
-		if err := validateReviewOutcome(outcome); err != nil {
+		if err := validateReviewOutcome(outcome, len(exactFindings) > 0); err != nil {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
 		}
 		if len(exactFindings) > 0 {
-			if outcome.Status == "clean" {
+			if outcome.Status != "findings" {
 				outcome = reviewOutcome{}
 			}
 			outcome.Status = "findings"
@@ -5755,15 +5755,17 @@ type reviewOutcome struct {
 	VerifiedThreadIDs []string        `json:"verifiedThreadIds,omitempty"`
 }
 
-// Validate the verdict before publishing. An inspection failure has no code
-// findings, and a finding needs a source location even if it has no diff hunk.
-func validateReviewOutcome(outcome reviewOutcome) error {
+// Validate the verdict before publishing. A blocked inspection can proceed
+// only with findings verified independently of the reviewer.
+func validateReviewOutcome(outcome reviewOutcome, hasIndependentFindings bool) error {
 	switch outcome.Status {
 	case "blocked":
 		if outcome.MergeReady || len(outcome.Findings) != 0 || strings.TrimSpace(outcome.Summary) == "" {
 			return fmt.Errorf("review agent returned an inconsistent blocked outcome")
 		}
-		return fmt.Errorf("review inspection blocked: %s", strings.TrimSpace(outcome.Summary))
+		if !hasIndependentFindings {
+			return fmt.Errorf("review inspection blocked: %s", strings.TrimSpace(outcome.Summary))
+		}
 	case "clean":
 		if !outcome.MergeReady || len(outcome.Findings) != 0 {
 			return fmt.Errorf("review agent returned an inconsistent clean outcome")
@@ -5869,7 +5871,7 @@ func (h Harness) completeReviewRun(
 	if clean {
 		outcome.Status = "clean"
 	}
-	if err := validateReviewOutcome(outcome); err != nil {
+	if err := validateReviewOutcome(outcome, false); err != nil {
 		return err
 	}
 	if writeback || (clean && cfg.Review.AutoMerge) {

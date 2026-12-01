@@ -11,6 +11,9 @@ func TestParseExactFileDirectivesMarkdown(t *testing.T) {
 	prompt := "- Create first.txt containing exactly JSON and LF.\n" +
 		"- ````text\nCreate example.txt containing exactly JSON and LF.\n```\n" +
 		"Create still-fenced.txt containing exactly JSON and LF.\n  ````\n" +
+		"10. ```text\n    Create ordered-example.txt containing exactly JSON and LF.\n    ```\n" +
+		"> Example only. Create quoted-example.txt containing exactly JSON and LF.\n" +
+		"  - > Example only. Create quoted-list-example.txt containing exactly JSON and LF.\n" +
 		"    Create indented-example.txt containing exactly JSON and LF.\n" +
 		" \tCreate tabbed-example.txt containing exactly JSON and LF.\n" +
 		"  2) Write second.txt with a single line with the literal word `ABC` followed by CRLF.\n" +
@@ -42,6 +45,7 @@ func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 		{"scoped repair must match original literal", "Write work.txt with exactly OTHER and LF.", scopedRepair, nil},
 		{"different literal", "Write work.txt with exactly pending and LF.", repair, nil},
 		{"fenced repair example", task, "~~~text\n" + repair + "\n~~~", nil},
+		{"quoted repair example", task, "> Example only. " + repair, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requirements := parseExactFileDirectives(tc.task, "")

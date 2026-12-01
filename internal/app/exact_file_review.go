@@ -64,21 +64,34 @@ func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequiremen
 func exactFileProse(prompt string) string {
 	var prose strings.Builder
 	var fence string
+	var fenceListIndent int
 	for line := range strings.SplitSeq(prompt, "\n") {
-		if exactFileCodeIndent.MatchString(line) {
-			continue
-		}
-		line = strings.TrimSpace(line)
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		trimmed := strings.TrimSpace(line)
 		if fence != "" {
-			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+			// Closing fences may be indented relative to the list item.
+			relative := line[min(indent, fenceListIndent):]
+			if !exactFileCodeIndent.MatchString(relative) &&
+				strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
 				fence = ""
 			}
 			continue
 		}
-		line = exactFileListPrefix.ReplaceAllString(line, "")
+		if exactFileCodeIndent.MatchString(line) {
+			continue
+		}
+		listPrefix := exactFileListPrefix.FindString(trimmed)
+		line = trimmed[len(listPrefix):]
+		if strings.HasPrefix(line, ">") {
+			continue
+		}
 		if match := exactFileFence.FindStringSubmatch(line); match != nil &&
 			(match[1][0] == '~' || !strings.ContainsRune(match[2], '`')) {
 			fence = match[1]
+			fenceListIndent = 0
+			if listPrefix != "" {
+				fenceListIndent = indent + len(listPrefix)
+			}
 			continue
 		}
 		prose.WriteString(line)
