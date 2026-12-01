@@ -149,11 +149,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		prURL        = "https://github.com/acme/repo/pull/42"
 		requirement  = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
 		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
-		policyTask   = "Replace work.txt. Its complete content must be PENDING followed by one LF."
+		policyTask   = "Replace work.txt with exactly the single line PENDING and a newline."
 		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
 		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
 		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
-		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by LF."
+		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
 		taskExtra    = "Keep this change focused."
 		reviewExtra  = "Verify tests."
 		exactContent = "JSON\n"
@@ -796,7 +796,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									t.Fatal("clean review must verify the original findings on the repaired head")
 								}
 							}
-							data, err := json.Marshal(reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs})
+							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
+							if tc.policyRepair {
+								if !strings.Contains(cmd.Stdin, "`exactFilePolicyOverride`") {
+									t.Error("confirmation review must be able to identify which captured requirement supersedes the exact task")
+								}
+								outcome.ExactFilePolicyOverride = "Flag PENDING on line 1 of work.txt and require VERIFIED."
+							}
+							data, err := json.Marshal(outcome)
 							return execx.Result{Stdout: string(data)}, err
 						}
 						return execx.Result{Stdout: cleanReviewOutput}, nil

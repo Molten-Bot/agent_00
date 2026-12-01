@@ -5088,7 +5088,6 @@ func (h Harness) runFinalReviewCycle(
 				return ExitGit, "review", err
 			}
 		}
-		reviewContext.ExactFileMismatch = exactFinding != nil
 		if exactFinding == nil && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
 			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)
@@ -5107,6 +5106,12 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
+		canOverrideExactFile := exactFinding != nil && strings.TrimSpace(reviewAgent.Instructions) != ""
+		if canOverrideExactFile {
+			reviewPrompt += fmt.Sprintf("\n\nThe harness verified that the committed bytes of %q differ from the original exact file requirement. "+
+				"If a captured review instruction supersedes that requirement on this head, add a top-level string `exactFilePolicyOverride` to the structured outcome. "+
+				"Quote the conflicting instruction verbatim in that field. Otherwise omit the field.", exactFinding.Path)
+		}
 		reviewPrompt = withFindingVerification(reviewPrompt, reviewContext.Findings)
 		reviewPrompt, err = withReviewSkillPrompt(reviewPrompt)
 		if err != nil {
@@ -5177,7 +5182,10 @@ func (h Harness) runFinalReviewCycle(
 		if err := validateReviewOutcome(outcome); err != nil {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
 		}
-		if exactFinding != nil {
+		override := strings.TrimSpace(outcome.ExactFilePolicyOverride)
+		policyOverridesExactFile := canOverrideExactFile && override != "" && strings.Contains(reviewAgent.Instructions, override)
+		reviewContext.ExactFileMismatch = exactFinding != nil && !policyOverridesExactFile
+		if reviewContext.ExactFileMismatch {
 			if outcome.Status == "clean" {
 				outcome = reviewOutcome{}
 			}
@@ -5738,12 +5746,13 @@ type reviewFinding struct {
 }
 
 type reviewOutcome struct {
-	Status            string          `json:"status"`
-	MergeReady        bool            `json:"mergeReady"`
-	Summary           string          `json:"summary"`
-	Positives         []string        `json:"positives"`
-	Findings          []reviewFinding `json:"findings"`
-	VerifiedThreadIDs []string        `json:"verifiedThreadIds,omitempty"`
+	Status                  string          `json:"status"`
+	MergeReady              bool            `json:"mergeReady"`
+	Summary                 string          `json:"summary"`
+	Positives               []string        `json:"positives"`
+	Findings                []reviewFinding `json:"findings"`
+	VerifiedThreadIDs       []string        `json:"verifiedThreadIds,omitempty"`
+	ExactFilePolicyOverride string          `json:"exactFilePolicyOverride,omitempty"`
 }
 
 // Validate the verdict before publishing. An inspection failure has no code

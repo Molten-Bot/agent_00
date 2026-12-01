@@ -18,7 +18,7 @@ var exactFileDirective = regexp.MustCompile(
 	"(?i)^(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
 		" (?:containing|with) exactly (?:(?:the single|a single|one) line )?" +
 		"(?:(?:the )?literal word )?(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|([a-z0-9_-]+))" +
-		" (?:followed by|and) (lf|crlf|(?:a )?(?:final |trailing )?newline)\\.?$",
+		" (?:followed by|and) (?:(?:a single|a|an|one|single) )?(lf|crlf|(?:final |trailing )?newline)\\.?$",
 )
 
 func exactFileTaskPrompt(cfg config.Config) string {
