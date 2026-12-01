@@ -164,6 +164,12 @@ type Result struct {
 	PRAlreadyMerged bool
 }
 
+// LogWorkerError emits the terminal worker event before the claim outcome is saved.
+func (r Result) LogWorkerError(requestID, prURLs string, logf func(string, ...any)) {
+	logf("task status=error request_id=%s exit_code=%d workspace=%s branch=%s pr_url=%s pr_urls=%s err=%q",
+		requestID, r.ExitCode, r.WorkspaceDir, r.Branch, r.PRURL, prURLs, r.Err)
+}
+
 // RepoResult captures outcome details for one repository in a run.
 type RepoResult struct {
 	RepoURL string

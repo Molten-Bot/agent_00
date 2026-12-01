@@ -2,6 +2,7 @@
 // Requires Playwright/Chromium. All APIs use fixtures; no tasks or settings are changed.
 const { before, after, test } = require('node:test');
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 const baseURL = process.env.HARNESS_TEST_URL || 'http://127.0.0.1:7777';
@@ -888,6 +889,50 @@ for (const viewport of [{width:1440,height:1000},{width:1024,height:768}]) {
   assert.ok((await geometry()).gap<=16);
  });
 }
+
+test('Studio keeps Current Work visible during review recovery', {
+  skip: !process.env.HARNESS_TEST_RECOVERY_SNAPSHOTS,
+}, async t => {
+  const snapshots = JSON.parse(readFileSync(process.env.HARNESS_TEST_RECOVERY_SNAPSHOTS, 'utf8'));
+  const [initial, barrier, waiting, reserving, queued, retry, merged] = snapshots;
+  const issue = initial.tasks[0];
+  const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, initial.tasks);
+  const cards = page.locator('#task-list .task');
+  const card = cards.locator(`xpath=self::*[@data-task-id="${issue.task_id}"]`);
+  const output = page.locator('#task-fullscreen');
+  await card.locator('.task-output-toggle').click();
+  const history = output.locator('#task-fullscreen-attempt-history');
+  const update = snapshot => page.evaluate(snapshot => {
+    render({ ...state.snapshot, tasks: snapshot.tasks }, true);
+  }, snapshot);
+  const assertActive = async () => {
+    assert.equal(await cards.count(), 1);
+    assert.equal(await card.getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'), issue.pr_url);
+    assert.equal(await output.getAttribute('aria-hidden'), 'false');
+    assert.equal(await page.evaluate(() => state.selectedTaskId), issue.request_id);
+    assert.equal(await page.evaluate(() => completedTasks(state.snapshot).length), 0);
+  };
+  await assertActive();
+  await update(barrier);
+  await assertActive();
+  await history.getByText('Attempt history (1)', { exact: true }).click();
+  await history.getByText(/waiting for pull request metadata/).waitFor();
+  await update(waiting);
+  await card.getByText('Waiting for review on the current head', { exact: true }).waitFor({ state: 'attached' });
+  await assertActive();
+  for (const snapshot of [reserving, queued, retry]) {
+    await update(snapshot);
+    await assertActive();
+  }
+  await output.locator('#task-fullscreen-terminal').getByText(/Original task output/).waitFor();
+  await history.getByText(/waiting for pull request metadata/).waitFor();
+  await output.locator('#task-fullscreen-close').click();
+  await update(merged);
+  await card.waitFor({ state: 'hidden' });
+  await page.locator('#task-history-toggle').click();
+  await card.getByText('Merged', { exact: true }).waitFor();
+  assert.equal(await cards.count(), 1);
+});
 
 test('Studio keeps issue retries and completion under one task', async t => {
   const now = new Date().toISOString();
