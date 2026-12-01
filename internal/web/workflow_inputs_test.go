@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -301,19 +302,24 @@ func TestPromptEndpointRoutesEachInputSource(t *testing.T) {
 				return ReviewSettingsState{ChatEnabled: true, JSONEnabled: true, WorkflowEnabled: true}, nil
 			}
 			calls := 0
+			const prompt = "    Create example.txt containing exactly `JSON` followed by LF.\n\n" +
+				"Create work.txt containing exactly the literal word `JSON` followed by LF."
 			s.SubmitLocalPrompt = func(_ context.Context, body []byte) (string, error) {
-				var c config.Config
-				if err := json.Unmarshal(body, &c); err != nil {
+				c, err := localruntime.ParseRunConfigJSON(body)
+				if err != nil {
 					t.Fatal(err)
 				}
 				if c.Workflow == nil || c.Workflow.ID != "input" {
 					t.Fatal("source did not select workflow")
 				}
+				if c.Workflow.OriginalInputPrompt != prompt || !strings.Contains(c.Prompt, "Run focused tests") {
+					t.Fatalf("lost original prompt or appended instructions: %+v", c)
+				}
 				s.Broker.RecordTaskRunConfig("request-one", body)
 				calls++
 				return "request-one", nil
 			}
-			req := httptest.NewRequest(http.MethodPost, "/api/local-prompt", strings.NewReader(`{"repoUrl":"https://github.com/acme/repo","prompt":"Fix endpoint"}`))
+			req := httptest.NewRequest(http.MethodPost, "/api/local-prompt", strings.NewReader(`{"repoUrl":"https://github.com/acme/repo","prompt":`+strconv.Quote(prompt)+`}`))
 			req.Header.Set("X-Agent-Task-Source", source)
 			result := httptest.NewRecorder()
 			s.handleLocalPrompt(result, req)

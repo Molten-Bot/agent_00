@@ -117,7 +117,7 @@ func (h Harness) publishSubmittedReview(
 		}
 	}
 	receipt.Result, _ = json.Marshal(outcome)
-	key := reviewJournalKey(receipt, review.DraftPatch)
+	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
 	receipt.Policy.CheckAppID = appID
 	receipt.Marker = "<!-- agent00-review " + key + " -->"
 	journal := filepath.Join(runDir, "review-"+key+".pending.json")
@@ -265,14 +265,22 @@ func (h Harness) publishSubmittedReview(
 	return receipt, nil
 }
 
-func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch) string {
+func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch, exactFileScope exactFileReviewScope) string {
+	// A proven mismatch must never reconcile to a clean review journaled
+	// before the byte check existed. Keep the key independent of the verdict.
 	identity := struct {
-		PR, Head, Run string
-		Pass          int
-		Policy        githubutil.ReviewPolicy
-		Base          string `json:",omitempty"`
-		PatchSHA256   string `json:",omitempty"`
-	}{PR: receipt.PRURL, Head: receipt.Head, Run: receipt.Run, Pass: receipt.Pass, Policy: receipt.Policy}
+		PR, Head, Run           string
+		Pass                    int
+		Policy                  githubutil.ReviewPolicy
+		Base                    string `json:",omitempty"`
+		PatchSHA256             string `json:",omitempty"`
+		ExactFileMismatch       bool   `json:",omitempty"`
+		ExtendedExactFileReview bool   `json:",omitempty"`
+	}{
+		PR: receipt.PRURL, Head: receipt.Head, Run: receipt.Run, Pass: receipt.Pass, Policy: receipt.Policy,
+		ExactFileMismatch:       exactFileScope != exactFileReviewUnchanged,
+		ExtendedExactFileReview: exactFileScope == exactFileReviewExtended,
+	}
 	if patch != nil {
 		// A draft retry can reuse the submitted review only for the same patch.
 		identity.Base = patch.commits.Base
@@ -285,7 +293,7 @@ func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch)
 
 // A resumed verification can reuse a clean review on the same published head.
 // The review write journal is already tied to the retained issue workspace.
-func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.ReviewPolicy, maxPass int, patch *draftReviewPatch) (*githubutil.ReviewReceipt, error) {
+func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.ReviewPolicy, maxPass int, patch *draftReviewPatch, exactFileScope exactFileReviewScope) (*githubutil.ReviewReceipt, error) {
 	entries, err := os.ReadDir(runDir)
 	if err != nil {
 		return nil, err
@@ -304,7 +312,7 @@ func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.Revie
 			continue
 		}
 		key := strings.TrimSuffix(strings.TrimPrefix(name, "review-"), ".receipt.json")
-		if key != reviewJournalKey(receipt, patch) || receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
+		if key != reviewJournalKey(receipt, patch, exactFileScope) || receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
 			receipt.PRURL != prURL || receipt.Head != head || receipt.Run != filepath.Base(runDir) ||
 			receipt.Policy.Hash != policy.Hash || receipt.Policy.Complexity != policy.Complexity ||
 			receipt.Policy.FixPasses != policy.FixPasses || receipt.Pass < 1 || receipt.Pass > maxPass {

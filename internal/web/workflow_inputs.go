@@ -58,7 +58,7 @@ func (s Server) submitInputWorkflow(ctx context.Context, body []byte, source str
 	}
 	w := *selected
 	if text := strings.TrimSpace(w.Task.Instructions); text != "" {
-		c.Prompt += "\n\nWorkflow instructions:\n" + text
+		c.Prompt += config.InputWorkflowInstructionsSeparator + text
 	}
 	if w.Task.BaseBranch != "" {
 		c.BaseBranch = w.Task.BaseBranch

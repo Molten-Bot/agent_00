@@ -1,0 +1,305 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/Molten-Bot/agent_00/internal/config"
+)
+
+var (
+	exactFileDirective = regexp.MustCompile(
+		"(?im)(?:^|[.!?][ \t]+)[ \t]*(?:(?:then )?(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
+			" (?:containing|with) (?:exactly (?:(?:the single|a single|one) line (?:(?:containing|with) )?)?|(?:the single|a single|one) line (?:containing|with) )" +
+			"(?:(?:the )?literal word )?(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|([a-z0-9_-]+))" +
+			" (?:followed by|and) (?:(?:a single|a|an|one|single) )?`?(lf|crlf|(?:final |trailing )?newline)`?" +
+			"|the required repair is to replace `?([a-z0-9_-]+)`? with `?([a-z0-9_-]+)`?" +
+			"|flag ([a-z0-9_-]+) on line 1 of (`[a-z0-9_./-]+`|[a-z0-9_./-]+) and require `?([a-z0-9_-]+)`?)",
+	)
+	exactFileDeletion = regexp.MustCompile(`(?im)(?:^|[.!?][ \t]+)[ \t]*(?:then )?(?:delete|remove) (?:the file )?` + "`?([a-z0-9_./-]+)`?(?: only)?[ \t]*(?:before (?:committing|commit|submission|submitting)|before the final diff)?(?:[.]|$)")
+	// Check the terminator separately so adjacent matches can share a boundary.
+	exactFileDirectiveEnd = regexp.MustCompile(`^(?:\.(?:[[:space:]]|$)|[ \t]*\r?\n|$)`)
+	exactFileListPrefix   = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])[ \t]+`)
+	exactFileFence        = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
+	exactFileCodeIndent   = regexp.MustCompile(`^(?: {4}| {0,3}\t)`)
+)
+
+type exactFileRequirement struct {
+	name, expected string
+	replaces       string
+	deleted        bool
+}
+
+type exactFileReviewScope uint8
+
+const (
+	exactFileReviewUnchanged exactFileReviewScope = iota
+	exactFileReviewMismatch
+	exactFileReviewExtended
+)
+
+const exactFilePolicyFindingTitle = "Restore the exact file content specified in the captured review instructions, including its required line ending"
+
+func exactFileTaskPrompt(cfg config.Config) string {
+	if w := cfg.Workflow; w != nil {
+		if w.OriginalInputPrompt != "" {
+			return w.OriginalInputPrompt
+		}
+		// Older app runs saved the combined prompt in the workflow snapshot.
+		if cfg.GitHubIssue == nil && w.DefaultApplied && !w.IsDefaultExecution() && w.Instructions == cfg.Prompt {
+			prompt, _, _ := strings.Cut(cfg.Prompt, config.InputWorkflowInstructionsSeparator)
+			return prompt
+		}
+	}
+	return cfg.Prompt
+}
+
+func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequirement {
+	var requirements []exactFileRequirement
+	byPath := make(map[string]int)
+	for _, directive := range parseExactFileRequirements(prompt, targetSubdir, false) {
+		// A later write to the same path specifies the final committed bytes.
+		if index, ok := byPath[directive.name]; ok {
+			requirements[index] = directive
+			continue
+		}
+		byPath[directive.name] = len(requirements)
+		requirements = append(requirements, directive)
+	}
+	return slices.DeleteFunc(requirements, func(requirement exactFileRequirement) bool { return requirement.deleted })
+}
+
+func exactFileProse(prompt string) string {
+	var prose strings.Builder
+	var fence string
+	var fenceListIndent int
+	var htmlComment bool
+	for line := range strings.SplitSeq(prompt, "\n") {
+		for {
+			if htmlComment {
+				if end := strings.Index(line, "-->"); end >= 0 {
+					line = line[end+3:]
+					htmlComment = false
+					continue
+				}
+				line = ""
+				break
+			}
+			start := strings.Index(line, "<!--")
+			if start < 0 {
+				break
+			}
+			line = line[:start] + line[start+4:]
+			if end := strings.Index(line, "-->"); end >= 0 {
+				line = line[:start] + line[end+3:]
+				continue
+			}
+			line = line[:start]
+			htmlComment = true
+			break
+		}
+		if htmlComment {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		trimmed := strings.TrimSpace(line)
+		if fence != "" {
+			// Closing fences may be indented relative to the list item.
+			relative := line[min(indent, fenceListIndent):]
+			if !exactFileCodeIndent.MatchString(relative) &&
+				strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if exactFileCodeIndent.MatchString(line) {
+			continue
+		}
+		listPrefix := exactFileListPrefix.FindString(trimmed)
+		line = trimmed[len(listPrefix):]
+		if strings.HasPrefix(line, ">") {
+			continue
+		}
+		if match := exactFileFence.FindStringSubmatch(line); match != nil &&
+			(match[1][0] == '~' || !strings.ContainsRune(match[2], '`')) {
+			fence = match[1]
+			fenceListIndent = 0
+			if listPrefix != "" {
+				fenceListIndent = indent + len(listPrefix)
+			}
+			continue
+		}
+		prose.WriteString(line)
+		prose.WriteByte('\n')
+	}
+	return prose.String()
+}
+
+func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair bool) []exactFileRequirement {
+	prompt = exactFileProse(prompt)
+	type event struct {
+		start int
+		match []int
+		delete bool
+	}
+	var events []event
+	for _, match := range exactFileDirective.FindAllStringSubmatchIndex(prompt, -1) {
+		if !exactFileDirectiveEnd.MatchString(prompt[match[1]:]) {
+			continue
+		}
+		events = append(events, event{start: match[0], match: match})
+	}
+	for _, match := range exactFileDeletion.FindAllStringSubmatchIndex(prompt, -1) {
+		events = append(events, event{start: match[0], match: match, delete: true})
+	}
+	slices.SortFunc(events, func(a, b event) int { return a.start - b.start })
+	var requirements []exactFileRequirement
+	for _, item := range events {
+		if item.delete {
+			start, end := item.match[2], item.match[3]
+			rawName := strings.Trim(prompt[start:end], "`")
+			name := strings.TrimPrefix(rawName, "./")
+			if fs.ValidPath(name) && name != "." {
+				requirements = append(requirements, exactFileRequirement{name: path.Join(filepath.ToSlash(targetSubdir), name), deleted: true})
+			}
+			continue
+		}
+		match := item.match
+		group := func(n int) string {
+			start, end := match[2*n], match[2*n+1]
+			if start < 0 {
+				return ""
+			}
+			return prompt[start:end]
+		}
+		if previous := group(6); previous != "" {
+			if allowRelativeRepair {
+				requirements = append(requirements, exactFileRequirement{replaces: strings.Trim(group(6), "`"), expected: strings.Trim(group(7), "`")})
+			}
+			continue
+		}
+		rawName := group(1)
+		previous := group(8)
+		if previous != "" {
+			if !allowRelativeRepair {
+				continue
+			}
+			rawName = group(9)
+		}
+		name := strings.TrimPrefix(strings.Trim(rawName, "`"), "./")
+		if !fs.ValidPath(name) || name == "." {
+			continue
+		}
+		name = path.Join(filepath.ToSlash(targetSubdir), name)
+		if previous != "" {
+			requirements = append(requirements, exactFileRequirement{name: name, replaces: previous, expected: group(10)})
+			continue
+		}
+		expected := group(2) + group(3) + group(4)
+		if strings.EqualFold(group(5), "CRLF") {
+			expected += "\r"
+		}
+		requirements = append(requirements, exactFileRequirement{name: name, expected: expected + "\n"})
+	}
+	return requirements
+}
+
+func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactFileRequirement) map[string]string {
+	overrides := make(map[string]string)
+	// Workflow instructions follow the defaults in a composed policy.
+	for _, directive := range parseExactFileRequirements(policy, targetSubdir, true) {
+		if directive.deleted {
+			continue
+		}
+		if directive.replaces == "" {
+			overrides[directive.name] = directive.expected
+			continue
+		}
+		// Apply a replacement only when the literal and any specified path
+		// identify one exact task requirement.
+		var match exactFileRequirement
+		for _, requirement := range requirements {
+			literal := strings.TrimSuffix(strings.TrimSuffix(requirement.expected, "\n"), "\r")
+			if literal == directive.replaces && (directive.name == "" || directive.name == requirement.name) {
+				if match.name != "" {
+					match = exactFileRequirement{}
+					break
+				}
+				match = requirement
+			}
+		}
+		if match.name != "" {
+			overrides[match.name] = directive.expected + match.expected[len(directive.replaces):]
+		}
+	}
+	return overrides
+}
+
+func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head, prompt, policy, targetSubdir string) ([]reviewFinding, exactFileReviewScope, error) {
+	requirements := parseExactFileDirectives(prompt, targetSubdir)
+	if len(requirements) == 0 {
+		return nil, exactFileReviewUnchanged, nil
+	}
+	overrides := exactFilePolicyOverrides(policy, targetSubdir, requirements)
+	var findings []reviewFinding
+	var overridden bool
+	for _, requirement := range requirements {
+		name, expected := requirement.name, requirement.expected
+		title := "Restore the exact file content specified in the original task, including its required line ending"
+		if override, ok := overrides[name]; ok && override != expected {
+			expected = override
+			overridden = true
+			title = exactFilePolicyFindingTitle
+		}
+		matches, err := h.exactFileMatches(ctx, repo, head, name, expected)
+		if err != nil {
+			return nil, exactFileReviewUnchanged, err
+		}
+		if !matches {
+			findings = append(findings, reviewFinding{Severity: "High", Path: name, Line: 1, Title: title})
+		}
+	}
+	// Older journals may reflect only the first directive or the original
+	// bytes. Keep those verdicts out of reconciliation when the check changes.
+	switch {
+	case overridden || (len(requirements) > 1 && len(findings) > 0):
+		return findings, exactFileReviewExtended, nil
+	case len(findings) > 0:
+		return findings, exactFileReviewMismatch, nil
+	default:
+		return nil, exactFileReviewUnchanged, nil
+	}
+}
+
+func (h Harness) exactFileMatches(ctx context.Context, repo repoWorkspace, head, name, expected string) (bool, error) {
+	// Compare Git object IDs so checkout filters and worktree files cannot affect
+	// the result. Neither the expected literal nor the blob enters command logs.
+	entry, err := h.runCommand(ctx, "review", gitCommand(repo.Dir, "--no-replace-objects", "ls-tree",
+		"--full-tree", head, "--", ":(literal)"+name))
+	if err != nil {
+		return false, fmt.Errorf("inspect exact file requirement for %q: %w", name, err)
+	}
+	// Standard ls-tree records use "mode type object\tpath".
+	metadata, _, ok := strings.Cut(entry.Stdout, "\t")
+	fields := strings.Fields(metadata)
+	if ok && len(fields) == 3 && fields[1] == "blob" && (fields[0] == "100644" || fields[0] == "100755") {
+		return h.exactFileBlobMatches(ctx, repo, name, fields[2], expected)
+	}
+	return false, nil
+}
+
+func (h Harness) exactFileBlobMatches(ctx context.Context, repo repoWorkspace, name, blob, expected string) (bool, error) {
+	cmd := gitCommand(repo.Dir, "hash-object", "--stdin")
+	cmd.Stdin = expected
+	hash, err := h.runCommand(ctx, "review", cmd)
+	if err != nil {
+		return false, fmt.Errorf("hash exact file requirement for %q: %w", name, err)
+	}
+	return blob == strings.TrimSpace(hash.Stdout), nil
+}

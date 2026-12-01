@@ -35,6 +35,9 @@ const prBodyFooter = "Curious how this was built? See how AI agents can help wit
 const prBodyPromptHeading = "Original task prompt:"
 const githubPRBodyMaxBytes = 65_536 // A byte limit also fits GitHub's character limit.
 
+// InputWorkflowInstructionsSeparator starts the appended app workflow task instructions.
+const InputWorkflowInstructionsSeparator = "\n\nWorkflow instructions:\n"
+
 // Config is the v1 public contract for a harness run.
 type Config struct {
 	Complexity               string               `json:"complexity,omitempty"`
@@ -246,6 +249,9 @@ const DefaultExecutionWorkflowID = "default-execution"
 
 // WorkflowRunConfig records the captured execution policy.
 type WorkflowRunConfig struct {
+	// OriginalInputPrompt preserves the app submission before workflow task instructions.
+	OriginalInputPrompt string `json:"originalInputPrompt,omitempty"`
+
 	DefaultApplied bool              `json:"defaultApplied,omitempty"`
 	Instructions   string            `json:"instructions,omitempty"`
 	ID             string            `json:"id"`
@@ -458,7 +464,6 @@ func (c *Config) ApplyDefaults() {
 		c.AgentCommand = strings.TrimSpace(os.Getenv("HARNESS_AGENT_COMMAND"))
 	}
 
-	c.Prompt = strings.TrimSpace(c.Prompt)
 	c.Images = normalizePromptImages(c.Images)
 	c.GitHubHandle = normalizeReviewer(c.GitHubHandle)
 	c.Reviewers = mergeReviewers(c.Reviewers, c.GitHubHandle)

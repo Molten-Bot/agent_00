@@ -5081,9 +5081,16 @@ func (h Harness) runFinalReviewCycle(
 				return ExitPR, "review", err
 			}
 		}
-		if h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
+		var exactFindings []reviewFinding
+		if !multiRepo {
+			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), reviewAgent.Instructions, cfg.TargetSubdir)
+			if err != nil {
+				return ExitGit, "review", err
+			}
+		}
+		if len(exactFindings) == 0 && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
-			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)
+			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch, reviewContext.ExactFileScope)
 			if err != nil {
 				return ExitPR, "review", fmt.Errorf("load retained clean review: %w", err)
 			}
@@ -5166,8 +5173,16 @@ func (h Harness) runFinalReviewCycle(
 				repo.PRURL,
 			)
 		}
-		if err := validateReviewOutcome(outcome); err != nil {
+		if err := validateReviewOutcome(outcome, len(exactFindings) > 0); err != nil {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
+		}
+		if len(exactFindings) > 0 {
+			if outcome.Status != "findings" {
+				outcome = reviewOutcome{}
+			}
+			outcome.Status = "findings"
+			outcome.MergeReady = false
+			outcome.Findings = append(exactFindings, outcome.Findings...)
 		}
 
 		if pass > 1 {
@@ -5224,7 +5239,13 @@ func (h Harness) runFinalReviewCycle(
 		if err != nil {
 			return ExitGit, "git", err
 		}
-		fixPrompt := finalReviewFixPrompt(cfg.Prompt, *repo, outcome.Findings, pass, h.FinalReviewPasses)
+		fixInstructions := ""
+		if slices.ContainsFunc(exactFindings, func(finding reviewFinding) bool {
+			return finding.Title == exactFilePolicyFindingTitle
+		}) {
+			fixInstructions = reviewAgent.Instructions
+		}
+		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, outcome.Findings, pass, h.FinalReviewPasses)
 		fixInvocation := newAgentInvocationLogMetadata(runtime, "review_fix", pass, repo.RelDir, repo.RelDir, repo.RelDir)
 		if _, err := h.runCodexCapture(
 			ctx,
@@ -5424,7 +5445,12 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 			"Captured review instructions:\n" + reviewInstructions + "\n\n"
 	}
 	return strings.TrimSpace(fmt.Sprintf(
-		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\nScope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n%sOriginal task prompt:\n%s\n\n%s",
+		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\n"+
+			"Scope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n"+
+			"%sTreat explicit, verifiable requirements in the original task prompt as acceptance criteria on every pass, subject to any captured review instructions. Verify them against the current PR head even when CI passes. "+
+			"For exact file content or output, compare the required bytes with the committed bytes or observed output, including literal text, whitespace, line endings, and any required final newline. Use the complete diff or inspect the committed content if the supplied excerpt is insufficient. "+
+			"In the structured outcome, report material mismatches as actionable findings with the affected path, line, and expected and observed behavior. A mismatch requires `status: findings` and `mergeReady: false`. If you cannot complete verification, follow the skill's blocked-outcome rules.\n\n"+
+			"Original task prompt:\n%s\n\n%s",
 		libraryPrompt,
 		pass,
 		total,
@@ -5439,7 +5465,7 @@ func finalReviewCommentBody(outcome reviewOutcome, pass, total int) string {
 	return truncateReviewCommentBody(marker + "\n" + conciseReviewCommentBody(outcome))
 }
 
-func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
+func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Automated review repair pass %d/%d.\n\n", pass, total)
 	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
@@ -5449,6 +5475,10 @@ func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
 	b.WriteString(indentedPromptBlock(originalPrompt, "(not available)"))
+	if strings.TrimSpace(reviewInstructions) != "" {
+		b.WriteString("\n\nCaptured review instructions for the isolated findings:\n")
+		b.WriteString(indentedPromptBlock(reviewInstructions, ""))
+	}
 	b.WriteString("\n\nPull request:\n")
 	b.WriteString("- URL: " + strings.TrimSpace(repo.PRURL) + "\n")
 	b.WriteString("- Head branch: " + strings.TrimSpace(repo.Branch) + "\n")
@@ -5520,6 +5550,7 @@ type preparedReviewContext struct {
 	Diff                    string
 	DraftPatch              *draftReviewPatch
 	Findings                map[string]githubutil.NativeReviewFinding
+	ExactFileScope          exactFileReviewScope
 	GitHubTokenEnvSanitized bool
 }
 
@@ -5724,15 +5755,17 @@ type reviewOutcome struct {
 	VerifiedThreadIDs []string        `json:"verifiedThreadIds,omitempty"`
 }
 
-// Validate the verdict before publishing. An inspection failure has no code
-// findings, and a finding needs a source location even if it has no diff hunk.
-func validateReviewOutcome(outcome reviewOutcome) error {
+// Validate the verdict before publishing. A blocked inspection can proceed
+// only with findings verified independently of the reviewer.
+func validateReviewOutcome(outcome reviewOutcome, hasIndependentFindings bool) error {
 	switch outcome.Status {
 	case "blocked":
 		if outcome.MergeReady || len(outcome.Findings) != 0 || strings.TrimSpace(outcome.Summary) == "" {
 			return fmt.Errorf("review agent returned an inconsistent blocked outcome")
 		}
-		return fmt.Errorf("review inspection blocked: %s", strings.TrimSpace(outcome.Summary))
+		if !hasIndependentFindings {
+			return fmt.Errorf("review inspection blocked: %s", strings.TrimSpace(outcome.Summary))
+		}
 	case "clean":
 		if !outcome.MergeReady || len(outcome.Findings) != 0 {
 			return fmt.Errorf("review agent returned an inconsistent clean outcome")
@@ -5838,7 +5871,7 @@ func (h Harness) completeReviewRun(
 	if clean {
 		outcome.Status = "clean"
 	}
-	if err := validateReviewOutcome(outcome); err != nil {
+	if err := validateReviewOutcome(outcome, false); err != nil {
 		return err
 	}
 	if writeback || (clean && cfg.Review.AutoMerge) {
