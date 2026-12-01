@@ -162,6 +162,35 @@ func TestCheckQueryFailsOnUnauthorizedRecoveryRead(t *testing.T) {
 	}
 }
 
+func TestResumedCheckQueryAfterUnauthorizedOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		probe    execx.Result
+		probeErr error
+		want     error
+	}{
+		{"valid login after prior deferral", execx.Result{Stdout: "operator"}, nil, errCheckQueryAuthRequired},
+		{"unavailable probe", execx.Result{Stderr: "HTTP 503"}, errors.New("exit status 1"), ErrChecksUnavailable},
+		{"probe timeout", execx.Result{}, context.DeadlineExceeded, ErrChecksUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := prStateViewCommand("/repo", "https://github.com/acme/repo/pull/42")
+			unavailable := expectedRun{cmd: cmd, res: execx.Result{Stderr: "HTTP 503"}, err: errors.New("exit status 1")}
+			h := New(&fakeRunner{t: t, exps: []expectedRun{
+				unavailable, unavailable,
+				{cmd: cmd, res: execx.Result{Stderr: "HTTP 401"}, err: errors.New("exit status 1")},
+				{cmd: ghCommand(cmd.Dir, "api", "user", "--jq", ".login // empty"), res: tc.probe, err: tc.probeErr},
+			}})
+			h.ResumeIssueWorkspace, h.CheckAccessRetryUsed = true, true
+			h.Sleep = func(context.Context, time.Duration) error { return nil }
+			_, err := h.runCheckQuery(t.Context(), "checks", cmd, checkQueryTimeout)
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrCheckAccessRetry) {
+				t.Fatalf("resumed check error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

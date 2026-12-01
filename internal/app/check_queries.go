@@ -21,7 +21,9 @@ var ErrChecksUnavailable = errors.New("waiting for GitHub check verification")
 
 var errCheckHeadMismatch = fmt.Errorf("%w: pull request head changed or is still propagating", ErrChecksUnavailable)
 var errCheckQueryUnauthorized = fmt.Errorf("%w: GitHub check query returned HTTP 401 during an outage", ErrChecksUnavailable)
-var errCheckQueryAuthRequired = errors.New("refresh GitHub authentication to read pull request checks")
+// ErrCheckAccessRetry marks the single deferred attempt granted after a valid login probe.
+var ErrCheckAccessRetry = fmt.Errorf("%w; GitHub login is still valid", errCheckQueryUnauthorized)
+var errCheckQueryAuthRequired = errors.New("verify GitHub credential access to pull request checks")
 
 const checkQueryTimeout = 30 * time.Second
 
@@ -195,7 +197,10 @@ func (h Harness) confirmCheckQueryAuthentication(ctx context.Context, phase stri
 		return ctx.Err()
 	}
 	if err == nil && strings.TrimSpace(res.Stdout) != "" {
-		return fmt.Errorf("%w; GitHub login is still valid", errCheckQueryUnauthorized)
+		if h.CheckAccessRetryUsed {
+			return fmt.Errorf("%w: checks repeatedly returned HTTP 401 despite a valid GitHub login", errCheckQueryAuthRequired)
+		}
+		return ErrCheckAccessRetry
 	}
 	var rate *githubutil.RateLimitError
 	if errors.As(err, &rate) {
@@ -205,9 +210,9 @@ func (h Harness) confirmCheckQueryAuthentication(ctx context.Context, phase stri
 		return fmt.Errorf("%w: GitHub also rejected the login probe: %w", errCheckQueryAuthRequired, queryErr)
 	}
 	if err != nil {
-		return fmt.Errorf("could not verify GitHub login after a check query returned HTTP 401: %w", err)
+		return fmt.Errorf("%w: login probe failed: %w", errCheckQueryUnauthorized, err)
 	}
-	return fmt.Errorf("could not verify GitHub login after a check query returned HTTP 401: empty login response")
+	return fmt.Errorf("%w: empty login probe response", errCheckQueryUnauthorized)
 }
 
 func (h Harness) loadCheckPRState(ctx context.Context, repoDir, prURL string) (prStateView, error) {

@@ -253,6 +253,9 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 		if waiting {
 			record.Outcome, record.State = localruntime.IssueChecksPending, localruntime.IssueChecksPending
 			recordIssueStage(record, localruntime.IssueChecksPending)
+			if errors.Is(result.Err, app.ErrCheckAccessRetry) {
+				record.CheckAccessRetryUsed = true
+			}
 			record.Incident = ""
 			record.UnlockPending = false
 			if result.PRURL != "" {
@@ -339,6 +342,7 @@ func (e *issueExecution) configure(ctx context.Context, h *app.Harness) (context
 	if e.record.Outcome == localruntime.IssueChecksPending {
 		h.IssueChecksPRURL = e.record.PRURL
 		h.IssueWatchedChecks = e.record.WatchedChecks
+		h.CheckAccessRetryUsed = e.record.CheckAccessRetryUsed
 	}
 	onCheckout := h.OnCheckout
 	h.OnCheckout = func() {

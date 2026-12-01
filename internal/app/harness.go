@@ -264,9 +264,10 @@ type Harness struct {
 	// IssueChecksPRURL resumes verification on the already published issue PR.
 	IssueChecksPRURL string
 	// IssueWatchedChecks preserves the scope of a timed-out watch across retries.
-	IssueWatchedChecks *githubutil.WatchedChecks
-	GitHubCooldown     *githubutil.Cooldown
-	WaitForGitHub      bool
+	IssueWatchedChecks   *githubutil.WatchedChecks
+	CheckAccessRetryUsed bool
+	GitHubCooldown       *githubutil.Cooldown
+	WaitForGitHub        bool
 	// SaveIssuePublicationReady checkpoints agent acceptance before publication.
 	SaveIssuePublicationReady func(ready bool, verification string) error
 

@@ -429,10 +429,10 @@ func TestWatchedIssueChecksSnapshotErrorPreservesScope(t *testing.T) {
 				t.Fatalf("prepare issue execution: work=%v, err=%v", work, err)
 			}
 			scope := githubutil.WatchedChecks{Head: "repaired-head", Names: []string{"Browser", "CI"}}
-			cause := errors.New("check snapshot unavailable")
+			cause := app.ErrCheckAccessRetry
 			retryAt := time.Now().Add(time.Hour)
 			if quota {
-				cause = &githubutil.RateLimitError{Cause: cause, RetryAt: retryAt}
+				cause = &githubutil.RateLimitError{Cause: errors.New("quota exceeded"), RetryAt: retryAt}
 			}
 			result := app.Result{PRURL: "https://github.com/acme/repo/pull/42", Err: &app.WatchedChecksWait{Scope: scope, Cause: cause}}
 			if err := work.finish(t.Context(), localruntime.IssueChecksPending, result, nil); err != nil {
@@ -448,7 +448,7 @@ func TestWatchedIssueChecksSnapshotErrorPreservesScope(t *testing.T) {
 			} else {
 				retryAt = policy.RetryDeadline(saved.StoppedAt, saved.ID, wantFailures, cause)
 			}
-			if saved.Failures != wantFailures || !saved.NextAttemptAt.Equal(retryAt) ||
+			if saved.CheckAccessRetryUsed != !quota || saved.Failures != wantFailures || !saved.NextAttemptAt.Equal(retryAt) ||
 				saved.PRURL != result.PRURL || !reflect.DeepEqual(saved.WatchedChecks, &scope) {
 				t.Fatalf("failed snapshot lost scope or used wrong retry deadline: %+v", saved)
 			}
