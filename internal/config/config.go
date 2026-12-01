@@ -98,6 +98,18 @@ func GitHubIssuePriority(labels []string) string {
 	return priority
 }
 
+// GitHubIssuePriorityRank orders issue admission, with higher ranks first.
+func GitHubIssuePriorityRank(priority string) int {
+	switch priority {
+	case "P0":
+		return 2
+	case "P1":
+		return 1
+	default:
+		return 0
+	}
+}
+
 // GitHubIssuePriority returns the captured priority, including claims saved
 // before priority had its own field in the task configuration.
 func (c Config) GitHubIssuePriority() string {

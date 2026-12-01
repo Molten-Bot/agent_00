@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,11 +11,13 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 )
@@ -650,8 +653,19 @@ func (e *Engine) Tick(ctx context.Context) error {
 		// Configuration edits establish a fresh baseline; layout/name edits do not.
 		baselineKey := w.ID + ":" + w.ExecutionPolicyHash()
 		hadBaseline := s.Baselines[baselineKey]
-		seen := make(map[string]bool, len(fetched.items))
-		for _, i := range fetched.items {
+		items := fetched.items
+		if kind == "issue" {
+			// Issue submissions reserve remotely before reaching the worker queue.
+			// Keep the shared repository snapshot in its original order.
+			items = slices.Clone(items)
+			slices.SortStableFunc(items, func(a, b Item) int {
+				aRank := config.GitHubIssuePriorityRank(config.GitHubIssuePriority(a.Labels))
+				bRank := config.GitHubIssuePriorityRank(config.GitHubIssuePriority(b.Labels))
+				return cmp.Compare(bRank, aRank)
+			})
+		}
+		seen := make(map[string]bool, len(items))
+		for _, i := range items {
 			if i.Kind != kind {
 				continue
 			}
