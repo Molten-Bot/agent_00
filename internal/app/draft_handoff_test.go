@@ -150,7 +150,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		requirement  = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
 		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
 		policyTask   = "Replace work.txt with exactly the single line PENDING and a newline."
-		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
+		policyReview = "Replace work.txt with exactly the single line VERIFIED and a newline. Flag generated.txt if added and require its removal."
 		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
 		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
 		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
@@ -287,7 +287,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
-		{name: "repair exact task content before merge", answer: localSuccess, change: true, repair: true, exactInitial: `{"status":"ok"}` + "\n", delivery: true},
+		{name: "repair exact task content with a second requirement before merge", answer: localSuccess, change: true,
+			repair: true, exactInitial: `{"status":"ok"}` + "\n", exactPrompt: exactTask + " Leave other files untouched.", delivery: true},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
 		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
 		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
@@ -778,9 +779,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
 							if workBytes(api.head) != exactContent {
-								data, err := json.Marshal(reviewOutcome{Status: "clean", MergeReady: true,
+								outcome := struct {
+									reviewOutcome
+									Override string `json:"exactFilePolicyOverride,omitempty"`
+								}{reviewOutcome: reviewOutcome{Status: "clean", MergeReady: true,
 									Summary: fmt.Sprintf("Committed work.txt contains %q.", workBytes(api.head)),
-								})
+								}}
+								if tc.exactWorkflow {
+									outcome.Override = reviewExtra
+								}
+								data, err := json.Marshal(outcome)
 								return execx.Result{Stdout: string(data)}, err
 							}
 						}
@@ -797,12 +805,6 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
-							if tc.policyRepair {
-								if !strings.Contains(cmd.Stdin, "`exactFilePolicyOverride`") {
-									t.Error("confirmation review must be able to identify which captured requirement supersedes the exact task")
-								}
-								outcome.ExactFilePolicyOverride = "Flag PENDING on line 1 of work.txt and require VERIFIED."
-							}
 							data, err := json.Marshal(outcome)
 							return execx.Result{Stdout: string(data)}, err
 						}

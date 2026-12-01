@@ -5083,12 +5083,12 @@ func (h Harness) runFinalReviewCycle(
 		}
 		var exactFinding *reviewFinding
 		if !multiRepo {
-			exactFinding, err = h.exactFileFinding(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), cfg.TargetSubdir)
+			exactFinding, reviewContext.OriginalExactFileMismatch, err = h.exactFileFinding(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), reviewAgent.Instructions, cfg.TargetSubdir)
 			if err != nil {
 				return ExitGit, "review", err
 			}
 		}
-		if exactFinding == nil && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
+		if !reviewContext.OriginalExactFileMismatch && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
 			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)
 			if err != nil {
@@ -5106,12 +5106,6 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
-		canOverrideExactFile := exactFinding != nil && strings.TrimSpace(reviewAgent.Instructions) != ""
-		if canOverrideExactFile {
-			reviewPrompt += fmt.Sprintf("\n\nThe harness verified that the committed bytes of %q differ from the original exact file requirement. "+
-				"If a captured review instruction supersedes that requirement on this head, add a top-level string `exactFilePolicyOverride` to the structured outcome. "+
-				"Quote the conflicting instruction verbatim in that field. Otherwise omit the field.", exactFinding.Path)
-		}
 		reviewPrompt = withFindingVerification(reviewPrompt, reviewContext.Findings)
 		reviewPrompt, err = withReviewSkillPrompt(reviewPrompt)
 		if err != nil {
@@ -5182,10 +5176,7 @@ func (h Harness) runFinalReviewCycle(
 		if err := validateReviewOutcome(outcome); err != nil {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
 		}
-		override := strings.TrimSpace(outcome.ExactFilePolicyOverride)
-		policyOverridesExactFile := canOverrideExactFile && override != "" && strings.Contains(reviewAgent.Instructions, override)
-		reviewContext.ExactFileMismatch = exactFinding != nil && !policyOverridesExactFile
-		if reviewContext.ExactFileMismatch {
+		if exactFinding != nil {
 			if outcome.Status == "clean" {
 				outcome = reviewOutcome{}
 			}
@@ -5543,14 +5534,14 @@ type reviewPRMetadata struct {
 }
 
 type preparedReviewContext struct {
-	Selector                string
-	Metadata                reviewPRMetadata
-	Prompt                  string
-	Diff                    string
-	DraftPatch              *draftReviewPatch
-	Findings                map[string]githubutil.NativeReviewFinding
-	ExactFileMismatch       bool
-	GitHubTokenEnvSanitized bool
+	Selector                  string
+	Metadata                  reviewPRMetadata
+	Prompt                    string
+	Diff                      string
+	DraftPatch                *draftReviewPatch
+	Findings                  map[string]githubutil.NativeReviewFinding
+	OriginalExactFileMismatch bool
+	GitHubTokenEnvSanitized   bool
 }
 
 func (h Harness) buildReviewPromptContext(
@@ -5746,13 +5737,12 @@ type reviewFinding struct {
 }
 
 type reviewOutcome struct {
-	Status                  string          `json:"status"`
-	MergeReady              bool            `json:"mergeReady"`
-	Summary                 string          `json:"summary"`
-	Positives               []string        `json:"positives"`
-	Findings                []reviewFinding `json:"findings"`
-	VerifiedThreadIDs       []string        `json:"verifiedThreadIds,omitempty"`
-	ExactFilePolicyOverride string          `json:"exactFilePolicyOverride,omitempty"`
+	Status            string          `json:"status"`
+	MergeReady        bool            `json:"mergeReady"`
+	Summary           string          `json:"summary"`
+	Positives         []string        `json:"positives"`
+	Findings          []reviewFinding `json:"findings"`
+	VerifiedThreadIDs []string        `json:"verifiedThreadIds,omitempty"`
 }
 
 // Validate the verdict before publishing. An inspection failure has no code

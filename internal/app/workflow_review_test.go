@@ -212,6 +212,34 @@ func TestStandaloneFindingReviewReconcilesAmbiguousWrite(t *testing.T) {
 	}
 }
 
+func TestExactFileReviewReconcilesAmbiguousWrite(t *testing.T) {
+	t.Parallel()
+	api := reviewAPIStub{t: t, lostResponse: true, hideReview: true}
+	h := New(sessionRunnerFunc(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		if res, ok, err := api.handle(cmd); ok {
+			return res, err
+		}
+		return execx.Result{}, fmt.Errorf("unexpected command: %v", cmd.Args)
+	}))
+	h.Sleep = func(context.Context, time.Duration) error { return nil }
+	review := preparedReviewContext{
+		Metadata:                  reviewPRMetadata{URL: "https://github.com/acme/repo/pull/42", HeadRefOID: "abc123"},
+		OriginalExactFileMismatch: true,
+	}
+	runDir := t.TempDir()
+	clean := reviewOutcome{Status: "clean", MergeReady: true}
+	initial, err := h.publishSubmittedReview(t.Context(), config.Config{}, repoWorkspace{}, &review, runDir, 1, 1, clean, "clean", nil)
+	if err == nil || !strings.Contains(err.Error(), "waiting for acknowledged submitted review") {
+		t.Fatalf("initial publication = %v, want unacknowledged review", err)
+	}
+	api.hideReview = false
+	findings := reviewOutcome{Status: "findings", Findings: []reviewFinding{{Severity: "High", Path: "work.txt", Line: 1, Title: "Restore exact content"}}}
+	reconciled, err := h.publishSubmittedReview(t.Context(), config.Config{}, repoWorkspace{}, &review, runDir, 1, 1, findings, "findings", nil)
+	if err != nil || !reconciled.Clean() || reconciled.Marker != initial.Marker || reconciled.ReviewID != api.review.ID || api.posts != 1 {
+		t.Fatalf("retry changed the submitted review: posts=%d, receipt=%+v, err=%v", api.posts, reconciled, err)
+	}
+}
+
 func TestStandaloneReviewPublishesOnlyCodeVerdicts(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, output, wantError string }{
