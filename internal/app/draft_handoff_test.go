@@ -161,6 +161,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		generated    = "generated.txt"
 		reviewPolicy = "Require repaired output in work.txt and remove " + generated + "."
 		deletionTask = "Delete work.txt only."
+
+		policyFinding  = "Restore the exact file content specified in the captured review instructions"
+		policyOverride = "Replace work.txt with exactly the single line VERIFIED and a newline."
 	)
 	for _, tc := range []struct {
 		name, answer           string
@@ -217,6 +220,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactInitial           string
 		exactPrompt            string
 		exactWorkflow          bool
+		exactPolicy            bool
+		exactLater             bool
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
@@ -289,6 +294,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
 		{name: "repair exact task content with a second requirement before merge", answer: localSuccess, change: true,
 			repair: true, exactInitial: `{"status":"ok"}` + "\n", exactPrompt: exactTask + " Leave other files untouched.", delivery: true},
+		{name: "repair later exact file directive before merge", answer: localSuccess, change: true,
+			repair: true, exactInitial: "wrong\n", exactPrompt: "Write first.txt with exactly base followed by LF. " + exactTask,
+			exactLater: true, delivery: true},
+		{name: "repair original bytes that conflict with composed review policy", answer: localSuccess, change: true,
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: true, delivery: true},
+		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
+			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: true, delivery: true},
+		{name: "deliver composed review policy bytes with a single clean review", answer: localSuccess, change: true,
+			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: true, delivery: true},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
 		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
 		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
@@ -412,6 +426,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			git(seed, "add", "work.txt")
+			if tc.exactLater {
+				if err := os.WriteFile(filepath.Join(seed, "first.txt"), []byte("base\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				git(seed, "add", "first.txt")
+			}
 			git(seed, "commit", "-m", "base")
 			git(seed, "branch", branch)
 			git(seed, "push", remote, "main", branch)
@@ -484,6 +504,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantPostsAtResolution = 2
 				repairedLine = "JSON"
 				verifiedPatchLine = "+JSON"
+				if tc.exactPolicy {
+					repairedLine = "VERIFIED"
+					verifiedPatchLine = "+VERIFIED"
+				}
 			}
 			resolvedThreads := map[string]bool{}
 			advanceBase := func() {
@@ -702,8 +726,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "No fix available."}, nil
 					case tc.repair && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
+						wantFinding := exactFinding
+						if tc.exactPolicy {
+							wantFinding = policyFinding
+							if !strings.Contains(cmd.Stdin, policyOverride) {
+								t.Fatal("repair prompt lost the captured exact file override")
+							}
+						}
 						if tc.exactInitial != "" && (!draft || ready != 0 || merges != 0 || verifications != 0 ||
-							originalReview.Head != api.head || !strings.Contains(cmd.Stdin, exactFinding)) {
+							originalReview.Head != api.head || !strings.Contains(cmd.Stdin, wantFinding)) {
 							t.Fatal("exact requirement mismatch must produce a native finding before repair and block delivery")
 						}
 						if tc.policyRepair || tc.concurrentDelivery {
@@ -713,7 +744,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 							}
 							if tc.policyRepair {
-								for _, want := range []string{"Replace PENDING with VERIFIED", "Remove the unwanted generated file", generated + ":1"} {
+								for _, want := range []string{policyFinding, policyReview, "Remove the unwanted generated file", generated + ":1"} {
 									if !strings.Contains(cmd.Stdin, want) {
 										return execx.Result{}, fmt.Errorf("review repair prompt missing %q", want)
 									}
@@ -763,7 +794,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if !strings.Contains(cmd.Stdin, "+PENDING\n") || !strings.Contains(cmd.Stdin, "+++ b/"+generated) {
 									t.Fatal("first review must see PENDING and the unwanted file in the published diff")
 								}
-								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Replace PENDING with VERIFIED"},{"severity":"medium","path":"generated.txt","line":1,"title":"Remove the unwanted generated file"}]}`}, nil
+								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"medium","path":"generated.txt","line":1,"title":"Remove the unwanted generated file"}]}`}, nil
 							}
 							if strings.Contains(cmd.Stdin, "+PENDING\n") || strings.Contains(cmd.Stdin, "+++ b/"+generated) {
 								t.Fatal("unrepaired content reached the confirmation review")
@@ -775,10 +806,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									return execx.Result{}, fmt.Errorf("review prompt missing %q", want)
 								}
 							}
-							if tc.exactWorkflow && (!strings.Contains(cmd.Stdin, taskExtra) || !strings.Contains(cmd.Stdin, reviewExtra)) {
+							if (tc.exactWorkflow && (!strings.Contains(cmd.Stdin, taskExtra) || !strings.Contains(cmd.Stdin, reviewExtra))) ||
+								(tc.exactPolicy && !strings.Contains(cmd.Stdin, reviewExtra+"\n\n"+policyOverride)) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
-							if workBytes(api.head) != exactContent {
+							if workBytes(api.head) != repairedLine+"\n" {
 								outcome := struct {
 									reviewOutcome
 									Override string `json:"exactFilePolicyOverride,omitempty"`
@@ -1501,6 +1533,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				cfg.Prompt = policyTask
 				reviewInstructions = policyReview
 			}
+			defaultReviewInstructions := reviewInstructions
+			if tc.exactPolicy {
+				defaultReviewInstructions = reviewExtra
+				reviewInstructions = policyOverride
+			}
 			cfg.Draft = tc.keepDraft
 			cfg.RepoURL, cfg.TargetSubdir = repoURL, ""
 			cfg.GitHubIssue = &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, URL: "https://github.com/acme/repo/issues/17",
@@ -1544,8 +1581,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if tc.concurrentDelivery {
 					cfg.Prompt = "Write implemented to work.txt."
 					reviewInstructions = reviewPolicy
+					defaultReviewInstructions = reviewPolicy
 				}
-				delivery = newIssueDeliveryTestEngine(t, root, runner, passes, reviewInstructions, func(run workflow.Run) {
+				delivery = newIssueDeliveryTestEngine(t, root, runner, passes, defaultReviewInstructions, reviewInstructions, func(run workflow.Run) {
 					dispatches++
 					activation = run
 				})
@@ -2227,7 +2265,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if delivery != nil {
 				if tc.exactInitial != "" {
 					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" ||
-						reviewerRuns != wantReviews || watchReads != wantReviews || workBytes(api.head) != exactContent ||
+						reviewerRuns != wantReviews || watchReads != wantReviews || workBytes(api.head) != repairedLine+"\n" ||
 						git(remote, "rev-parse", branch) != api.head {
 						t.Fatalf("exact requirement did not deliver the expected reviewed head: policy=%+v, reads=%d, reviews=%d, head=%s", policy, watchReads, reviewerRuns, api.head)
 					}
@@ -2638,7 +2676,7 @@ rm -- work.txt
 func testLabeledIssueBatchAdmission(t *testing.T) {
 	root := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
-		engine := newIssueDeliveryTestEngine(t, root, nil, 1, "", nil)
+		engine := newIssueDeliveryTestEngine(t, root, nil, 1, "", "", nil)
 		doc, err := engine.Store.Load()
 		if err != nil {
 			t.Fatal(err)
@@ -2732,9 +2770,9 @@ func testLabeledIssueBatchAdmission(t *testing.T) {
 	})
 }
 
-func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, passes int, reviewInstructions string, submit func(workflow.Run)) *workflow.Engine {
+func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, passes int, defaultReviewInstructions, reviewInstructions string, submit func(workflow.Run)) *workflow.Engine {
 	t.Helper()
-	policy := workflow.ExecutionPolicy{ReviewCycles: passes, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy", Instructions: reviewInstructions}}
+	policy := workflow.ExecutionPolicy{ReviewCycles: passes, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy", Instructions: defaultReviewInstructions}}
 	definition := workflow.Definition{ID: "delivery", Name: "Delivery", Repository: "acme/repo", Enabled: true, IncludeBacklog: true,
 		Trigger: workflow.Trigger{Event: "issue.opened"}, Filters: workflow.Filters{Mode: "all"},
 		Task:  workflow.Task{Kind: "implement", Instructions: "Update work.txt.", IssueLinkMode: "reference"},
@@ -2761,7 +2799,7 @@ func TestSavedReviewRequiresSameBaseAndPatch(t *testing.T) {
 	dir := t.TempDir()
 	r := githubutil.ReviewReceipt{PRURL: "https://github.com/acme/repo/pull/1", Head: "head", Run: filepath.Base(dir), Pass: 1, ReviewID: 42, URL: "review", Result: json.RawMessage(cleanReviewOutput)}
 	patch := draftReviewPatch{commits: draftPatchCommits{Base: "base", Head: r.Head}, digest: sha256.Sum256([]byte("reviewed change"))}
-	key := reviewJournalKey(r, &patch, false)
+	key := reviewJournalKey(r, &patch, exactFileReviewUnchanged)
 	r.Marker = "<!-- agent00-review " + key + " -->"
 	if err := saveReviewJournal(filepath.Join(dir, "review-"+key+".receipt.json"), r); err != nil {
 		t.Fatal(err)

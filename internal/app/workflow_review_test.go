@@ -223,8 +223,8 @@ func TestExactFileReviewReconcilesAmbiguousWrite(t *testing.T) {
 	}))
 	h.Sleep = func(context.Context, time.Duration) error { return nil }
 	review := preparedReviewContext{
-		Metadata:                  reviewPRMetadata{URL: "https://github.com/acme/repo/pull/42", HeadRefOID: "abc123"},
-		OriginalExactFileMismatch: true,
+		Metadata:       reviewPRMetadata{URL: "https://github.com/acme/repo/pull/42", HeadRefOID: "abc123"},
+		ExactFileScope: exactFileReviewMismatch,
 	}
 	runDir := t.TempDir()
 	clean := reviewOutcome{Status: "clean", MergeReady: true}
@@ -237,6 +237,13 @@ func TestExactFileReviewReconcilesAmbiguousWrite(t *testing.T) {
 	reconciled, err := h.publishSubmittedReview(t.Context(), config.Config{}, repoWorkspace{}, &review, runDir, 1, 1, findings, "findings", nil)
 	if err != nil || !reconciled.Clean() || reconciled.Marker != initial.Marker || reconciled.ReviewID != api.review.ID || api.posts != 1 {
 		t.Fatalf("retry changed the submitted review: posts=%d, receipt=%+v, err=%v", api.posts, reconciled, err)
+	}
+
+	api.lostResponse = false
+	review.ExactFileScope = exactFileReviewExtended
+	extended, err := h.publishSubmittedReview(t.Context(), config.Config{}, repoWorkspace{}, &review, runDir, 1, 1, findings, "findings", nil)
+	if err != nil || extended.Clean() || extended.Marker == initial.Marker || extended.ReviewID != api.review.ID || api.posts != 2 {
+		t.Fatalf("extended check reused an obsolete verdict: posts=%d, receipt=%+v, err=%v", api.posts, extended, err)
 	}
 }
 

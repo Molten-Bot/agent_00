@@ -5081,14 +5081,14 @@ func (h Harness) runFinalReviewCycle(
 				return ExitPR, "review", err
 			}
 		}
-		var exactFinding *reviewFinding
+		var exactFindings []reviewFinding
 		if !multiRepo {
-			exactFinding, reviewContext.OriginalExactFileMismatch, err = h.exactFileFinding(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), reviewAgent.Instructions, cfg.TargetSubdir)
+			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), reviewAgent.Instructions, cfg.TargetSubdir)
 			if err != nil {
 				return ExitGit, "review", err
 			}
 		}
-		if !reviewContext.OriginalExactFileMismatch && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
+		if reviewContext.ExactFileScope == exactFileReviewUnchanged && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
 			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)
 			if err != nil {
@@ -5176,13 +5176,13 @@ func (h Harness) runFinalReviewCycle(
 		if err := validateReviewOutcome(outcome); err != nil {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
 		}
-		if exactFinding != nil {
+		if len(exactFindings) > 0 {
 			if outcome.Status == "clean" {
 				outcome = reviewOutcome{}
 			}
 			outcome.Status = "findings"
 			outcome.MergeReady = false
-			outcome.Findings = append([]reviewFinding{*exactFinding}, outcome.Findings...)
+			outcome.Findings = append(exactFindings, outcome.Findings...)
 		}
 
 		if pass > 1 {
@@ -5239,7 +5239,13 @@ func (h Harness) runFinalReviewCycle(
 		if err != nil {
 			return ExitGit, "git", err
 		}
-		fixPrompt := finalReviewFixPrompt(cfg.Prompt, *repo, outcome.Findings, pass, h.FinalReviewPasses)
+		fixInstructions := ""
+		if slices.ContainsFunc(exactFindings, func(finding reviewFinding) bool {
+			return finding.Title == exactFilePolicyFindingTitle
+		}) {
+			fixInstructions = reviewAgent.Instructions
+		}
+		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, outcome.Findings, pass, h.FinalReviewPasses)
 		fixInvocation := newAgentInvocationLogMetadata(runtime, "review_fix", pass, repo.RelDir, repo.RelDir, repo.RelDir)
 		if _, err := h.runCodexCapture(
 			ctx,
@@ -5459,7 +5465,7 @@ func finalReviewCommentBody(outcome reviewOutcome, pass, total int) string {
 	return truncateReviewCommentBody(marker + "\n" + conciseReviewCommentBody(outcome))
 }
 
-func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
+func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Automated review repair pass %d/%d.\n\n", pass, total)
 	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
@@ -5469,6 +5475,10 @@ func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
 	b.WriteString(indentedPromptBlock(originalPrompt, "(not available)"))
+	if strings.TrimSpace(reviewInstructions) != "" {
+		b.WriteString("\n\nCaptured review instructions for the isolated findings:\n")
+		b.WriteString(indentedPromptBlock(reviewInstructions, ""))
+	}
 	b.WriteString("\n\nPull request:\n")
 	b.WriteString("- URL: " + strings.TrimSpace(repo.PRURL) + "\n")
 	b.WriteString("- Head branch: " + strings.TrimSpace(repo.Branch) + "\n")
@@ -5534,14 +5544,14 @@ type reviewPRMetadata struct {
 }
 
 type preparedReviewContext struct {
-	Selector                  string
-	Metadata                  reviewPRMetadata
-	Prompt                    string
-	Diff                      string
-	DraftPatch                *draftReviewPatch
-	Findings                  map[string]githubutil.NativeReviewFinding
-	OriginalExactFileMismatch bool
-	GitHubTokenEnvSanitized   bool
+	Selector                string
+	Metadata                reviewPRMetadata
+	Prompt                  string
+	Diff                    string
+	DraftPatch              *draftReviewPatch
+	Findings                map[string]githubutil.NativeReviewFinding
+	ExactFileScope          exactFileReviewScope
+	GitHubTokenEnvSanitized bool
 }
 
 func (h Harness) buildReviewPromptContext(
