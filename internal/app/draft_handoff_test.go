@@ -736,21 +736,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									t.Fatalf("implementation prompt missing %q", want)
 								}
 							}
-							// Model the sandbox boundary for the scripted implementation only.
-							metadata := filepath.Join(cmd.Dir, ".git")
-							info, err := os.Stat(metadata)
-							if err != nil {
-								return execx.Result{}, err
-							}
-							if err := os.Chmod(metadata, info.Mode().Perm()&^0o222); err != nil {
-								return execx.Result{}, err
-							}
-							defer func() {
-								if err := os.Chmod(metadata, info.Mode().Perm()); err != nil {
-									t.Errorf("restore Git metadata permissions for publication: %v", err)
+							if os.Getenv("HARNESS_TEST_CODEX_SANDBOX") == "1" {
+								if err := runImplementationDeletionProbe(ctx, cmd); err != nil {
+									return execx.Result{}, err
 								}
-							}()
-							if err := os.Remove(filepath.Join(cmd.Dir, "work.txt")); err != nil {
+							} else if err := os.Remove(filepath.Join(cmd.Dir, "work.txt")); err != nil {
 								return execx.Result{}, err
 							}
 							if got := git(cmd.Dir, "diff", "--cached", "--name-status"); got != "" {
@@ -2296,6 +2286,32 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func runImplementationDeletionProbe(ctx context.Context, cmd execx.Command) error {
+	if len(cmd.Args) < 3 || !slices.Equal(cmd.Args[:3], []string{"exec", "--sandbox", "workspace-write"}) {
+		return fmt.Errorf("implementation did not request the workspace-write sandbox: %v", cmd.Args)
+	}
+	// Run the generated implementation policy without invoking a model.
+	cmd.Args = append([]string{"sandbox", "-c", `sandbox_mode="workspace-write"`}, cmd.Args[3:]...)
+	cmd.Args = append(cmd.Args, "--", "/bin/sh", "-eu", "-c", `
+if output=$(LC_ALL=C git update-index --force-remove -- work.txt 2>&1); then
+    echo "implementation sandbox allowed Git to write the index" >&2
+    exit 1
+fi
+case "$output" in
+    *"index.lock"*"Permission denied"*|*"index.lock"*"Read-only file system"*|*"index.lock"*"Operation not permitted"*) ;;
+    *) printf '%s\n' "$output" >&2; exit 1 ;;
+esac
+rm -- work.txt
+`)
+	cmd.Stdin = ""
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := (execx.OSRunner{}).Run(ctx, cmd); err != nil {
+		return fmt.Errorf("implementation deletion sandbox probe: %w", err)
+	}
+	return nil
 }
 
 func testLabeledIssueBatchAdmission(t *testing.T) {
