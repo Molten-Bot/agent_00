@@ -778,7 +778,12 @@
           return;
         }
       }
-      update({ locked: true, message: `Task queued (${body.request_id || "request accepted"}).` });
+      let message = `Task queued (${body.request_id || "request accepted"}).`;
+      if (body.status === "pending") {
+        if (body.retry_at) message += ` Next retry: ${new Date(body.retry_at).toLocaleString()}.`;
+        if (body.wait_reason) message += ` ${body.wait_reason}`;
+      }
+      update({ locked: true, message });
       track("github_issue_task_succeeded", analyticsParams);
     } catch (error) {
       if (error.status === 409 && error.body?.duplicate) {

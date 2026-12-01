@@ -1,12 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,6 +30,7 @@ import (
 )
 
 var draftHandoffTimingOutput = flag.String("draft-handoff-timing-output", "", "export the repaired issue handoff for the serve-mode timing test")
+var draftHandoffSnapshotProbe = flag.String("draft-handoff-snapshot-probe", "", "probe the task snapshot at each recovery transition")
 
 func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 	t.Parallel()
@@ -150,10 +153,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
 		generated    = "generated.txt"
 		reviewPolicy = "Require repaired output in work.txt and remove " + generated + "."
+		deletionTask = "Delete work.txt only."
 	)
 	for _, tc := range []struct {
 		name, answer           string
 		change                 bool
+		deleteFile             bool
 		agentErr               error
 		retry                  bool
 		metadataError          string
@@ -191,8 +196,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		advanceHeadOnRetry     bool
 		legacyCheckpoint       bool
 		baseMoved              bool
+		recoverBaseMetadata    bool
 		baseMovedAfterEvidence bool
 		publishedBaseMoved     bool
+		staleMergeableBase     bool
+		staleMergeableConflict bool
 		concurrentDelivery     bool
 		unknownMergeability    bool
 		deliveryRefresh        string
@@ -257,6 +265,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "deliver implementation worktree deletion", answer: "Draft handoff: " + draftHandoffStandard, change: true, deleteFile: true, delivery: true},
 		{name: "admit Easy review ahead of queued implementations", answer: localSuccess, change: true, delivery: true, reviewContention: true},
 		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
 		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
@@ -327,8 +336,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "verify complete large patch offline", answer: localSuccess, change: true, largePatch: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "PR base metadata lags the live ref", answer: localSuccess, change: true, baseMoved: true, wantExit: ExitPR,
 			wantEvidenceError: "waiting for pull request metadata to match the published draft"},
+		{name: "deliver after base metadata recovery", answer: localSuccess, change: true, delivery: true, repair: true,
+			recoverBaseMetadata: true, wantExit: ExitPR},
 		{name: "base changed during offline verification", answer: localSuccess, change: true, baseMovedAfterEvidence: true, wantExit: ExitPR},
 		{name: "published base moves while PR metadata is stale", answer: localSuccess, change: true, publishedBaseMoved: true},
+		{name: "ready an unchanged mergeable head with stale base metadata", answer: localSuccess, change: true, repair: true, staleMergeableBase: true},
+		{name: "merge with stale base metadata after another base move during write pacing", answer: localSuccess, change: true,
+			repair: true, staleMergeableBase: true, delivery: true, deliveryRefresh: "paced merge"},
+		{name: "block stale mergeability when the live pair conflicts", answer: localSuccess, change: true,
+			staleMergeableBase: true, staleMergeableConflict: true, wantExit: ExitPR,
+			wantEvidenceError: "waiting for pull request metadata to match the published draft"},
 		{name: "external merge at initial mergeability check", answer: localSuccess, change: true, mergedAtReview: "before"},
 		{name: "external merge during final review", answer: localSuccess, change: true, mergedAtReview: "during"},
 		{name: "external merge during repair CI", answer: localSuccess, change: true, repair: true, mergedAtReview: "repair checks"},
@@ -373,6 +390,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			git(seed, "branch", branch)
 			git(seed, "push", remote, "main", branch)
 			base := git(seed, "rev-parse", "HEAD")
+			initialBase := base
 
 			api := &reviewAPIStub{t: t}
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
@@ -400,11 +418,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var headBeforeRepair string
 			var merged, mergeChecksReady, refreshedDelivery bool
 			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
-				(tc.watchedWake && tc.repair) || tc.checkAuthOutage != ""
+				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != ""
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
 			var lastWait string
 			var draft, accepted, metadataRetry bool
+			var metadataRecovered bool
 			savedResume := ""
 			labels := []string{"existing label"}
 			assignees := []string{"creator"}
@@ -420,6 +439,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantPostsAtResolution := 3
 			repairedLine := "implemented with repair"
 			verifiedPatchLine := "+implemented"
+			if tc.deleteFile {
+				verifiedPatchLine = "+++ /dev/null\n@@ -1 +0,0 @@\n-base"
+			}
 			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" {
 				wantPostsAtResolution = 2
 			}
@@ -432,8 +454,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			resolvedThreads := map[string]bool{}
 			advanceBase := func() {
 				path := "concurrent.txt"
-				if tc.staleConflict == "conflicting" {
+				if tc.staleConflict == "conflicting" || tc.staleMergeableConflict {
 					path = "work.txt"
+				} else if tc.staleMergeableBase && retainedHead != "" {
+					path = "another-concurrent.txt"
 				}
 				if err := os.WriteFile(filepath.Join(seed, path), []byte("delivered concurrently\n"), 0o600); err != nil {
 					t.Fatal(err)
@@ -713,7 +737,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output"}]}`}, nil
 						}
-						if verifyThread {
+						if verifyThread && len(resolvedThreads) < len(threadIDs) {
 							for _, id := range threadIDs {
 								if !strings.Contains(cmd.Stdin, strconv.Quote(id)+":") || !strings.Contains(cmd.Stdin, "+"+repairedLine+"\n") {
 									t.Fatal("clean review must verify the original findings on the repaired head")
@@ -730,6 +754,24 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if !strings.Contains(cmd.Stdin, draftHandoffInstructions) {
 							t.Error("implementation prompt omitted draft handoff contract")
+						}
+						if tc.deleteFile {
+							for _, want := range []string{deletionTask, "Git metadata read-only", "`rm -- <path>`", "Do not use `git rm`", "modify Git's index", "The harness stages your edits and deletions"} {
+								if !strings.Contains(cmd.Stdin, want) {
+									t.Fatalf("implementation prompt missing %q", want)
+								}
+							}
+							if os.Getenv("HARNESS_TEST_CODEX_SANDBOX") == "1" {
+								if err := runImplementationDeletionProbe(ctx, cmd); err != nil {
+									return execx.Result{}, err
+								}
+							} else if err := os.Remove(filepath.Join(cmd.Dir, "work.txt")); err != nil {
+								return execx.Result{}, err
+							}
+							if got := git(cmd.Dir, "diff", "--cached", "--name-status"); got != "" {
+								t.Fatalf("implementation left staged changes: %q", got)
+							}
+							return execx.Result{Stdout: tc.answer}, nil
 						}
 						if tc.change {
 							content := "implemented\n"
@@ -760,6 +802,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					switch {
 					case args == "api repos/acme/repo/git/ref/heads/main":
 						published := git(remote, "rev-parse", "main")
+						// These cases model disagreement between Git and GitHub's
+						// live ref, which must still block review or verification.
+						if tc.baseMoved || tc.recoverBaseMetadata || tc.baseMovedAfterEvidence || tc.concurrentDelivery ||
+							tc.publishedBaseMoved || tc.queuedReviewBase || tc.staleConflict != "" {
+							published = liveBase
+						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"ref":"refs/heads/main","object":{"sha":%q}}`, published)}, nil
 					case strings.HasSuffix(args, "--json state,headRefOid,reviewDecision,baseRefName"):
 						return execx.Result{Stdout: fmt.Sprintf(`{"state":"OPEN","headRefOid":%q,"reviewDecision":null,"baseRefName":"main"}`, api.head)}, nil
@@ -797,10 +845,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if !hasGitHubCredential(cmd) {
 							return execx.Result{}, errors.New("private draft commit metadata requires authentication")
 						}
-						if tc.baseMoved && api.posts > 0 {
+						if (tc.baseMoved && api.posts > 0) || (tc.recoverBaseMetadata && api.posts == 2 && !metadataRecovered) {
 							liveBase = "different-base"
 						}
 						metadataBase, mergeable := liveBase, true
+						if tc.staleMergeableBase {
+							metadataBase = initialBase
+						}
 						if tc.conflictBaseCurrent && liveBase != base && api.head == retainedHead {
 							metadataBase, mergeable = base, false
 						}
@@ -1112,6 +1163,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							rollup = "[]"
 						}
 						if strings.Contains(args, "statusCheckRollup") && strings.Contains(args, "changedFiles,files") {
+							if tc.staleMergeableBase && evidenceReads == 0 {
+								advanceBase()
+							}
 							if tc.evidenceOutage && evidenceOutages < 3 {
 								evidenceOutages++
 								return execx.Result{Stderr: "Post https://api.github.com/graphql: unexpected EOF"}, errors.New("exit status 1")
@@ -1143,7 +1197,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								head = "new-head"
 							}
 							additions := 1
-							if tc.largePatch {
+							if tc.deleteFile {
+								additions = 0
+							} else if tc.largePatch {
 								additions = 5002
 							}
 							files := []string{fmt.Sprintf(`{"path":"work.txt","additions":%d,"deletions":1}`, additions)}
@@ -1366,6 +1422,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			cfg := sampleConfig()
 			reviewInstructions := ""
+			if tc.deleteFile {
+				cfg.Prompt = deletionTask
+			}
 			if tc.policyRepair {
 				cfg.Prompt = policyTask
 				reviewInstructions = policyReview
@@ -1374,6 +1433,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			cfg.RepoURL, cfg.TargetSubdir = repoURL, ""
 			cfg.GitHubIssue = &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, URL: "https://github.com/acme/repo/issues/17",
 				Claim: &config.GitHubIssueClaim{ID: "claim", Branch: branch, BaseBranch: "main", ExclusionLabel: "claimed", Attempt: 1}}
+			if tc.recoverBaseMetadata {
+				cfg.GitHubIssue.Claim.ID = strings.Repeat("a", 32)
+			}
 			if tc.metadataError != "" {
 				cfg.Workflow = &config.WorkflowRunConfig{ID: "route", EventID: "route-event", PRAssignee: "maintainer", PRLabels: []string{"tracking", "priority, high"}}
 			}
@@ -1463,6 +1525,27 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			timingAttempt := "attempt"
+			probe := func(state, outcome, status, failure string) *config.Config {
+				t.Helper()
+				if !tc.recoverBaseMetadata || *draftHandoffSnapshotProbe == "" {
+					return nil
+				}
+				record := localruntime.IssueClaimRecord{
+					Version: 2, ID: cfg.GitHubIssue.Claim.ID, RequestID: taskID, Run: cfg,
+					Phase: "submitted", State: state, Outcome: outcome, PRURL: prURL, RunError: failure,
+				}
+				switch state {
+				case "reserving":
+					record.Phase = "reserving"
+				case "queued":
+					record.Phase = "submitting"
+				}
+				line := status
+				if status == "start" {
+					line = fmt.Sprintf("task status=start request_id=%s pr_url=%s", taskID, prURL)
+				}
+				return probeDraftHandoffSnapshot(t, delivery.StatePath, record, line)
+			}
 			run := func(ctx context.Context) Result {
 				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now }, logTiming)
 				tasktiming.Accepted(timingCtx, now, now.Add(-time.Second))
@@ -1474,7 +1557,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					defer reviewContention.releaseWorkspace()
 				}
-				return h.Run(timingCtx, cfg)
+				result := h.Run(timingCtx, cfg)
+				if tc.recoverBaseMetadata && result.Err != nil {
+					result.LogWorkerError(taskID, "", func(format string, args ...any) {
+						probe("running", "", fmt.Sprintf(format, args...), "")
+					})
+				}
+				return result
 			}
 			wantImplementations := 1
 			if tc.implementationRetry {
@@ -1524,6 +1613,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			var result Result
 			if tc.fallbackCI == "" {
+				if tc.recoverBaseMetadata {
+					probe("running", "", "start", "")
+				}
 				result = run(t.Context())
 			} else {
 				h.GitHubCooldown = &githubutil.Cooldown{Logf: func(string, ...any) {}}
@@ -1578,7 +1670,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				t.Logf("%s workspace_wait_ms=%d codex_session_wait_ms=%d review_agent_ms=%d", reviewLatency, workspaceMS, sessionMS, reviewMS)
 			}
-			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread {
+			if tc.repair && tc.wantExit == ExitSuccess && tc.mergedAtReview == "" && !verifyThread && !tc.staleMergeableBase {
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
 				if err != nil {
 					t.Fatal(err)
@@ -1657,6 +1749,46 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if result.ReviewReceipt == nil || result.ReviewReceipt.Policy.FixPasses != 1 ||
 					result.ReviewReceipt.Policy.Complexity != "easy" || result.ReviewReceipt.Head != wait.Scope.Head {
 					t.Fatalf("recovery lost the repaired head or captured review policy: %+v", result)
+				}
+			}
+			if tc.recoverBaseMetadata {
+				if !errors.Is(result.Err, ErrDraftBaseMetadataPending) || result.PRURL != prURL || !draft || ready != 0 ||
+					repairs != 1 || api.posts != 2 || verifications != 0 {
+					t.Fatalf("expected a repaired draft waiting for metadata: %+v", result)
+				}
+				head := api.head
+				failure := result.Err.Error()
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeReviewPending, PRURL: prURL, Reason: failure}); err != nil {
+					t.Fatal(err)
+				}
+				if err := delivery.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				dispatched := probe("verifying", workflow.OutcomeReviewPending, "", failure)
+				metadataRecovered, liveBase = true, base
+				h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = true, accepted, savedRequirement
+				cfg.GitHubIssue.Claim.ID = strings.Repeat("b", 32)
+				cfg.GitHubIssue.Claim.Attempt++
+				cfg.Workflow.ResumePRURL = prURL
+				if dispatched != nil {
+					cfg.Workflow, cfg.GitHubIssue = dispatched.Workflow, dispatched.GitHubIssue
+					activation.ID = cfg.Workflow.EventID
+					delivery.Reconcile = func(id string) (string, error) {
+						if id == activation.ID {
+							return taskID, nil
+						}
+						return "", nil
+					}
+					if err := delivery.Tick(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				probe("running", "", "start", "")
+				result = run(t.Context())
+				if result.Err != nil || result.ReviewReceipt == nil || result.ReviewReceipt.Head != head ||
+					result.ReviewReceipt.Policy.FixPasses != 1 || result.ReviewReceipt.Pass != 2 ||
+					repairs != 1 || reviewerRuns != 2 || !result.PRVerificationPassed {
+					t.Fatalf("recovery lost the repaired head, review, or remaining budget: %+v", result)
 				}
 			}
 			if tc.watchedWake {
@@ -1752,7 +1884,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
-			if tc.wantExit != ExitSuccess && !tc.watchedWake && tc.checkAuthOutage == "" && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
+			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && tc.checkAuthOutage == "" && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
 			}
 			repairRetry := tc.repairHeadLag == 6
@@ -1900,7 +2032,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantReviews = 2
 			}
 			wantVerifications := 1
-			if tc.concurrentDelivery {
+			if tc.concurrentDelivery || tc.staleMergeableBase {
 				wantReviews = 3
 			}
 			if tc.publishedBaseMoved {
@@ -1978,6 +2110,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("base refresh changed head or skipped review: refresh=%t, metadata waits=%d, retained head=%s, reviews=%d, result=%+v",
 						refreshLogged, baseWaits, retainedHead, reviewerRuns, result)
 				}
+			}
+			if tc.deleteFile {
+				if head := git(remote, "rev-parse", branch); head != api.head {
+					t.Fatalf("published head = %s, reviewed head = %s", head, api.head)
+				}
+				if got := git(remote, "diff", "--name-status", base, api.head); got != "D\twork.txt" {
+					t.Fatalf("published diff = %q, want only the work.txt deletion", got)
+				}
+			}
+			if tc.staleMergeableBase && (!refreshLogged || baseWaits != 0 || retainedHead == "" ||
+				retainedHead != api.head || git(remote, "rev-parse", branch) != retainedHead || repairs != 1 ||
+				result.ReviewReceipt.ReviewID != 3 || result.ReviewReceipt.Pass != 2 || result.ReviewReceipt.Policy.FixPasses != 1) {
+				t.Fatalf("stale metadata changed the head or lost fresh review evidence: waits=%d, repairs=%d, result=%+v", baseWaits, repairs, result)
 			}
 			if tc.concurrentDelivery {
 				if got := git(remote, "ls-tree", "--name-only", headBeforeRepair, "generated.txt"); got != "generated.txt" {
@@ -2081,11 +2226,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Tick(t.Context()); err != nil || merges != 0 {
 					t.Fatalf("merge ran before GitHub reported passing checks: merges=%d, err=%v", merges, err)
 				}
-				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "" || (tc.watchedWake && tc.repair) || tc.checkAuthOutage != "") &&
+				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "" || (tc.watchedWake && tc.repair) || tc.staleMergeableBase || tc.checkAuthOutage != "") &&
 					(ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
 				}
-				if tc.policyRepair || tc.staleConflict != "" {
+				if tc.policyRepair || tc.staleConflict != "" || tc.staleMergeableBase {
 					runs, err := delivery.Runs()
 					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID || runs[0].PRURL != prURL {
 						t.Fatalf("repaired draft lost task %q before merge: runs=%+v, err=%v", taskID, runs, err)
@@ -2278,6 +2423,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
+				if tc.recoverBaseMetadata {
+					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || confirmedMerge.Run.RequestID != taskID {
+						t.Fatalf("metadata recovery lost its terminal app merge receipt: %+v", confirmedMerge)
+					}
+					probe(localruntime.IssueStateMerged, "completed", "", "")
+				}
 				if tc.policyRepair && !tc.queuedReviewBase {
 					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
 					if err != nil {
@@ -2329,6 +2480,66 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The app fixture owns the scripted GitHub and workflow state. The web test
+// reads each snapshot while this request holds the fixture at the transition.
+func probeDraftHandoffSnapshot(t *testing.T, statePath string, record localruntime.IssueClaimRecord, line string) *config.Config {
+	t.Helper()
+	body, err := json.Marshal(struct {
+		StatePath string
+		Record    localruntime.IssueClaimRecord
+		Line      string
+	}{statePath, record, line})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, *draftHandoffSnapshotProbe, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		var run config.Config
+		if err := json.NewDecoder(resp.Body).Decode(&run); err != nil {
+			t.Fatal(err)
+		}
+		return &run
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("snapshot probe returned %s", resp.Status)
+	}
+	return nil
+}
+
+func runImplementationDeletionProbe(ctx context.Context, cmd execx.Command) error {
+	if len(cmd.Args) < 3 || !slices.Equal(cmd.Args[:3], []string{"exec", "--sandbox", "workspace-write"}) {
+		return fmt.Errorf("implementation did not request the workspace-write sandbox: %v", cmd.Args)
+	}
+	// Run the generated implementation policy without invoking a model.
+	cmd.Args = append([]string{"sandbox", "-c", `sandbox_mode="workspace-write"`}, cmd.Args[3:]...)
+	cmd.Args = append(cmd.Args, "--", "/bin/sh", "-eu", "-c", `
+if output=$(LC_ALL=C git update-index --force-remove -- work.txt 2>&1); then
+    echo "implementation sandbox allowed Git to write the index" >&2
+    exit 1
+fi
+case "$output" in
+    *"index.lock"*"Permission denied"*|*"index.lock"*"Read-only file system"*|*"index.lock"*"Operation not permitted"*) ;;
+    *) printf '%s\n' "$output" >&2; exit 1 ;;
+esac
+rm -- work.txt
+`)
+	cmd.Stdin = ""
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := (execx.OSRunner{}).Run(ctx, cmd); err != nil {
+		return fmt.Errorf("implementation deletion sandbox probe: %w", err)
+	}
+	return nil
 }
 
 func testLabeledIssueBatchAdmission(t *testing.T) {

@@ -108,6 +108,7 @@ const (
 	maxReviewDiffStatChars           = 12000
 	maxReviewDiffPatchChars          = 30000
 	measuredQualityTargetInstruction = "When a task or review requires a test, coverage, lint, or quality target, first make underlying code or test changes and run the measurement. Add or raise the required gate only after the target passes. Keep an existing required gate; do not remove it merely to make validation pass. If the target cannot be met safely in this pass, report Failure and Error details instead of making gate-only changes."
+	worktreeEditInstruction          = "The runtime exposes Git metadata read-only. Edit files directly in the writable worktree and remove files using a filesystem operation such as `rm -- <path>` or your editing tool's file deletion. Do not use `git rm`, `git add`, or other commands that modify Git's index. The harness stages your edits and deletions after you return."
 	prTitleRemediationInstruction    = "If the failing check can only be fixed by changing the pull-request title, do not mutate the PR or report Failure. Put this exact plain-text directive as the final line of your response: PR title remediation: <replacement title>. The harness will apply it."
 	preserveIssueTitleInstruction    = "Preserve the GitHub issue title on the pull request. Fix failing checks without changing the pull-request title."
 	prTitleRemediationPrefix         = "PR title remediation:"
@@ -161,6 +162,12 @@ type Result struct {
 	PRVerificationPassed bool
 	// PRAlreadyMerged records a merge observed on GitHub for a successful run.
 	PRAlreadyMerged bool
+}
+
+// LogWorkerError emits the terminal worker event before the claim outcome is saved.
+func (r Result) LogWorkerError(requestID, prURLs string, logf func(string, ...any)) {
+	logf("task status=error request_id=%s exit_code=%d workspace=%s branch=%s pr_url=%s pr_urls=%s err=%q",
+		requestID, r.ExitCode, r.WorkspaceDir, r.Branch, r.PRURL, prURLs, r.Err)
 }
 
 // RepoResult captures outcome details for one repository in a run.
@@ -5435,9 +5442,9 @@ func finalReviewFixPrompt(originalPrompt string, repo repoWorkspace, findings []
 	var b strings.Builder
 	fmt.Fprintf(&b, "Automated review repair pass %d/%d.\n\n", pass, total)
 	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
-	b.WriteString("The runtime exposes Git metadata read-only. Do not merge, rebase, cherry-pick, commit, stage, reset, switch branches, or run any other command that writes `.git`; only edit working-tree files.\n")
-	b.WriteString("When a finding calls for deleting a file, remove it directly from the worktree using a filesystem operation such as `rm -- <path>` or your editing tool's file deletion. Do not use `git rm` or otherwise modify the index.\n")
-	b.WriteString("Run relevant local validation without weakening tests or checks or recreating generated files this pass removed. Leave edits and deletions unstaged. The harness stages, commits, and pushes repairs to the existing pull request.\n\n")
+	b.WriteString(worktreeEditInstruction + "\n")
+	b.WriteString("Do not merge, rebase, cherry-pick, commit, stage, reset, switch branches, or run any other command that writes `.git`.\n")
+	b.WriteString("Run relevant local validation without weakening tests or checks or recreating generated files this pass removed. The harness commits and pushes repairs to the existing pull request.\n\n")
 	b.WriteString(measuredQualityTargetInstruction + "\n\n")
 	b.WriteString("Original task prompt:\n")
 	b.WriteString(indentedPromptBlock(originalPrompt, "(not available)"))
@@ -10356,6 +10363,9 @@ func withCompletionGatePromptForMode(prompt string, implementation bool) string 
 
 	if !strings.Contains(base, measuredQualityTargetInstruction) {
 		base += "\n\n" + measuredQualityTargetInstruction
+	}
+	if !strings.Contains(base, worktreeEditInstruction) {
+		base += "\n\n" + worktreeEditInstruction
 	}
 	return failurefollowup.WithExecutionContract(withImplementationTargetGuard(base))
 }

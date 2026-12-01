@@ -37,6 +37,7 @@ You are working inside an existing repository. Solve the user's actual problem w
 ## Tool Use
 
 - Use the tools available in the environment to gather evidence before changing behavior.
+- The runtime exposes Git metadata read-only. Edit files directly in the writable worktree and remove files using a filesystem operation such as `rm -- <path>` or your editing tool's file deletion. Do not use `git rm`, `git add`, or other commands that modify Git's index. The harness stages your edits and deletions after you return.
 - Use `git` when helpful for status, diff, history, blame, branch context, and changed files.
 - Use `gh` when helpful for pull request context, review discussion, workflow status, or other GitHub metadata.
 - Verify repository state, auth, and command output instead of assuming them.
