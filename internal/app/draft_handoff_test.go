@@ -2609,22 +2609,32 @@ func testLabeledIssueBatchAdmission(t *testing.T) {
 			items[i].Labels = append(items[i].Labels, "ready")
 		}
 		batchStart := time.Now()
-		for range 2 {
-			if err := engine.Tick(t.Context()); err != nil {
+		for _, want := range [][]int{{9, 4, 11}, {9, 6, 5}, {9, 8, 10}} {
+			for range 2 {
+				if err := engine.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runs, err := engine.Runs()
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
-		runs, err := engine.Runs()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var reservations []int
-		for _, run := range runs {
-			reservations = append(reservations, run.Item.Number)
+			var reservations []int
+			for _, run := range runs {
+				reservations = append(reservations, run.Item.Number)
+				if run.Item.Number != 9 {
+					if err := engine.Complete(run.ID, workflow.Outcome{Status: "succeeded"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if !slices.Equal(reservations, want) {
+				t.Fatalf("reservations=%v, want %v", reservations, want)
+			}
 		}
 		want := []int{9, 4, 11, 6, 5, 8, 10}
-		if !slices.Equal(reservations, want) || !slices.Equal(workerStarts, want) || firstBatchStart.Sub(batchStart) != reservationDelay {
-			t.Fatalf("reservations=%v, worker starts=%v, first batch start=%v after scan; want %v starting after %v", reservations, workerStarts, firstBatchStart.Sub(batchStart), want, reservationDelay)
+		if !slices.Equal(workerStarts, want) || firstBatchStart.Sub(batchStart) != reservationDelay {
+			t.Fatalf("worker starts=%v, first batch start=%v after scan; want %v starting after %v", workerStarts, firstBatchStart.Sub(batchStart), want, reservationDelay)
 		}
 	})
 }

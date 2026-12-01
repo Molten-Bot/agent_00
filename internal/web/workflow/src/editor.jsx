@@ -42,7 +42,7 @@ import { ComplexitySlider } from "./complexity-slider.jsx";
 import { MergeMethodSlider } from "./merge-method-slider.jsx";
 import { ScheduleInterval } from "./schedule-interval.jsx";
 import { RepositoryPicker } from "./repository-picker.jsx";
-import { actionFailedEvent, events, newWorkflow, diagram, replaceDefinition, workflowTemplates, workflowSettings, incompleteWorkflow, automaticLayout } from "./model.js";
+import { actionFailedEvent, events, newWorkflow, diagram, replaceDefinition, workflowTemplates, workflowSettings, incompleteWorkflow, automaticLayout, defaultTaskCap } from "./model.js";
 const icons = {
   calendar: CalendarClock, json: FileJson, prompt: SquarePen, chat: MessageSquare, pullRequest: GitPullRequest, issue: CircleDot, repair: Wrench,
   repository: FolderGit2,
@@ -940,6 +940,13 @@ function Editor({ defaultComplexity, customEnabled }) {
           )}
         </div>
         <aside className="wf-inspector" aria-label="Step settings">
+          {current && (
+            <label className="wf-task-cap">
+              <span>Concurrent tasks <strong aria-hidden="true">{current.taskCap ?? defaultTaskCap}</strong></span>
+              <input type="range" min={1} max={64} step={1} value={current.taskCap ?? defaultTaskCap}
+                onChange={(event) => edit({ taskCap: event.target.valueAsNumber })} />
+            </label>
+          )}
           {current && <div className="wf-composition">
             <span className="wf-section-label">COMPOSE STEPS</span>
             {current.task.kind !== "review" && <Toggle label={defaultCycles ? "Custom review budget" : "Review step"} value={current.reviewCycles > 0} onChange={(enabled) => { updateReviewCycles(enabled ? defaultCycles || 1 : 0); setSelection(enabled || defaultCycles ? "review" : "task"); }} />}

@@ -167,6 +167,7 @@ func (w Definition) ExecutionPolicyHash() string {
 	w.Positions = nil
 	w.Name = ""
 	w.Enabled = false
+	w.TaskCap = nil // Admission changes do not invalidate captured execution policy.
 	return digest(w)
 }
 
@@ -187,6 +188,7 @@ type Run struct {
 	StartedAt     *time.Time       `json:"startedAt,omitempty"`
 	UpdatedAt     time.Time        `json:"updatedAt"`
 	GitHubRetryAt time.Time        `json:"githubRetryAt,omitzero"`
+	Input         *config.Config   `json:"input,omitempty"`
 
 	TimingWait     *tasktiming.Span `json:"timingWait,omitempty"`
 	MergeRequested bool             `json:"mergeRequested,omitempty"`
@@ -288,7 +290,11 @@ type Engine struct {
 	Allowed   func(string) bool
 	Fetch     func(context.Context, string, ScanNeeds) ([]Item, error)
 	Submit    func(context.Context, Run) (string, error)
-	Status    func(string) Outcome
+	// InputQueued publishes the task receipt while its input waits for capacity.
+	InputQueued func(Run)
+	Status      func(string) Outcome
+	// Reconcile looks for a worker binding. ErrIssueAdmissionPending means a
+	// durable issue claim still owns dispatch even without a worker.
 	Reconcile func(string) (string, error)
 	InspectPR func(context.Context, string, string) (Item, error)
 	Merge     func(context.Context, Run) error
@@ -319,7 +325,11 @@ var ErrIssueAdmissionPending = errors.New("waiting for issue claim recovery")
 
 var ErrActivationNotFound = errors.New("workflow activation not found")
 
+var ErrTaskCapReached = errors.New("workflow task cap reached; retry when a task completes")
+
 const awaitingReview = "awaiting_review"
+const pendingInput = "pending_input"
+const waitingForTaskCapacity = "Waiting for workflow task capacity"
 const externalMergeReason = "Pull request was merged externally"
 const observedIssueMergeReason = "Issue pull request merge observed"
 
@@ -706,9 +716,13 @@ func (e *Engine) Tick(ctx context.Context) error {
 			r := Run{ID: digest([]any{obsKey, fingerprint, old.Generation}), Workflow: w, Execution: d.DefaultExecution.compose(w), Item: i, Status: "dispatching", Reason: reason, StartedAt: &now, UpdatedAt: now}
 			reserved := false
 			err := e.transaction(func(current *State) error {
-				if current.busy(i) {
-					// Persist the highest observed attempt even when another repair
-					// for this run is active. A later successful rerun must not hide it.
+				admissionErr := e.checkTaskCap(current, w.ID)
+				if admissionErr != nil && !errors.Is(admissionErr, ErrTaskCapReached) {
+					return admissionErr
+				}
+				if admissionErr != nil || current.busy(i) {
+					// Keep deferred failures even if a later successful rerun
+					// removes the failure from the polling window.
 					if action {
 						current.Observations[obsKey] = old
 						r.Status = "pending_action"
@@ -773,12 +787,44 @@ func (s *State) run(id string) *Run {
 
 func (s *State) busy(item Item) bool {
 	for _, run := range s.Runs {
-		if run.Status != "pending_action" && run.Status != awaitingReview && !terminal(run.Status) && strings.EqualFold(run.Item.Repository, item.Repository) &&
+		if run.Status != "pending_action" && run.Status != pendingInput && run.Status != awaitingReview && !terminal(run.Status) && strings.EqualFold(run.Item.Repository, item.Repository) &&
 			run.Item.Number == item.Number && run.Item.ActionRunID == item.ActionRunID {
 			return true
 		}
 	}
 	return false
+}
+
+// checkTaskCap runs inside the journal transaction, before any worker or claim
+// is submitted. Read the saved cap so a scan or retry cannot use an older limit.
+func (e *Engine) checkTaskCap(s *State, workflowID string) error {
+	doc, err := e.Store.Load()
+	if err != nil {
+		return err
+	}
+	for _, w := range doc.Workflows {
+		if w.ID != workflowID {
+			continue
+		}
+		limit := w.taskLimit()
+		active := 0
+		for _, run := range s.Runs {
+			if run.Workflow.ID != workflowID || terminal(run.Status) || run.Status == "pending_action" || run.Status == pendingInput {
+				continue
+			}
+			// Parked review runs that need a new worker release their slot so
+			// a retry can reserve it. Pending automatic writeback still owns it.
+			if run.Status == awaitingReview && (run.Outcome == nil || run.Outcome.PendingReviewGate == nil) {
+				continue
+			}
+			active++
+			if active >= limit {
+				return ErrTaskCapReached
+			}
+		}
+		break
+	}
+	return nil
 }
 
 var errJournalUnchanged = errors.New("no workflow journal update")
@@ -812,6 +858,9 @@ func (e *Engine) submitReserved(ctx context.Context, r Run) error {
 	if err := e.finishSubmission(r.ID, request, submitErr); err != nil {
 		return err
 	}
+	if r.Input != nil && submitErr != nil {
+		e.logInputFailure(r, submitErr.Error())
+	}
 	if errors.Is(submitErr, ErrIssueAdmissionPending) {
 		return submitErr
 	}
@@ -826,6 +875,7 @@ func (e *Engine) finishSubmission(id, request string, submitErr error) error {
 			return ErrActivationNotFound
 		}
 		r.RequestID = request
+		r.Input = nil
 		r.UpdatedAt = e.now()
 		r.Status = "running"
 		if errors.Is(submitErr, ErrIssueAdmissionPending) {
@@ -1101,16 +1151,39 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		}
 		return finish()
 	}
-	if r.Status == "pending_action" {
-		if !active || !e.StillEnabled(r.Workflow) {
+	if r.Status == "pending_action" || r.Status == pendingInput {
+		if r.Status == pendingInput {
+			if e.InputQueued != nil {
+				e.InputQueued(r)
+			}
+			if !exists || r.Workflow.ExecutionPolicyHash() != w.ExecutionPolicyHash() {
+				r.Status, r.Reason = "failed", "Workflow changed before queued submission"
+				if err := finish(); err != nil {
+					return err
+				}
+				if !stale {
+					e.logInputFailure(r, r.Reason)
+				}
+				return nil
+			}
+			if !active {
+				return nil
+			}
+		} else if !active || !e.StillEnabled(r.Workflow) {
 			r.Status, r.Reason = "completed", "Workflow changed or was disabled before queued repair"
 			return finish()
 		}
 		reserved := false
 		if err := e.transaction(func(s *State) error {
 			current := s.run(r.ID)
-			if current == nil || current.Status != "pending_action" || s.busy(r.Item) {
+			if current == nil || current.Status != r.Status || (r.Input == nil && s.busy(r.Item)) {
 				return errJournalUnchanged
+			}
+			if err := e.checkTaskCap(s, r.Workflow.ID); err != nil {
+				if errors.Is(err, ErrTaskCapReached) {
+					return errJournalUnchanged
+				}
+				return err
 			}
 			current.Status = "dispatching"
 			current.UpdatedAt = e.now()
@@ -1126,16 +1199,33 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		return nil
 	}
 	if r.Status == "dispatching" || r.Status == "pending_issue" {
-		if r.RequestID == "" && e.Reconcile != nil {
+		if r.RequestID == "" && r.Input == nil && e.Reconcile != nil {
 			requestID, err := e.Reconcile(r.ID)
-			if err != nil {
+			if errors.Is(err, ErrIssueAdmissionPending) {
+				if r.Outcome == nil {
+					r.Reason = ErrIssueAdmissionPending.Error()
+					return finish()
+				}
+			} else if err != nil {
 				return fmt.Errorf("reconcile workflow activation %s: %w", r.ID, err)
 			}
 			r.RequestID = requestID
 		}
 		if r.RequestID == "" && r.Outcome == nil {
-			if r.Status == "dispatching" {
-				r.Reason = "Submission outcome unknown after restart; retained to prevent duplicate work"
+			if r.Status == "dispatching" || r.Status == "pending_issue" {
+				switch {
+				case r.Input != nil:
+					r.Status, r.Reason = pendingInput, waitingForTaskCapacity
+					if err := finish(); err != nil {
+						return err
+					}
+					e.RequestScan()
+					return nil
+				case e.Reconcile != nil:
+					// Keep the observed event consumed. With no worker or claim,
+					// the abandoned reservation must release its slot.
+					r.Status, r.Reason = "failed", "Submission interrupted before worker admission"
+				}
 			}
 			return finish()
 		}
@@ -1143,6 +1233,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Reason = "Issue claim recovered"
 		}
 		r.Status = "running"
+		r.Input = nil
 	}
 	if r.Status == "running" || r.hasFailedPendingReview() {
 		var o Outcome
@@ -1687,6 +1778,32 @@ func (e *Engine) ObserveIssueMerge(id, requestID, prURL string, mergedAt time.Ti
 	return err
 }
 
+// ReserveIssueAdmission ensures an interrupted initial submission owns a slot
+// before its durable claim resumes. Older claims can have a failed activation.
+func (e *Engine) ReserveIssueAdmission(eventID, workflowID string) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(eventID)
+		if r == nil {
+			return ErrActivationNotFound
+		}
+		if r.Workflow.ID != workflowID || r.Item.Kind != "issue" {
+			return fmt.Errorf("missing originating issue activation")
+		}
+		if r.Status == "pending_issue" || r.Status == "dispatching" {
+			return errJournalUnchanged
+		}
+		if r.Status != "failed" || r.RequestID != "" {
+			return fmt.Errorf("incompatible issue activation for admission")
+		}
+		if err := e.checkTaskCap(s, workflowID); err != nil {
+			return err
+		}
+		r.Status, r.Reason, r.Outcome = "pending_issue", "Waiting for issue claim recovery", nil
+		r.UpdatedAt = e.now()
+		return nil
+	})
+}
+
 // PrepareIssueRecovery reserves an activation with the original merge policy
 // before issue recovery enqueues a worker. For a retry, the caller has confirmed
 // that the prior worker stopped and that its claim can be retried.
@@ -1742,6 +1859,9 @@ func (e *Engine) PrepareIssueRecovery(workflowID, policy, eventID, retryOf strin
 			}
 			if s.busy(item) {
 				return fmt.Errorf("issue already has an active workflow run")
+			}
+			if err := e.checkTaskCap(s, workflowID); err != nil {
+				return err
 			}
 			if retired {
 				previous.closeTimingWait(e.TimingLog, now)

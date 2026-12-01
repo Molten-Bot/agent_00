@@ -80,14 +80,8 @@ func (s Server) submitInputWorkflow(ctx context.Context, body []byte, source str
 	if err := c.Validate(); err != nil {
 		return "", err
 	}
-	return s.Workflows.DispatchInput(ctx, w, func(run workflow.Run) (string, error) {
-		policy := run.ReviewPolicy()
-		c.Workflow = &config.WorkflowRunConfig{
-			ID: w.ID, Name: w.Name, EventID: run.ID, Instructions: c.Prompt,
-			DefaultApplied: true, ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent,
-			PRAssignee: w.Task.PRAssignee, PRLabels: w.Task.PRLabels, PolicyHash: w.ExecutionPolicyHash(),
-		}
-		data, err := json.Marshal(c)
+	return s.Workflows.DispatchInput(ctx, w, c, func(run workflow.Run) (string, error) {
+		data, err := json.Marshal(run.InputConfig(c))
 		if err != nil {
 			return "", err
 		}

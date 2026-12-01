@@ -491,6 +491,10 @@ func runServer(args []string) int {
 			time.Now().UTC().Unix(),
 			atomic.AddUint64(&localTaskSeq, 1),
 		)
+		input, _ := reqCtx.Value(workflowInputSubmission{}).(workflowInputSubmission)
+		if input.requestID != "" {
+			requestID = input.requestID
+		}
 		if issueWork != nil {
 			requestID = issueWork.record.RequestID
 			issueWork.cooldown = githubCooldown
@@ -514,6 +518,14 @@ func runServer(args []string) int {
 				return "", newDuplicateSubmissionError(duplicateOf, state)
 			}
 		}
+		if input.requestID != "" {
+			if err := workflowEngine.BindQueuedInput(runCfg.Workflow.EventID, requestID); err != nil {
+				if dedupeKey != "" {
+					localSubmitDeduper.Done(dedupeKey, requestID, "error")
+				}
+				return "", fmt.Errorf("record queued workflow admission: %w", err)
+			}
+		}
 		runCtx, cancelRun := context.WithCancelCause(ctx)
 		taskHandle := localTaskController.Register(requestID, cancelRun)
 		attempt := rand.Text()
@@ -526,7 +538,8 @@ func runServer(args []string) int {
 			daemonLogger("task status=queued request_id=%s action=retry_task", requestID)
 		}
 		if runConfigJSON, ok := marshalRunConfigJSON(runCfg); ok {
-			monitorBroker.RecordTaskRunConfigWithSource(requestID, runConfigJSON, taskStartSourceForSubmission(source, runCfg))
+			taskSource := stringsx.FirstNonEmpty(input.source, taskStartSourceForSubmission(source, runCfg))
+			monitorBroker.RecordTaskRunConfigWithSource(requestID, runConfigJSON, taskSource)
 		}
 
 		if runCfg.Workflow != nil && !runCfg.Workflow.IsDefaultExecution() && !runCfg.Workflow.DetachedReview && workflowEngine != nil {
@@ -1036,6 +1049,9 @@ func runServer(args []string) int {
 			}
 			recordLibraryUsage(runCfg)
 			task, _ := monitorBroker.Task(requestID)
+			if workflow.IsQueuedInputRequest(requestID) && task.Status == "pending" {
+				return "", fmt.Errorf("workflow submission is already queued")
+			}
 			resumePR := resumePublishedTask(task, &runCfg)
 			retryCapturedTask := runCfg.Workflow != nil && runCfg.GitHubIssue == nil &&
 				(task.Status == "error" || task.Status == "stopped")
