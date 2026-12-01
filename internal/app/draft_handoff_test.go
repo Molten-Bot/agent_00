@@ -151,6 +151,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
 		policyTask   = "Replace work.txt with exactly PENDING and a newline."
 		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
+		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
+		exactContent = "JSON\n"
+		exactFinding = "Replace the contents of work.txt with JSON followed by LF"
 		generated    = "generated.txt"
 		reviewPolicy = "Require repaired output in work.txt and remove " + generated + "."
 		deletionTask = "Delete work.txt only."
@@ -207,6 +210,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		mergedAtReview         string
 		repair                 bool
 		policyRepair           bool
+		exactInitial           string
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
@@ -277,6 +281,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
+		{name: "repair exact task content before merge", answer: localSuccess, change: true, repair: true, exactInitial: `{"status":"ok"}` + "\n", delivery: true},
+		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
+		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true, exactInitial: exactContent, delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
@@ -380,6 +387,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				return strings.TrimSpace(res.Stdout)
 			}
+			workBytes := func(head string) string {
+				t.Helper()
+				res, err := (execx.OSRunner{}).Run(t.Context(), gitCommand(remote, "show", head+":work.txt"))
+				if err != nil {
+					t.Fatalf("read work.txt at %s: %v", head, err)
+				}
+				return res.Stdout
+			}
 			git(root, "init", "--bare", "-b", "main", remote)
 			git(seed, "init", "-b", "main")
 			if err := os.WriteFile(filepath.Join(seed, "work.txt"), []byte("base\n"), 0o600); err != nil {
@@ -418,7 +433,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var headBeforeRepair string
 			var merged, mergeChecksReady, refreshedDelivery bool
 			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
-				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != ""
+				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" || (tc.exactInitial != "" && tc.repair)
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
 			var lastWait string
@@ -450,6 +465,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantPostsAtResolution = 2
 				repairedLine = "VERIFIED"
 				verifiedPatchLine = "+VERIFIED"
+			}
+			if tc.exactInitial != "" {
+				wantPostsAtResolution = 2
+				repairedLine = "JSON"
+				verifiedPatchLine = "+JSON"
 			}
 			resolvedThreads := map[string]bool{}
 			advanceBase := func() {
@@ -668,6 +688,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "No fix available."}, nil
 					case tc.repair && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
+						if tc.exactInitial != "" && (!draft || ready != 0 || merges != 0 || verifications != 0 ||
+							originalReview.Head != api.head || !strings.Contains(cmd.Stdin, exactFinding)) {
+							t.Fatal("exact requirement mismatch must produce a native finding before repair and block delivery")
+						}
 						if tc.policyRepair || tc.concurrentDelivery {
 							for _, want := range []string{"findings take precedence over the original task prompt", "using a filesystem operation such as `rm -- <path>`", "Do not use `git rm`", "The harness stages"} {
 								if !strings.Contains(cmd.Stdin, want) {
@@ -731,7 +755,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("unrepaired content reached the confirmation review")
 							}
 						}
-						if tc.findings || tc.repairStillHasFindings || (tc.repair && reviewerRuns == 1) {
+						if tc.exactInitial != "" {
+							for _, want := range []string{exactTask, "compare the required bytes with the committed bytes", "report material mismatches as actionable findings"} {
+								if !strings.Contains(cmd.Stdin, want) {
+									return execx.Result{}, fmt.Errorf("review prompt missing %q", want)
+								}
+							}
+							if workBytes(api.head) != exactContent {
+								data, err := json.Marshal(reviewOutcome{Status: "findings", Findings: []reviewFinding{
+									{Severity: "Medium", Path: "work.txt", Line: 1, Title: exactFinding},
+								}})
+								return execx.Result{Stdout: string(data)}, err
+							}
+						}
+						if tc.findings || tc.repairStillHasFindings || (tc.repair && tc.exactInitial == "" && reviewerRuns == 1) {
 							if tc.concurrentDelivery {
 								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output","body":"Correct the output and remove generated.txt directly from the worktree."}]}`}, nil
 							}
@@ -775,6 +812,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if tc.change {
 							content := "implemented\n"
+							if tc.exactInitial != "" {
+								content = tc.exactInitial
+							}
 							if tc.policyRepair {
 								if !strings.Contains(cmd.Stdin, policyTask) {
 									t.Fatal("implementation missed its original task")
@@ -1425,6 +1465,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.deleteFile {
 				cfg.Prompt = deletionTask
 			}
+			if tc.exactInitial != "" {
+				cfg.Prompt = exactTask
+			}
 			if tc.policyRepair {
 				cfg.Prompt = policyTask
 				reviewInstructions = policyReview
@@ -1466,7 +1509,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry {
+				if tc.repair || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -2150,6 +2193,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			if delivery != nil {
+				if tc.exactInitial != "" {
+					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" ||
+						reviewerRuns != wantReviews || watchReads != wantReviews || workBytes(api.head) != exactContent ||
+						git(remote, "rev-parse", branch) != api.head {
+						t.Fatalf("exact requirement did not deliver the expected reviewed head: policy=%+v, reads=%d, reviews=%d, head=%s", policy, watchReads, reviewerRuns, api.head)
+					}
+					if tc.repair && (originalReview.Head == api.head || workBytes(originalReview.Head) != tc.exactInitial) {
+						t.Fatal("repair must publish a new head after finding the mismatch on the original head")
+					}
+					if !tc.repair && repairs != 0 {
+						t.Fatal("correct bytes must pass without repair")
+					}
+				}
 				if tc.repair && (repairs != 1 || reviewerRuns != wantReviews || result.ReviewReceipt.Pass != 2 ||
 					(tc.watchedWake && result.ReviewReceipt.Policy.FixPasses != 1)) {
 					t.Fatalf("repair continuation lost its fix budget: repairs=%d, reviews=%d, receipt=%+v", repairs, reviewerRuns, result.ReviewReceipt)
