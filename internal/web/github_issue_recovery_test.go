@@ -3300,7 +3300,11 @@ func TestIssueRecoveryRecordsReleaseWithoutMergeTimestamp(t *testing.T) {
 			s.Broker.RecordTaskRunConfig(record.RequestID, []byte(`{}`))
 			s.Broker.IngestLog("task status=error request_id=" + record.RequestID + " pr_url=" + record.PRURL)
 			cleanups := 0
-			s.CloseTask = func(_ context.Context, requestID string) error {
+			s.CloseTask = func(context.Context, string) error {
+				t.Fatal("merge invoked explicit close cleanup")
+				return nil
+			}
+			s.CleanupMergedTask = func(_ context.Context, requestID string) error {
 				if requestID != record.RequestID {
 					t.Fatalf("cleanup targeted another task: %s", requestID)
 				}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
+	"github.com/Molten-Bot/agent_00/internal/web"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
@@ -353,4 +354,72 @@ func (m *taskLogMirror) removeTaskTranscripts(dir string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func configureTaskCleanup(server *web.Server, persistentLogs *taskLogMirror, localTaskController *localTaskController, recheckQueue func()) {
+	issueClaims, daemonLogger := server.IssueClaims, server.Logf
+	cleanupTaskLogs := func(ctx context.Context, requestID string, automatic bool) error {
+		if automatic {
+			// The monitor can see a merge before the worker archives its evidence.
+			if err := localTaskController.waitForCompletion(ctx, requestID); err != nil {
+				return err
+			}
+		}
+		records, err := issueClaims.List()
+		if err != nil {
+			return err
+		}
+		record := latestClaimForTask(records, requestID)
+		if record.ID != "" && !record.Fulfilled() {
+			return fmt.Errorf("unresolved issue evidence is retained; resolve or explicitly abandon the issue before deleting it")
+		}
+		if automatic {
+			if retainMergedIssueLogs(record) {
+				return nil
+			}
+			retain, err := retainMergedReviewLogs(filepath.Dir(issueClaims.Root), requestID)
+			if err != nil || retain {
+				return err
+			}
+		}
+		var errs []error
+
+		logDir, ok := taskLogDir(persistentLogs.rootDir, requestID)
+		workspaceDir := ""
+		if ok {
+			workspaceDir = taskWorkspaceDirFromLogDir(logDir, requestID)
+			var removeErr error
+			if automatic {
+				removeErr = persistentLogs.removeTaskTranscripts(logDir)
+			} else {
+				removeErr = os.RemoveAll(logDir)
+			}
+			if err := removeErr; err != nil {
+				errs = append(errs, fmt.Errorf("remove task log dir %s: %w", logDir, err))
+			} else {
+				daemonLogger("task status=ok action=task_close_cleanup request_id=%s log_dir=%s", requestID, logDir)
+			}
+		}
+
+		if workspaceDir != "" {
+			switch removed, removeErr := removeManagedWorkspaceDir(workspaceDir); {
+			case removeErr != nil:
+				errs = append(errs, removeErr)
+			case removed:
+				daemonLogger("task status=ok action=task_close_cleanup request_id=%s workspace_dir=%s", requestID, workspaceDir)
+				recheckQueue()
+			default:
+				daemonLogger("task status=warn action=skip_workspace_cleanup request_id=%s workspace_dir=%s", requestID, workspaceDir)
+			}
+		}
+
+		return errors.Join(errs...)
+	}
+	server.LoadTaskTiming = persistentLogs.TaskTiming
+	server.CloseTask = func(ctx context.Context, requestID string) error {
+		return cleanupTaskLogs(ctx, requestID, false)
+	}
+	server.CleanupMergedTask = func(ctx context.Context, requestID string) error {
+		return cleanupTaskLogs(ctx, requestID, true)
+	}
 }

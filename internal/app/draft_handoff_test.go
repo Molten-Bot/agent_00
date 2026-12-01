@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,8 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
+
+var draftHandoffTimingOutput = flag.String("draft-handoff-timing-output", "", "export the repaired issue handoff for the serve-mode timing test")
 
 func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 	t.Parallel()
@@ -437,7 +440,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				})
 			}
 			now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+			reportedMergeAt := time.Now().UTC().Format(time.RFC3339)
 			var timing strings.Builder
+			logTiming := func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) }
 			var greenAt time.Time
 			var reviewLatency string
 			var reviewContention *draftReviewContention
@@ -753,7 +758,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if !merged {
 							return execx.Result{Stdout: `{"state":"OPEN","autoMergeRequest":null,"mergeQueueEntry":null}`}, nil
 						}
-						return execx.Result{Stdout: `{"state":"MERGED","mergedAt":"2026-11-25T12:00:00Z"}`}, nil
+						return execx.Result{Stdout: fmt.Sprintf(`{"state":"MERGED","mergedAt":%q}`, reportedMergeAt)}, nil
 					case tc.delivery && strings.HasPrefix(args, "api --method PUT repos/acme/repo/pulls/42/merge "):
 						if tc.deliveryRefresh == "rejected merge" && !refreshedDelivery {
 							advanceBase()
@@ -1104,7 +1109,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						if merged {
-							fileEvidence += `,"mergedAt":"2026-11-25T12:00:00Z"`
+							fileEvidence += fmt.Sprintf(`,"mergedAt":%q`, reportedMergeAt)
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
 					case strings.Contains(args, "api repos/acme/repo/pulls?") && api.head != "":
@@ -1309,6 +1314,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var delivery *workflow.Engine
 			var activation workflow.Run
 			var terminalDelivery workflow.Run
+			var confirmedMerge struct {
+				Run    workflow.Run
+				PR     workflow.Item
+				ByApp  bool
+				Timing string
+			}
 			var dispatches, mergeReceipts int
 			receiptWriteErr := errors.New("temporary issue claim write failure")
 			if tc.delivery {
@@ -1326,6 +1337,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					dispatches++
 					activation = run
 				})
+				delivery.TimingLog = logTiming
 				delivery.RecordIssueMerge = func(run workflow.Run, pr workflow.Item, byApp bool) error {
 					mergeReceipts++
 					requestID := taskID
@@ -1344,6 +1356,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if tc.separatePRWorkflow && mergeReceipts == 1 {
 						return receiptWriteErr
 					}
+					confirmedMerge.Run, confirmedMerge.PR, confirmedMerge.ByApp = run, pr, byApp
 					return nil
 				}
 				if tc.separatePRWorkflow {
@@ -1373,8 +1386,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			timingAttempt := "attempt"
 			run := func(ctx context.Context) Result {
-				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now },
-					func(format string, args ...any) { fmt.Fprintf(&timing, format+"\n", args...) })
+				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now }, logTiming)
+				tasktiming.Accepted(timingCtx, now, now.Add(-time.Second))
 				tasktiming.Set(timingCtx, tasktiming.App)
 				defer tasktiming.Set(timingCtx, "")
 				if tc.reviewContention {
@@ -1402,6 +1415,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					Fetch: delivery.Fetch, Submit: delivery.Submit, Status: delivery.Status,
 					InspectPR: delivery.InspectPR, InspectPRState: delivery.InspectPRState, Merge: delivery.Merge,
 					CheckReviewBase: delivery.CheckReviewBase, FinishReview: delivery.FinishReview, RecordIssueMerge: delivery.RecordIssueMerge,
+					TimingLog: delivery.TimingLog,
 					RecordMerge: func(run workflow.Run, _ time.Time) error {
 						terminalDelivery = run
 						return nil
@@ -1491,7 +1505,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				order := []tasktiming.Stage{tasktiming.Implementation, tasktiming.Publication, tasktiming.Checks,
+				order := []tasktiming.Stage{tasktiming.IssueAdmission, tasktiming.Implementation, tasktiming.Publication, tasktiming.Checks,
 					tasktiming.Review, tasktiming.Repair, tasktiming.Publication, tasktiming.Checks, tasktiming.Review,
 					tasktiming.Verification, tasktiming.Checks, tasktiming.Verification, tasktiming.Ready}
 				next := 0
@@ -2070,6 +2084,27 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.policyRepair && !tc.queuedReviewBase {
+					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.ContainsFunc(spans, func(span tasktiming.Span) bool {
+						return span.Stage == tasktiming.Merge && span.EndedAt != nil && span.WallMS != nil
+					}) {
+						t.Fatalf("confirmed merge missing completed timing span:\n%s", timing.String())
+					}
+					if *draftHandoffTimingOutput != "" {
+						confirmedMerge.Timing = timing.String()
+						body, err := json.Marshal(confirmedMerge)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(*draftHandoffTimingOutput, body, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
 				if tc.separatePRWorkflow && (terminalDelivery.ID != activation.ID || terminalDelivery.Status != "merged" ||
 					(terminalDelivery.Reason == "Pull request merged") == tc.operatorMerge) {
