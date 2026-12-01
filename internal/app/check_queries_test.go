@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,6 +131,34 @@ func TestCheckQueryKeepsConfirmedFailureDistinctFromUnavailable(t *testing.T) {
 	snapshot, parseErr := latestCheckSnapshotFromText(result.Stdout)
 	if parseErr != nil || !snapshot.HasFailures || !errors.Is(err, failure) || errors.Is(err, ErrChecksUnavailable) {
 		t.Fatalf("got snapshot=%+v query error=%v parse error=%v", snapshot, err, parseErr)
+	}
+}
+
+func TestCheckQueryFailsOnUnauthorizedRecoveryRead(t *testing.T) {
+	t.Parallel()
+	cmd := prStateViewCommand("/repo", "https://github.com/acme/repo/pull/42", "statusCheckRollup", "id", "mergeable")
+	cmd.Env = []string{"GH_CONFIG_DIR=/offline-test", "GH_PROMPT_DISABLED=1"}
+	probe := ghCommand(cmd.Dir, "api", "user", "--jq", ".login // empty")
+	queryErr := errors.New("exit status 1")
+	unauthorized := expectedRun{cmd: cmd, res: execx.Result{Stderr: "HTTP 401: Bad credentials"}, err: queryErr}
+	runner := &fakeRunner{t: t, exps: []expectedRun{
+		{cmd: cmd, res: execx.Result{Stderr: "HTTP 503: Service Unavailable"}, err: queryErr},
+		unauthorized,
+		{cmd: probe, res: execx.Result{Stdout: "test-user"}},
+		unauthorized,
+	}}
+	h := New(runner)
+	h.ResumeIssueWorkspace = true
+	h.Sleep = func(context.Context, time.Duration) error { return nil }
+	if _, err := h.runCheckQuery(t.Context(), "checks", cmd, checkQueryTimeout); !errors.Is(err, ErrChecksUnavailable) {
+		t.Fatalf("401 during outage with valid login = %v, want checks unavailable", err)
+	}
+	if !slices.Equal(runner.calls[2].Env, runner.calls[1].Env) {
+		t.Fatal("probe used a different environment from the failed query")
+	}
+	if _, err := h.runCheckQuery(t.Context(), "checks", cmd, checkQueryTimeout); !errors.Is(err, errCheckQueryAuthRequired) ||
+		errors.Is(err, ErrChecksUnavailable) || len(runner.exps) != 0 {
+		t.Fatalf("persistent 401 must fail closed with an authentication error: %v, remaining commands=%d", err, len(runner.exps))
 	}
 }
 

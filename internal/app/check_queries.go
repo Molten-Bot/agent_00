@@ -20,6 +20,8 @@ import (
 var ErrChecksUnavailable = errors.New("waiting for GitHub check verification")
 
 var errCheckHeadMismatch = fmt.Errorf("%w: pull request head changed or is still propagating", ErrChecksUnavailable)
+var errCheckQueryUnauthorized = fmt.Errorf("%w: GitHub check query returned HTTP 401 during an outage", ErrChecksUnavailable)
+var errCheckQueryAuthRequired = errors.New("refresh GitHub authentication to read pull request checks")
 
 const checkQueryTimeout = 30 * time.Second
 
@@ -72,6 +74,9 @@ func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, 
 		}
 		state, err := queries.readCheckPRState(ctx, stateCmd)
 		if err != nil {
+			if errors.Is(err, errCheckQueryAuthRequired) {
+				return err
+			}
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}
 		if err := checkPRMatches(state, repo, head); err != nil {
@@ -79,6 +84,9 @@ func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, 
 		}
 		checks, err := queries.readPRCheckRollup(ctx, repo, state.ID, head)
 		if err != nil {
+			if errors.Is(err, errCheckQueryAuthRequired) {
+				return err
+			}
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}
 		for _, check := range checks {
@@ -147,7 +155,22 @@ func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Comm
 			// outlive this worker's entire check budget.
 			return res, fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}
-		if err == nil || !IsTransientGitHubReadError(fmt.Errorf("%w: %s", err, res.Stderr)) {
+		if err == nil {
+			return res, err
+		}
+		queryErr := fmt.Errorf("%w: %s", err, res.Stderr)
+		if strings.Contains(strings.ToLower(queryErr.Error()), "http 401") {
+			// Only a 401 preceded by a transient failure in this retry batch
+			// qualifies for recovery. A fresh batch that starts with 401 fails.
+			if h.ResumeIssueWorkspace && (phase == "checks" || phase == "pr_verification") {
+				if attempt > 0 {
+					return res, h.confirmCheckQueryAuthentication(ctx, phase, cmd, queryErr)
+				}
+				return res, fmt.Errorf("%w: %w", errCheckQueryAuthRequired, queryErr)
+			}
+			return res, err
+		}
+		if !IsTransientGitHubReadError(queryErr) {
 			return res, err
 		}
 		if attempt == 2 {
@@ -159,6 +182,32 @@ func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Comm
 			return res, err
 		}
 	}
+}
+
+func (h Harness) confirmCheckQueryAuthentication(ctx context.Context, phase string, cmd execx.Command, queryErr error) error {
+	// Use the check's credential environment and bypass the identity cache.
+	probe := ghCommand(cmd.Dir, "api", "user", "--jq", ".login // empty")
+	probe.Env = cmd.Env
+	probeCtx, cancel := context.WithTimeout(ctx, checkQueryTimeout)
+	defer cancel()
+	res, err := h.GitHubCooldown.Run(githubutil.WithCaller(probeCtx, "worker_checks"), checkQueryRunner{h, phase}, probe, false)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err == nil && strings.TrimSpace(res.Stdout) != "" {
+		return fmt.Errorf("%w; GitHub login is still valid", errCheckQueryUnauthorized)
+	}
+	var rate *githubutil.RateLimitError
+	if errors.As(err, &rate) {
+		return fmt.Errorf("%w: %w", errCheckQueryUnauthorized, rate)
+	}
+	if isGitHubAuthFailure(res, err) {
+		return fmt.Errorf("%w: GitHub also rejected the login probe: %w", errCheckQueryAuthRequired, queryErr)
+	}
+	if err != nil {
+		return fmt.Errorf("could not verify GitHub login after a check query returned HTTP 401: %w", err)
+	}
+	return fmt.Errorf("could not verify GitHub login after a check query returned HTTP 401: empty login response")
 }
 
 func (h Harness) loadCheckPRState(ctx context.Context, repoDir, prURL string) (prStateView, error) {

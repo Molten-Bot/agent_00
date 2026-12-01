@@ -1604,6 +1604,7 @@ checkHeadAttempt:
 		// Check propagation and execution share one timing sample for this head.
 		poll := newCheckPoll("checks", repo.PRURL)
 		if repo.IssueClaimBranch {
+			poll.head = checkHead
 			poll.watched = make(map[string]bool)
 			if scope := h.IssueWatchedChecks; scope != nil && scope.Head == checkHead && repo.PRURL == h.IssueChecksPRURL {
 				for _, name := range scope.Names {
@@ -1659,7 +1660,7 @@ checkHeadAttempt:
 						return ExitSuccess, "", nil
 					}
 				} else {
-					if errors.Is(requiredErr, ErrChecksUnavailable) {
+					if errors.Is(requiredErr, ErrChecksUnavailable) || errors.Is(requiredErr, errCheckQueryAuthRequired) {
 						return ExitPR, "checks", requiredErr
 					}
 					h.logf(
@@ -1714,6 +1715,9 @@ checkHeadAttempt:
 					scope = slices.Sorted(maps.Keys(poll.watched))
 				}
 				timedOutChecksPassing, timedOutChecksSummary, timedOutChecksErr := h.latestChecksAreAllPassing(ctx, *repo, false, checkHead, scope...)
+				if errors.Is(timedOutChecksErr, errCheckQueryAuthRequired) {
+					return ExitPR, "checks", timedOutChecksErr
+				}
 				var wait *WatchedChecksWait
 				if errors.As(timedOutChecksErr, &wait) {
 					return ExitPR, "checks", wait
@@ -1773,7 +1777,7 @@ checkHeadAttempt:
 						return ExitSuccess, "", nil
 					}
 				} else {
-					if errors.Is(reconcileErr, ErrChecksUnavailable) {
+					if errors.Is(reconcileErr, ErrChecksUnavailable) || errors.Is(reconcileErr, errCheckQueryAuthRequired) {
 						return ExitPR, "checks", reconcileErr
 					}
 					h.logf(
@@ -1855,7 +1859,7 @@ checkHeadAttempt:
 				case errors.Is(dispatchErr, githubutil.ErrReviewInterrupted):
 					h.recordObservedMerge(repo)
 					return ExitSuccess, "", nil
-				case errors.Is(dispatchErr, ErrChecksUnavailable) || ctx.Err() != nil:
+				case errors.Is(dispatchErr, ErrChecksUnavailable) || errors.Is(dispatchErr, errCheckQueryAuthRequired) || ctx.Err() != nil:
 					return ExitPR, "checks", dispatchErr
 				case dispatchErr != nil:
 					h.logf(
@@ -1894,7 +1898,7 @@ checkHeadAttempt:
 						return ExitSuccess, "", nil
 					}
 				} else {
-					if errors.Is(requiredErr, ErrChecksUnavailable) {
+					if errors.Is(requiredErr, ErrChecksUnavailable) || errors.Is(requiredErr, errCheckQueryAuthRequired) {
 						return ExitPR, "checks", requiredErr
 					}
 					h.logf(
@@ -1921,7 +1925,7 @@ checkHeadAttempt:
 						return ExitSuccess, "", nil
 					}
 				} else {
-					if errors.Is(reconcileErr, ErrChecksUnavailable) {
+					if errors.Is(reconcileErr, ErrChecksUnavailable) || errors.Is(reconcileErr, errCheckQueryAuthRequired) {
 						return ExitPR, "checks", reconcileErr
 					}
 					h.logf(
@@ -6539,6 +6543,12 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 	var lastPending execx.Result
 	for firstPoll := true; ; firstPoll = false {
 		res, err := h.runCheckQuery(ctx, "checks", cmd, checkQueryTimeout)
+		if errors.Is(err, errCheckQueryUnauthorized) && poll.head != "" && len(poll.watched) > 0 {
+			return res, &WatchedChecksWait{
+				Scope: githubutil.WatchedChecks{Head: poll.head, Names: slices.Sorted(maps.Keys(poll.watched))},
+				Cause: err,
+			}
+		}
 		if errors.Is(context.Cause(ctx), errPRChecksWatchTimeout) && lastPending.Stdout != "" {
 			return lastPending, err
 		}
@@ -10547,7 +10557,7 @@ func (h Harness) reconcileChecksAfterFailure(ctx context.Context, repo repoWorks
 
 func (h Harness) latestChecksAreAllPassing(ctx context.Context, repo repoWorkspace, requiredOnly bool, head string, watched ...string) (bool, string, error) {
 	snapshot, err := h.latestChecks(ctx, repo, requiredOnly)
-	if err != nil && !errors.Is(err, ErrChecksUnavailable) {
+	if err != nil && !errors.Is(err, ErrChecksUnavailable) && !errors.Is(err, errCheckQueryAuthRequired) {
 		err = fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 	}
 	if err == nil && !snapshot.HasFailures {
@@ -10560,6 +10570,9 @@ func (h Harness) latestChecksAreAllPassing(ctx context.Context, repo repoWorkspa
 		}
 		if head != "" && len(watched) > 0 && (!snapshot.AllPassing || missing != "") {
 			if headErr := h.requireCheckHead(ctx, repo, head); headErr != nil {
+				if errors.Is(headErr, errCheckQueryAuthRequired) {
+					return false, snapshot.Summary, headErr
+				}
 				return false, snapshot.Summary, errors.Join(ErrChecksUnavailable, headErr)
 			}
 			names := append(slices.Clone(watched), snapshot.names...)

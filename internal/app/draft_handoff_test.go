@@ -168,6 +168,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		checkAfterVerification bool
 		keepDraft              bool
 		watchOutages           int
+		checkAuthOutage        string
 		resumeCheckConclusion  string
 		timeoutSnapshot        string
 		watchedWake            bool
@@ -235,6 +236,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "resume repaired watched head after an earlier timeout", answer: localSuccess, change: true, delivery: true, repair: true, watchedWake: true, wantExit: ExitPR},
 		{name: "checks watch recovers within the same run", answer: localSuccess, change: true, watchOutages: 1},
 		{name: "checks resume on the published draft", answer: localSuccess, change: true, watchOutages: 3, wantExit: ExitPR},
+		{name: "resume repaired draft after isolated check 401", answer: localSuccess, change: true,
+			repair: true, delivery: true, checkAuthOutage: "isolated", requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR},
+		{name: "block repaired draft after persistent check 401", answer: localSuccess, change: true,
+			repair: true, delivery: true, checkAuthOutage: "persistent", requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR},
 		{name: "green resumed checks earn review admission", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "SUCCESS"},
 		{name: "merge after an implementation retry and restart", answer: localSuccess, change: true, delivery: true, implementationRetry: true},
@@ -376,6 +381,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var createStarted time.Time
 			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
+			var checkAuthProbes int
+			var staleAuthRecoveryChecks bool
 			var greenWatchedHead string
 			var partialWatchedRollup, watchedTimeoutSleeping bool
 			var watchedObservations int
@@ -393,7 +400,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var headBeforeRepair string
 			var merged, mergeChecksReady, refreshedDelivery bool
 			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
-				(tc.watchedWake && tc.repair)
+				(tc.watchedWake && tc.repair) || tc.checkAuthOutage != ""
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
 			var lastWait string
@@ -413,7 +420,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantPostsAtResolution := 3
 			repairedLine := "implemented with repair"
 			verifiedPatchLine := "+implemented"
-			if tc.staleConflict != "" || tc.watchedWake {
+			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" {
 				wantPostsAtResolution = 2
 			}
 			if tc.policyRepair {
@@ -918,6 +925,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
+						if tc.checkAuthOutage != "" && cmd.Dir == "" && staleAuthRecoveryChecks {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, headBeforeRepair,
+								`[{"name":"CI","conclusion":"SUCCESS","isRequired":true}]`, false, "")}, nil
+						}
 						if tc.watchedWake {
 							browser := `,{"name":"Browser","conclusion":"SUCCESS"}`
 							if cmd.Dir == "" && verifications == 0 {
@@ -977,6 +988,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatal("fallback mutation reached GitHub without a fresh, empty inventory on the original head")
 						}
 						return execx.Result{}, nil
+					case args == "api user --jq .login // empty" && tc.checkAuthOutage != "":
+						checkAuthProbes++
+						if watchReads != 5 || !hasGitHubCredential(cmd) || workspaceHeld {
+							t.Fatal("expected a fresh auth probe after the check outage, with the worker released")
+						}
+						if tc.checkAuthOutage == "persistent" {
+							return execx.Result{Stderr: "gh: Bad credentials (HTTP 401)"}, errors.New("exit status 1")
+						}
+						return execx.Result{Stdout: "creator\n"}, nil
 					case strings.HasPrefix(args, "pr checks "):
 						if tc.watchedWake {
 							if slices.Contains(cmd.Args, "--json") {
@@ -1009,6 +1029,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
 						}
 						watchReads++
+						if tc.checkAuthOutage != "" {
+							switch watchReads {
+							case 2:
+								return execx.Result{Stdout: "CI\tpending\n"}, pendingCheckExit{}
+							case 3, 4:
+								return execx.Result{Stderr: "HTTP 503: Service Unavailable"}, errors.New("exit status 1")
+							case 5:
+								return execx.Result{Stderr: "HTTP 401: Bad credentials"}, errors.New("exit status 1")
+							}
+						}
 						if tc.staleConflict != "" {
 							watchedHeads = append(watchedHeads, api.head)
 						}
@@ -1579,6 +1609,56 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if result.ExitCode != tc.wantExit {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
 			}
+			if tc.checkAuthOutage != "" {
+				if checkAuthProbes != 1 || watchReads != 5 || waits != 3 || ready != 0 || merges != 0 || verifications != 0 ||
+					!draft || workspaceHeld || repairs != 1 || reviewerRuns != 1 || api.posts != 1 || result.PRURL != prURL ||
+					api.head == originalReview.Head || git(remote, "rev-parse", branch) != api.head {
+					t.Fatalf("check outage lost repaired draft or allowed delivery: probes=%d reads=%d waits=%d result=%+v", checkAuthProbes, watchReads, waits, result)
+				}
+				if tc.checkAuthOutage == "persistent" {
+					if errors.Is(result.Err, ErrChecksUnavailable) || !errors.Is(result.Err, errCheckQueryAuthRequired) {
+						t.Fatalf("persistent 401 must fail with an actionable authentication error: %v", result.Err)
+					}
+					if err := delivery.Complete(activation.ID, workflow.Outcome{Status: "failed", PRURL: prURL, Reason: result.Err.Error()}); err != nil {
+						t.Fatal(err)
+					}
+					if err := delivery.Tick(t.Context()); err != nil || ready != 0 || merges != 0 || mergeReceipts != 0 || !draft {
+						t.Fatalf("terminal auth failure advanced delivery: ready=%d merges=%d receipts=%d err=%v", ready, merges, mergeReceipts, err)
+					}
+					return
+				}
+				var wait *WatchedChecksWait
+				if !errors.As(result.Err, &wait) || !errors.Is(wait.Cause, errCheckQueryUnauthorized) ||
+					wait.Scope.Head != api.head || !slices.Equal(wait.Scope.Names, []string{"CI"}) {
+					t.Fatalf("isolated 401 lost current-head check scope: %+v, wait=%+v", result, wait)
+				}
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: prURL}); err != nil {
+					t.Fatal(err)
+				}
+				if err := delivery.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				runs, err := delivery.Runs()
+				if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
+					runs[0].Status != workflow.OutcomeChecksPending || runs[0].PRURL != prURL ||
+					runs[0].ReviewPolicy() != activation.ReviewPolicy() || dispatches != 1 || merges != 0 {
+					t.Fatalf("check recovery lost task, PR or review policy: runs=%+v, err=%v", runs, err)
+				}
+				h.IssueChecksPRURL, h.IssueWatchedChecks = prURL, &wait.Scope
+				h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = true, accepted, savedRequirement
+				staleAuthRecoveryChecks = true
+				stale := run(t.Context())
+				if !errors.Is(stale.Err, ErrChecksUnavailable) || !strings.Contains(stale.Err.Error(), "did not match the current pull request head") ||
+					workspaceHeld || reviewerRuns != 1 || ready != 0 || merges != 0 {
+					t.Fatalf("stale check result released the repaired draft: %+v", stale)
+				}
+				staleAuthRecoveryChecks = false
+				result = run(t.Context())
+				if result.ReviewReceipt == nil || result.ReviewReceipt.Policy.FixPasses != 1 ||
+					result.ReviewReceipt.Policy.Complexity != "easy" || result.ReviewReceipt.Head != wait.Scope.Head {
+					t.Fatalf("recovery lost the repaired head or captured review policy: %+v", result)
+				}
+			}
 			if tc.watchedWake {
 				retain := func(priorReviews int) string {
 					t.Helper()
@@ -1672,7 +1752,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
-			if tc.wantExit != ExitSuccess && !tc.watchedWake && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
+			if tc.wantExit != ExitSuccess && !tc.watchedWake && tc.checkAuthOutage == "" && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
 			}
 			repairRetry := tc.repairHeadLag == 6
@@ -2001,7 +2081,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Tick(t.Context()); err != nil || merges != 0 {
 					t.Fatalf("merge ran before GitHub reported passing checks: merges=%d, err=%v", merges, err)
 				}
-				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "" || (tc.watchedWake && tc.repair)) &&
+				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "" || (tc.watchedWake && tc.repair) || tc.checkAuthOutage != "") &&
 					(ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
 				}
