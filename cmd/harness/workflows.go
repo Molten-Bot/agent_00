@@ -140,9 +140,30 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	engine.Allowed = func(repo string) bool {
 		return workflowRepositoryGate(cfg.RuntimeConfigPath, config.Config{RepoURL: repo}) == nil
 	}
+	engine.InputQueued = func(r workflow.Run) {
+		id := r.InputRequestID()
+		if _, exists := broker.Task(id); exists {
+			return
+		}
+		c := r.InputConfig(*r.Input)
+		// The task is visible while waiting, but only a worker submission
+		// records the event binding used by restart reconciliation.
+		c.Workflow.EventID = ""
+		if data, ok := marshalRunConfigJSON(c); ok {
+			broker.RecordTaskRunConfigWithSource(id, data, strings.TrimPrefix(r.Workflow.Trigger.Event, "app."))
+		}
+	}
 	engine.Submit = func(ctx context.Context, r workflow.Run) (string, error) {
 		if !engine.Enabled() || !engine.Allowed(r.Workflow.Repository) {
 			return "", fmt.Errorf("workflow execution disabled")
+		}
+		if r.Input != nil {
+			data, err := json.Marshal(r.InputConfig(*r.Input))
+			if err != nil {
+				return "", err
+			}
+			input := workflowInputSubmission{requestID: r.InputRequestID(), source: strings.TrimPrefix(r.Workflow.Trigger.Event, "app.")}
+			return server.SubmitLocalPrompt(context.WithValue(ctx, workflowInputSubmission{}, input), data)
 		}
 		c, err := workflowRunConfigWithLibrary(r, func(name, repo, branch, promptContext string) (config.Config, error) {
 			var catalog library.Catalog
@@ -231,6 +252,9 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 		if archiveErr == nil {
 			return archived
 		}
+		if workflow.IsQueuedInputRequest(id) && errors.Is(archiveErr, os.ErrNotExist) {
+			return workflow.Outcome{Status: "failed", Reason: "Queued workflow worker interrupted by service restart"}
+		}
 		return workflow.Outcome{Status: "running", Reason: "Task history unavailable"}
 	}
 	engine.Reconcile = func(event string) (string, error) {
@@ -249,6 +273,11 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	server.Workflows = engine
 	_ = ctx // The caller starts polling after server callbacks are configured.
 	return nil
+}
+
+type workflowInputSubmission struct {
+	requestID string
+	source    string
 }
 
 func archiveTaskReviewOutcome(root, requestID string, reviewOnly bool, outcome workflow.Outcome) error {

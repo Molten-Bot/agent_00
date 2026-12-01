@@ -148,12 +148,22 @@ func (s Server) ReconcileWorkflowIssue(eventID string) (string, error) {
 		return "", fmt.Errorf("list issue claims: %w", err)
 	}
 	var latest localruntime.IssueClaimRecord
+	pending := false
 	for _, record := range records {
-		if record.RequestID != "" && record.Run.Workflow != nil && record.Run.Workflow.EventID == eventID &&
+		if record.Run.Workflow == nil || record.Run.Workflow.EventID != eventID {
+			continue
+		}
+		if record.Outcome == "" && record.State != "blocked" && record.Control == "" {
+			pending = true
+		}
+		if record.RequestID != "" &&
 			(record.Phase == "submitted" || !record.StartedAt.IsZero() || !record.StoppedAt.IsZero()) &&
 			(latest.ID == "" || compareIssueTaskAttempts(record, latest) > 0) {
 			latest = record
 		}
+	}
+	if latest.RequestID == "" && pending {
+		return "", workflow.ErrIssueAdmissionPending
 	}
 	return latest.RequestID, nil
 }

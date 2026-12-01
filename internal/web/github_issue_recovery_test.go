@@ -1249,7 +1249,7 @@ func TestMergedIssueStopsCodexWaitAndReleasesReservation(t *testing.T) {
 
 func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 	t.Parallel()
-	for _, phase := range []string{"failure recorded", "activation retired", "no workflow outcome"} {
+	for _, phase := range []string{"failure recorded", "activation retired", "no workflow outcome", "at workflow cap"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := t.Context()
 			s, f := recoveryServer(t)
@@ -1261,6 +1261,9 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 			w := &doc.Workflows[0]
 			w.Trigger = workflow.Trigger{Event: "issue.labeled", Value: "ready"}
 			w.IncludeBacklog, w.Merge.Enabled = true, true
+			if phase == "at workflow cap" {
+				w.TaskCap = new(1)
+			}
 			doc.DefaultExecution.ReviewCycles = 1
 			doc.DefaultExecution.ReviewAgent.Complexity = "easy"
 			doc, err = engine.Store.Save(doc)
@@ -1298,7 +1301,7 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if phase == "activation retired" {
+			if phase == "activation retired" || phase == "at workflow cap" {
 				if err := engine.Tick(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -1332,6 +1335,27 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 				t.Fatalf("failed attempt did not back off: %+v, submissions=%d", waiting, len(f.submissions))
 			}
 			expireIssueRetry(t, s, previous.ID)
+			if phase == "at workflow cap" {
+				other := workflow.Item{Kind: "issue", Repository: w.Repository, Number: f.issue.Number + 1}
+				if err := engine.PrepareIssueRecovery(w.ID, w.ExecutionPolicyHash(), "other-issue", "", other, nil); err != nil {
+					t.Fatal(err)
+				}
+				due := latestRecoveryRecord(t, s)
+				if err := s.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				waiting := latestRecoveryRecord(t, s)
+				if waiting.ID != due.ID || waiting.Failures != due.Failures ||
+					!waiting.NextAttemptAt.Equal(due.NextAttemptAt) || len(f.submissions) != 1 {
+					t.Fatalf("capacity wait changed retry budget or deadline: %+v, submissions=%d", waiting, len(f.submissions))
+				}
+				if err := engine.Complete("other-issue", workflow.Outcome{Status: "succeeded"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := engine.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := s.ReconcileIssueWork(ctx); err != nil {
 				t.Fatal(err)
 			}

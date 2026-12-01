@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
@@ -39,7 +40,7 @@ func (e *Engine) InputWorkflow(repository, source string) (*Definition, error) {
 
 // DispatchInput journals submission before enqueueing, using the same completion
 // and merge gates as scheduled and GitHub-triggered work.
-func (e *Engine) DispatchInput(ctx context.Context, w Definition, submit func(Run) (string, error)) (string, error) {
+func (e *Engine) DispatchInput(ctx context.Context, w Definition, input config.Config, submit func(Run) (string, error)) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -50,7 +51,42 @@ func (e *Engine) DispatchInput(ctx context.Context, w Definition, submit func(Ru
 	if err != nil {
 		return "", err
 	}
-	return e.dispatch(w, doc.DefaultExecution.compose(w), Item{Repository: w.Repository, Kind: "app", Title: "In-app submission"}, "In-app submission", "", submit)
+	return e.dispatch(w, doc.DefaultExecution.compose(w), Item{Repository: w.Repository, Kind: "app", Title: "In-app submission"}, "In-app submission", "", &input, submit)
+}
+
+func (r Run) InputConfig(input config.Config) config.Config {
+	w, policy := r.Workflow, r.ReviewPolicy()
+	input.Workflow = &config.WorkflowRunConfig{
+		ID: w.ID, Name: w.Name, EventID: r.ID, Instructions: input.Prompt,
+		DefaultApplied: true, ReviewCycles: policy.ReviewCycles, ReviewAgent: policy.ReviewAgent,
+		PRAssignee: w.Task.PRAssignee, PRLabels: w.Task.PRLabels, PolicyHash: w.ExecutionPolicyHash(),
+	}
+	return input
+}
+
+const inputRequestPrefix = "local-workflow-"
+
+func (r Run) InputRequestID() string { return inputRequestPrefix + r.ID }
+
+func IsQueuedInputRequest(id string) bool { return strings.HasPrefix(id, inputRequestPrefix) }
+
+// BindQueuedInput records worker admission before the worker can make changes.
+// Restart reconciliation can retry an unbound queued payload safely.
+func (e *Engine) BindQueuedInput(eventID, requestID string) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(eventID)
+		if r == nil || r.Status != "dispatching" || r.Input == nil || requestID != r.InputRequestID() {
+			return ErrActivationNotFound
+		}
+		r.RequestID = requestID
+		return nil
+	})
+}
+
+func (e *Engine) logInputFailure(r Run, reason string) {
+	if e.Logf != nil {
+		e.Logf("task status=error request_id=%s err=%q", r.InputRequestID(), reason)
+	}
 }
 
 // DispatchRetry gives an eligible retry its own operational receipt without
@@ -70,13 +106,13 @@ func (e *Engine) DispatchRetry(ctx context.Context, id, policy, priorEvent strin
 				break
 			}
 			w.Enabled = true
-			return e.dispatch(w, execution, item, "Workflow retry", priorEvent, submit)
+			return e.dispatch(w, execution, item, "Workflow retry", priorEvent, nil, submit)
 		}
 	}
 	return submit(Run{})
 }
 
-func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, reason, retryOf string, submit func(Run) (string, error)) (string, error) {
+func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, reason, retryOf string, input *config.Config, submit func(Run) (string, error)) (string, error) {
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
@@ -90,8 +126,21 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 		e.mu.Unlock()
 	}()
 	err := e.transaction(func(state *State) error {
-		if err := e.checkTaskCap(state, w.ID); err != nil {
-			return err
+		capErr := e.checkTaskCap(state, w.ID)
+		if capErr != nil && (input == nil || capErr != ErrTaskCapReached) {
+			return capErr
+		}
+		if input != nil {
+			wait := capErr == ErrTaskCapReached
+			for _, existing := range state.Runs {
+				if existing.Workflow.ID == w.ID && existing.Status == pendingInput {
+					wait = true
+					break
+				}
+			}
+			if wait {
+				run.Status, run.Reason, run.Input = pendingInput, waitingForTaskCapacity, input
+			}
 		}
 		if retryOf != "" {
 			for _, existing := range state.Runs {
@@ -112,6 +161,12 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 	})
 	if err != nil {
 		return "", err
+	}
+	if run.Status == pendingInput {
+		if e.InputQueued != nil {
+			e.InputQueued(run)
+		}
+		return run.InputRequestID(), nil
 	}
 	e.logRun(run, "dispatch", time.Time{}, time.Time{})
 	var request string

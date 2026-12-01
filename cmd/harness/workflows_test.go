@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,71 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/web"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
+
+func TestWorkflowInputHTTPQueuesAtCapacity(t *testing.T) {
+	t.Parallel()
+	cfg := localruntime.InitConfig{RuntimeConfigPath: filepath.Join(t.TempDir(), "config.json")}
+	if err := os.WriteFile(cfg.RuntimeConfigPath, []byte(`{"workflow_enabled":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	broker := web.NewBroker()
+	server := web.NewServer("", broker)
+	if err := configureWorkflows(t.Context(), cfg, nil, &server, broker, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	engine := server.Workflows
+	w := workflow.Definition{ID: "prompt", Name: "Prompt workflow", Repository: "acme/repo", Enabled: true, TaskCap: new(1),
+		Trigger: workflow.Trigger{Event: "app.prompt"}, Filters: workflow.Filters{Mode: "all"},
+		Task: workflow.Task{Kind: "implement", IssueLinkMode: "reference"}, Merge: workflow.Merge{Method: "squash"}}
+	if _, err := engine.Store.Save(workflow.Document{Version: workflow.Version, Workflows: []workflow.Definition{w}}); err != nil {
+		t.Fatal(err)
+	}
+	var submitted []config.Config
+	server.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+		c, err := parseWorkflowOrSelection(body)
+		if err != nil {
+			return "", err
+		}
+		submitted = append(submitted, c)
+		input, _ := ctx.Value(workflowInputSubmission{}).(workflowInputSubmission)
+		if input.requestID == "" {
+			return "first-task", nil
+		}
+		return input.requestID, engine.BindQueuedInput(c.Workflow.EventID, input.requestID)
+	}
+	handler := server.Handler()
+	submit := func(prompt string) string {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "/api/local-prompt",
+			strings.NewReader(fmt.Sprintf(`{"repoUrl":"https://github.com/acme/repo","prompt":%q}`, prompt)))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		var result struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil ||
+			response.Code != http.StatusAccepted || result.RequestID == "" {
+			t.Fatalf("submit %q: HTTP %d %s, %v", prompt, response.Code, response.Body, err)
+		}
+		return result.RequestID
+	}
+	submit("First task")
+	id := submit("Second task")
+	queued, ok := broker.Task(id)
+	if !ok || queued.Status != "pending" || queued.Prompt != "Second task" || len(submitted) != 1 {
+		t.Fatalf("expected visible queued task, got %+v; %d worker submissions", queued, len(submitted))
+	}
+	if err := engine.Complete(submitted[0].Workflow.EventID, workflow.Outcome{Status: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := engine.Runs()
+	if err != nil || len(runs) != 1 || runs[0].RequestID != id || len(submitted) != 2 || submitted[1].Prompt != queued.Prompt {
+		t.Fatalf("expected one dispatch of queued task %q, got %+v; %d worker submissions, %v", id, runs, len(submitted), err)
+	}
+}
 
 func TestResumePublishedTaskKeepsDefaultPolicyAndOriginalPR(t *testing.T) {
 	t.Parallel()
@@ -301,7 +368,7 @@ func TestWorkflowWritebackClearsPendingReviewArchive(t *testing.T) {
 		PendingReviewGate: &githubutil.PendingReviewGate{MarkReady: true},
 	}
 	var activationID string
-	_, err := engine.DispatchInput(t.Context(), w, func(run workflow.Run) (string, error) {
+	_, err := engine.DispatchInput(t.Context(), w, config.Config{}, func(run workflow.Run) (string, error) {
 		activationID = run.ID
 		policy := run.ReviewPolicy()
 		outcome.ReviewReceipt.Policy.FixPasses = policy.ReviewCycles

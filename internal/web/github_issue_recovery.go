@@ -812,6 +812,11 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 		_, _, err = s.recoverIssueClaimWithRun(ctx, issue.Repository, issue.Number, remote, s.issueRetrySubmitter(), true, nil)
 	}
 	if err != nil {
+		if errors.Is(err, workflow.ErrTaskCapReached) {
+			// The claim is already due. Leave its retry budget and deadline
+			// intact so the next recovery pass can use a newly freed slot.
+			return nil
+		}
 		var deferred *issueAdmissionDeferredError
 		if errors.As(err, &deferred) {
 			return err

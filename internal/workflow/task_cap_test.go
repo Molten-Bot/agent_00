@@ -2,8 +2,9 @@ package workflow
 
 import (
 	"context"
-	"errors"
 	"testing"
+
+	"github.com/Molten-Bot/agent_00/internal/config"
 )
 
 func TestWorkflowTaskCapDefersMatchingIssues(t *testing.T) {
@@ -68,7 +69,7 @@ func TestWorkflowTaskCapReservesBeforeInputSubmission(t *testing.T) {
 	var first Run
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.DispatchInput(t.Context(), w, func(r Run) (string, error) {
+		_, err := e.DispatchInput(t.Context(), w, config.Config{}, func(r Run) (string, error) {
 			first = r
 			wait()
 			return r.ID, nil
@@ -76,9 +77,12 @@ func TestWorkflowTaskCapReservesBeforeInputSubmission(t *testing.T) {
 		done <- err
 	}()
 	awaitPoll(t, entered)
-	submit := func(r Run) (string, error) { return r.ID, nil }
-	if id, err := e.DispatchInput(t.Context(), w, submit); id != "" || !errors.Is(err, ErrTaskCapReached) {
-		t.Fatalf("concurrent submission = %q, %v", id, err)
+	queuedID, err := e.DispatchInput(t.Context(), w, config.Config{Prompt: "Second task"}, func(Run) (string, error) {
+		t.Fatal("started second submission before first acquired a worker")
+		return "", nil
+	})
+	if err != nil || queuedID == "" {
+		t.Fatalf("queued submission = %q, %v", queuedID, err)
 	}
 	release()
 	if err := awaitPoll(t, done); err != nil {
@@ -87,9 +91,56 @@ func TestWorkflowTaskCapReservesBeforeInputSubmission(t *testing.T) {
 	if err := e.Complete(first.ID, Outcome{Status: "succeeded"}); err != nil {
 		t.Fatal(err)
 	}
-	tick(t, e)
-	if _, err := e.DispatchInput(t.Context(), w, submit); err != nil {
+	// Simulate a stop after reserving the queued submission's slot, before
+	// the enqueuer binds a worker. The persisted payload can still run.
+	if err := e.transaction(func(state *State) error {
+		state.Runs[1].Status = "dispatching"
+		return nil
+	}); err != nil {
 		t.Fatal(err)
+	}
+	submitted := 0
+	restarted := &Engine{Store: e.Store, StatePath: e.StatePath, Enabled: e.Enabled, Allowed: e.Allowed, Status: e.Status}
+	restarted.Submit = func(_ context.Context, run Run) (string, error) {
+		submitted++
+		if run.InputRequestID() != queuedID || run.Input.Prompt != "Second task" {
+			t.Fatalf("queued submission lost identity or payload: %+v", run)
+		}
+		return queuedID, nil
+	}
+	tick(t, restarted)
+	tick(t, restarted)
+	if submitted != 1 {
+		t.Fatalf("started queued submission %d times, want once", submitted)
+	}
+}
+
+func TestWorkflowTaskCapReleasesAbandonedDispatch(t *testing.T) {
+	t.Parallel()
+	w := definition("issues")
+	w.IncludeBacklog = true
+	w.TaskCap = new(1)
+	e, items, _ := testEngine(t, w)
+	*items = []Item{{Repository: w.Repository, Kind: "issue", Number: 1, Open: true, Labels: []string{"ready"}}}
+	tick(t, e)
+	runs, err := e.Runs()
+	if err != nil || len(runs) != 1 {
+		t.Fatal(runs, err)
+	}
+	abandoned := runs[0].ID
+	if err := e.transaction(func(s *State) error {
+		r := s.run(abandoned)
+		r.RequestID, r.Status = "", "dispatching"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	*items = append(*items, Item{Repository: w.Repository, Kind: "issue", Number: 2, Open: true, Labels: []string{"ready"}})
+	e.Reconcile = func(string) (string, error) { return "", nil }
+	tick(t, e)
+	runs, err = e.Runs()
+	if err != nil || len(runs) != 1 || runs[0].Item.Number != 2 {
+		t.Fatalf("abandoned dispatch blocked next issue or ran again: %+v, %v", runs, err)
 	}
 }
 
