@@ -15,7 +15,7 @@ import (
 var exactFileDirective = regexp.MustCompile(
 	"(?i)^(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
 		" (?:containing|with) exactly (?:(?:the single|a single|one) line )?" +
-		"(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|(?:the )?literal word ([a-z0-9_-]+))" +
+		"(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|(?:(?:the )?literal word )?([a-z0-9_-]+))" +
 		" (?:followed by|and) (lf|crlf|(?:a )?(?:final |trailing )?newline)\\.?$",
 )
 
@@ -38,19 +38,21 @@ func (h Harness) exactFileFinding(ctx context.Context, repo repoWorkspace, head,
 	// Compare Git object IDs so checkout filters and worktree files cannot affect
 	// the result. Neither the expected literal nor the blob enters command logs.
 	entry, err := h.runCommand(ctx, "review", gitCommand(repo.Dir, "--no-replace-objects", "ls-tree",
-		"--full-tree", "--format=%(objectmode) %(objectname)", head, "--", ":(literal)"+name))
+		"--full-tree", head, "--", ":(literal)"+name))
 	if err != nil {
 		return nil, fmt.Errorf("inspect exact file requirement for %q: %w", name, err)
 	}
-	mode, blob, _ := strings.Cut(strings.TrimSpace(entry.Stdout), " ")
-	if mode == "100644" || mode == "100755" {
+	// Standard ls-tree records use "mode type object\tpath".
+	metadata, _, ok := strings.Cut(entry.Stdout, "\t")
+	fields := strings.Fields(metadata)
+	if ok && len(fields) == 3 && fields[1] == "blob" && (fields[0] == "100644" || fields[0] == "100755") {
 		cmd := gitCommand(repo.Dir, "hash-object", "--stdin")
 		cmd.Stdin = expected
 		hash, err := h.runCommand(ctx, "review", cmd)
 		if err != nil {
 			return nil, fmt.Errorf("hash exact file requirement for %q: %w", name, err)
 		}
-		if blob != "" && blob == strings.TrimSpace(hash.Stdout) {
+		if fields[2] == strings.TrimSpace(hash.Stdout) {
 			return nil, nil
 		}
 	}

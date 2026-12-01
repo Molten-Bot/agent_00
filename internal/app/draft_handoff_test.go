@@ -152,6 +152,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyTask   = "Replace work.txt with exactly PENDING and a newline."
 		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
 		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
+		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
 		exactContent = "JSON\n"
 		exactFinding = "Restore the exact file content specified in the original task"
 		generated    = "generated.txt"
@@ -211,6 +212,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repair                 bool
 		policyRepair           bool
 		exactInitial           string
+		exactPrompt            string
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
@@ -283,7 +285,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
 		{name: "repair exact task content before merge", answer: localSuccess, change: true, repair: true, exactInitial: `{"status":"ok"}` + "\n", delivery: true},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
-		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", delivery: true},
+		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
 		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true, exactInitial: exactContent, delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
@@ -468,6 +470,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				verifiedPatchLine = "+VERIFIED"
 			}
 			if tc.exactInitial != "" {
+				if tc.exactPrompt == "" {
+					tc.exactPrompt = exactTask
+				}
 				wantPostsAtResolution = 2
 				repairedLine = "JSON"
 				verifiedPatchLine = "+JSON"
@@ -757,7 +762,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						if tc.exactInitial != "" {
-							for _, want := range []string{exactTask, "compare the required bytes with the committed bytes", "report material mismatches as actionable findings"} {
+							for _, want := range []string{tc.exactPrompt, "compare the required bytes with the committed bytes", "report material mismatches as actionable findings"} {
 								if !strings.Contains(cmd.Stdin, want) {
 									return execx.Result{}, fmt.Errorf("review prompt missing %q", want)
 								}
@@ -1467,7 +1472,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				cfg.Prompt = deletionTask
 			}
 			if tc.exactInitial != "" {
-				cfg.Prompt = exactTask
+				cfg.Prompt = tc.exactPrompt
 			}
 			if tc.policyRepair {
 				cfg.Prompt = policyTask

@@ -5082,7 +5082,9 @@ func (h Harness) runFinalReviewCycle(
 			}
 		}
 		var exactFinding *reviewFinding
-		if !multiRepo {
+		// Captured instructions can supersede the task's literal requirement.
+		// Let the reviewer apply that precedence when instructions are present.
+		if !multiRepo && strings.TrimSpace(reviewAgent.Instructions) == "" {
 			exactFinding, err = h.exactFileFinding(ctx, *repo, headBefore, cfg.Prompt, cfg.TargetSubdir)
 			if err != nil {
 				return ExitGit, "review", err
