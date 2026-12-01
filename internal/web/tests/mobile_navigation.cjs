@@ -1102,6 +1102,7 @@ test('Studio shows pending draft verification on the same issue task', async t =
   const head = '1234567890abcdef1234567890abcdef12345678';
   const first = {
     task_id: 'issue-verification', request_id: 'issue-run', issue_title: 'Update issue implementation',
+    repo: 'example/project', base_branch: 'main', branch: 'agent00-issue-42',
     status: 'running', stage: 'pr_verification', stage_status: 'waiting', issue_state: 'running',
     started_at: now, updated_at: now,
     github_issue_url: 'https://github.com/example/project/issues/42',
@@ -1154,6 +1155,17 @@ test('Studio shows pending draft verification on the same issue task', async t =
   });
   const status = task.locator('.task-meta > div').last();
   await status.getByText('Waiting for Codex Session', { exact: true }).waitFor();
+  const statusLayout = await status.evaluate(node => {
+    const { top, bottom, left, right } = node.getBoundingClientRect();
+    const meta = node.parentElement;
+    const timing = meta.querySelector('.task-timing-summary').getBoundingClientRect();
+    return {
+      sameRow: Math.abs(top + bottom - timing.top - timing.bottom) < 2 && left >= timing.right,
+      separator: getComputedStyle(node, '::before').content,
+      fits: node.scrollWidth <= node.clientWidth && right <= meta.getBoundingClientRect().right,
+    };
+  });
+  assert.deepEqual(statusLayout, { sameRow: true, separator: '"|"', fits: true });
   assert.equal(await task.getByText('Waiting for Codex Session', { exact: true }).count(), 1);
   assert.equal(await task.getByText('View issue', { exact: true }).count(), 0);
   const issueLink = task.locator('.task-footer').getByRole('link', { name: 'Open issue on GitHub.' });

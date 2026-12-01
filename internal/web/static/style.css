@@ -6027,11 +6027,21 @@ html.pink .task-progress-step.current .task-progress-step-icon.is-agent-logo {
     gap: 4px;
   }
 
-  .task-meta > div + div {
+  .task-meta:has(> .task-inline-status) {
+    flex-flow: row nowrap;
+    align-items: center;
+    gap: 0;
+  }
+
+  .task-meta:has(> .task-inline-status) > :is(.task-runtime-complexity, .task-inline-status) {
+    flex-shrink: 0;
+  }
+
+  .task-meta:not(:has(> .task-inline-status)) > div + div {
     padding-left: 0;
   }
 
-  .task-meta > div + div::before {
+  .task-meta:not(:has(> .task-inline-status)) > div + div::before {
     content: none;
   }
 }
