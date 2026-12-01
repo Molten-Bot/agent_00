@@ -52,6 +52,10 @@ func checkLocalIssueOwnership(ctx context.Context, run config.Config, requestID 
 }
 
 func prepareIssueExecution(store *localruntime.IssueClaimStore, run config.Config, policy localruntime.IssueRecoveryConfig) (*issueExecution, string, error) {
+	return prepareIssueExecutionWithLock(store, run, policy, store.TryLock)
+}
+
+func prepareIssueExecutionWithLock(store *localruntime.IssueClaimStore, run config.Config, policy localruntime.IssueRecoveryConfig, tryLock func(string) (*os.File, error)) (*issueExecution, string, error) {
 	if run.GitHubIssue == nil || run.GitHubIssue.Claim == nil {
 		return nil, "", nil
 	}
@@ -68,29 +72,31 @@ func prepareIssueExecution(store *localruntime.IssueClaimStore, run config.Confi
 	if record.RequestID == "" {
 		return nil, "", fmt.Errorf("issue dispatch intent has no request ID")
 	}
-	lock, err := store.TryLock(localruntime.IssueExecutionKey(run.GitHubIssue))
+	lock, err := tryLock(localruntime.IssueExecutionKey(run.GitHubIssue))
 	if err != nil {
 		return nil, "", err
 	}
 	if lock == nil {
 		return nil, record.RequestID, nil
 	}
+	prepared := false
+	defer func() {
+		if !prepared {
+			localruntime.ReleaseUnhandedIssueLock(lock)
+		}
+	}()
 	// The previous worker may have recorded its outcome before releasing the lock.
 	record, err = store.Load(record.ID)
 	if err != nil {
-		lock.Close()
 		return nil, "", err
 	}
 	if record.PRMerged() {
-		lock.Close()
 		return nil, record.RequestID, nil
 	}
 	if record.Control != "" {
-		lock.Close()
 		return nil, "", fmt.Errorf("issue is %s; explicit resume required", record.Control)
 	}
 	if record.Outcome != "" && (record.Outcome != localruntime.IssueChecksPending || time.Now().Before(record.NextAttemptAt)) {
-		lock.Close()
 		return nil, record.RequestID, nil
 	}
 	// A partial clone can have a .git directory and a configured origin.
@@ -107,12 +113,12 @@ func prepareIssueExecution(store *localruntime.IssueClaimStore, run config.Confi
 	record.Error = ""
 	record.NextAttemptAt = time.Time{}
 	if err := store.BeginExecution(record); err != nil {
-		lock.Close()
 		if errors.Is(err, localruntime.ErrIssuePRMerged) {
 			return nil, record.RequestID, nil
 		}
 		return nil, "", err
 	}
+	prepared = true
 	return &issueExecution{store: store, record: record, lock: lock, policy: policy.Defaults()}, "", nil
 }
 

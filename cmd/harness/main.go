@@ -452,7 +452,7 @@ func runServer(args []string) int {
 		dispatched := false
 		defer func() {
 			if issueWork != nil && !dispatched {
-				issueWork.lock.Close()
+				localruntime.ReleaseUnhandedIssueLock(issueWork.lock)
 			}
 		}()
 		dedupeKey := dedupeKeyForSubmission(runCfg, source)

@@ -108,9 +108,15 @@ func (s *IssueClaimStore) TryControlLock(key string) (*issueControlLock, error) 
 }
 
 func (l *issueControlLock) Close() error {
+	return ReleaseUnhandedIssueLock(l.file)
+}
+
+// ReleaseUnhandedIssueLock releases a lock that has never been handed to a
+// worker. Workers close their descriptors so surviving subprocesses retain it.
+func ReleaseUnhandedIssueLock(file *os.File) error {
 	// A concurrent fork can retain the open file description until exec.
 	// Unlock explicitly so that reference cannot delay recovery or dispatch.
-	return errors.Join(unlockIssueLock(l.file), l.file.Close())
+	return errors.Join(unlockIssueLock(file), file.Close())
 }
 
 // IssueRunner keeps the worker lock in every subprocess, including agents.
