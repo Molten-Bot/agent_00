@@ -22,7 +22,7 @@ var (
 			"|the required repair is to replace `?([a-z0-9_-]+)`? with `?([a-z0-9_-]+)`?" +
 			"|flag ([a-z0-9_-]+) on line 1 of (`[a-z0-9_./-]+`|[a-z0-9_./-]+) and require `?([a-z0-9_-]+)`?)",
 	)
-	exactFileDeletion = regexp.MustCompile(`(?im)(?:^|[.!?][ \t]+)[ \t]*(?:then )?(?:delete|remove) (?:the file )?` + "`?([a-z0-9_./-]+)`?(?: only)?[ \t]*(?:before (?:committing|commit|submission|submitting)|before the final diff)?(?:\.|$)")
+	exactFileDeletion = regexp.MustCompile(`(?im)(?:^|[.!?][ \t]+)[ \t]*(?:then )?(?:delete|remove) (?:the file )?` + "`?([a-z0-9_./-]+)`?(?: only)?[ \t]*(?:before (?:committing|commit|submission|submitting)|before the final diff)?(?:[.]|$)")
 	// Check the terminator separately so adjacent matches can share a boundary.
 	exactFileDirectiveEnd = regexp.MustCompile(`^(?:\.(?:[[:space:]]|$)|[ \t]*\r?\n|$)`)
 	exactFileListPrefix   = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])[ \t]+`)
