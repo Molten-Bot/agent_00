@@ -90,6 +90,9 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 		e.mu.Unlock()
 	}()
 	err := e.transaction(func(state *State) error {
+		if err := e.checkTaskCap(state, w.ID); err != nil {
+			return err
+		}
 		if retryOf != "" {
 			for _, existing := range state.Runs {
 				if existing.RetryOf == retryOf && existing.Status != awaitingReview && !terminal(existing.Status) {

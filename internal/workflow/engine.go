@@ -167,6 +167,7 @@ func (w Definition) ExecutionPolicyHash() string {
 	w.Positions = nil
 	w.Name = ""
 	w.Enabled = false
+	w.TaskCap = nil // Admission changes do not invalidate captured execution policy.
 	return digest(w)
 }
 
@@ -318,6 +319,8 @@ type Engine struct {
 var ErrIssueAdmissionPending = errors.New("waiting for issue claim recovery")
 
 var ErrActivationNotFound = errors.New("workflow activation not found")
+
+var ErrTaskCapReached = errors.New("workflow task cap reached; retry when a task completes")
 
 const awaitingReview = "awaiting_review"
 const externalMergeReason = "Pull request was merged externally"
@@ -706,9 +709,13 @@ func (e *Engine) Tick(ctx context.Context) error {
 			r := Run{ID: digest([]any{obsKey, fingerprint, old.Generation}), Workflow: w, Execution: d.DefaultExecution.compose(w), Item: i, Status: "dispatching", Reason: reason, StartedAt: &now, UpdatedAt: now}
 			reserved := false
 			err := e.transaction(func(current *State) error {
-				if current.busy(i) {
-					// Persist the highest observed attempt even when another repair
-					// for this run is active. A later successful rerun must not hide it.
+				admissionErr := e.checkTaskCap(current, w.ID)
+				if admissionErr != nil && !errors.Is(admissionErr, ErrTaskCapReached) {
+					return admissionErr
+				}
+				if admissionErr != nil || current.busy(i) {
+					// Keep deferred failures even if a later successful rerun
+					// removes the failure from the polling window.
 					if action {
 						current.Observations[obsKey] = old
 						r.Status = "pending_action"
@@ -779,6 +786,38 @@ func (s *State) busy(item Item) bool {
 		}
 	}
 	return false
+}
+
+// checkTaskCap runs inside the journal transaction, before any worker or claim
+// is submitted. Read the saved cap so a scan or retry cannot use an older limit.
+func (e *Engine) checkTaskCap(s *State, workflowID string) error {
+	doc, err := e.Store.Load()
+	if err != nil {
+		return err
+	}
+	for _, w := range doc.Workflows {
+		if w.ID != workflowID {
+			continue
+		}
+		limit := w.taskLimit()
+		active := 0
+		for _, run := range s.Runs {
+			if run.Workflow.ID != workflowID || terminal(run.Status) || run.Status == "pending_action" {
+				continue
+			}
+			// Parked review runs that need a new worker release their slot so
+			// a retry can reserve it. Pending automatic writeback still owns it.
+			if run.Status == awaitingReview && (run.Outcome == nil || run.Outcome.PendingReviewGate == nil) {
+				continue
+			}
+			active++
+			if active >= limit {
+				return ErrTaskCapReached
+			}
+		}
+		break
+	}
+	return nil
 }
 
 var errJournalUnchanged = errors.New("no workflow journal update")
@@ -1111,6 +1150,12 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			current := s.run(r.ID)
 			if current == nil || current.Status != "pending_action" || s.busy(r.Item) {
 				return errJournalUnchanged
+			}
+			if err := e.checkTaskCap(s, r.Workflow.ID); err != nil {
+				if errors.Is(err, ErrTaskCapReached) {
+					return errJournalUnchanged
+				}
+				return err
 			}
 			current.Status = "dispatching"
 			current.UpdatedAt = e.now()
@@ -1742,6 +1787,9 @@ func (e *Engine) PrepareIssueRecovery(workflowID, policy, eventID, retryOf strin
 			}
 			if s.busy(item) {
 				return fmt.Errorf("issue already has an active workflow run")
+			}
+			if err := e.checkTaskCap(s, workflowID); err != nil {
+				return err
 			}
 			if retired {
 				previous.closeTimingWait(e.TimingLog, now)

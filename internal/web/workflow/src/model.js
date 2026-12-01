@@ -1,6 +1,7 @@
 import catalog from "./templates.json" with { type: "json" };
 export const workflowTemplates = catalog.templates;
 export const actionFailedEvent = "action.failed";
+export const defaultTaskCap = 3;
 export const events = [
   "schedule",
   "app.prompt",
@@ -22,7 +23,7 @@ export const events = [
 export function newWorkflow(repository, kind = "implement", id = crypto.randomUUID()) {
   const template = workflowTemplates.find((entry) => entry.id === kind);
   if (!template) throw new Error(`Unknown workflow template: ${kind}`);
-  return { ...structuredClone(template.definition), id, repository, enabled: false, includeBacklog: false };
+  return { ...structuredClone(template.definition), id, repository, enabled: false, includeBacklog: false, taskCap: defaultTaskCap };
 }
 const cycleArrow = { type: "arrowclosed", width: 20, height: 20 };
 const nodeWidth = 230;

@@ -2839,6 +2839,9 @@ func (s Server) submitPrompt(ctx context.Context, body []byte, source string, su
 		if errors.Is(err, errIssueRecoveryRequired) {
 			return http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "recoveryRequired": true}
 		}
+		if errors.Is(err, workflow.ErrTaskCapReached) {
+			return http.StatusConflict, map[string]any{"ok": false, "error": err.Error()}
+		}
 		if duplicateRequestID, duplicateState, ok := duplicateSubmissionDetails(err); ok {
 			return http.StatusConflict, map[string]any{
 				"ok":         false,
