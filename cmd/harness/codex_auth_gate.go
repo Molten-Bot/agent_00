@@ -559,7 +559,11 @@ func (g *codexAuthGate) probe(ctx context.Context) (bool, string, error) {
 
 	home, err := agentruntime.CodexHome(os.Environ())
 	if err == nil {
-		err = agentruntime.CheckCodexAuthentication(home)
+		var homes []string
+		homes, err = agentruntime.SignedInHomes(home)
+		if err == nil {
+			home = homes[0]
+		}
 	}
 	if errors.Is(err, agentruntime.ErrCodexAuthRequired) {
 		return false, agentruntime.ErrCodexAuthRequired.Error(), nil
@@ -622,7 +626,7 @@ func (g *codexAuthGate) probe(ctx context.Context) (bool, string, error) {
 func (g *codexAuthGate) updateAuthenticationFailure() error {
 	home, err := agentruntime.CodexHome(os.Environ())
 	if err == nil {
-		err = agentruntime.CheckCodexAuthentication(home)
+		_, err = agentruntime.SignedInHomes(home)
 	}
 	if err == nil {
 		return nil

@@ -539,6 +539,24 @@ A fresh login clears the blocked credential generation. Existing already-used
 refresh tokens need this one-time recovery after upgrading; persistence cannot
 restore a token that the provider has invalidated.
 
+### Parallel Codex execution with device login
+
+For three workers, sign in independently in three persistent Codex homes.
+Keep the primary login in the usual home. For each additional home, set
+`CODEX_HOME` to its absolute path and run `codex login --device-auth`
+with file-backed credential storage. Keep the homes in private directories
+outside task workspaces and configure the same execution rules in each.
+Copying an existing login can invalidate its rotating refresh token.
+
+Set `HARNESS_CODEX_EXTRA_HOMES` in the service environment to the extra
+paths, separated by the OS path-list separator (for example,
+`/srv/codex/second:/srv/codex/third` on Linux). Restart the service with
+three workers. The startup event `codex_capacity` reports the worker limit
+and effective signed-in slots. In pool mode, each eligible home needs its
+own file-backed device login. A task or model probe leases one home at a
+time. When all eligible homes are busy, the task waits for a session.
+To renew an extra login, drain the service and sign in again in that home.
+
 ### Parallel Codex execution with an API key
 
 Set `HARNESS_CODEX_AUTH_MODE=api-key` and provide `OPENAI_API_KEY` through
@@ -556,7 +574,7 @@ persistent Codex profile and its extensions.
 
 Watch `event=codex_execution` in the harness log. The `active_codex` field counts
 executing Codex task invocations in that harness process, independently of admitted
-workers. In device-login mode, workers waiting on the single shared login show
+workers. In device-login mode, workers waiting for a free login show
 **Waiting for Codex session**. In API-key mode, supply a key before tasks can
 start. After a provider rejection, replace the key and restart the harness.
 
