@@ -13514,11 +13514,12 @@
           if (previewLink) repos.appendChild(previewLink);
           const branch = document.createElement("div");
           branch.textContent = formatTaskBranch(task);
-          const update = document.createElement("div");
+          const update = document.createElement(inlineStatus ? "span" : "div");
           update.className = "task-timing-summary";
           update.dataset.requestId = requestID;
           applyTaskTimingSummary(update, task);
-          meta.append(repos, branch, update);
+          meta.append(repos, branch);
+          if (!inlineStatus) meta.appendChild(update);
           if (task.review_policy) {
             const policy = document.createElement("div");
             const { name, fix_passes, complexity } = task.review_policy;
@@ -13575,10 +13576,13 @@
           }
 
           if (inlineStatus) {
-            const status = document.createElement("div");
+            const timingStatus = document.createElement("div");
+            timingStatus.className = "task-timing-status";
+            const status = document.createElement("span");
             status.className = "task-inline-status";
-            status.textContent = inlineStatus;
-            meta.appendChild(status);
+            status.textContent = `| ${inlineStatus}`;
+            timingStatus.append(update, " ", status);
+            meta.appendChild(timingStatus);
           }
 
           footer.append(meta, topActions);

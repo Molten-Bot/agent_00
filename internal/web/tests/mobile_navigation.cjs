@@ -1152,21 +1152,39 @@ test('Studio shows pending draft verification on the same issue task', async t =
   await update({
     status: 'pending', execution_state: 'waiting_for_codex_session',
     issue_state: 'waiting_for_codex_session', pr_url: '',
+    review_policy: { name: 'Default execution', complexity: 'easy', fix_passes: 1 },
+    complexity: 'easy',
   });
-  const status = task.locator('.task-meta > div').last();
-  await status.getByText('Waiting for Codex Session', { exact: true }).waitFor();
-  const statusLayout = await status.evaluate(node => {
-    const { top, bottom, left, right } = node.getBoundingClientRect();
-    const meta = node.parentElement;
-    const timing = meta.querySelector('.task-timing-summary').getBoundingClientRect();
-    return {
-      sameRow: Math.abs(top + bottom - timing.top - timing.bottom) < 2 && left >= timing.right,
-      separator: getComputedStyle(node, '::before').content,
-      fits: node.scrollWidth <= node.clientWidth && right <= meta.getBoundingClientRect().right,
-    };
-  });
-  assert.deepEqual(statusLayout, { sameRow: true, separator: '"|"', fits: true });
-  assert.equal(await task.getByText('Waiting for Codex Session', { exact: true }).count(), 1);
+  const status = task.getByText('| Waiting for Codex Session', { exact: true });
+  await status.waitFor();
+  await task.getByText('Default execution · Easy reviewer · 1 fix pass').waitFor();
+  await task.getByRole('button', { name: 'Task runtime details' }).waitFor();
+  await page.evaluate(() => refreshVisibleTaskTimingSummaries());
+  for (const width of [430, 320, 641]) {
+    await page.setViewportSize({ width, height: 932 });
+    const statusLayout = await status.evaluate(node => {
+      const group = node.parentElement;
+      const meta = group.parentElement;
+      const timing = group.querySelector('.task-timing-summary');
+      const branch = [...meta.children].find(item => item.textContent === 'main:agent00-issue-42');
+      const timingText = document.createRange();
+      timingText.selectNodeContents(timing);
+      const timingEnd = [...timingText.getClientRects()].at(-1);
+      const label = node.getBoundingClientRect();
+      return {
+        sameRow: Math.abs(label.top - timingEnd.top) < 2 && label.left >= timingEnd.right,
+        branchFits: branch.scrollWidth <= branch.clientWidth,
+        timingFits: group.scrollWidth <= group.clientWidth && label.right <= meta.getBoundingClientRect().right,
+        lastItem: group === meta.lastElementChild,
+        onLaterRow: group.offsetTop > branch.offsetTop,
+      };
+    });
+    assert.deepEqual(statusLayout, {
+      sameRow: true, branchFits: true, timingFits: true, lastItem: true, onLaterRow: true,
+    }, `${width}px`);
+  }
+  await page.setViewportSize({ width: 430, height: 932 });
+  assert.equal(await task.getByText(/Waiting for Codex Session/).count(), 1);
   assert.equal(await task.getByText('View issue', { exact: true }).count(), 0);
   const issueLink = task.locator('.task-footer').getByRole('link', { name: 'Open issue on GitHub.' });
   assert.equal(await issueLink.getAttribute('href'), first.github_issue_url);
@@ -1178,7 +1196,7 @@ test('Studio shows pending draft verification on the same issue task', async t =
   });
   await progress.and(page.locator('.is-running')).waitFor();
   await progress.getByText('Agent running').waitFor();
-  assert.equal(await task.getByText('Waiting for Codex Session', { exact: true }).count(), 0);
+  assert.equal(await task.getByText(/Waiting for Codex Session/).count(), 0);
   assert.equal(await progress.locator('.task-progress-wait').count(), 0);
 
   await update({
