@@ -7735,7 +7735,9 @@ func (h Harness) runCodexWithHeartbeat(
 		if err := agentruntime.CheckCodexAuthentication(home); err != nil {
 			return execx.Result{}, err
 		}
-		opts.Env = session.Environment(opts.Env)
+		if os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != "" {
+			opts.Env = session.Environment(opts.Env)
+		}
 	}
 
 	cmd, err := agentCommandWithOptions(runtime, targetDir, prompt, opts)
@@ -7744,6 +7746,7 @@ func (h Harness) runCodexWithHeartbeat(
 	}
 
 	if session != nil {
+		cmd.Env = session.Environment(cmd.Env)
 		cmd.InheritedFiles = session.ChildFiles()
 	}
 	runCtx := ctx
