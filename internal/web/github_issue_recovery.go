@@ -807,6 +807,14 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 				return err
 			}
 		}
+		if policy := record.Run.Workflow; policy != nil && !policy.IsDefaultExecution() {
+			if err := s.Workflows.ReserveIssueAdmission(policy.EventID, policy.ID); err != nil {
+				if errors.Is(err, workflow.ErrTaskCapReached) {
+					return nil
+				}
+				return s.deferIssueRecord(record, err)
+			}
+		}
 		_, err = s.resumeIssueAdmission(ctx, record, s.issueRetrySubmitter())
 	} else {
 		_, _, err = s.recoverIssueClaimWithRun(ctx, issue.Repository, issue.Number, remote, s.issueRetrySubmitter(), true, nil)

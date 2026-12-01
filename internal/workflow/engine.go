@@ -1212,7 +1212,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.RequestID = requestID
 		}
 		if r.RequestID == "" && r.Outcome == nil {
-			if r.Status == "dispatching" {
+			if r.Status == "dispatching" || r.Status == "pending_issue" {
 				switch {
 				case r.Input != nil:
 					r.Status, r.Reason = pendingInput, waitingForTaskCapacity
@@ -1776,6 +1776,29 @@ func (e *Engine) ObserveIssueMerge(id, requestID, prURL string, mergedAt time.Ti
 		e.logRun(merged, "transition", finishedAt, mergedAt)
 	}
 	return err
+}
+
+// ReserveIssueAdmission ensures an interrupted initial submission owns a slot
+// before its durable claim resumes. Older claims can have a failed activation.
+func (e *Engine) ReserveIssueAdmission(eventID, workflowID string) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(eventID)
+		if r == nil || r.Workflow.ID != workflowID || r.Item.Kind != "issue" {
+			return fmt.Errorf("missing originating issue activation")
+		}
+		if r.Status == "pending_issue" || r.Status == "dispatching" {
+			return errJournalUnchanged
+		}
+		if r.Status != "failed" || r.RequestID != "" {
+			return fmt.Errorf("incompatible issue activation for admission")
+		}
+		if err := e.checkTaskCap(s, workflowID); err != nil {
+			return err
+		}
+		r.Status, r.Reason, r.Outcome = "pending_issue", "Waiting for issue claim recovery", nil
+		r.UpdatedAt = e.now()
+		return nil
+	})
 }
 
 // PrepareIssueRecovery reserves an activation with the original merge policy

@@ -201,6 +201,13 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	}
 	engine.Active = func(w workflow.Definition) bool {
 		for _, t := range broker.TaskList() {
+			if workflow.IsQueuedInputRequest(t.RequestID) {
+				data, _ := broker.TaskRunConfig(t.RequestID)
+				var cfg config.Config
+				if json.Unmarshal(data, &cfg) == nil && cfg.Workflow != nil && cfg.Workflow.EventID == "" {
+					continue
+				}
+			}
 			switch t.Status {
 			case "completed", "no_changes", "merged", "error", "invalid", "stopped", "duplicate":
 				continue
@@ -252,8 +259,8 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 		if archiveErr == nil {
 			return archived
 		}
-		if workflow.IsQueuedInputRequest(id) && errors.Is(archiveErr, os.ErrNotExist) {
-			return workflow.Outcome{Status: "failed", Reason: "Queued workflow worker interrupted by service restart"}
+		if errors.Is(archiveErr, os.ErrNotExist) {
+			return workflow.Outcome{Status: "failed", Reason: "Workflow worker interrupted by service restart"}
 		}
 		return workflow.Outcome{Status: "running", Reason: "Task history unavailable"}
 	}
