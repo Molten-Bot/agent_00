@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=22">
+  <link rel="stylesheet" href="/static/style.css?v=23">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -1291,19 +1291,18 @@
       }
     }
 
-    function renderTaskIssueAction(task, text = "") {
+    function renderTaskIssueAction(task) {
       const issueURL = taskIssueURL(task);
       if (!issueURL) return null;
 
       const link = document.createElement("a");
-      link.className = text ? "task-issue-action" : "task-github-link";
+      link.className = "task-github-link";
       link.href = issueURL;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
       link.title = "Open issue on GitHub.";
       link.setAttribute("aria-label", link.title);
-      if (text) link.textContent = text;
-      else link.appendChild(createTaskActionIcon("issue"));
+      link.appendChild(createTaskActionIcon("issue"));
       link.addEventListener("click", (event) => openExternalTaskLink(event, issueURL, () => {
         trackAnalyticsEvent("task_github_step_opened", { progress_step: "entry_github_issue" });
       }));
@@ -12335,7 +12334,7 @@
       const taskStatus = normalizedTaskStatus(task?.status);
       progress.classList.toggle("is-running", taskStatus === "running" || taskStatus === "active");
 
-      const waitingForCodex = taskStatus === "pending" && task.execution_state === "waiting_for_codex_session";
+      const waitingForCodex = taskIsWaitingForCodex(task);
       const waitingForWorkspace = taskStatus === "pending" && task.stage_status === "waiting_workspace" && !waitingForCodex;
       const waitingStage = ["checks", "review_checks", "pr_verification"].includes(task.stage);
       const waitingForGitHub = !waitingForCodex && waitingStage && task.stage_status === "waiting" &&
@@ -12406,7 +12405,7 @@
 
       track.append(line, steps);
       progress.append(track);
-      const executionLabel = taskExecutionStateLabel(task);
+      const executionLabel = waitingForCodex ? "" : taskExecutionStateLabel(task);
       if (executionLabel || waitingForWorkspace || waitingForGitHub) {
         const detail = document.createElement("div");
         detail.className = "task-progress-status";
@@ -12449,7 +12448,7 @@
 
       if (!task) return;
       if (task.issue_attempts?.length) {
-        const action = renderTaskPullRequestAction(task, "View pull request") || renderTaskIssueAction(task, "View issue");
+        const action = renderTaskPullRequestAction(task, "View pull request");
         node.className = `task-result show ${statusClass(taskDisplayStatus(task))}`;
         node.appendChild(renderIssueTaskCurrent(task, true, action));
         return;
@@ -12763,10 +12762,14 @@
       return stop;
     }
 
+    function taskIsWaitingForCodex(task) {
+      return normalizedTaskStatus(task?.status) === "pending" && task.execution_state === "waiting_for_codex_session";
+    }
+
     function taskExecutionStateLabel(task) {
       const status = normalizedTaskStatus(task?.status);
-      if (status === "pending" && task.execution_state === "waiting_for_codex_session") {
-        return "Waiting for Codex session";
+      if (taskIsWaitingForCodex(task)) {
+        return "Waiting for Codex Session";
       }
       if (status === "pending" && task.execution_state === "waiting_for_github") {
         return "Waiting for GitHub";
@@ -12889,7 +12892,7 @@
     }
 
     function renderIssueTaskCurrent(task, showStatus, action) {
-      if (!showStatus && !action) return null;
+      if (!showStatus && !action && !task.issue_pr_recovery_blocker) return null;
       const current = document.createElement("div");
       current.className = "task-issue-current";
       current.addEventListener("click", (event) => event.stopPropagation());
@@ -13255,16 +13258,15 @@
         }
         const issueTask = Boolean(task.issue_attempts?.length);
         const showIssueRetry = issueTask && !promptOnly && canRerunTask(task) && normalizedTaskStatus(task.status) !== "merged";
-        const issuePrimaryAction = issueTask && !showIssueRetry &&
-          (renderTaskPullRequestAction(task, "View pull request") || renderTaskIssueAction(task, "View issue"));
+        const issuePrimaryAction = issueTask && !showIssueRetry && renderTaskPullRequestAction(task, "View pull request");
         const taskStatus = normalizedTaskStatus(task.status);
         const showIssueProgress = issueTask && !collapsed && !promptOnly &&
           (["running", "running_agent", "waiting_for_codex_session", "waiting_for_github"].includes(task.issue_state) ||
             (task.issue_state === "queued" && task.stage && task.stage !== "task")) &&
           (taskStatus === "running" || taskStatus === "pending");
         const progress = !collapsed && !promptOnly && (!issueTask || showIssueProgress) ? renderTaskProgress(task) : null;
-        const issueCurrent = issueTask ? renderIssueTaskCurrent(task, !progress, issuePrimaryAction) : null;
-        const showIssueLink = !issuePrimaryAction || Boolean(taskCardPullRequestURL(task));
+        const inlineStatus = !collapsed && !promptOnly && taskIsWaitingForCodex(task) ? taskExecutionStateLabel(task) : "";
+        const issueCurrent = issueTask ? renderIssueTaskCurrent(task, !progress && !inlineStatus, issuePrimaryAction) : null;
         if (requestID) {
           node.dataset.requestId = requestID;
         }
@@ -13327,7 +13329,7 @@
           }
           const assetAction = renderAssetToggle(task);
           if (assetAction) promptActions.appendChild(assetAction);
-          const issueAction = showIssueLink && renderTaskIssueAction(task);
+          const issueAction = renderTaskIssueAction(task);
           if (issueAction) promptActions.appendChild(issueAction);
           const githubAction = !issuePrimaryAction && renderTaskPullRequestAction(task);
           if (githubAction) {
@@ -13468,7 +13470,7 @@
           topActions.appendChild(rerun);
         }
 
-        const issueAction = showIssueLink && renderTaskIssueAction(task);
+        const issueAction = renderTaskIssueAction(task);
         if (issueAction) topActions.appendChild(issueAction);
         const githubAction = !issuePrimaryAction && renderTaskPullRequestAction(task);
         if (githubAction) {
@@ -13512,11 +13514,12 @@
           if (previewLink) repos.appendChild(previewLink);
           const branch = document.createElement("div");
           branch.textContent = formatTaskBranch(task);
-          const update = document.createElement("div");
+          const update = document.createElement(inlineStatus ? "span" : "div");
           update.className = "task-timing-summary";
           update.dataset.requestId = requestID;
           applyTaskTimingSummary(update, task);
-          meta.append(repos, branch, update);
+          meta.append(repos, branch);
+          if (!inlineStatus) meta.appendChild(update);
           if (task.review_policy) {
             const policy = document.createElement("div");
             const { name, fix_passes, complexity } = task.review_policy;
@@ -13570,6 +13573,16 @@
             runtime.addEventListener("click", (event) => event.stopPropagation());
             runtime.append(trigger, details);
             meta.appendChild(runtime);
+          }
+
+          if (inlineStatus) {
+            const timingStatus = document.createElement("div");
+            timingStatus.className = "task-timing-status";
+            const status = document.createElement("span");
+            status.className = "task-inline-status";
+            status.textContent = `| ${inlineStatus}`;
+            timingStatus.append(update, " ", status);
+            meta.appendChild(timingStatus);
           }
 
           footer.append(meta, topActions);
