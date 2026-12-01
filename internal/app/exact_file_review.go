@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
@@ -17,10 +18,11 @@ var (
 		"(?im)(?:^|[.!?][ \t]+)[ \t]*(?:(?:then )?(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
 			" (?:containing|with) (?:exactly (?:(?:the single|a single|one) line (?:(?:containing|with) )?)?|(?:the single|a single|one) line (?:containing|with) )" +
 			"(?:(?:the )?literal word )?(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|([a-z0-9_-]+))" +
-			" (?:followed by|and) (?:(?:a single|a|an|one|single) )?(lf|crlf|(?:final |trailing )?newline)" +
-			"|the required repair is to replace ([a-z0-9_-]+) with ([a-z0-9_-]+)" +
-			"|flag ([a-z0-9_-]+) on line 1 of (`[a-z0-9_./-]+`|[a-z0-9_./-]+) and require ([a-z0-9_-]+))",
+			" (?:followed by|and) (?:(?:a single|a|an|one|single) )?`?(lf|crlf|(?:final |trailing )?newline)`?" +
+			"|the required repair is to replace `?([a-z0-9_-]+)`? with `?([a-z0-9_-]+)`?" +
+			"|flag ([a-z0-9_-]+) on line 1 of (`[a-z0-9_./-]+`|[a-z0-9_./-]+) and require `?([a-z0-9_-]+)`?)",
 	)
+	exactFileDeletion = regexp.MustCompile(`(?im)(?:^|[.!?][ \t]+)[ \t]*(?:then )?(?:delete|remove) (?:the file )?` + "`?([a-z0-9_./-]+)`?(?: only)?[ \t]*(?:before (?:committing|commit|submission|submitting)|before the final diff)?(?:\.|$)")
 	// Check the terminator separately so adjacent matches can share a boundary.
 	exactFileDirectiveEnd = regexp.MustCompile(`^(?:\.(?:[[:space:]]|$)|[ \t]*\r?\n|$)`)
 	exactFileListPrefix   = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])[ \t]+`)
@@ -31,6 +33,7 @@ var (
 type exactFileRequirement struct {
 	name, expected string
 	replaces       string
+	deleted        bool
 }
 
 type exactFileReviewScope uint8
@@ -69,14 +72,41 @@ func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequiremen
 		byPath[directive.name] = len(requirements)
 		requirements = append(requirements, directive)
 	}
-	return requirements
+	return slices.DeleteFunc(requirements, func(requirement exactFileRequirement) bool { return requirement.deleted })
 }
 
 func exactFileProse(prompt string) string {
 	var prose strings.Builder
 	var fence string
 	var fenceListIndent int
+	var htmlComment bool
 	for line := range strings.SplitSeq(prompt, "\n") {
+		for {
+			if htmlComment {
+				if end := strings.Index(line, "-->"); end >= 0 {
+					line = line[end+3:]
+					htmlComment = false
+					continue
+				}
+				line = ""
+				break
+			}
+			start := strings.Index(line, "<!--")
+			if start < 0 {
+				break
+			}
+			line = line[:start] + line[start+4:]
+			if end := strings.Index(line, "-->"); end >= 0 {
+				line = line[:start] + line[end+3:]
+				continue
+			}
+			line = line[:start]
+			htmlComment = true
+			break
+		}
+		if htmlComment {
+			continue
+		}
 		indent := len(line) - len(strings.TrimLeft(line, " "))
 		trimmed := strings.TrimSpace(line)
 		if fence != "" {
@@ -113,11 +143,34 @@ func exactFileProse(prompt string) string {
 
 func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair bool) []exactFileRequirement {
 	prompt = exactFileProse(prompt)
-	var requirements []exactFileRequirement
+	type event struct {
+		start int
+		match []int
+		delete bool
+	}
+	var events []event
 	for _, match := range exactFileDirective.FindAllStringSubmatchIndex(prompt, -1) {
 		if !exactFileDirectiveEnd.MatchString(prompt[match[1]:]) {
 			continue
 		}
+		events = append(events, event{start: match[0], match: match})
+	}
+	for _, match := range exactFileDeletion.FindAllStringSubmatchIndex(prompt, -1) {
+		events = append(events, event{start: match[0], match: match, delete: true})
+	}
+	slices.SortFunc(events, func(a, b event) int { return a.start - b.start })
+	var requirements []exactFileRequirement
+	for _, item := range events {
+		if item.delete {
+			start, end := item.match[2], item.match[3]
+			rawName := strings.Trim(prompt[start:end], "`")
+			name := strings.TrimPrefix(rawName, "./")
+			if fs.ValidPath(name) && name != "." {
+				requirements = append(requirements, exactFileRequirement{name: path.Join(filepath.ToSlash(targetSubdir), name), deleted: true})
+			}
+			continue
+		}
+		match := item.match
 		group := func(n int) string {
 			start, end := match[2*n], match[2*n+1]
 			if start < 0 {
@@ -127,7 +180,7 @@ func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair
 		}
 		if previous := group(6); previous != "" {
 			if allowRelativeRepair {
-				requirements = append(requirements, exactFileRequirement{replaces: previous, expected: group(7)})
+				requirements = append(requirements, exactFileRequirement{replaces: strings.Trim(group(6), "`"), expected: strings.Trim(group(7), "`")})
 			}
 			continue
 		}
@@ -161,6 +214,9 @@ func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactF
 	overrides := make(map[string]string)
 	// Workflow instructions follow the defaults in a composed policy.
 	for _, directive := range parseExactFileRequirements(policy, targetSubdir, true) {
+		if directive.deleted {
+			continue
+		}
 		if directive.replaces == "" {
 			overrides[directive.name] = directive.expected
 			continue

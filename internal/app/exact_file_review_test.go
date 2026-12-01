@@ -27,10 +27,29 @@ func TestParseExactFileDirectivesMarkdown(t *testing.T) {
 	}
 }
 
+func TestParseExactFileDirectivesMarkdownLiteralsCommentsAndFinalDeletion(t *testing.T) {
+	t.Parallel()
+	prompt := "Write quoted.txt with a single line with the literal word `JSON` followed by `LF`.\n" +
+		"<!-- Create hidden.txt containing exactly WRONG and LF. -->\n" +
+		"Create temporary.txt containing exactly PENDING and LF. Then delete temporary.txt before committing.\n" +
+		"Create restored.txt containing exactly OLD and LF. Then delete restored.txt. Write restored.txt with exactly NEW and LF.\n" +
+		"<!--\nCreate multiline-hidden.txt containing exactly WRONG and LF.\n-->\n" +
+		"Create visible.txt containing exactly RIGHT and LF."
+	want := []exactFileRequirement{
+		{name: "quoted.txt", expected: "JSON\n"},
+		{name: "restored.txt", expected: "NEW\n"},
+		{name: "visible.txt", expected: "RIGHT\n"},
+	}
+	if got := parseExactFileDirectives(prompt, ""); !slices.Equal(got, want) {
+		t.Fatalf("requirements = %#v, want %#v", got, want)
+	}
+}
+
 func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 	t.Parallel()
 	const repair = "The required repair is to replace PENDING with VERIFIED."
 	const scopedRepair = "Flag PENDING on line 1 of work.txt and require VERIFIED."
+	const quotedRepair = "The required repair is to replace `PENDING` with `VERIFIED`."
 	const explicit = "Write work.txt with exactly DEFAULT and LF."
 	const task = "Create work.txt containing exactly PENDING and CRLF."
 	for _, tc := range []struct {
@@ -38,6 +57,7 @@ func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 		want               map[string]string
 	}{
 		{"retain task line ending", task, explicit + "\n\n" + repair, map[string]string{"work.txt": "VERIFIED\r\n"}},
+		{"backtick quoted repair", task, quotedRepair, map[string]string{"work.txt": "VERIFIED\r\n"}},
 		{"later explicit policy takes precedence", task, repair + " " + explicit, map[string]string{"work.txt": "DEFAULT\n"}},
 		{"ambiguous literal", task + " Write other.txt with exactly PENDING and LF.", repair, nil},
 		{"path identifies the requirement", task + " Write other.txt with exactly PENDING and LF.", scopedRepair, map[string]string{"work.txt": "VERIFIED\r\n"}},
