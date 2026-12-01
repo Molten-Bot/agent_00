@@ -1175,15 +1175,13 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 			return issueRetryResult{}, status, err
 		}
 	}
-	// A stopped verifier can retry on the published draft, or before PR creation
-	// if the publication response was lost. Retain the original workflow policy.
-	verificationWorkflowRetry := automatic && run.Workflow != nil &&
-		(previous.PRVerification != "" || previous.Outcome == workflow.OutcomeReviewPending)
-	if !run.Workflow.IsDefaultExecution() && (workflowRecovery || ownedWorkflowRetry || verificationWorkflowRetry) {
+	workflowRetry := ownedWorkflowRetry || automatic
+	recoverWorkflow := run.Workflow != nil && !run.Workflow.IsDefaultExecution() && (workflowRecovery || workflowRetry)
+	if recoverWorkflow {
 		var retryOf string
-		if ownedWorkflowRetry || verificationWorkflowRetry {
-			// A stopped task can remain in the broker after its workflow run was
-			// pruned. Give its replacement a distinct, restart-stable event.
+		if workflowRetry {
+			// The previous activation may already be retired. Reserve a distinct
+			// event that is stable if admission has to retry or restart.
 			prior := *run.Workflow
 			retryOf = prior.EventID
 			if retryOf == "" {
@@ -1266,7 +1264,7 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		if err != nil {
 			return issueRetryResult{}, 409, err
 		}
-		if workflowRecovery || ownedWorkflowRetry || verificationWorkflowRetry {
+		if recoverWorkflow {
 			s.Workflows.RequestScan()
 		}
 		return issueRetryResult{RequestID: requestID}, http.StatusAccepted, nil
