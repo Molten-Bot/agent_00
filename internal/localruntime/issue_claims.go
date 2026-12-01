@@ -80,7 +80,8 @@ type IssueClaimRecord struct {
 
 	PRRecoveryBlocker string `json:"prRecoveryBlocker,omitempty"`
 
-	WatchedChecks *githubutil.WatchedChecks `json:"watchedChecks,omitempty"`
+	WatchedChecks        *githubutil.WatchedChecks `json:"watchedChecks,omitempty"`
+	CheckAccessRetryUsed bool                      `json:"checkAccessRetryUsed,omitempty"`
 
 	// Cross-instance workflow recovery must verify this reservation again before dispatch.
 	RequireReservationSHA bool `json:"requireReservationSha,omitempty"`

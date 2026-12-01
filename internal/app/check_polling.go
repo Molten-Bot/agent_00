@@ -71,6 +71,7 @@ func checkPollDelay(expected, elapsed time.Duration) time.Duration {
 
 type checkPoll struct {
 	stage, key          string
+	head                string
 	started             time.Time
 	waited              bool
 	refreshMergeability func(context.Context) error
@@ -201,6 +202,12 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 			merged, err = h.reconcileResumedChecks(resumeCtx, prURL, incompleteRollupHead, observedPending)
 			if err != nil && errors.Is(context.Cause(resumeCtx), ErrChecksUnavailable) {
 				err = errors.Join(ErrChecksUnavailable, err)
+			}
+		}
+		if errors.Is(err, errCheckQueryUnauthorized) && observedHead != "" && len(observedPending) > 0 {
+			err = &WatchedChecksWait{
+				Scope: githubutil.WatchedChecks{Head: observedHead, Names: slices.Sorted(maps.Keys(observedPending))},
+				Cause: err,
 			}
 		}
 	}()
