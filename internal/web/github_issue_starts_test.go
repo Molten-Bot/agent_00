@@ -187,9 +187,13 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 		t.Run(fmt.Sprintf("async=%t", async), func(t *testing.T) {
 			s, f := recoveryServer(t)
 			failReservation := true
+			failClaimLookup := false
 			sawMissingRef := false
 			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 				args := strings.Join(cmd.Args, " ")
+				if failClaimLookup && strings.Contains(args, "/git/matching-refs/tags/") {
+					return execx.Result{Stderr: "gh: Bad Gateway (HTTP 502)"}, errors.New("exit status 1")
+				}
 				if failReservation && strings.Contains(args, "createLinkedBranch") {
 					return execx.Result{}, context.DeadlineExceeded
 				}
@@ -248,9 +252,13 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var got receipt
-			location := send(http.MethodPost, "/api/local-prompt", body, async, http.StatusAccepted, &got)
-			if async {
+			start := func(background bool) receipt {
+				t.Helper()
+				var got receipt
+				location := send(http.MethodPost, "/api/local-prompt", body, background, http.StatusAccepted, &got)
+				if !background {
+					return got
+				}
 				if got.SubmissionID == "" || location == "" {
 					t.Fatalf("missing background receipt: %+v", got)
 				}
@@ -263,7 +271,9 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 					got = receipt{}
 					send(http.MethodGet, location, nil, false, http.StatusAccepted, &got)
 				}
+				return got
 			}
+			got := start(async)
 			record := latestRecoveryRecord(t, s)
 			if !got.OK || got.Status != "pending" || got.RequestID != "issue-"+record.ID ||
 				!got.RetryAt.Equal(record.NextAttemptAt) || !got.RetryAt.After(time.Now()) ||
@@ -271,11 +281,14 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 				!sawMissingRef || f.branch || len(f.submissions) != 0 {
 				t.Fatalf("deferred receipt = %+v, claim state = %q, branch = %t, submissions = %d", got, record.State, f.branch, len(f.submissions))
 			}
-			var repeat receipt
-			send(http.MethodPost, "/api/local-prompt", body, false, http.StatusAccepted, &repeat)
-			if repeat != got {
+			if repeat := start(false); repeat != got {
 				t.Fatalf("repeat start changed the receipt: %+v, want %+v", repeat, got)
 			}
+			failClaimLookup = true
+			if repeat := start(async); repeat != got {
+				t.Fatalf("failed claim lookup changed the receipt: %+v, want %+v", repeat, got)
+			}
+			failClaimLookup = false
 			checkTask := func(deferred bool) Task {
 				t.Helper()
 				var snapshot Snapshot
@@ -318,5 +331,32 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 				t.Fatalf("invalid request receipt = %+v", got)
 			}
 		})
+	}
+}
+
+func TestManualIssueStartRejectsMissingBase(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		if strings.HasSuffix(cmd.Args[len(cmd.Args)-1], "/git/ref/heads/missing-base") {
+			return execx.Result{Stderr: "gh: Not Found (HTTP 404)"}, errors.New("exit status 1")
+		}
+		return f.Run(ctx, cmd)
+	})
+	run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "missing-base"}, f.issue, config.GitHubIssueLinkReference)
+	body, err := json.Marshal(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/local-prompt", strings.NewReader(string(body)))
+	req.Header.Set(taskSourceHeader, "github_issues")
+	res := httptest.NewRecorder()
+	s.handler(t.Context()).ServeHTTP(res, req)
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "missing-base") {
+		t.Fatalf("missing base response = %d %s", res.Code, res.Body)
+	}
+	records, err := s.IssueClaims.List()
+	if err != nil || len(records) != 0 || len(f.submissions) != 0 {
+		t.Fatalf("missing base left %d claims and %d submissions, list error = %v", len(records), len(f.submissions), err)
 	}
 }

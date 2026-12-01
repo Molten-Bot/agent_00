@@ -296,6 +296,12 @@ func (s Server) claimAndSubmitIssueMode(ctx context.Context, run config.Config, 
 	if manual {
 		remote, err := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
 		if err != nil {
+			var rate *githubutil.RateLimitError
+			if app.IsTransientGitHubReadError(err) || errors.As(err, &rate) {
+				if pending := s.pendingLocalIssueAdmission(issue); pending != nil {
+					return "", pending
+				}
+			}
 			return "", err
 		}
 		result, _, err := s.recoverIssueClaimWithRun(ctx, issue.Repository, issue.Number, remote, submit, false, &run)
@@ -435,6 +441,26 @@ func pendingIssueAdmission(record localruntime.IssueClaimRecord) *issueAdmission
 		requestID: stringsx.FirstNonEmpty(record.RequestID, "issue-"+record.ID),
 		retryAt:   record.NextAttemptAt,
 	}
+}
+
+// A failed remote lookup can reuse a local receipt without starting admission.
+func (s Server) pendingLocalIssueAdmission(issue *config.GitHubIssueConfig) *issueAdmissionDeferredError {
+	records, err := s.IssueClaims.List()
+	if err != nil {
+		return nil
+	}
+	var latest localruntime.IssueClaimRecord
+	for _, record := range records {
+		prior := record.Run.GitHubIssue
+		if prior.Number == issue.Number && strings.EqualFold(prior.Repository, issue.Repository) &&
+			(latest.ID == "" || compareIssueTaskAttempts(record, latest) > 0) {
+			latest = record
+		}
+	}
+	if latest.Version != 2 || latest.InstanceID != s.instanceID() || latest.PRMerged() {
+		return nil
+	}
+	return pendingIssueAdmission(latest)
 }
 
 func (s Server) blockIssueClaim(record localruntime.IssueClaimRecord, cause error) error {
@@ -584,9 +610,14 @@ func (s Server) issueBranchExists(ctx context.Context, repository, branch string
 	return false, nil
 }
 
+var errIssueBranchNotFound = errors.New("branch ref not found")
+
 func (s Server) issueBranchSHA(ctx context.Context, repository, branch string) (string, error) {
 	result, err := s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "repos/" + repository + "/git/ref/heads/" + branch}})
 	if err != nil {
+		if strings.Contains(result.Stderr, "HTTP 404") || strings.Contains(err.Error(), "HTTP 404") {
+			return "", fmt.Errorf("%w: %w", errIssueBranchNotFound, err)
+		}
 		return "", err
 	}
 	var ref struct{ Object struct{ SHA string } }
@@ -1209,6 +1240,15 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 			return issueRetryResult{}, status, err
 		}
 	}
+	var baseSHA string
+	var baseErr error
+	if s.IssueRecovery != nil && requestedRun != nil && reserve {
+		// Validate the base before publishing a durable receipt for the new attempt.
+		baseSHA, baseErr = s.issueBranchSHA(ctx, repository, base)
+		if errors.Is(baseErr, errIssueBranchNotFound) {
+			return issueRetryResult{}, http.StatusBadRequest, fmt.Errorf("base branch %q not found: %w", base, baseErr)
+		}
+	}
 	workflowRetry := ownedWorkflowRetry || automatic
 	recoverWorkflow := run.Workflow != nil && !run.Workflow.IsDefaultExecution() && (workflowRecovery || workflowRetry)
 	if recoverWorkflow {
@@ -1253,7 +1293,7 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		record.State = "reserving"
 		record.IssueNodeID = target.ID
 		record.BranchReserved = !reserve
-		record.ReservationSHA = recoverySHA
+		record.ReservationSHA = stringsx.FirstNonEmpty(recoverySHA, baseSHA)
 		record.RequireReservationSHA = recoverySHA != ""
 		record.WorkspaceDir = previous.WorkspaceDir
 		// Older records can prove checkout completion through a later stage.
@@ -1281,6 +1321,9 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	}
 	if err = s.IssueClaims.Save(record); err != nil {
 		return issueRetryResult{}, 503, err
+	}
+	if baseErr != nil {
+		return issueRetryResult{}, http.StatusBadGateway, s.blockIssueClaim(record, baseErr)
 	}
 	var sha string
 	if record.Version == 2 {
