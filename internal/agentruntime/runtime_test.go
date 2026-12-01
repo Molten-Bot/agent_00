@@ -606,7 +606,10 @@ func TestClaudePromptStdinPreservesLargePacketsAndFailureDetail(t *testing.T) {
 	}
 	root := t.TempDir()
 	script := filepath.Join(root, "claude-probe")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat > received-prompt\nprintf \"You've hit your session limit · resets 7:10pm (UTC)\\n\"\nexit 1\n"), 0o700); err != nil {
+	if err := os.WriteFile(script, []byte(`cat > received-prompt
+printf "You've hit your session limit · resets 7:10pm (UTC)\n"
+exit 1
+`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Exceed Linux's per-argument limit and retain leading flags/newlines.
@@ -615,7 +618,10 @@ func TestClaudePromptStdinPreservesLargePacketsAndFailureDetail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd.Name = script
+	// A concurrent fork can briefly retain the script's write descriptor.
+	// Execute the shell so the probe only needs to be opened for reading.
+	cmd.Name = "/bin/sh"
+	cmd.Args = append([]string{script}, cmd.Args...)
 	_, err = (execx.OSRunner{}).Run(context.Background(), cmd)
 	if err == nil || !strings.Contains(err.Error(), "You've hit your session limit") {
 		t.Fatalf("expected provider failure detail, got %v", err)
