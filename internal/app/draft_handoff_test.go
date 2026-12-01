@@ -153,7 +153,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyReview = "Flag PENDING on line 1 of work.txt and require VERIFIED. Flag generated.txt if added and require its removal."
 		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
 		exactContent = "JSON\n"
-		exactFinding = "Replace the contents of work.txt with JSON followed by LF"
+		exactFinding = "Restore the exact file content specified in the original task"
 		generated    = "generated.txt"
 		reviewPolicy = "Require repaired output in work.txt and remove " + generated + "."
 		deletionTask = "Delete work.txt only."
@@ -283,6 +283,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
 		{name: "repair exact task content before merge", answer: localSuccess, change: true, repair: true, exactInitial: `{"status":"ok"}` + "\n", delivery: true},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
+		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", delivery: true},
 		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true, exactInitial: exactContent, delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
@@ -762,9 +763,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 							}
 							if workBytes(api.head) != exactContent {
-								data, err := json.Marshal(reviewOutcome{Status: "findings", Findings: []reviewFinding{
-									{Severity: "Medium", Path: "work.txt", Line: 1, Title: exactFinding},
-								}})
+								data, err := json.Marshal(reviewOutcome{Status: "clean", MergeReady: true,
+									Summary: fmt.Sprintf("Committed work.txt contains %q.", workBytes(api.head)),
+								})
 								return execx.Result{Stdout: string(data)}, err
 							}
 						}
@@ -2286,7 +2287,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					(ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
 				}
-				if tc.policyRepair || tc.staleConflict != "" || tc.staleMergeableBase {
+				if tc.exactInitial != "" || tc.policyRepair || tc.staleConflict != "" || tc.staleMergeableBase {
 					runs, err := delivery.Runs()
 					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID || runs[0].PRURL != prURL {
 						t.Fatalf("repaired draft lost task %q before merge: runs=%+v, err=%v", taskID, runs, err)
@@ -2478,6 +2479,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.exactInitial != "" && (!confirmedMerge.ByApp || !confirmedMerge.PR.Merged ||
+					confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil ||
+					ready != 1 || draft || (tc.repair && len(resolvedThreads) != len(threadIDs))) {
+					t.Fatalf("exact task lost delivery evidence: merge=%+v, ready=%d, draft=%t, resolved=%v", confirmedMerge, ready, draft, resolvedThreads)
 				}
 				if tc.recoverBaseMetadata {
 					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || confirmedMerge.Run.RequestID != taskID {
@@ -2724,7 +2730,7 @@ func TestSavedReviewRequiresSameBaseAndPatch(t *testing.T) {
 	dir := t.TempDir()
 	r := githubutil.ReviewReceipt{PRURL: "https://github.com/acme/repo/pull/1", Head: "head", Run: filepath.Base(dir), Pass: 1, ReviewID: 42, URL: "review", Result: json.RawMessage(cleanReviewOutput)}
 	patch := draftReviewPatch{commits: draftPatchCommits{Base: "base", Head: r.Head}, digest: sha256.Sum256([]byte("reviewed change"))}
-	key := reviewJournalKey(r, &patch)
+	key := reviewJournalKey(r, &patch, false)
 	r.Marker = "<!-- agent00-review " + key + " -->"
 	if err := saveReviewJournal(filepath.Join(dir, "review-"+key+".receipt.json"), r); err != nil {
 		t.Fatal(err)

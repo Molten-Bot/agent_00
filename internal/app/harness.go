@@ -5081,7 +5081,15 @@ func (h Harness) runFinalReviewCycle(
 				return ExitPR, "review", err
 			}
 		}
-		if h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
+		var exactFinding *reviewFinding
+		if !multiRepo {
+			exactFinding, err = h.exactFileFinding(ctx, *repo, headBefore, cfg.Prompt, cfg.TargetSubdir)
+			if err != nil {
+				return ExitGit, "review", err
+			}
+		}
+		reviewContext.ExactFileMismatch = exactFinding != nil
+		if exactFinding == nil && h.ResumeIssueWorkspace && repo.PRVerification != "" && patch != nil {
 			policy := capturedReviewPolicy(cfg, h.FinalReviewPasses)
 			saved, err := savedCleanReviewReceipt(filepath.Dir(repo.Dir), repo.PRURL, metadata.HeadRefOID, policy, h.FinalReviewPasses+1, patch)
 			if err != nil {
@@ -5168,6 +5176,14 @@ func (h Harness) runFinalReviewCycle(
 		}
 		if err := validateReviewOutcome(outcome); err != nil {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
+		}
+		if exactFinding != nil {
+			if outcome.Status == "clean" {
+				outcome = reviewOutcome{}
+			}
+			outcome.Status = "findings"
+			outcome.MergeReady = false
+			outcome.Findings = append([]reviewFinding{*exactFinding}, outcome.Findings...)
 		}
 
 		if pass > 1 {
@@ -5525,6 +5541,7 @@ type preparedReviewContext struct {
 	Diff                    string
 	DraftPatch              *draftReviewPatch
 	Findings                map[string]githubutil.NativeReviewFinding
+	ExactFileMismatch       bool
 	GitHubTokenEnvSanitized bool
 }
 
