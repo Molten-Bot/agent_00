@@ -21,7 +21,7 @@ import (
 func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 	s := NewServer("", NewBroker())
 	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
-	wantStatuses := []string{"running", "running", "queued", "running", "merged"}
+	wantStatuses := []string{"running", "running", "queued", "queued", "queued", "running", "merged"}
 	var mu sync.Mutex
 	var snapshots []Snapshot
 	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +54,7 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 			return
 		}
 		if event.Line != "" {
-			if step == 3 {
+			if step > 1 && event.Record.State == "running" {
 				s.Broker.IngestLog("task status=queued action=resume_draft_verification request_id=" + event.Record.RequestID)
 			}
 			s.Broker.IngestLog(event.Line)
@@ -63,10 +63,10 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 			s.Broker.IngestLog(fmt.Sprintf("task request_id=%s cmd phase=codex name=codex stream=stdout text=%q",
 				event.Record.RequestID, "Original task output"))
 		}
-		if step == 1 {
+		if step == 1 || event.Record.State == "reserving" || event.Record.State == "queued" {
 			task, ok := s.Broker.Task(event.Record.RequestID)
 			if !ok || task.Status != "error" {
-				t.Errorf("worker error did not reach the broker before the snapshot: %+v", task)
+				t.Errorf("snapshot %d did not capture the worker error in the broker: %+v", step, task)
 			}
 		}
 		resp := httptest.NewRecorder()
@@ -115,6 +115,15 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 	}
 	if waiting := snapshots[2].Tasks[0]; waiting.IssueState != "awaiting_review" {
 		t.Errorf("waiting snapshot = %+v", waiting)
+	}
+	for i, state := range []string{"reserving", "queued"} {
+		task := snapshots[3+i].Tasks[0]
+		if task.IssueState != state || task.ExecutionState != "queued" || task.Error != "" || task.ExitCode != 0 ||
+			task.CanRerun || len(task.DeleteScope) != 0 ||
+			len(task.IssueAttempts) != 2 || !strings.Contains(task.IssueAttempts[0].Error, "waiting for pull request metadata") ||
+			task.IssueAttempts[1].Status != "queued" || task.IssueAttempts[1].Error != "" {
+			t.Errorf("successor in %s did not keep the previous failure in attempt history: %+v", state, task)
+		}
 	}
 
 	t.Run("Browser", func(t *testing.T) {

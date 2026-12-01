@@ -1475,6 +1475,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					Version: 2, ID: cfg.GitHubIssue.Claim.ID, RequestID: taskID, Run: cfg,
 					Phase: "submitted", State: state, Outcome: outcome, PRURL: prURL, RunError: failure,
 				}
+				switch state {
+				case "reserving":
+					record.Phase = "reserving"
+				case "queued":
+					record.Phase = "submitting"
+				}
 				line := fmt.Sprintf("task status=%s request_id=%s pr_url=%s err=%q", status, taskID, prURL, failure)
 				if status == "" {
 					line = ""
@@ -1648,6 +1654,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				cfg.GitHubIssue.Claim.ID = strings.Repeat("b", 32)
 				cfg.GitHubIssue.Claim.Attempt++
 				cfg.Workflow.ResumePRURL = prURL
+				probe("reserving", "", "", "")
+				probe("queued", "", "", "")
 				probe("running", "", "start", "")
 				result = run(t.Context())
 				if result.Err != nil || result.ReviewReceipt == nil || result.ReviewReceipt.Head != head ||

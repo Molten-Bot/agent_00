@@ -894,7 +894,7 @@ test('Studio keeps Current Work visible during review recovery', {
   skip: !process.env.HARNESS_TEST_RECOVERY_SNAPSHOTS,
 }, async t => {
   const snapshots = JSON.parse(readFileSync(process.env.HARNESS_TEST_RECOVERY_SNAPSHOTS, 'utf8'));
-  const [initial, barrier, waiting, retry, merged] = snapshots;
+  const [initial, barrier, waiting, reserving, queued, retry, merged] = snapshots;
   const issue = initial.tasks[0];
   const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, initial.tasks);
   const cards = page.locator('#task-list .task');
@@ -920,8 +920,10 @@ test('Studio keeps Current Work visible during review recovery', {
   await update(waiting);
   await card.getByText('Waiting for review on the current head', { exact: true }).waitFor({ state: 'attached' });
   await assertActive();
-  await update(retry);
-  await assertActive();
+  for (const snapshot of [reserving, queued, retry]) {
+    await update(snapshot);
+    await assertActive();
+  }
   await output.locator('#task-fullscreen-terminal').getByText(/Original task output/).waitFor();
   await history.getByText(/waiting for pull request metadata/).waitFor();
   await output.locator('#task-fullscreen-close').click();

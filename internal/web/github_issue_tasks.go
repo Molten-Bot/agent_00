@@ -302,6 +302,14 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 			task.Status, task.Error, task.ExitCode = "running", "", 0
 			task.CanRerun = false
 			task.DeleteScope = nil
+		case live && task.Status == "error" && latest.Outcome == "" &&
+			(task.IssueState == "reserving" || task.IssueState == "queued"):
+			// A successor can reuse the request ID before dispatch clears the
+			// previous worker's error from the broker.
+			task.Status, task.Error, task.ExitCode = "queued", "", 0
+			task.Stage, task.StageStatus, task.ExecutionState = "task", "queued", "queued"
+			task.CanRerun = false
+			task.DeleteScope = nil
 		}
 		// Check the projected lifecycle, including a workflow merge receipt,
 		// before retaining the task. Worker outcomes can outlive the worker.
