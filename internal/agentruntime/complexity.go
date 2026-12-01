@@ -76,13 +76,17 @@ func (r Runtime) ResolveModel(ctx context.Context, runner execx.Runner, dir stri
 		}
 		acquire := opts.AcquireCodexSession
 		if acquire == nil {
-			acquire = AcquireCodexSession
+			acquire = func(ctx context.Context, home string) (*CodexSession, error) {
+				return AcquireSignedInSession(ctx, home, nil, nil)
+			}
 		}
 		lock, err := acquire(ctx, home)
 		if err != nil {
 			return selection, err
 		}
 		defer lock.Release()
+		home = lock.Home()
+		cmd.Env = lock.Environment(cmd.Env)
 		if err := CheckCodexAuthentication(home); err != nil {
 			return selection, err
 		}

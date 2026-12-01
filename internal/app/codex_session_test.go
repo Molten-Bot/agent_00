@@ -251,3 +251,96 @@ func TestWaitingForCodexLoginDoesNotConsumeExecutionTimeout(t *testing.T) {
 		t.Fatalf("login queue exhausted execution timeout: %v", err)
 	}
 }
+
+func TestDeviceLoginPoolOverlapsTaskChildren(t *testing.T) {
+	homes := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	for i, home := range homes {
+		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"tokens":{"refresh_token":"fixture-`+strconv.Itoa(i)+`"}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HARNESS_CODEX_AUTH_MODE", "")
+	t.Setenv("CODEX_HOME", homes[0])
+	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", strings.Join(homes[1:], string(os.PathListSeparator)))
+	program := filepath.Join(t.TempDir(), "fixture-codex")
+	if err := os.WriteFile(program, []byte(`#!/bin/sh
+set -eu
+cat >/dev/null
+test -z "${HARNESS_CODEX_EXTRA_HOMES:-}"
+printf '%s\n' "$CODEX_HOME" > "$TMPDIR/started"
+while [ ! -f "$TMPDIR/finish" ]; do sleep 0.01; done
+printf '{"tokens":{"refresh_token":"fixture-%s"}}' "$$" > "$CODEX_HOME/auth.next"
+mv "$CODEX_HOME/auth.next" "$CODEX_HOME/auth.json"
+pwd
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := agentruntime.Resolve("codex", program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(execx.OSRunner{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	seen := map[string]bool{}
+	var scratch []string
+	done := make(chan error, 3)
+	for i := range 3 {
+		root := t.TempDir()
+		repo := filepath.Join(root, "repo")
+		if err := os.Mkdir(repo, 0700); err != nil {
+			t.Fatal(err)
+		}
+		env, err := prepareAgentIOEnv(root, os.Environ())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := envValue(env, "TMPDIR")
+		scratch = append(scratch, tmp)
+		opts := codexRunOptions{WorkspaceDir: root, Env: env}
+		stage := "implementation"
+		if i == 1 {
+			stage = "review"
+			opts.ReasoningEffort = "low"
+			opts.DisallowedTools = []string{"Edit", "Write"}
+		}
+		go func() {
+			out, err := h.runCodexWithHeartbeat(ctx, runner, repo, "fixture", opts, newAgentInvocationLogMetadata(runner, stage, 1, repo, "", ""))
+			if err == nil && strings.TrimSpace(out.Stdout) != repo {
+				err = errors.New("child ran outside its checkout")
+			}
+			done <- err
+		}()
+		for {
+			home := strings.TrimSpace(readFixtureMarker(t, filepath.Join(tmp, "started")))
+			if home != "" {
+				if seen[home] {
+					t.Fatal("overlapping children shared a login")
+				}
+				seen[home] = true
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("child exited early: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	for _, tmp := range scratch {
+		if err := os.WriteFile(filepath.Join(tmp, "finish"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range homes {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	eligible, err := agentruntime.SignedInHomes(homes[0])
+	if err != nil || len(eligible) != 3 {
+		t.Fatalf("after rotation got %d eligible homes: %v", len(eligible), err)
+	}
+}

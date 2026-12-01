@@ -3,11 +3,13 @@ package agentruntime
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -41,6 +43,28 @@ func CodexHome(environ []string) (string, error) {
 // so it retains the lock if the harness exits while Codex is still running.
 type CodexSession struct{ file *os.File }
 
+func (s *CodexSession) Home() string { return filepath.Dir(s.file.Name()) }
+
+// Environment pins the child to its leased profile and, in pool mode,
+// prevents ambient credential or state overrides from crossing profiles.
+func (s *CodexSession) Environment(env []string) []string {
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+	pooled := os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != ""
+	env = slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "CODEX_HOME":
+			return true
+		case "HARNESS_CODEX_EXTRA_HOMES", "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN":
+			return pooled
+		}
+		return false
+	})
+	return append(env, "CODEX_HOME="+s.Home())
+}
+
 func (s *CodexSession) Release() { _ = s.file.Close() }
 
 func (s *CodexSession) ChildFiles() []*os.File {
@@ -54,34 +78,17 @@ func (s *CodexSession) ChildFiles() []*os.File {
 // device login. A kernel lock is released even if the harness crashes. Hold it
 // until the child has exited; normal Codex execution rotates and saves tokens.
 func AcquireCodexSession(ctx context.Context, home string) (*CodexSession, error) {
-	return acquireCodexSession(ctx, home, nil)
+	return AcquireCodexSessionWithAdmission(ctx, home, nil, nil)
 }
 
 // AcquireCodexSessionWithAdmission yields admission on contention. Release the
 // readiness probe before rejoining the scheduler so a queued task cannot keep
 // another worker from using the credentials.
 func AcquireCodexSessionWithAdmission(ctx context.Context, home string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	for {
-		waited := false
-		session, err := acquireCodexSession(ctx, home, func() {
-			waited = true
-			yield()
-		})
-		if err != nil || !waited {
-			return session, err
-		}
-		session.Release()
-		if err := admit(ctx); err != nil {
-			return nil, err
-		}
-		// Another task can win the lock during admission. Yield again if needed.
-	}
+	return acquireAvailableSession(ctx, func() ([]string, error) { return []string{home}, nil }, yield, admit)
 }
 
-func acquireCodexSession(ctx context.Context, home string, onContention func()) (*CodexSession, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+func trySession(home string) (*CodexSession, error) {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, fmt.Errorf("prepare persistent Codex home: %w", err)
 	}
@@ -89,30 +96,127 @@ func acquireCodexSession(ctx context.Context, home string, onContention func()) 
 	if err != nil {
 		return nil, fmt.Errorf("open Codex session lock: %w", err)
 	}
-	timer := time.NewTicker(50 * time.Millisecond)
-	defer timer.Stop()
-	for {
-		if err := ctx.Err(); err != nil {
-			file.Close()
-			return nil, err
-		}
-		locked, err := tryCodexFileLock(file)
+	locked, err := tryCodexFileLock(file)
+	if err != nil || !locked {
+		file.Close()
 		if err != nil {
-			file.Close()
 			return nil, fmt.Errorf("lock Codex session: %w", err)
 		}
-		if locked {
-			return &CodexSession{file: file}, nil
+		return nil, nil
+	}
+	return &CodexSession{file: file}, nil
+}
+
+// SignedInHomes lists eligible independent logins. Pool mode requires file-backed
+// credentials so each slot can be associated with a distinct refresh token.
+func SignedInHomes(primary string) ([]string, error) {
+	extra := os.Getenv("HARNESS_CODEX_EXTRA_HOMES")
+	if extra == "" {
+		return []string{primary}, CheckCodexAuthentication(primary)
+	}
+	var homes []string
+	seen := map[string]bool{}
+	generations := map[[sha256.Size]byte]bool{}
+	for _, home := range append([]string{primary}, filepath.SplitList(extra)...) {
+		if !filepath.IsAbs(home) {
+			return nil, errors.New("HARNESS_CODEX_EXTRA_HOMES requires absolute paths")
 		}
-		if onContention != nil {
-			onContention()
-			onContention = nil
+		canonical, err := filepath.EvalSymlinks(home)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if seen[canonical] {
+			continue
+		}
+		seen[canonical] = true
+		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		authPath := filepath.Join(home, "auth.json")
+		info, err := os.Lstat(authPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("pooled Codex homes require regular auth.json files")
+		}
+		data, err := os.ReadFile(authPath)
+		if err != nil {
+			return nil, err
+		}
+		var auth struct {
+			Tokens struct {
+				RefreshToken string `json:"refresh_token"`
+			} `json:"tokens"`
+		}
+		if json.Unmarshal(data, &auth) != nil || auth.Tokens.RefreshToken == "" {
+			continue
+		}
+		generation := sha256.Sum256([]byte(auth.Tokens.RefreshToken))
+		if generations[generation] {
+			return nil, errors.New("pooled Codex homes share a refresh token; sign in independently in each home")
+		}
+		generations[generation] = true
+		homes = append(homes, home)
+	}
+	if len(homes) == 0 {
+		return nil, ErrCodexAuthRequired
+	}
+	return homes, nil
+}
+
+// AcquireSignedInSession checks every eligible login before yielding admission.
+func AcquireSignedInSession(ctx context.Context, primary string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
+	return acquireAvailableSession(ctx, func() ([]string, error) { return SignedInHomes(primary) }, yield, admit)
+}
+
+func acquireAvailableSession(ctx context.Context, eligible func() ([]string, error), yield func(), admit func(context.Context) error) (*CodexSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waited := false
+retry:
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		homes, err := eligible()
+		if err != nil {
+			return nil, err
+		}
+		for _, home := range homes {
+			session, err := trySession(home)
+			if err != nil {
+				return nil, err
+			}
+			if session == nil {
+				continue
+			}
+			if !waited {
+				return session, nil
+			}
+			session.Release()
+			if err := admit(ctx); err != nil {
+				return nil, err
+			}
+			waited = false
+			continue retry
+		}
+		if !waited && yield != nil {
+			yield()
+			waited = true
 		}
 		select {
 		case <-ctx.Done():
-			file.Close()
 			return nil, ctx.Err()
-		case <-timer.C:
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }

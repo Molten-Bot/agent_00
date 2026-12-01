@@ -291,6 +291,17 @@ func runServer(args []string) int {
 	}
 	logRouter := newRuntimeLogRouter(logger, monitorBroker, logLevel)
 	daemonLogger := logRouter.Printf
+	if !agentruntime.CodexAPIKeyMode() {
+		home, err := agentruntime.CodexHome(os.Environ())
+		if err == nil {
+			homes, err := agentruntime.SignedInHomes(home)
+			slots := 0
+			if err == nil {
+				slots = min(len(homes), cfg.Scheduler.MaxParallel)
+			}
+			daemonLogger("event=codex_capacity configured_workers=%d effective_codex_slots=%d", cfg.Scheduler.MaxParallel, slots)
+		}
+	}
 	logIssueWorkspaceStorage(filepath.Join(filepath.Dir(issueClaims.Root), "issue-workspaces"), "", daemonLogger)
 
 	runtimeCfg, runtimeErr := agentruntime.Resolve(cfg.AgentHarness, cfg.AgentCommand)

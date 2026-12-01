@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -trimpath -ldflags="-s -w" -o /out/harness ./cmd/harness
 
 FROM node:26.5.0-trixie-slim AS runtime
-ARG CODEX_VERSION=0.171.0
+ARG CODEX_VERSION=0.172.0
 ARG CLAUDE_CODE_VERSION=2.1.330
 ARG RAILSMITH_VERSION=0.1.2
 ARG BUN_VERSION=1.4.5
