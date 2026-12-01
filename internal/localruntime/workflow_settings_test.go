@@ -1,6 +1,7 @@
 package localruntime
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -8,8 +9,14 @@ import (
 func TestWorkflowSettingsDefaultAndPersistence(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.json")
-	if ReadRuntimeConfigUISettings(path).WorkflowEnabled {
-		t.Fatal("Workflow must default to off")
+	if !ReadRuntimeConfigUISettings(path).WorkflowEnabled {
+		t.Fatal("Workflow must default to on when config is missing")
+	}
+	if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !ReadRuntimeConfigUISettings(path).WorkflowEnabled {
+		t.Fatal("Workflow must default to on when setting is omitted")
 	}
 	for _, enabled := range []bool{true, false} {
 		err := SaveRuntimeConfigReviewDefaultLibraryAndGitHubIssuesSettings(path, InitConfig{}, ReviewWatchConfig{}, nil, nil, nil, nil, nil, nil, nil, RuntimeConfigUISettingsUpdate{WorkflowEnabled: &enabled})

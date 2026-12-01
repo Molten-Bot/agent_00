@@ -304,11 +304,7 @@ func SaveRuntimeConfigReviewDefaultLibraryAndGitHubIssuesSettings(
 			doc["default_complexity"] = *setting.DefaultComplexity
 		}
 		if setting.WorkflowEnabled != nil {
-			if *setting.WorkflowEnabled {
-				doc["workflow_enabled"] = true
-			} else {
-				delete(doc, "workflow_enabled")
-			}
+			doc["workflow_enabled"] = *setting.WorkflowEnabled
 		}
 		if setting.OnlyAssigned != nil {
 			onlyAssigned = *setting.OnlyAssigned
@@ -632,12 +628,13 @@ func LoadRuntimeConfigUISettings(path string) (RuntimeConfigUISettings, error) {
 		}
 		complexity = value
 	}
+	workflowSetting, hasWorkflowSetting := doc["workflow_enabled"]
 	return RuntimeConfigUISettings{
 		DefaultComplexity:                  complexity,
 		GitHubIssueRepositories:            repositories,
 		DefaultLibraryEnabled:              defaultLibraryEnabledFromDoc(doc),
 		ChatEnabled:                        chatEnabledFromDoc(doc),
-		WorkflowEnabled:                    doc["workflow_enabled"] == true,
+		WorkflowEnabled:                    workflowSetting == true || (!hasWorkflowSetting && loadErr == nil),
 		JSONEnabled:                        jsonEnabledFromDoc(doc),
 		GitHubIssuesEnabled:                githubIssuesEnabledFromDoc(doc),
 		GitHubIssueLinkMode:                githubIssueLinkModeFromDoc(doc),

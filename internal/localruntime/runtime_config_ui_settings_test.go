@@ -42,6 +42,7 @@ func TestReadRuntimeConfigUISettingsMatchesIndividualReaders(t *testing.T) {
 			DefaultComplexity:                  "standard",
 			DefaultLibraryEnabled:              ReadRuntimeConfigDefaultLibraryEnabled(path),
 			ChatEnabled:                        ReadRuntimeConfigChatEnabled(path),
+			WorkflowEnabled:                    name != "invalid",
 			JSONEnabled:                        ReadRuntimeConfigJSONEnabled(path),
 			GitHubIssuesEnabled:                ReadRuntimeConfigGitHubIssuesEnabled(path),
 			GitHubIssueLinkMode:                ReadRuntimeConfigGitHubIssueLinkMode(path),

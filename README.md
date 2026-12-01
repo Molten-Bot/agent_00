@@ -116,9 +116,9 @@ schedule. Legacy schedules are left on disk for reference.
 
 ### GitHub issue automation
 
-Enable **Settings → Features → Workflow (beta)** and open Workflow in the bottom
-navigation. Create an **Implement issues** workflow for a selected repository,
-choose its trigger and filters, save the draft, then explicitly enable it.
+Open **Workflow** in the bottom navigation. Create an **Implement issues** workflow
+for a selected repository, choose its trigger and filters, save the draft, then
+explicitly enable it.
 Repositories may have no workflows or multiple independent workflows. The GitHub
 Issues feature controls the issue browser separately from workflow execution.
 
@@ -638,8 +638,8 @@ and reviewer complexity for Prompt, Chat, JSON, Library, and manual GitHub Issue
 starts. New installations and older definitions without this policy start with
 one fix pass and a Standard reviewer. Set 10 passes and Easy for delivery smoke
 tests. Tasks and issue claims retain the effective policy they captured.
-Enable **Custom workflow execution (beta)** in Settings → Automation to run
-repository workflows. Automatic merge still requires its separate workflow gate.
+**Custom workflow execution** is enabled by default and can be turned off in
+Settings → Automation. Automatic merge still requires its separate workflow gate.
 The React Flow editor defines an executable pipeline: repository → trigger →
 filters → task → bounded review cycles → optional merge. Select a node to edit
 its policy and drag nodes to arrange the canvas. Connections describe this
