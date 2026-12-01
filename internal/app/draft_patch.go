@@ -238,9 +238,31 @@ func (h Harness) confirmDraftReviewBase(ctx context.Context, repo repoWorkspace,
 	if err != nil {
 		return err
 	}
-	// Both the fetched patch and GitHub's view of this head must agree
-	// with the live base before the reviewer can use that evidence.
-	if commits.Base != published || state.Base != published {
+	if commits.Base != published {
+		return ErrDraftBaseMetadataPending
+	}
+	return h.confirmDraftBaseMetadata(ctx, repo, state, published)
+}
+
+func (h Harness) confirmDraftBaseMetadata(ctx context.Context, repo repoWorkspace, state draftPatchState, published string) error {
+	if state.Base == published {
+		return nil
+	}
+	if state.Mergeable == nil || !*state.Mergeable {
+		return ErrDraftBaseMetadataPending
+	}
+	// The PR's base SHA can lag behind a live branch update. Confirm the
+	// live GitHub ref and check the exact published pair for conflicts,
+	// since GitHub's mergeability result may also describe the older base.
+	base := githubutil.ReviewReceipt{PRURL: repo.PRURL, BaseBranch: repo.BaseBranch, Base: published}
+	if err := githubutil.VerifyReviewBase(ctx, h.reviewGH(repo.Dir, repo.ReviewSanitize), base); err != nil {
+		return errors.Join(ErrDraftBaseMetadataPending, err)
+	}
+	conflict, err := h.probeDraftGitConflict(ctx, repo, published, state.Head)
+	if err != nil {
+		return errors.Join(ErrDraftBaseMetadataPending, err)
+	}
+	if conflict {
 		return ErrDraftBaseMetadataPending
 	}
 	return nil
@@ -265,8 +287,8 @@ func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspac
 		if err := repo.ReviewedPatch.checkCommits(draftPatchCommits{Base: published, Head: state.Head}); err != nil {
 			return err
 		}
-		if state.Base != published {
-			return ErrDraftBaseMetadataPending
+		if err := h.confirmDraftBaseMetadata(ctx, repo, state, published); err != nil {
+			return err
 		}
 		if *state.Draft {
 			return nil
