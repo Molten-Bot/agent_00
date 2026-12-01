@@ -582,12 +582,7 @@ func runServer(args []string) int {
 			diskKey := localruntime.TaskDiskKey(runCfg.RepoList())
 			diskRequest := localTaskDiskRequest(runCtx, diskHistory, diskKey)
 			diskRequest.Review = app.IsReviewOnlyRun(runCfg)
-			switch runCfg.GitHubIssuePriority() {
-			case "P0":
-				diskRequest.Priority = 2
-			case "P1":
-				diskRequest.Priority = 1
-			}
+			diskRequest.Priority = config.GitHubIssuePriorityRank(runCfg.GitHubIssuePriority())
 			diskRequest.CleanupOnCompletion = issueWork == nil && repairWork == nil
 			if issueWork != nil {
 				logIssueWorkspaceStorage(diskRequest.ExistingDir, requestID, daemonLogger)

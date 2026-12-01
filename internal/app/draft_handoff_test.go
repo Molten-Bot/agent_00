@@ -132,6 +132,8 @@ func TestPrepareDraftReviewPatchBoundsArtifact(t *testing.T) {
 }
 
 func TestClaimedIssueDraftHandoff(t *testing.T) {
+	t.Run("labeled issue batch reaches workers in priority order", testLabeledIssueBatchAdmission)
+
 	// Only local bare remotes are valid in this fixture, even on authenticated CI hosts.
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	credentialKeys := []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_CONFIG_DIR", "SSH_AUTH_SOCK", reviewCheckTokenEnv}
@@ -2073,6 +2075,93 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testLabeledIssueBatchAdmission(t *testing.T) {
+	root := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		engine := newIssueDeliveryTestEngine(t, root, nil, 1, "", nil)
+		doc, err := engine.Store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &doc.Workflows[0]
+		w.Trigger = workflow.Trigger{Event: "issue.labeled", Value: "ready"}
+		if _, err := engine.Store.Save(doc); err != nil {
+			t.Fatal(err)
+		}
+		items := []workflow.Item{
+			{Number: 9, Labels: []string{"ready"}},
+			{Number: 8, Labels: []string{"priority:P2"}},
+			{Number: 10},
+			{Number: 6, Labels: []string{"priority:P1"}},
+			{Number: 5, Labels: []string{"Priority:p1"}},
+			{Number: 4, Labels: []string{"priority:P1", "priority:P0"}},
+			{Number: 11, Labels: []string{"priority:P0"}},
+			{Number: 2, Labels: []string{"priority:P0"}},
+		}
+		for i := range items {
+			items[i].Kind, items[i].Repository, items[i].Open = "issue", w.Repository, true
+		}
+		engine.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) { return items, nil }
+		scheduler := localruntime.NewAdaptiveScheduler(localruntime.SchedulerConfig{MinParallel: 2, MaxParallel: 2}, nil,
+			localruntime.WithSchedulerDiskSpace(func(string) (string, uint64, uint64, error) {
+				return "disk", 8 * workspace.MinimumFreeBytes, 8 * workspace.MinimumFreeBytes, nil
+			}))
+		const reservationDelay = 40 * time.Second
+		var releaseExisting func()
+		defer func() {
+			if releaseExisting != nil {
+				releaseExisting()
+			}
+		}()
+		var workerStarts []int
+		var firstBatchStart time.Time
+		engine.Submit = func(ctx context.Context, run workflow.Run) (string, error) {
+			time.Sleep(reservationDelay)
+			id := fmt.Sprintf("issue-%d", run.Item.Number)
+			priority := config.GitHubIssuePriority(run.Item.Labels)
+			disk := localruntime.TaskDiskRequest{Workspace: workspace.Manager{Root: root}, Priority: config.GitHubIssuePriorityRank(priority)}
+			_, release, err := scheduler.AcquireWorkspace(ctx, id, disk, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if run.Item.Number == 9 {
+				releaseExisting = release
+			} else {
+				if firstBatchStart.IsZero() {
+					firstBatchStart = time.Now()
+				}
+				release()
+			}
+			workerStarts = append(workerStarts, run.Item.Number)
+			return id, nil
+		}
+		if err := engine.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i < len(items)-1; i++ {
+			items[i].Labels = append(items[i].Labels, "ready")
+		}
+		batchStart := time.Now()
+		for range 2 {
+			if err := engine.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runs, err := engine.Runs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reservations []int
+		for _, run := range runs {
+			reservations = append(reservations, run.Item.Number)
+		}
+		want := []int{9, 4, 11, 6, 5, 8, 10}
+		if !slices.Equal(reservations, want) || !slices.Equal(workerStarts, want) || firstBatchStart.Sub(batchStart) != reservationDelay {
+			t.Fatalf("reservations=%v, worker starts=%v, first batch start=%v after scan; want %v starting after %v", reservations, workerStarts, firstBatchStart.Sub(batchStart), want, reservationDelay)
+		}
+	})
 }
 
 func newIssueDeliveryTestEngine(t *testing.T, root string, runner execx.Runner, passes int, reviewInstructions string, submit func(workflow.Run)) *workflow.Engine {
