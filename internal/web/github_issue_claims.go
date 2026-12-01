@@ -979,10 +979,14 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	}
 	if requestedRun != nil && latest.Version == 2 && latest.InstanceID == s.instanceID() &&
 		((latest.ID == remote.Claim.ID && latest.InstanceID == remote.InstanceID) ||
-			latest.Run.GitHubIssue.Claim.Attempt > remote.Claim.Attempt) {
+			(!latest.RemoteRecorded && latest.Run.GitHubIssue.Claim.Attempt > remote.Claim.Attempt)) {
 		if pending := pendingIssueAdmission(latest); pending != nil {
 			return issueRetryResult{}, http.StatusAccepted, pending
 		}
+	}
+	if requestedRun != nil && latest.InstanceID == s.instanceID() && latest.RemoteRecorded &&
+		latest.Run.GitHubIssue.Claim.Attempt > remote.Claim.Attempt && pendingIssueAdmission(latest) != nil {
+		return issueRetryResult{}, http.StatusConflict, errIssueRecoveryRequired
 	}
 	workflowRecovery := !automatic && remote.Claim.ID != "" &&
 		((savedRun == nil && observed.ID != "") || hasUnsubmittedWorkflowRecovery(previous))

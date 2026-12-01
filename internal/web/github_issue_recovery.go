@@ -794,6 +794,12 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 				ref = issue.Claim.Branch
 			}
 			record.ReservationSHA, err = s.issueBranchSHA(ctx, issue.Repository, ref)
+			if errors.Is(err, errIssueBranchNotFound) {
+				if record.BranchReserved {
+					return s.deferIssueRecord(record, missingReservedIssueRef(ref))
+				}
+				return s.deferIssueRecord(record, fmt.Errorf("%w: base branch %q not found; restore it before retrying", app.ErrIssueBranchRecovery, ref))
+			}
 			if err != nil {
 				return s.deferIssueRecord(record, err)
 			}
