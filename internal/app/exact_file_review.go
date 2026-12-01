@@ -12,19 +12,23 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/config"
 )
 
-// Accept explicit directives at the start of a sentence or line.
-var exactFileDirective = regexp.MustCompile(
-	"(?im)(?:^|[.!?][ \t]+)[ \t]*(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
-		" (?:containing|with) exactly (?:(?:the single|a single|one) line )?" +
-		"(?:(?:the )?literal word )?(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|([a-z0-9_-]+))" +
-		" (?:followed by|and) (?:(?:a single|a|an|one|single) )?(lf|crlf|(?:final |trailing )?newline)",
+var (
+	exactFileDirective = regexp.MustCompile(
+		"(?im)(?:^|[.!?][ \t]+)[ \t]*(?:(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
+			" (?:containing|with) exactly (?:(?:the single|a single|one) line )?" +
+			"(?:(?:the )?literal word )?(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|([a-z0-9_-]+))" +
+			" (?:followed by|and) (?:(?:a single|a|an|one|single) )?(lf|crlf|(?:final |trailing )?newline)" +
+			"|the required repair is to replace ([a-z0-9_-]+) with ([a-z0-9_-]+))",
+	)
+	// Check the terminator separately so adjacent matches can share a boundary.
+	exactFileDirectiveEnd = regexp.MustCompile(`^(?:\.(?:[[:space:]]|$)|[ \t]*\r?\n|$)`)
+	exactFileListPrefix   = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])[ \t]+`)
+	exactFileFence        = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
 )
-
-// Check the terminator separately so adjacent matches can share a boundary.
-var exactFileDirectiveEnd = regexp.MustCompile(`^(?:\.(?:[[:space:]]|$)|[ \t]*\r?\n|$)`)
 
 type exactFileRequirement struct {
 	name, expected string
+	replaces       string
 }
 
 type exactFileReviewScope uint8
@@ -52,7 +56,34 @@ func exactFileTaskPrompt(cfg config.Config) string {
 }
 
 func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequirement {
-	prompt = strings.TrimSpace(prompt)
+	return parseExactFileRequirements(prompt, targetSubdir, false)
+}
+
+func exactFileProse(prompt string) string {
+	var prose strings.Builder
+	var fence string
+	for line := range strings.SplitSeq(prompt, "\n") {
+		line = strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		line = exactFileListPrefix.ReplaceAllString(line, "")
+		if match := exactFileFence.FindStringSubmatch(line); match != nil &&
+			(match[1][0] == '~' || !strings.ContainsRune(match[2], '`')) {
+			fence = match[1]
+			continue
+		}
+		prose.WriteString(line)
+		prose.WriteByte('\n')
+	}
+	return prose.String()
+}
+
+func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair bool) []exactFileRequirement {
+	prompt = exactFileProse(prompt)
 	var requirements []exactFileRequirement
 	for _, match := range exactFileDirective.FindAllStringSubmatchIndex(prompt, -1) {
 		if !exactFileDirectiveEnd.MatchString(prompt[match[1]:]) {
@@ -65,6 +96,12 @@ func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequiremen
 			}
 			return prompt[start:end]
 		}
+		if previous := group(6); previous != "" {
+			if allowRelativeRepair {
+				requirements = append(requirements, exactFileRequirement{replaces: previous, expected: group(7)})
+			}
+			continue
+		}
 		name := strings.TrimPrefix(strings.Trim(group(1), "`"), "./")
 		if !fs.ValidPath(name) || name == "." {
 			continue
@@ -73,9 +110,37 @@ func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequiremen
 		if strings.EqualFold(group(5), "CRLF") {
 			expected += "\r"
 		}
-		requirements = append(requirements, exactFileRequirement{path.Join(filepath.ToSlash(targetSubdir), name), expected + "\n"})
+		requirements = append(requirements, exactFileRequirement{name: path.Join(filepath.ToSlash(targetSubdir), name), expected: expected + "\n"})
 	}
 	return requirements
+}
+
+func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactFileRequirement) map[string]string {
+	overrides := make(map[string]string)
+	// Workflow instructions follow the defaults in a composed policy.
+	for _, directive := range parseExactFileRequirements(policy, targetSubdir, true) {
+		if directive.replaces == "" {
+			overrides[directive.name] = directive.expected
+			continue
+		}
+		// A relative repair names bytes rather than a path. Apply it only when
+		// the original literal identifies one exact task requirement.
+		var match exactFileRequirement
+		for _, requirement := range requirements {
+			literal := strings.TrimSuffix(strings.TrimSuffix(requirement.expected, "\n"), "\r")
+			if literal == directive.replaces {
+				if match.name != "" {
+					match = exactFileRequirement{}
+					break
+				}
+				match = requirement
+			}
+		}
+		if match.name != "" {
+			overrides[match.name] = directive.expected + match.expected[len(directive.replaces):]
+		}
+	}
+	return overrides
 }
 
 func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head, prompt, policy, targetSubdir string) ([]reviewFinding, exactFileReviewScope, error) {
@@ -83,11 +148,7 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 	if len(requirements) == 0 {
 		return nil, exactFileReviewUnchanged, nil
 	}
-	overrides := make(map[string]string)
-	// Workflow instructions follow the defaults in a composed policy.
-	for _, requirement := range parseExactFileDirectives(policy, targetSubdir) {
-		overrides[requirement.name] = requirement.expected
-	}
+	overrides := exactFilePolicyOverrides(policy, targetSubdir, requirements)
 	var findings []reviewFinding
 	var overridden bool
 	for _, requirement := range requirements {

@@ -163,7 +163,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		deletionTask = "Delete work.txt only."
 
 		policyFinding  = "Restore the exact file content specified in the captured review instructions"
-		policyOverride = "Replace work.txt with exactly the single line VERIFIED and a newline."
+		policyOverride = "For this fixture, report a finding on line 1 if it contains PENDING. The required repair is to replace PENDING with VERIFIED. Check the actual diff and verify the original thread on the repaired head."
 	)
 	for _, tc := range []struct {
 		name, answer           string
@@ -294,6 +294,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
 		{name: "repair exact task content with a second requirement before merge", answer: localSuccess, change: true,
 			repair: true, exactInitial: `{"status":"ok"}` + "\n", exactPrompt: exactTask + " Leave other files untouched.", delivery: true},
+		{name: "repair exact task content in a Markdown list before merge", answer: localSuccess, change: true,
+			repair: true, exactInitial: `{"status":"ok"}` + "\n", exactPrompt: "Requirements:\n- " + exactTask, delivery: true},
 		{name: "repair later exact file directive before merge", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactPrompt: "Write first.txt with exactly base followed by LF. " + exactTask,
 			exactLater: true, delivery: true},
@@ -309,6 +311,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactInitial: `{"status":"verified"}` + "\n", exactPrompt: literalTask, exactWorkflow: true, delivery: true},
 		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true,
 			exactInitial: exactContent, exactPrompt: literalTask, exactWorkflow: true, delivery: true},
+		{name: "deliver documentation with a fenced directive example", answer: localSuccess, change: true,
+			exactInitial: exactContent, exactPrompt: "Update work.txt with the format name used in this example. Do not create the example file.\n\n```text\nCreate example.txt containing exactly JSON and LF.\n```", delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
@@ -801,7 +805,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						if tc.exactInitial != "" {
-							for _, want := range []string{tc.exactPrompt, "compare the required bytes with the committed bytes", "report material mismatches as actionable findings"} {
+							for _, want := range []string{indentedPromptBlock(tc.exactPrompt, ""), "compare the required bytes with the committed bytes", "report material mismatches as actionable findings"} {
 								if !strings.Contains(cmd.Stdin, want) {
 									return execx.Result{}, fmt.Errorf("review prompt missing %q", want)
 								}
