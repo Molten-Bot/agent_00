@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -692,6 +693,58 @@ func TestIssueOperatorIntentSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	work.lock.Close()
+}
+
+func TestPausedIssueAdmissionReleasesInheritedLock(t *testing.T) {
+	t.Parallel()
+	store, record := lifecycleRecord(t)
+	if err := persistIssueControl(store, record.RequestID, "paused"); err != nil {
+		t.Fatal(err)
+	}
+	policy := localruntime.IssueRecoveryConfig{}
+	work, duplicate, err := prepareIssueExecutionWithLock(store, record.Run, policy, func(key string) (*os.File, error) {
+		lock, err := store.TryLock(key)
+		if err != nil || lock == nil {
+			t.Fatalf("acquire admission lock: lock=%v err=%v", lock, err)
+		}
+		// Keep the same open file description alive in a child, as a
+		// concurrent fork can do until exec closes the inherited descriptor.
+		cmd := exec.Command("sh", "-c", "read -r release || :")
+		cmd.ExtraFiles = []*os.File{lock}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			lock.Close()
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			stdin.Close()
+			lock.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			stdin.Close()
+			if err := cmd.Wait(); err != nil {
+				t.Error(err)
+			}
+		})
+		return lock, nil
+	})
+	if work != nil {
+		work.lock.Close()
+	}
+	if work != nil || duplicate != "" || err == nil || !strings.Contains(err.Error(), "issue is paused") {
+		t.Fatalf("paused admission: work=%v duplicate=%q err=%v", work, duplicate, err)
+	}
+	if err := persistIssueControl(store, record.RequestID, ""); err != nil {
+		t.Fatal(err)
+	}
+	work, duplicate, err = prepareIssueExecution(store, record.Run, policy)
+	if work != nil {
+		defer work.lock.Close()
+	}
+	if work == nil || duplicate != "" || err != nil || work.record.RequestID != record.RequestID {
+		t.Fatalf("immediate resume: work=%v duplicate=%q err=%v", work, duplicate, err)
+	}
 }
 
 func TestIssueRepairOutboxDeduplicatesAndRetainsFailures(t *testing.T) {
