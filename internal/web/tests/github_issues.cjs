@@ -448,8 +448,16 @@ test('starting an issue leaves browsing available while GitHub admission runs', 
   await expect(status).toHaveText('Could not start task. Issue is already reserved.');
   await expect(page.getByRole('button', { name: 'Recover / retry' })).toBeEnabled();
   await expect(start).toBeEnabled();
+  result = {
+    status: 202,
+    json: {
+      ok: true, request_id: 'deferred-task', status: 'pending',
+      retry_at: '2026-11-30T12:00:56Z', wait_reason: 'Linked branch reservation timed out.',
+    },
+  };
   await start.click();
-  await expect(status).toHaveText('Task queued (queued-task).');
+  await expect(status).toHaveText(/^Task queued \(deferred-task\)\. Next retry: .+\. Linked branch reservation timed out\.$/);
+  await expect(start).toBeDisabled();
   await page.getByRole('button', { name: /Nobody owns this yet/ }).click();
   await expect(page.locator('.github-issue-detail-title')).toHaveText(unassignedIssue.title);
   await expect(status).toHaveText('Task queued (queued-task).');

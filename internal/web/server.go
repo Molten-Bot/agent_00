@@ -2825,6 +2825,17 @@ func (s Server) handlePromptSubmit(
 func (s Server) submitPrompt(ctx context.Context, body []byte, source string, submit func(context.Context, []byte) (string, error)) (int, map[string]any) {
 	requestID, err := s.submitInputWorkflow(ctx, body, source, submit)
 	if err != nil {
+		var deferred *issueAdmissionDeferredError
+		if errors.As(err, &deferred) && deferred.requestID != "" {
+			s.Broker.notifyIssueTaskUpdate()
+			return http.StatusAccepted, map[string]any{
+				"ok":          true,
+				"request_id":  deferred.requestID,
+				"status":      "pending",
+				"retry_at":    formatTimeOrEmpty(deferred.retryAt),
+				"wait_reason": deferred.Error(),
+			}
+		}
 		if errors.Is(err, errIssueRecoveryRequired) {
 			return http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "recoveryRequired": true}
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/githubassets"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/stringsx"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
@@ -413,15 +414,33 @@ func (s Server) reserveIssueBranch(ctx context.Context, issueID, branch, sha str
 	return nil
 }
 
-// Admission can fail after a successor claim is saved. Tell reconciliation
-// that the failed intent already owns the retry deadline.
-type issueAdmissionDeferredError struct{ error }
+// Admission can fail after a claim is saved. Reconciliation must leave its
+// recorded retry or blocker intact.
+type issueAdmissionDeferredError struct {
+	error
+	requestID string
+	retryAt   time.Time
+}
 
 func (e *issueAdmissionDeferredError) Unwrap() error { return e.error }
 
+func pendingIssueAdmission(record localruntime.IssueClaimRecord) *issueAdmissionDeferredError {
+	if record.State != "retry_wait" || record.Incident != "admission" || record.Outcome != "" ||
+		record.Control != "" || record.NextAttemptAt.IsZero() ||
+		(record.RequestID == "" && !record.RemoteRecorded) {
+		return nil
+	}
+	return &issueAdmissionDeferredError{
+		error:     errors.New(record.Error),
+		requestID: stringsx.FirstNonEmpty(record.RequestID, "issue-"+record.ID),
+		retryAt:   record.NextAttemptAt,
+	}
+}
+
 func (s Server) blockIssueClaim(record localruntime.IssueClaimRecord, cause error) error {
+	deferred := &issueAdmissionDeferredError{error: cause}
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
-		if current.StartedAt.After(record.StartedAt) || current.StoppedAt.After(record.StoppedAt) {
+		if current.PRMerged() || current.StartedAt.After(record.StartedAt) || current.StoppedAt.After(record.StoppedAt) {
 			return nil
 		}
 		current.Phase = "blocked"
@@ -443,11 +462,15 @@ func (s Server) blockIssueClaim(record localruntime.IssueClaimRecord, cause erro
 					current.NextUnlockAt = rate.RetryAt
 				}
 			}
+			if pending := pendingIssueAdmission(*current); pending != nil {
+				deferred.requestID = pending.requestID
+				deferred.retryAt = pending.retryAt
+			}
 		}
 		return nil
 	})
 	if err == nil && record.Version == 2 && s.IssueRecovery != nil {
-		return &issueAdmissionDeferredError{cause}
+		return deferred
 	}
 	return errors.Join(cause, err)
 }
@@ -888,6 +911,7 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	var savedRun *config.Config
 	var previous localruntime.IssueClaimRecord
 	var observed localruntime.IssueClaimRecord
+	var latest localruntime.IssueClaimRecord
 	for _, record := range records {
 		issue := record.Run.GitHubIssue
 		if !strings.EqualFold(issue.Repository, repository) || issue.Number != number {
@@ -915,9 +939,19 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		if isUnadmittedWorkflowIssue(record) && record.UpdatedAt.After(observed.UpdatedAt) {
 			observed = record
 		}
+		if latest.ID == "" || compareIssueTaskAttempts(record, latest) > 0 {
+			latest = record
+		}
 	}
 	if previous.PRAlreadyMerged || previous.PRMerged() {
 		return issueRetryResult{}, http.StatusConflict, errors.New(issueAlreadyMergedError)
+	}
+	if requestedRun != nil && latest.Version == 2 && latest.InstanceID == s.instanceID() &&
+		((latest.ID == remote.Claim.ID && latest.InstanceID == remote.InstanceID) ||
+			latest.Run.GitHubIssue.Claim.Attempt > remote.Claim.Attempt) {
+		if pending := pendingIssueAdmission(latest); pending != nil {
+			return issueRetryResult{}, http.StatusAccepted, pending
+		}
 	}
 	workflowRecovery := !automatic && remote.Claim.ID != "" &&
 		((savedRun == nil && observed.ID != "") || hasUnsubmittedWorkflowRecovery(previous))
@@ -1234,6 +1268,10 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		record.PRURL = verificationPRURL
 		if (record.PRVerification != "" || resumeReview) && previous.InstanceID == record.InstanceID {
 			record.RequestID = previous.RequestID
+		}
+		// A manual receipt can address the claim before branch reservation or dispatch.
+		if requestedRun != nil && record.RequestID == "" {
+			record.RequestID = "issue-" + record.ID
 		}
 		if automatic {
 			record.AgentAttempts = previous.AgentAttempts

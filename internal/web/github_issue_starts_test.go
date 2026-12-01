@@ -3,6 +3,8 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -176,5 +178,145 @@ func TestBackgroundIssueStartCancelsAdmissionWait(t *testing.T) {
 	}
 	if len(f.trace) != 0 || len(f.submissions) != 0 {
 		t.Fatal("canceled start reached GitHub or queued a worker")
+	}
+}
+
+func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
+	t.Parallel()
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%t", async), func(t *testing.T) {
+			s, f := recoveryServer(t)
+			failReservation := true
+			sawMissingRef := false
+			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				args := strings.Join(cmd.Args, " ")
+				if failReservation && strings.Contains(args, "createLinkedBranch") {
+					return execx.Result{}, context.DeadlineExceeded
+				}
+				if failReservation && strings.Contains(args, "/git/ref/heads/agent00-issue-17") {
+					sawMissingRef = true
+					return execx.Result{}, errors.New("gh: Not Found (HTTP 404)")
+				}
+				return f.Run(ctx, cmd)
+			})
+			s.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+				if _, err := f.submit(ctx, body); err != nil {
+					return "", err
+				}
+				record, err := s.IssueClaims.Load(f.submissions[len(f.submissions)-1].GitHubIssue.Claim.ID)
+				if err != nil {
+					return "", err
+				}
+				s.Broker.RecordTaskRunConfig(record.RequestID, body)
+				return record.RequestID, nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			server := httptest.NewServer(s.handler(ctx))
+			defer server.Close()
+			run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, f.issue, config.GitHubIssueLinkReference)
+			type receipt struct {
+				OK           bool
+				SubmissionID string `json:"submission_id"`
+				RequestID    string `json:"request_id"`
+				Status       string
+				RetryAt      time.Time `json:"retry_at"`
+				WaitReason   string    `json:"wait_reason"`
+				Error        string
+			}
+			send := func(method, path string, body []byte, background bool, wantStatus int, result any) string {
+				t.Helper()
+				req, err := http.NewRequestWithContext(ctx, method, server.URL+path, strings.NewReader(string(body)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set(taskSourceHeader, "github_issues")
+				if background {
+					req.Header.Set("Prefer", "respond-async")
+				}
+				res, err := server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				if err := json.NewDecoder(res.Body).Decode(result); err != nil || res.StatusCode != wantStatus {
+					t.Fatalf("%s %s = %d %+v, decode error %v", method, path, res.StatusCode, result, err)
+				}
+				return res.Header.Get("Location")
+			}
+			body, err := json.Marshal(run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got receipt
+			location := send(http.MethodPost, "/api/local-prompt", body, async, http.StatusAccepted, &got)
+			if async {
+				if got.SubmissionID == "" || location == "" {
+					t.Fatalf("missing background receipt: %+v", got)
+				}
+				for got.RequestID == "" {
+					select {
+					case <-ctx.Done():
+						t.Fatal("background receipt did not finish")
+					case <-time.After(10 * time.Millisecond):
+					}
+					got = receipt{}
+					send(http.MethodGet, location, nil, false, http.StatusAccepted, &got)
+				}
+			}
+			record := latestRecoveryRecord(t, s)
+			if !got.OK || got.Status != "pending" || got.RequestID != "issue-"+record.ID ||
+				!got.RetryAt.Equal(record.NextAttemptAt) || !got.RetryAt.After(time.Now()) ||
+				!strings.Contains(got.WaitReason, "context deadline exceeded") || !strings.Contains(got.WaitReason, "HTTP 404") ||
+				!sawMissingRef || f.branch || len(f.submissions) != 0 {
+				t.Fatalf("deferred receipt = %+v, claim state = %q, branch = %t, submissions = %d", got, record.State, f.branch, len(f.submissions))
+			}
+			var repeat receipt
+			send(http.MethodPost, "/api/local-prompt", body, false, http.StatusAccepted, &repeat)
+			if repeat != got {
+				t.Fatalf("repeat start changed the receipt: %+v, want %+v", repeat, got)
+			}
+			checkTask := func(deferred bool) Task {
+				t.Helper()
+				var snapshot Snapshot
+				send(http.MethodGet, "/api/state", nil, false, http.StatusOK, &snapshot)
+				if len(snapshot.Tasks) != 1 {
+					t.Fatalf("expected one issue task, got %+v", snapshot.Tasks)
+				}
+				task := snapshot.Tasks[0]
+				if task.RequestID != got.RequestID || (deferred && (task.Status != "queued" ||
+					task.IssueState != "retry_wait" || task.RetryAt == "" || task.Error != got.WaitReason)) {
+					t.Fatalf("issue task = %+v, receipt = %+v", task, got)
+				}
+				return task
+			}
+			queued := checkTask(true)
+			failReservation = false
+			expireIssueRetry(t, s, record.ID)
+			if err := s.ReconcileIssueWork(ctx); err != nil {
+				t.Fatal(err)
+			}
+			recovered := latestRecoveryRecord(t, s)
+			if recovered.ID != record.ID || recovered.RequestID != got.RequestID || recovered.Phase != "submitted" ||
+				len(f.submissions) != 1 || checkTask(false).TaskID != queued.TaskID {
+				t.Fatalf("recovery changed the claim or task: state = %q, submissions = %d", recovered.Phase, len(f.submissions))
+			}
+
+			invalid := run
+			invalid.RepoURL = "https://github.com/acme/other"
+			invalidIssue := *run.GitHubIssue
+			invalidIssue.Number++
+			invalidIssue.URL = fmt.Sprintf("https://github.com/acme/repo/issues/%d", invalidIssue.Number)
+			invalid.GitHubIssue = &invalidIssue
+			body, err = json.Marshal(invalid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = receipt{}
+			send(http.MethodPost, "/api/local-prompt", body, false, http.StatusBadRequest, &got)
+			if got.OK || !strings.Contains(got.Error, "issue tasks require exactly their issue repository") || len(f.submissions) != 1 {
+				t.Fatalf("invalid request receipt = %+v", got)
+			}
+		})
 	}
 }
