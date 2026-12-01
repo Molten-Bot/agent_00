@@ -178,7 +178,9 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		requestID := stringsx.FirstNonEmpty(latest.RequestID, "issue-"+latest.ID)
 		task, live := byRequest[requestID]
 		workerError := task.Error
-		attemptErrorPending := live && task.Status == "error" && latest.ExecutionAgentAttempts != nil
+		queuedSuccessor := len(attempts) > 1 && attempts[len(attempts)-2].RequestID == requestID &&
+			(latest.State == "reserving" || latest.State == "queued")
+		attemptErrorPending := live && task.Status == "error" && latest.ExecutionAgentAttempts != nil && !queuedSuccessor
 		task.CanRerun = task.CanRerun && isCompletedTaskStatus(task.Status)
 		if !live && (latest.Version != 2 || s.Broker.issueTaskClosed(requestID, latest.ID)) {
 			continue

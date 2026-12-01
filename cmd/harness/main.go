@@ -1689,16 +1689,7 @@ func runLocalTask(
 		}
 	}
 	if res.Err != nil {
-		logf(
-			"task status=error request_id=%s exit_code=%d workspace=%s branch=%s pr_url=%s pr_urls=%s err=%q",
-			requestID,
-			res.ExitCode,
-			res.WorkspaceDir,
-			res.Branch,
-			res.PRURL,
-			joinAllPRURLs(res.RepoResults),
-			res.Err,
-		)
+		res.LogWorkerError(requestID, joinAllPRURLs(res.RepoResults), logf)
 		return localTaskOutcome{State: "error", Result: res}
 	}
 	if res.NoChanges && !resultHasPR(res) {

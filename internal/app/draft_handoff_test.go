@@ -1466,10 +1466,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			timingAttempt := "attempt"
-			probe := func(state, outcome, status, failure string) {
+			probe := func(state, outcome, status, failure string) *config.Config {
 				t.Helper()
 				if !tc.recoverBaseMetadata || *draftHandoffSnapshotProbe == "" {
-					return
+					return nil
 				}
 				record := localruntime.IssueClaimRecord{
 					Version: 2, ID: cfg.GitHubIssue.Claim.ID, RequestID: taskID, Run: cfg,
@@ -1481,11 +1481,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				case "queued":
 					record.Phase = "submitting"
 				}
-				line := fmt.Sprintf("task status=%s request_id=%s pr_url=%s err=%q", status, taskID, prURL, failure)
-				if status == "" {
-					line = ""
+				line := status
+				if status == "start" {
+					line = fmt.Sprintf("task status=start request_id=%s pr_url=%s", taskID, prURL)
 				}
-				probeDraftHandoffSnapshot(t, delivery.StatePath, record, line)
+				return probeDraftHandoffSnapshot(t, delivery.StatePath, record, line)
 			}
 			run := func(ctx context.Context) Result {
 				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now }, logTiming)
@@ -1498,7 +1498,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					defer reviewContention.releaseWorkspace()
 				}
-				return h.Run(timingCtx, cfg)
+				result := h.Run(timingCtx, cfg)
+				if tc.recoverBaseMetadata && result.Err != nil {
+					result.LogWorkerError(taskID, "", func(format string, args ...any) {
+						probe("running", "", fmt.Sprintf(format, args...), "")
+					})
+				}
+				return result
 			}
 			wantImplementations := 1
 			if tc.implementationRetry {
@@ -1548,6 +1554,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			var result Result
 			if tc.fallbackCI == "" {
+				if tc.recoverBaseMetadata {
+					probe("running", "", "start", "")
+				}
 				result = run(t.Context())
 			} else {
 				h.GitHubCooldown = &githubutil.Cooldown{Logf: func(string, ...any) {}}
@@ -1640,22 +1649,31 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				head := api.head
 				failure := result.Err.Error()
-				probe("running", "", "start", "")
-				probe("running", "", "error", failure)
 				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeReviewPending, PRURL: prURL, Reason: failure}); err != nil {
 					t.Fatal(err)
 				}
 				if err := delivery.Tick(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				probe("verifying", workflow.OutcomeReviewPending, "", failure)
+				dispatched := probe("verifying", workflow.OutcomeReviewPending, "", failure)
 				metadataRecovered, liveBase = true, base
 				h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = true, accepted, savedRequirement
 				cfg.GitHubIssue.Claim.ID = strings.Repeat("b", 32)
 				cfg.GitHubIssue.Claim.Attempt++
 				cfg.Workflow.ResumePRURL = prURL
-				probe("reserving", "", "", "")
-				probe("queued", "", "", "")
+				if dispatched != nil {
+					cfg.Workflow, cfg.GitHubIssue = dispatched.Workflow, dispatched.GitHubIssue
+					activation.ID = cfg.Workflow.EventID
+					delivery.Reconcile = func(id string) (string, error) {
+						if id == activation.ID {
+							return taskID, nil
+						}
+						return "", nil
+					}
+					if err := delivery.Tick(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
 				probe("running", "", "start", "")
 				result = run(t.Context())
 				if result.Err != nil || result.ReviewReceipt == nil || result.ReviewReceipt.Head != head ||
@@ -2349,7 +2367,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 
 // The app fixture owns the scripted GitHub and workflow state. The web test
 // reads each snapshot while this request holds the fixture at the transition.
-func probeDraftHandoffSnapshot(t *testing.T, statePath string, record localruntime.IssueClaimRecord, line string) {
+func probeDraftHandoffSnapshot(t *testing.T, statePath string, record localruntime.IssueClaimRecord, line string) *config.Config {
 	t.Helper()
 	body, err := json.Marshal(struct {
 		StatePath string
@@ -2368,9 +2386,17 @@ func probeDraftHandoffSnapshot(t *testing.T, statePath string, record localrunti
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		var run config.Config
+		if err := json.NewDecoder(resp.Body).Decode(&run); err != nil {
+			t.Fatal(err)
+		}
+		return &run
+	}
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("snapshot probe returned %s", resp.Status)
 	}
+	return nil
 }
 
 func testLabeledIssueBatchAdmission(t *testing.T) {

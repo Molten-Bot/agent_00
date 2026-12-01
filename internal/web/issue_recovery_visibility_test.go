@@ -13,14 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
-	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
 func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
-	s := NewServer("", NewBroker())
-	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
+	s, github := recoveryServer(t)
 	wantStatuses := []string{"running", "running", "queued", "queued", "queued", "running", "merged"}
 	var mu sync.Mutex
 	var snapshots []Snapshot
@@ -38,7 +37,27 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 			return
 		}
 		step := len(snapshots)
-		s.Workflows = &workflow.Engine{StatePath: event.StatePath}
+		s.Workflows.StatePath = event.StatePath
+		s.Workflows.Store.Path = filepath.Join(filepath.Dir(event.StatePath), "workflows.json")
+		record := &event.Record
+		record.InstanceID = s.instanceID()
+		record.RemoteRecorded, record.BranchReserved = true, true
+		record.IssueNodeID = "I17"
+		if step == 0 {
+			github.branch = true
+			if err := s.publishIssueAttempt(r.Context(), record.Run.GitHubIssue, "existing-commits", record.InstanceID); err != nil {
+				t.Error(err)
+				http.Error(w, err.Error(), 500)
+				return
+			}
+		}
+		if record.State == "verifying" {
+			record.PublicationReady, record.CheckoutComplete = true, true
+			record.PRVerification = "Verify the repaired draft"
+			record.StoppedAt = time.Now()
+			github.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+			github.closingPRURL = record.PRURL
+		}
 		var err error
 		switch {
 		case step == 1:
@@ -69,13 +88,52 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 				t.Errorf("snapshot %d did not capture the worker error in the broker: %+v", step, task)
 			}
 		}
-		resp := httptest.NewRecorder()
-		s.Handler().ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/status", nil))
-		var snapshot Snapshot
-		if err := json.Unmarshal(resp.Body.Bytes(), &snapshot); resp.Code != http.StatusOK || err != nil {
-			t.Errorf("snapshot HTTP %d, decode error %v", resp.Code, err)
+		capture := func() {
+			resp := httptest.NewRecorder()
+			s.Handler().ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+			var snapshot Snapshot
+			if err := json.Unmarshal(resp.Body.Bytes(), &snapshot); resp.Code != http.StatusOK || err != nil {
+				t.Errorf("snapshot HTTP %d, decode error %v", resp.Code, err)
+			}
+			snapshots = append(snapshots, snapshot)
 		}
-		snapshots = append(snapshots, snapshot)
+		capture()
+		if record.State == "verifying" {
+			var retry *config.Config
+			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				if len(snapshots) == 3 && latestRecoveryRecord(t, s).State == "reserving" {
+					capture()
+				}
+				return github.Run(ctx, cmd)
+			})
+			s.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+				next := latestRecoveryRecord(t, s)
+				if err := s.IssueClaims.BeginExecution(next); err != nil {
+					return "", err
+				}
+				capture()
+				if err := json.Unmarshal(body, &retry); err != nil {
+					return "", err
+				}
+				return next.RequestID, nil
+			}
+			for pass := 0; pass < 2 && retry == nil; pass++ {
+				if pass > 0 {
+					expireIssueRetry(t, s, record.ID)
+				}
+				if err := s.ReconcileIssueWork(r.Context()); err != nil {
+					t.Error(err)
+					break
+				}
+			}
+			if retry == nil {
+				t.Errorf("missing recovery dispatch: %+v", latestRecoveryRecord(t, s))
+				http.Error(w, "missing recovery dispatch", 500)
+				return
+			}
+			json.NewEncoder(w).Encode(retry)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer probe.Close()
