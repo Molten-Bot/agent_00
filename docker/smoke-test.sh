@@ -33,5 +33,6 @@ docker run --rm --cap-drop=ALL \
     -e HARNESS_TEST_CODEX_TASK=1 \
     --entrypoint /bin/sh "$image" -ec '
         /opt/agent-smoke/sandbox.test -test.run "^TestAgentSandboxWriteBoundary$" -test.v
+        /opt/agent-smoke/startup.test -test.run "^TestClaimedIssueDraftHandoff$/^deliver_implementation_worktree_deletion$" -test.v
         /opt/agent-smoke/startup.test -test.run "^TestCodexTaskStartup$" -test.v
     '
