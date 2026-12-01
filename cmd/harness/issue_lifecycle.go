@@ -269,7 +269,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 			if errors.As(result.Err, &rate) {
 				record.NextAttemptAt = rate.RetryAt
 				record.Error = fmt.Sprintf("Waiting for GitHub quota. Retry after %s.", rate.RetryAt.UTC().Format(time.RFC3339))
-			} else if state == localruntime.IssueChecksPending && watched != nil && watched.Missing == "" {
+			} else if state == localruntime.IssueChecksPending && watched != nil && watched.Missing == "" && watched.Cause == nil {
 				record.NextAttemptAt = stoppedAt.Add(watchedChecksRetryDelay)
 				record.Error = fmt.Sprintf("Waiting for watched GitHub checks. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
 			} else {

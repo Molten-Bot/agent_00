@@ -418,6 +418,44 @@ func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
 	})
 }
 
+func TestWatchedIssueChecksSnapshotErrorPreservesScope(t *testing.T) {
+	t.Parallel()
+	for _, quota := range []bool{false, true} {
+		t.Run(fmt.Sprintf("quota=%t", quota), func(t *testing.T) {
+			store, record := lifecycleRecord(t)
+			policy := localruntime.IssueRecoveryConfig{}.Defaults()
+			work, _, err := prepareIssueExecution(store, record.Run, policy)
+			if err != nil || work == nil {
+				t.Fatalf("prepare issue execution: work=%v, err=%v", work, err)
+			}
+			scope := githubutil.WatchedChecks{Head: "repaired-head", Names: []string{"Browser", "CI"}}
+			cause := errors.New("check snapshot unavailable")
+			retryAt := time.Now().Add(time.Hour)
+			if quota {
+				cause = &githubutil.RateLimitError{Cause: cause, RetryAt: retryAt}
+			}
+			result := app.Result{PRURL: "https://github.com/acme/repo/pull/42", Err: &app.WatchedChecksWait{Scope: scope, Cause: cause}}
+			if err := work.finish(t.Context(), localruntime.IssueChecksPending, result, nil); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load(record.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFailures := record.Failures + 1
+			if quota {
+				wantFailures = record.Failures
+			} else {
+				retryAt = policy.RetryDeadline(saved.StoppedAt, saved.ID, wantFailures, cause)
+			}
+			if saved.Failures != wantFailures || !saved.NextAttemptAt.Equal(retryAt) ||
+				saved.PRURL != result.PRURL || !reflect.DeepEqual(saved.WatchedChecks, &scope) {
+				t.Fatalf("failed snapshot lost scope or used wrong retry deadline: %+v", saved)
+			}
+		})
+	}
+}
+
 func TestIssueCheckResumeRecordsAlreadyMergedPRAsFulfilled(t *testing.T) {
 	t.Parallel()
 	store, record := lifecycleRecord(t)

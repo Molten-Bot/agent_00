@@ -969,6 +969,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.watchedWake {
 							if slices.Contains(cmd.Args, "--json") {
 								timeoutSnapshots++
+								if repairs > 0 {
+									return execx.Result{}, errors.New("check snapshot unavailable")
+								}
 								return execx.Result{Stdout: `[{"name":"CI","bucket":"pass"},{"name":"Browser","bucket":"pending"}]`}, nil
 							}
 							watchReads++
@@ -1551,12 +1554,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatalf("repair did not retain a fresh head: initial=%s repaired=%s repairs=%d timeouts=%d",
 							initialHead, repairedHead, repairs, timeoutSnapshots)
 					}
+					partialWatchedRollup = true
+					partial := run(t.Context())
+					if !errors.Is(partial.Err, ErrChecksUnavailable) || !strings.Contains(partial.Err.Error(), `watched check "Browser" is missing`) ||
+						workspaceHeld || reviewerRuns != 1 || ready != 0 {
+						t.Fatalf("partial green rollup released the repaired draft: %+v", partial)
+					}
+					partialWatchedRollup = false
 					greenWatchedHead = repairedHead
 					result = run(t.Context())
 				}
 				wantObservations := 3
 				if tc.repair {
-					wantObservations++
+					wantObservations += 2
 				}
 				if watchedObservations != wantObservations {
 					t.Fatalf("retained observations = %d, want %d", watchedObservations, wantObservations)

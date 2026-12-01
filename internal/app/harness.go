@@ -1728,6 +1728,12 @@ checkHeadAttempt:
 						timedOutChecksErr,
 					)
 					checkErr = fmt.Errorf("checks snapshot failed after watch timeout: %w", timedOutChecksErr)
+					if poll.watched != nil && checkHead != "" && len(scope) > 0 {
+						return ExitPR, "checks", &WatchedChecksWait{
+							Scope: githubutil.WatchedChecks{Head: checkHead, Names: scope},
+							Cause: checkErr,
+						}
+					}
 				} else {
 					if timedOutChecksSummary != "" {
 						checkSummary = timedOutChecksSummary

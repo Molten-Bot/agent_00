@@ -81,16 +81,25 @@ type checkPoll struct {
 type WatchedChecksWait struct {
 	Scope   githubutil.WatchedChecks
 	Missing string
+	Cause   error
 }
 
 func (e *WatchedChecksWait) Error() string {
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
 	if e.Missing != "" {
 		return fmt.Sprintf("watched check %q is missing", e.Missing)
 	}
 	return "waiting for watched GitHub checks"
 }
 
-func (e *WatchedChecksWait) Unwrap() error { return ErrChecksUnavailable }
+func (e *WatchedChecksWait) Unwrap() error {
+	if e.Cause != nil {
+		return errors.Join(ErrChecksUnavailable, e.Cause)
+	}
+	return ErrChecksUnavailable
+}
 
 // ErrWatchedChecksHeadChanged invalidates a retained check scope.
 var ErrWatchedChecksHeadChanged = fmt.Errorf("%w: watched pull request head changed", ErrChecksUnavailable)
