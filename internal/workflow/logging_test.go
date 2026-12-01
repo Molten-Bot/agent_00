@@ -263,7 +263,7 @@ func TestWorkflowRetryDurationIncludesRetiredActivationAfterRestart(t *testing.T
 			var logs []string
 			restarted := &Engine{
 				Store: e.Store, StatePath: e.StatePath, Enabled: e.Enabled, Allowed: e.Allowed, Now: e.Now,
-				Fetch: e.Fetch, Status: e.Status, Reconcile: func(string) string { return "retry-task" },
+				Fetch: e.Fetch, Status: e.Status, Reconcile: func(string) (string, error) { return "retry-task", nil },
 				InspectPR: func(context.Context, string, string) (Item, error) { return Item{Merged: true}, nil },
 				Logf:      func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
 			}

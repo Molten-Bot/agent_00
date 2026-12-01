@@ -882,11 +882,11 @@ func TestThrottledIssueAdmissionReconcilesOriginalActivation(t *testing.T) {
 	}
 	id := runs[0].ID
 	tick(t, e)
-	e.Reconcile = func(event string) string {
+	e.Reconcile = func(event string) (string, error) {
 		if event != id {
 			t.Fatal(event)
 		}
-		return "recovered-worker"
+		return "recovered-worker", nil
 	}
 	tick(t, e)
 	runs, err = e.Runs()
