@@ -251,3 +251,37 @@ func TestCodexAuthenticationFailureClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentSignedInSlots(t *testing.T) {
+	primary, second, third := t.TempDir(), t.TempDir(), t.TempDir()
+	login := func(home, token string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"tokens":{"refresh_token":"`+token+`"}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	login(primary, "first")
+	login(second, "second")
+	login(third, "third")
+	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", second+string(os.PathListSeparator)+third)
+	for _, want := range []string{primary, second, third} {
+		session, err := AcquireSignedInSession(t.Context(), primary, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Release()
+		if session.Home() != want {
+			t.Fatalf("leased %s, want %s", session.Home(), want)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := AcquireSignedInSession(ctx, primary, cancel, func(context.Context) error { t.Fatal("readmitted canceled waiter"); return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	login(second, "first")
+	if _, err := SignedInHomes(primary); err == nil {
+		t.Fatal("accepted a copied login")
+	}
+}
