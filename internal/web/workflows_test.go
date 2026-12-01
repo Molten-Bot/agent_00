@@ -483,7 +483,7 @@ func TestThrottledWorkflowClaimRecoversOriginalEvent(t *testing.T) {
 	if err := store.Initialize(workflow.Document{Version: workflow.Version, Workflows: []workflow.Definition{w}}); err != nil {
 		t.Fatal(err)
 	}
-	s.Workflows = &workflow.Engine{Store: store, Enabled: func() bool { return true }, Allowed: func(string) bool { return true }}
+	s.Workflows = &workflow.Engine{Store: store, StatePath: filepath.Join(t.TempDir(), "state.json"), Enabled: func() bool { return true }, Allowed: func(string) bool { return true }}
 	run := issueRunConfig(GitHubRepo{FullName: w.Repository}, f.issue, config.GitHubIssueLinkReference)
 	run.Workflow = &config.WorkflowRunConfig{ID: w.ID, EventID: "activation", Name: w.Name, Instructions: w.Task.Instructions}
 	now := time.Now()

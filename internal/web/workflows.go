@@ -132,7 +132,21 @@ func (s Server) SubmitWorkflowRun(ctx context.Context, run config.Config, submit
 
 func (s Server) prepareWorkflowIssueRecovery(run config.Config, retryOf string) error {
 	issue := run.GitHubIssue
-	return s.Workflows.PrepareIssueRecovery(run.Workflow.ID, run.Workflow.PolicyHash, run.Workflow.EventID, retryOf,
+	policyHash := run.Workflow.PolicyHash
+	if policyHash == "" && retryOf == "" {
+		// Older initial claims predate the saved policy hash.
+		doc, err := s.Workflows.Store.Load()
+		if err != nil {
+			return err
+		}
+		for _, w := range doc.Workflows {
+			if w.ID == run.Workflow.ID {
+				policyHash = w.ExecutionPolicyHash()
+				break
+			}
+		}
+	}
+	return s.Workflows.PrepareIssueRecovery(run.Workflow.ID, policyHash, run.Workflow.EventID, retryOf,
 		workflow.Item{Kind: "issue", Repository: issue.Repository, Number: issue.Number, Title: issue.Title, URL: issue.URL, Open: true},
 		workflow.CapturedExecution(run.Workflow))
 }
