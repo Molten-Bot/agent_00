@@ -808,7 +808,11 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 			}
 		}
 		if policy := record.Run.Workflow; policy != nil && !policy.IsDefaultExecution() {
-			if err := s.Workflows.ReserveIssueAdmission(policy.EventID, policy.ID); err != nil {
+			err := s.Workflows.ReserveIssueAdmission(policy.EventID, policy.ID)
+			if errors.Is(err, workflow.ErrActivationNotFound) {
+				err = s.prepareWorkflowIssueRecovery(record.Run, "")
+			}
+			if err != nil {
 				if errors.Is(err, workflow.ErrTaskCapReached) {
 					return nil
 				}

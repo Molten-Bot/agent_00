@@ -1783,7 +1783,10 @@ func (e *Engine) ObserveIssueMerge(id, requestID, prURL string, mergedAt time.Ti
 func (e *Engine) ReserveIssueAdmission(eventID, workflowID string) error {
 	return e.transaction(func(s *State) error {
 		r := s.run(eventID)
-		if r == nil || r.Workflow.ID != workflowID || r.Item.Kind != "issue" {
+		if r == nil {
+			return ErrActivationNotFound
+		}
+		if r.Workflow.ID != workflowID || r.Item.Kind != "issue" {
 			return fmt.Errorf("missing originating issue activation")
 		}
 		if r.Status == "pending_issue" || r.Status == "dispatching" {
