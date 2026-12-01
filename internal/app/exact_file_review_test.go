@@ -11,7 +11,9 @@ func TestParseExactFileDirectivesMarkdown(t *testing.T) {
 	prompt := "- Create first.txt containing exactly JSON and LF.\n" +
 		"- ````text\nCreate example.txt containing exactly JSON and LF.\n```\n" +
 		"Create still-fenced.txt containing exactly JSON and LF.\n  ````\n" +
-		"  2) Write second.txt with exactly `ABC` followed by CRLF.\n" +
+		"    Create indented-example.txt containing exactly JSON and LF.\n" +
+		" \tCreate tabbed-example.txt containing exactly JSON and LF.\n" +
+		"  2) Write second.txt with a single line with the literal word `ABC` followed by CRLF.\n" +
 		"~~~ text\nCreate unclosed-example.txt containing exactly JSON and LF."
 	want := []exactFileRequirement{
 		{name: "docs/first.txt", expected: "JSON\n"},
@@ -25,6 +27,7 @@ func TestParseExactFileDirectivesMarkdown(t *testing.T) {
 func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 	t.Parallel()
 	const repair = "The required repair is to replace PENDING with VERIFIED."
+	const scopedRepair = "Flag PENDING on line 1 of work.txt and require VERIFIED."
 	const explicit = "Write work.txt with exactly DEFAULT and LF."
 	const task = "Create work.txt containing exactly PENDING and CRLF."
 	for _, tc := range []struct {
@@ -34,6 +37,9 @@ func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 		{"retain task line ending", task, explicit + "\n\n" + repair, map[string]string{"work.txt": "VERIFIED\r\n"}},
 		{"later explicit policy takes precedence", task, repair + " " + explicit, map[string]string{"work.txt": "DEFAULT\n"}},
 		{"ambiguous literal", task + " Write other.txt with exactly PENDING and LF.", repair, nil},
+		{"path identifies the requirement", task + " Write other.txt with exactly PENDING and LF.", scopedRepair, map[string]string{"work.txt": "VERIFIED\r\n"}},
+		{"path must match", "Write other.txt with exactly PENDING and LF.", scopedRepair, nil},
+		{"scoped repair must match original literal", "Write work.txt with exactly OTHER and LF.", scopedRepair, nil},
 		{"different literal", "Write work.txt with exactly pending and LF.", repair, nil},
 		{"fenced repair example", task, "~~~text\n" + repair + "\n~~~", nil},
 	} {

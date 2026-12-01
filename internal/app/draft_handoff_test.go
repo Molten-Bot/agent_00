@@ -154,6 +154,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
 		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
 		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
+		oneLineTask  = "Create work.txt containing a single line with the literal word `JSON` followed by LF."
 		taskExtra    = "Keep this change focused."
 		reviewExtra  = "Verify tests."
 		exactContent = "JSON\n"
@@ -164,6 +165,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 
 		policyFinding  = "Restore the exact file content specified in the captured review instructions"
 		policyOverride = "For this fixture, report a finding on line 1 if it contains PENDING. The required repair is to replace PENDING with VERIFIED. Check the actual diff and verify the original thread on the repaired head."
+		scopedOverride = "Flag PENDING on line 1 of work.txt and require VERIFIED."
 	)
 	for _, tc := range []struct {
 		name, answer           string
@@ -220,7 +222,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactInitial           string
 		exactPrompt            string
 		exactWorkflow          bool
-		exactPolicy            bool
+		exactPolicy            string
 		exactLater             bool
 		repairHeadLag          int
 		repairStillHasFindings bool
@@ -300,19 +302,23 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			repair: true, exactInitial: "wrong\n", exactPrompt: "Write first.txt with exactly base followed by LF. " + exactTask,
 			exactLater: true, delivery: true},
 		{name: "repair original bytes that conflict with composed review policy", answer: localSuccess, change: true,
-			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: true, delivery: true},
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
-			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: true, delivery: true},
+			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "deliver composed review policy bytes with a single clean review", answer: localSuccess, change: true,
-			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: true, delivery: true},
+			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
 		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
 		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: `{"status":"verified"}` + "\n", exactPrompt: literalTask, exactWorkflow: true, delivery: true},
 		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true,
 			exactInitial: exactContent, exactPrompt: literalTask, exactWorkflow: true, delivery: true},
+		{name: "repair explicit one-line literal before merge", answer: localSuccess, change: true, repair: true,
+			exactInitial: `{"status":"ok"}` + "\n", exactPrompt: oneLineTask, exactWorkflow: true, delivery: true},
 		{name: "deliver documentation with a fenced directive example", answer: localSuccess, change: true,
 			exactInitial: exactContent, exactPrompt: "Update work.txt with the format name used in this example. Do not create the example file.\n\n```text\nCreate example.txt containing exactly JSON and LF.\n```", delivery: true},
+		{name: "deliver documentation with an indented directive example", answer: localSuccess, change: true,
+			exactInitial: exactContent, exactPrompt: "Update work.txt with the format name used in this example. Do not create the example file.\n\n    Create example.txt containing exactly JSON and LF.", delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
@@ -508,7 +514,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantPostsAtResolution = 2
 				repairedLine = "JSON"
 				verifiedPatchLine = "+JSON"
-				if tc.exactPolicy {
+				if tc.exactPolicy != "" {
 					repairedLine = "VERIFIED"
 					verifiedPatchLine = "+VERIFIED"
 				}
@@ -731,9 +737,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case tc.repair && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
 						wantFinding := exactFinding
-						if tc.exactPolicy {
+						if tc.exactPolicy != "" {
 							wantFinding = policyFinding
-							if !strings.Contains(cmd.Stdin, policyOverride) {
+							if !strings.Contains(cmd.Stdin, tc.exactPolicy) {
 								t.Fatal("repair prompt lost the captured exact file override")
 							}
 						}
@@ -811,7 +817,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 							}
 							if (tc.exactWorkflow && (!strings.Contains(cmd.Stdin, taskExtra) || !strings.Contains(cmd.Stdin, reviewExtra))) ||
-								(tc.exactPolicy && !strings.Contains(cmd.Stdin, reviewExtra+"\n\n"+policyOverride)) {
+								(tc.exactPolicy != "" && !strings.Contains(cmd.Stdin, reviewExtra+"\n\n"+tc.exactPolicy)) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
 							if workBytes(api.head) != repairedLine+"\n" {
@@ -1538,9 +1544,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				reviewInstructions = policyReview
 			}
 			defaultReviewInstructions := reviewInstructions
-			if tc.exactPolicy {
+			if tc.exactPolicy != "" {
 				defaultReviewInstructions = reviewExtra
-				reviewInstructions = policyOverride
+				reviewInstructions = tc.exactPolicy
 			}
 			cfg.Draft = tc.keepDraft
 			cfg.RepoURL, cfg.TargetSubdir = repoURL, ""
