@@ -464,7 +464,6 @@ func (c *Config) ApplyDefaults() {
 		c.AgentCommand = strings.TrimSpace(os.Getenv("HARNESS_AGENT_COMMAND"))
 	}
 
-	c.Prompt = strings.TrimSpace(c.Prompt)
 	c.Images = normalizePromptImages(c.Images)
 	c.GitHubHandle = normalizeReviewer(c.GitHubHandle)
 	c.Reviewers = mergeReviewers(c.Reviewers, c.GitHubHandle)

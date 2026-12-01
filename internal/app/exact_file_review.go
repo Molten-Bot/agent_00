@@ -14,8 +14,8 @@ import (
 
 var (
 	exactFileDirective = regexp.MustCompile(
-		"(?im)(?:^|[.!?][ \t]+)[ \t]*(?:(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
-			" (?:containing|with) (?:exactly (?:(?:the single|a single|one) line )?|(?:the single|a single|one) line with )" +
+		"(?im)(?:^|[.!?][ \t]+)[ \t]*(?:(?:then )?(?:create|write|replace) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+)" +
+			" (?:containing|with) (?:exactly (?:(?:the single|a single|one) line (?:(?:containing|with) )?)?|(?:the single|a single|one) line (?:containing|with) )" +
 			"(?:(?:the )?literal word )?(?:`([^`\\r\\n]*)`|\"([^\"\\\\\\r\\n]*)\"|([a-z0-9_-]+))" +
 			" (?:followed by|and) (?:(?:a single|a|an|one|single) )?(lf|crlf|(?:final |trailing )?newline)" +
 			"|the required repair is to replace ([a-z0-9_-]+) with ([a-z0-9_-]+)" +
@@ -58,7 +58,18 @@ func exactFileTaskPrompt(cfg config.Config) string {
 }
 
 func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequirement {
-	return parseExactFileRequirements(prompt, targetSubdir, false)
+	var requirements []exactFileRequirement
+	byPath := make(map[string]int)
+	for _, directive := range parseExactFileRequirements(prompt, targetSubdir, false) {
+		// A later write to the same path specifies the final committed bytes.
+		if index, ok := byPath[directive.name]; ok {
+			requirements[index] = directive
+			continue
+		}
+		byPath[directive.name] = len(requirements)
+		requirements = append(requirements, directive)
+	}
+	return requirements
 }
 
 func exactFileProse(prompt string) string {

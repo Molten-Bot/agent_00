@@ -155,6 +155,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
 		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
 		oneLineTask  = "Create work.txt containing a single line with the literal word `JSON` followed by LF."
+		sequenceTask = "Create work.txt with exactly PENDING and LF. Then replace ./work.txt with exactly VERIFIED and LF."
 		taskExtra    = "Keep this change focused."
 		reviewExtra  = "Verify tests."
 		exactContent = "JSON\n"
@@ -220,6 +221,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repair                 bool
 		policyRepair           bool
 		exactInitial           string
+		exactFinalLine         string
 		exactPrompt            string
 		exactWorkflow          bool
 		exactPolicy            string
@@ -320,10 +322,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactInitial: exactContent, exactPrompt: literalTask, exactWorkflow: true, delivery: true},
 		{name: "repair explicit one-line literal before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: `{"status":"ok"}` + "\n", exactPrompt: oneLineTask, exactWorkflow: true, delivery: true},
+		{name: "repair literal after an exact line containing clause", answer: localSuccess, change: true, repair: true,
+			exactInitial: `{"status":"ok"}` + "\n", exactPrompt: "Create work.txt with exactly one line containing the literal word `JSON` followed by LF.", exactWorkflow: true, delivery: true},
+		{name: "repair intermediate task bytes to final bytes", answer: localSuccess, change: true, repair: true,
+			exactInitial: "PENDING\n", exactFinalLine: "VERIFIED", exactPrompt: sequenceTask, delivery: true},
+		{name: "deliver final task bytes with a single clean review", answer: localSuccess, change: true,
+			exactInitial: "VERIFIED\n", exactFinalLine: "VERIFIED", exactPrompt: sequenceTask, delivery: true},
 		{name: "deliver documentation with a fenced directive example", answer: localSuccess, change: true,
 			exactInitial: exactContent, exactPrompt: "Update work.txt with the format name used in this example. Do not create the example file.\n\n```text\nCreate example.txt containing exactly JSON and LF.\n```", delivery: true},
 		{name: "deliver documentation with an indented directive example", answer: localSuccess, change: true,
-			exactInitial: exactContent, exactPrompt: "Update work.txt with the format name used in this example. Do not create the example file.\n\n    Create example.txt containing exactly JSON and LF.", delivery: true},
+			exactInitial: exactContent, exactPrompt: "    Create example.txt containing exactly JSON and LF.\n\nUpdate work.txt with the format name used in this example. Do not create the example file.", delivery: true},
 		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
@@ -518,11 +526,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				wantPostsAtResolution = 2
 				repairedLine = "JSON"
-				verifiedPatchLine = "+JSON"
 				if tc.exactPolicy != "" {
 					repairedLine = "VERIFIED"
-					verifiedPatchLine = "+VERIFIED"
 				}
+				if tc.exactFinalLine != "" {
+					repairedLine = tc.exactFinalLine
+				}
+				verifiedPatchLine = "+" + repairedLine
 			}
 			resolvedThreads := map[string]bool{}
 			advanceBase := func() {

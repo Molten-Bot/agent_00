@@ -302,7 +302,8 @@ func TestPromptEndpointRoutesEachInputSource(t *testing.T) {
 				return ReviewSettingsState{ChatEnabled: true, JSONEnabled: true, WorkflowEnabled: true}, nil
 			}
 			calls := 0
-			const prompt = "Create work.txt containing exactly the literal word `JSON` followed by LF."
+			const prompt = "    Create example.txt containing exactly `JSON` followed by LF.\n\n" +
+				"Create work.txt containing exactly the literal word `JSON` followed by LF."
 			s.SubmitLocalPrompt = func(_ context.Context, body []byte) (string, error) {
 				c, err := localruntime.ParseRunConfigJSON(body)
 				if err != nil {
