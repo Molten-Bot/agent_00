@@ -253,7 +253,7 @@ func TestWaitingForCodexLoginDoesNotConsumeExecutionTimeout(t *testing.T) {
 }
 
 func TestDeviceLoginPoolOverlapsTaskChildren(t *testing.T) {
-	homes := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	homes := []string{t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()}
 	for i, home := range homes {
 		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"tokens":{"refresh_token":"fixture-`+strconv.Itoa(i)+`"}}`), 0600); err != nil {
 			t.Fatal(err)
@@ -284,8 +284,8 @@ pwd
 	defer cancel()
 	seen := map[string]bool{}
 	var scratch []string
-	done := make(chan error, 3)
-	for i := range 3 {
+	done := make(chan error, len(homes))
+	for i := range homes {
 		root := t.TempDir()
 		repo := filepath.Join(root, "repo")
 		if err := os.Mkdir(repo, 0700); err != nil {
@@ -340,7 +340,7 @@ pwd
 		}
 	}
 	eligible, err := agentruntime.SignedInHomes(homes[0])
-	if err != nil || len(eligible) != 3 {
+	if err != nil || len(eligible) != len(homes) {
 		t.Fatalf("after rotation got %d eligible homes: %v", len(eligible), err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -81,11 +82,9 @@ func AcquireCodexSession(ctx context.Context, home string) (*CodexSession, error
 	return AcquireCodexSessionWithAdmission(ctx, home, nil, nil)
 }
 
-// AcquireCodexSessionWithAdmission yields admission on contention. Release the
-// readiness probe before rejoining the scheduler so a queued task cannot keep
-// another worker from using the credentials.
+// AcquireCodexSessionWithAdmission yields workspace admission while waiting for a login.
 func AcquireCodexSessionWithAdmission(ctx context.Context, home string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	return acquireAvailableSession(ctx, func() ([]string, error) { return []string{home}, nil }, yield, admit)
+	return acquireAvailableSession(ctx, home, func() ([]string, error) { return []string{home}, nil }, yield, admit)
 }
 
 func trySession(home string) (*CodexSession, error) {
@@ -174,15 +173,65 @@ func SignedInHomes(primary string) ([]string, error) {
 
 // AcquireSignedInSession checks every eligible login before yielding admission.
 func AcquireSignedInSession(ctx context.Context, primary string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	return acquireAvailableSession(ctx, func() ([]string, error) { return SignedInHomes(primary) }, yield, admit)
+	return acquireAvailableSession(ctx, primary, func() ([]string, error) { return SignedInHomes(primary) }, yield, admit)
 }
 
-func acquireAvailableSession(ctx context.Context, eligible func() ([]string, error), yield func(), admit func(context.Context) error) (*CodexSession, error) {
+// Serialize slot selection in arrival order within each service pool. The
+// kernel lock still protects credentials across processes and restarts.
+var sessionTurns = struct {
+	sync.Mutex
+	pools map[string][]chan struct{}
+}{pools: make(map[string][]chan struct{})}
+
+func joinSessionQueue(pool string) (chan struct{}, func()) {
+	turn := make(chan struct{})
+	sessionTurns.Lock()
+	if len(sessionTurns.pools[pool]) == 0 {
+		close(turn)
+	}
+	sessionTurns.pools[pool] = append(sessionTurns.pools[pool], turn)
+	sessionTurns.Unlock()
+	return turn, func() {
+		sessionTurns.Lock()
+		defer sessionTurns.Unlock()
+		queue := sessionTurns.pools[pool]
+		i := slices.Index(queue, turn)
+		queue = slices.Delete(queue, i, i+1)
+		if len(queue) == 0 {
+			delete(sessionTurns.pools, pool)
+			return
+		}
+		sessionTurns.pools[pool] = queue
+		if i == 0 {
+			close(queue[0])
+		}
+	}
+}
+
+func acquireAvailableSession(ctx context.Context, pool string, eligible func() ([]string, error), yield func(), admit func(context.Context) error) (*CodexSession, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	turn, leave := joinSessionQueue(filepath.Clean(pool))
+	leave = sync.OnceFunc(leave)
+	defer leave()
 	waited := false
-retry:
+	yieldOnce := func() {
+		if !waited && yield != nil {
+			yield()
+			waited = true
+		}
+	}
+	select {
+	case <-turn:
+	default:
+		yieldOnce()
+		select {
+		case <-turn:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -199,20 +248,18 @@ retry:
 			if session == nil {
 				continue
 			}
-			if !waited {
-				return session, nil
+			// Other waiters may now claim other homes. Keep this lease across
+			// readmission so a later arrival cannot force another workspace yield.
+			leave()
+			if waited && admit != nil {
+				if err := admit(ctx); err != nil {
+					session.Release()
+					return nil, err
+				}
 			}
-			session.Release()
-			if err := admit(ctx); err != nil {
-				return nil, err
-			}
-			waited = false
-			continue retry
+			return session, nil
 		}
-		if !waited && yield != nil {
-			yield()
-			waited = true
-		}
+		yieldOnce()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
