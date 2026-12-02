@@ -78,7 +78,9 @@ func (h Harness) runGitHubCommandAfterWriteSlot(ctx context.Context, cooldown *g
 
 var errWorkflowDispatchNotNeeded = errors.New("checks already reported on the current pull request head")
 
-var errCommitChecksReported = errors.New("checks reported in the current head commit inventory")
+var errCommitChecksReported = errors.New("completed checks reported in the current head commit inventory")
+
+var errCommitChecksPending = errors.New("pending checks reported in the current head commit inventory")
 
 var errGitHubTaskPaused = errors.New("task paused during GitHub work")
 
@@ -152,10 +154,13 @@ func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, 
 				return errWorkflowDispatchNotNeeded
 			}
 		}
-		present, err := githubutil.CommitHasChecks(ctx, queries.checkEvidenceReader(repo, "checks"),
+		present, pending, err := githubutil.CommitChecksForDispatch(ctx, queries.checkEvidenceReader(repo, "checks"),
 			githubutil.PullRequestRepository(repo.PRURL), head)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		if pending {
+			return errCommitChecksPending
 		}
 		if present {
 			return errCommitChecksReported
@@ -459,12 +464,7 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		if watchEmpty {
 			inventory = githubutil.CheckCommitInventory
 		}
-		number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
-		pr := githubutil.CheckPullRequest{
-			ID: state.ID, Number: number, HeadRefOID: expected, BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
-		}
-		checks, err = githubutil.ReconcileCheckRollup(ctx, h.checkEvidenceReader(*repo, "checks"),
-			githubutil.PullRequestRepository(repo.PRURL), pr, checks, watched, inventory)
+		checks, err = h.reconcileCurrentCheckRollup(ctx, *repo, state, checks, watched, inventory)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}
@@ -482,6 +482,15 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		repo.ReviewChecks.greenAt = checksGreenAt(checks)
 	}
 	return nil
+}
+
+func (h Harness) reconcileCurrentCheckRollup(ctx context.Context, repo repoWorkspace, state prStateView, checks []prCheckRollupEntry, observed []string, inventory githubutil.CheckInventoryMode) ([]prCheckRollupEntry, error) {
+	number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
+	pr := githubutil.CheckPullRequest{
+		ID: state.ID, Number: number, HeadRefOID: state.HeadRefOID, BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
+	}
+	return githubutil.ReconcileCheckRollup(ctx, h.checkEvidenceReader(repo, "checks"),
+		githubutil.PullRequestRepository(repo.PRURL), pr, checks, observed, inventory)
 }
 
 func validateHeadChecks(checks []prCheckRollupEntry, watched, required []string, ready bool) (missing bool, err error) {

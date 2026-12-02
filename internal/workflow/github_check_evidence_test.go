@@ -22,12 +22,14 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		overview      = `[{"name":"CI","conclusion":"SUCCESS"}]`
 		rule          = `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI","integration_id":15368}]}}]`
 		required      = `[{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`
+		passingRuns   = `{"total_count":1,"check_runs":[` + green + `]}`
 		failedSibling = `{"total_count":2,"check_runs":[` + green + `,{"id":2,"name":"lint","head_sha":"current","status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`
 	)
+	withStatus := `[{"context":"lint","state":"SUCCESS"},` + required[1:]
 	for _, tc := range []struct {
 		name, runs, rules, flat, paginated, finalHead string
 		protection404, fullProtection, contexts       string
-		mergeState                                    string
+		mergeState, commitStatus                      string
 		want, lowQuota                                bool
 		exactReads                                    int
 	}{
@@ -48,6 +50,14 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 			paginated: required, runs: failedSibling, exactReads: 2},
 		{name: "blocked rollup with complete passing inventory", flat: overview, mergeState: "BLOCKED",
 			paginated: required, runs: `{"total_count":1,"check_runs":[` + green + `]}`, exactReads: 2, want: true},
+		{name: "blocked rollup agrees with current commit status", flat: overview, mergeState: "BLOCKED",
+			paginated: withStatus, runs: passingRuns, commitStatus: "success", exactReads: 2, want: true},
+		{name: "blocked rollup has stale green status over current failure", flat: overview, mergeState: "BLOCKED",
+			paginated: withStatus, runs: passingRuns, commitStatus: "failure", exactReads: 2},
+		{name: "paginated rollup alone has stale green status over current pending",
+			paginated: withStatus, commitStatus: "pending"},
+		{name: "blocked rollup has stale green status over current pending", flat: overview, mergeState: "BLOCKED",
+			paginated: withStatus, runs: passingRuns, commitStatus: "pending", exactReads: 2},
 		{name: "unstable rollup with complete passing inventory", flat: overview, mergeState: "UNSTABLE",
 			paginated: required, runs: `{"total_count":1,"check_runs":[` + green + `]}`, exactReads: 2, want: true},
 		{name: "name-only required policy cannot promote a known optional check", flat: overview, mergeState: "BLOCKED",
@@ -127,6 +137,8 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 				case strings.Contains(args, "/commits/current/check-runs?per_page=100&page=1"):
 					exactReads++
 					return reply(tc.runs)
+				case strings.Contains(args, "/commits/current/status?per_page=100&page=1"):
+					return reply(fmt.Sprintf(`{"sha":"current","total_count":1,"statuses":[{"context":"lint","state":%q}]}`, tc.commitStatus))
 				case strings.Contains(args, "/commits/current/status?per_page=1"):
 					return reply(`{"sha":"current","total_count":0,"statuses":[]}`)
 				case strings.Contains(args, "--json state,headRefOid,baseRefName,headRefName"):

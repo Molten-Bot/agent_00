@@ -1628,6 +1628,21 @@ checkHeadAttempt:
 		)
 		noReportBudget := maxPRChecksNoReportRetries * prChecksNoReportRetryDelay
 		var fallbackHead string
+		commitChecksPending := false
+		finishWithCommitChecks := func() (int, string, error) {
+			if repo.IssueClaimBranch {
+				reconcileEmptyWatch = true
+				return ExitSuccess, "", nil
+			}
+			if err := h.confirmHeadChecks(ctx, repo, fallbackHead, false, true); err != nil {
+				if errors.Is(err, githubutil.ErrReviewInterrupted) {
+					h.recordObservedMerge(repo)
+					return ExitSuccess, "", nil
+				}
+				return ExitPR, "checks", err
+			}
+			return ExitSuccess, "", nil
+		}
 		// Check propagation and execution share one timing sample for this head.
 		poll := newCheckPoll("checks", repo.PRURL)
 		if repo.IssueClaimBranch {
@@ -1664,7 +1679,7 @@ checkHeadAttempt:
 				)
 				return ExitSuccess, "", nil
 			}
-			if !errors.Is(checkErr, errPRChecksWatchTimeout) && isNoRequiredChecksReported(checkRes, checkErr) {
+			if !commitChecksPending && !errors.Is(checkErr, errPRChecksWatchTimeout) && isNoRequiredChecksReported(checkRes, checkErr) {
 				h.logf(
 					"stage=checks status=fallback reason=no_required_checks repo=%s repo_dir=%s pr_url=%s attempt=%d",
 					repo.URL,
@@ -1770,6 +1785,9 @@ checkHeadAttempt:
 						checkSummary = timedOutChecksSummary
 					}
 					if timedOutChecksPassing {
+						if commitChecksPending {
+							return finishWithCommitChecks()
+						}
 						h.logf("stage=checks status=ok reason=watch_timeout repo=%s repo_dir=%s pr_url=%s attempt=%d", repo.URL, repo.RelDir, repo.PRURL, attempt+1)
 						return ExitSuccess, "", nil
 					}
@@ -1781,6 +1799,9 @@ checkHeadAttempt:
 				return ExitPR, "checks", checkErr
 			}
 			if checkErr == nil {
+				if commitChecksPending {
+					return finishWithCommitChecks()
+				}
 				h.logf("stage=checks status=ok repo=%s repo_dir=%s pr_url=%s attempt=%d", repo.URL, repo.RelDir, repo.PRURL, attempt+1)
 				return ExitSuccess, "", nil
 			}
@@ -1794,6 +1815,9 @@ checkHeadAttempt:
 						checkSummary = latestSummary
 					}
 					if reconciled {
+						if commitChecksPending {
+							return finishWithCommitChecks()
+						}
 						h.logf(
 							"stage=checks status=ok reason=latest_snapshot repo=%s repo_dir=%s pr_url=%s attempt=%d",
 							repo.URL,
@@ -1817,7 +1841,8 @@ checkHeadAttempt:
 					)
 				}
 			}
-			noChecksReported := !confirmedFailure && isNoChecksReported(checkRes, checkErr)
+			noChecksReported := !confirmedFailure && (isNoChecksReported(checkRes, checkErr) ||
+				commitChecksPending && isNoRequiredChecksReported(checkRes, checkErr))
 			if noChecksReported && h.IssueChecksPRURL == repo.PRURL && repo.IssueClaimBranch {
 				bucket, summary, err := h.readWorkflowDispatchResult(ctx, *repo, checkHead)
 				if err != nil {
@@ -1881,19 +1906,10 @@ checkHeadAttempt:
 				)
 				dispatchErr := h.dispatchMissingChecks(ctx, *repo, fallbackHead)
 				switch {
+				case errors.Is(dispatchErr, errCommitChecksPending):
+					commitChecksPending = true
 				case errors.Is(dispatchErr, errCommitChecksReported):
-					if repo.IssueClaimBranch {
-						reconcileEmptyWatch = true
-						return ExitSuccess, "", nil
-					}
-					if err := h.confirmHeadChecks(ctx, repo, fallbackHead, false, true); err != nil {
-						if errors.Is(err, githubutil.ErrReviewInterrupted) {
-							h.recordObservedMerge(repo)
-							return ExitSuccess, "", nil
-						}
-						return ExitPR, "checks", err
-					}
-					return ExitSuccess, "", nil
+					return finishWithCommitChecks()
 				case errors.Is(dispatchErr, errWorkflowDispatchNotNeeded):
 					h.logf("stage=checks status=skip action=workflow_dispatch reason=checks_reported pr_url=%s", repo.PRURL)
 					continue
@@ -1922,6 +1938,9 @@ checkHeadAttempt:
 						attempt+1,
 					)
 				}
+			}
+			if noChecksReported && noReportBudget <= 0 && commitChecksPending {
+				return finishWithCommitChecks()
 			}
 			if noChecksReported && noReportBudget <= 0 {
 				if noRequired, noRequiredSummary, requiredErr := h.reconcileNoChecksWithRequiredStatusChecks(ctx, *repo); requiredErr == nil {

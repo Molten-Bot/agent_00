@@ -206,6 +206,7 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 	defer cancel()
 
 	visible, requiredVisible := make(map[string]bool), make(map[requiredCheckSource]bool)
+	statusContexts := make(map[string]string)
 	for _, check := range rollup {
 		if check.isReview() {
 			continue
@@ -218,6 +219,9 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return nil, fmt.Errorf("ambiguous pull request check %q", name)
 		}
 		visible[name] = true
+		if check.Context != "" {
+			statusContexts[check.Context] = check.State
+		}
 		if check.IsRequired {
 			requiredVisible[requiredCheckSource{Context: name}] = true
 			if appID := check.CheckSuite.App.DatabaseID; appID > 0 {
@@ -237,6 +241,11 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return !requiredVisible[check]
 		}) {
 		if inventory == UsePaginatedRollup {
+			if len(statusContexts) > 0 {
+				if err := verifyCommitStatuses(ctx, gh, repo, pr.HeadRefOID, statusContexts); err != nil {
+					return nil, err
+				}
+			}
 			return rollup, nil
 		}
 		// A check with the same name can be a different run.
@@ -245,11 +254,8 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return nil, err
 		}
 		byID := make(map[string]PRCheck, len(rollup))
-		statusContexts := make(map[string]bool)
 		for _, check := range rollup {
-			if check.Context != "" {
-				statusContexts[check.Context] = true
-			} else if check.ID != "" {
+			if check.Context == "" && check.ID != "" {
 				byID[check.ID] = check
 			}
 		}
@@ -271,12 +277,8 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return rollup, nil
 		}
 		if !missingRun {
-			statuses, err := commitCheckNames(ctx, gh, repo, pr.HeadRefOID, "/status", "statuses")
-			if err != nil {
+			if err := verifyCommitStatuses(ctx, gh, repo, pr.HeadRefOID, statusContexts); err != nil {
 				return nil, err
-			}
-			if slices.ContainsFunc(statuses, func(name string) bool { return name != ReviewCheckName && !statusContexts[name] }) {
-				return nil, fmt.Errorf("pull request rollup omitted commit statuses")
 			}
 			return rollup, nil
 		}
@@ -456,18 +458,84 @@ func (run commitCheckRun) passed() bool {
 	return run.Status == "completed" && (run.Conclusion == "success" || run.Conclusion == "neutral" || run.Conclusion == "skipped")
 }
 
-// CommitHasChecks guards fallback dispatch when the paginated rollup is empty.
-func CommitHasChecks(ctx context.Context, gh ReviewCommand, repo, head string) (bool, error) {
+// CommitChecksForDispatch distinguishes running checks from completed runs
+// when the paginated PR rollup is empty. Either result suppresses dispatch.
+func CommitChecksForDispatch(ctx context.Context, gh ReviewCommand, repo, head string) (present, pending bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, checkEvidenceTimeout)
 	defer cancel()
 	runs, err := readCommitCheckRuns(ctx, gh, repo, head)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	if slices.ContainsFunc(runs, func(run commitCheckRun) bool { return run.Name != ReviewCheckName }) {
-		return true, nil
+	for _, run := range runs {
+		if run.Name == ReviewCheckName {
+			continue
+		}
+		present = true
+		if run.Status != "completed" {
+			return true, true, nil
+		}
 	}
-	return commitHasStatuses(ctx, gh, repo, head)
+	if present {
+		return true, false, nil
+	}
+	present, err = commitHasStatuses(ctx, gh, repo, head)
+	// Status contexts lack the PR linkage needed by the alternate check gate.
+	return present, present, err
+}
+
+func verifyCommitStatuses(ctx context.Context, gh ReviewCommand, repo, head string, rollup map[string]string) error {
+	statuses, err := readCommitStatuses(ctx, gh, repo, head)
+	if err != nil {
+		return err
+	}
+	delete(statuses, ReviewCheckName)
+	for name, state := range statuses {
+		if !strings.EqualFold(state, "success") || !strings.EqualFold(state, rollup[name]) {
+			return fmt.Errorf("pull request status %q does not match current commit evidence", name)
+		}
+	}
+	if len(statuses) != len(rollup) {
+		return fmt.Errorf("pull request rollup contains statuses missing from the current commit")
+	}
+	return nil
+}
+
+func readCommitStatuses(ctx context.Context, gh ReviewCommand, repo, head string) (map[string]string, error) {
+	endpoint := "repos/" + repo + "/commits/" + url.PathEscape(head) + "/status?per_page=100&page="
+	statuses := make(map[string]string)
+	total := -1
+	for page := 1; page <= maxCheckPages; page++ {
+		raw, err := gh(ctx, "api", endpoint+strconv.Itoa(page))
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			SHA        string
+			TotalCount *int `json:"total_count"`
+			Statuses   []StatusCheck
+		}
+		if json.Unmarshal([]byte(raw), &result) != nil || result.SHA != head || result.TotalCount == nil ||
+			*result.TotalCount < 0 || *result.TotalCount >= maxCheckPages*100 || result.Statuses == nil {
+			return nil, fmt.Errorf("invalid commit status inventory")
+		}
+		if page == 1 {
+			total = *result.TotalCount
+		}
+		if *result.TotalCount != total || len(result.Statuses) != min(100, total-len(statuses)) {
+			return nil, fmt.Errorf("incomplete commit status inventory")
+		}
+		for _, status := range result.Statuses {
+			if status.Context == "" || status.State == "" || statuses[status.Context] != "" {
+				return nil, fmt.Errorf("ambiguous commit status inventory")
+			}
+			statuses[status.Context] = status.State
+		}
+		if len(statuses) == total {
+			return statuses, nil
+		}
+	}
+	return nil, fmt.Errorf("commit statuses exceeded pagination limit")
 }
 
 func commitHasStatuses(ctx context.Context, gh ReviewCommand, repo, head string) (bool, error) {

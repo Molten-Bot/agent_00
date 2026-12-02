@@ -293,10 +293,9 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	}
 	observed := slices.Sorted(maps.Keys(wait.observedChecks))
 	markMissing(observed)
-	// Refresh policy when the lightweight rollup looks ready. Reconciliation
-	// reads fresh policy itself when a known context is still missing.
-	missingRequired := slices.ContainsFunc(wait.requiredChecks, func(name string) bool { return !visibleChecks[name] })
-	if !wait.policyLoaded || (state.IsDraft && len(pendingChecks) == 0 && !missingRequired) {
+	// Reconciliation refreshes policy when required contexts are already known.
+	// Recheck an empty policy before relying on the lightweight rollup.
+	if !wait.policyLoaded || (state.IsDraft && len(pendingChecks) == 0 && len(wait.requiredChecks) == 0) {
 		required, err := h.requiredCIStatusChecks(ctx, repo, false)
 		if err != nil {
 			return nil, fmt.Errorf("load required checks for draft verification: %w", err)
@@ -311,7 +310,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 
 	// Discover unknown omissions before accepting a green rollup. A known
 	// omission goes straight to paginated PR reconciliation after the retry.
-	if state.IsDraft && len(pendingChecks) == 0 {
+	if state.IsDraft && len(pendingChecks) == 0 && len(wait.requiredChecks) == 0 {
 		commitRuns, commitStatuses, err := githubutil.CommitCheckNames(ctx, readGH, targetRepo, receipt.Head)
 		if err != nil {
 			return nil, fmt.Errorf("load reviewed head check inventory: %w", err)
@@ -349,6 +348,10 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 			}
 			return nil, errDraftChecksPending
 		}
+	}
+	// A green result with the right name can belong to an optional app.
+	// Verify required sources even when the lightweight rollup looks complete.
+	if len(pendingChecks) > 0 || len(wait.requiredChecks) > 0 {
 		pr := githubutil.CheckPullRequest{
 			ID: state.ID, Number: state.Number, HeadRefOID: receipt.Head,
 			BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
