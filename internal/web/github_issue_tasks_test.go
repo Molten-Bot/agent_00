@@ -242,7 +242,7 @@ func TestIssueTaskDeleteGenerationSurvivesBrokerRestart(t *testing.T) {
 func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 	t.Parallel()
 
-	for _, source := range []string{"claim", "workflow checkpoint"} {
+	for _, source := range []string{"claim", "queued default execution", "workflow callback", "PR monitor", "issue recovery"} {
 		t.Run(source, func(t *testing.T) {
 			t.Parallel()
 
@@ -263,6 +263,7 @@ func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 			s.Workflows = &workflow.Engine{StatePath: statePath}
 
 			const prURL = "https://github.com/acme/repo/pull/1"
+			defaultExecution := source == "queued default execution"
 			claim := localruntime.IssueClaimRecord{
 				Version: 2, ID: strings.Repeat("a", 32), RequestID: "first",
 				State: "retry_wait", Outcome: "error", StartedAt: start,
@@ -275,14 +276,23 @@ func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 					Workflow: &config.WorkflowRunConfig{ID: "delivery", EventID: "first-run"},
 				},
 			}
-			if err := s.IssueClaims.Save(claim); err != nil {
-				t.Fatal(err)
+			wantSaved := float64(180)
+			if defaultExecution {
+				wantSaved = 120
+			} else {
+				if err := s.IssueClaims.Save(claim); err != nil {
+					t.Fatal(err)
+				}
+				s.Broker.IngestLog("task status=error request_id=first")
 			}
-			s.Broker.IngestLog("task status=error request_id=first")
 			claim.ID, claim.RequestID = strings.Repeat("b", 32), "retry"
 			claim.State, claim.Outcome, claim.PRURL, claim.StartedAt = "queued", "", prURL, retryStart
 			claim.Run.GitHubIssue.Claim = &config.GitHubIssueClaim{ID: claim.ID, Attempt: 2}
 			claim.Run.Workflow = &config.WorkflowRunConfig{ID: "delivery", EventID: "retry-run"}
+			if defaultExecution {
+				claim.Run.Workflow.ID = config.DefaultExecutionWorkflowID
+				claim.StartedAt, claim.PRMergedAt, claim.PRAlreadyMerged = time.Time{}, completed, true
+			}
 			setNow(retryStart)
 			s.Broker.IngestLog("task status=queued request_id=retry")
 			if source == "claim" {
@@ -292,7 +302,8 @@ func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			var run workflow.Run
-			if source == "workflow checkpoint" {
+			checkpoint := source != "claim" && !defaultExecution
+			if checkpoint {
 				run = workflow.Run{
 					ID: "retry-run", RequestID: claim.RequestID, PRURL: prURL,
 					Status: "waiting", UpdatedAt: retryStart, StartedAt: &retryStart, MergeCompletedAt: completed,
@@ -356,7 +367,7 @@ func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 					}
 					stats := got.Stats
 					if stats.TotalTasks != 1 || stats.CompletedTasks != 1 || stats.ActiveTasks != 0 ||
-						stats.PendingTasks != 0 || stats.FailedTasks != 0 || stats.TotalSavedSeconds != 180 ||
+						stats.PendingTasks != 0 || stats.FailedTasks != 0 || stats.TotalSavedSeconds != wantSaved ||
 						stats.AverageDurationSeconds != 120 || stats.SuccessRate != 1 {
 						t.Fatalf("%s dashboard stats = %+v", endpoint, stats)
 					}
@@ -365,17 +376,33 @@ func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 
 			setNow(completed.Add(time.Minute))
 			checkEndpoints(s, false)
+			if defaultExecution {
+				if err := s.recordMergedIssuePR(t.Context(), claim, issuePullRequest{URL: prURL, MergedAt: completed}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			setNow(completed.Add(time.Hour))
 			checkEndpoints(s, false)
 			restarted := NewServer("", newBroker())
 			restarted.IssueClaims = &localruntime.IssueClaimStore{Root: claimRoot}
 			restarted.Workflows = &workflow.Engine{StatePath: statePath}
 			checkEndpoints(restarted, true)
-			if source == "workflow checkpoint" {
+			if checkpoint {
 				// A later GitHub timestamp may enrich history. It must not move the
 				// completion time already exposed by the workflow checkpoint.
 				pr := workflow.Item{URL: prURL, MergedAt: completed.Add(-30 * time.Second)}
-				if err := restarted.RecordIssueMerge(run, pr, true); err != nil {
+				var err error
+				switch source {
+				case "workflow callback":
+					err = restarted.RecordIssueMerge(run, pr, true)
+				case "PR monitor":
+					worker, _ := s.Broker.Task(claim.RequestID)
+					worker.PRURL = pr.URL
+					_, err = s.RecordMonitoredIssueMerge(t.Context(), worker, pr.Title, pr.MergedAt)
+				case "issue recovery":
+					err = restarted.recordMergedIssuePR(t.Context(), claim, issuePullRequest{URL: pr.URL, MergedAt: pr.MergedAt})
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 				if err := os.Remove(statePath); err != nil {

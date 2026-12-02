@@ -1675,6 +1675,8 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 				t.Fatalf("open draft lost its retry state: %+v", pending)
 			}
 			expireIssueRetry(t, s, record.ID)
+			mergedAt := startedAt.Add(2 * time.Minute)
+			wantCompletedAt := mergedAt
 			if mode == "legacy fulfilled record" || mode == "legacy merged-unverified record" {
 				if err := s.IssueClaims.Update(record.ID, func(r *localruntime.IssueClaimRecord) error {
 					r.PRURL = prURL
@@ -1682,6 +1684,7 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 						r.State, r.VerifiedAt = "fulfilled", time.Now()
 					} else {
 						r.State = localruntime.IssueStateMergedUnverified
+						r.Error = "pull request merged before draft verification passed"
 					}
 					return nil
 				}); err != nil {
@@ -1689,14 +1692,9 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 				}
 			}
 			if mode == "legacy merged-unverified record" {
-				if err := s.IssueClaims.Update(record.ID, func(r *localruntime.IssueClaimRecord) error {
-					r.State, r.PRURL, r.Error = localruntime.IssueStateMergedUnverified, prURL, "pull request merged before draft verification passed"
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+				// The legacy receipt was already terminal before backfill.
+				wantCompletedAt = latestRecoveryRecord(t, s).UpdatedAt
 			}
-			mergedAt := startedAt.Add(2 * time.Minute)
 			f.prs = recoveryPR("closed", fmt.Sprintf("%q", formatTimeOrEmpty(mergedAt)), record.Run.GitHubIssue.Claim.Branch, "main")
 			restarted := automationServer(t, f.automationGitHub)
 			restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
@@ -1734,6 +1732,7 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 				got.ID != record.ID || got.RequestID != record.RequestID || got.Outcome != "completed" || got.FailureDetail() != failure ||
 				got.PRVerification != record.PRVerification || got.PRURL != prURL || !got.VerifiedAt.IsZero() || !got.NextAttemptAt.IsZero() ||
 				got.UnlockPending || got.LabelAdded || got.ExecutionAgentAttempts != nil || issueRunFailures(got) != 0 ||
+				!got.MergeCompletedAt.Equal(wantCompletedAt) || !got.PRMergedAt.Equal(mergedAt) ||
 				len(f.submissions) != 1 {
 				t.Fatalf("external merge outcome or verification history: %+v, submissions=%d", got, len(f.submissions))
 			}
@@ -1753,7 +1752,7 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 			if err := json.Unmarshal(response.Body.Bytes(), &dashboard); err != nil {
 				t.Fatal(err)
 			}
-			if response.Code != http.StatusOK || dashboard.Stats.TotalSavedSeconds != 120 ||
+			if response.Code != http.StatusOK || dashboard.Stats.TotalSavedSeconds != wantCompletedAt.Sub(startedAt).Seconds() ||
 				len(dashboard.Tasks) != 1 || dashboard.Tasks[0].Status != "merged" || dashboard.Tasks[0].RetryAt != "" {
 				t.Fatalf("dashboard did not count the recovered workflow once: %s", response.Body.String())
 			}

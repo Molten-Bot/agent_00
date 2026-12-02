@@ -48,7 +48,7 @@ func (s Server) RecordMonitoredIssueMerge(ctx context.Context, task Task, title 
 		return false, nil
 	}
 	pr := issuePullRequest{URL: task.PRURL, Title: title, MergedAt: mergedAt}
-	if err := s.saveMergedIssuePR(latest, pr, "", false); err != nil {
+	if err := s.saveObservedIssueMerge(latest, pr); err != nil {
 		return true, err
 	}
 	return true, s.reconcileIssueRecord(ctx, latest)
@@ -373,7 +373,9 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 				if policy := latest.Run.Workflow; startedAt.IsZero() && policy != nil {
 					startedAt = activationStarts[policy.EventID]
 				}
-				task.StartedAt = formatTimeOrEmpty(startedAt)
+				if !startedAt.IsZero() {
+					task.StartedAt = formatTimeOrEmpty(startedAt)
+				}
 			case !workerMergedAt.IsZero():
 				mergeCompletedAt = workerMergedAt
 			default:

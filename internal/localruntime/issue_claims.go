@@ -130,7 +130,7 @@ func (r *IssueClaimRecord) setMergeTimes(observedAt time.Time) {
 		r.MergeObservedAt = observedAt
 	}
 	// Keep the first completion time when GitHub's timestamp is backfilled.
-	if r.PRAlreadyMerged && r.MergeCompletedAt.IsZero() {
+	if r.MergeCompletedAt.IsZero() {
 		r.MergeCompletedAt = r.MergeHistoryTime()
 	}
 }

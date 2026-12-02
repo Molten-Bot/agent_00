@@ -486,7 +486,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if err != nil || !pr.Merged {
 			return err
 		}
-		if err := s.saveMergedIssuePR(record, pr, "", false); err != nil {
+		if err := s.saveObservedIssueMerge(record, pr); err != nil {
 			return err
 		}
 		s.cancelMergedIssueWorker(record.RequestID)
@@ -1170,7 +1170,7 @@ func (s Server) recordVerifiedIssuePR(record *localruntime.IssueClaimRecord, pr 
 }
 
 func (s Server) recordMergedIssuePR(ctx context.Context, record localruntime.IssueClaimRecord, pr issuePullRequest) error {
-	if err := s.saveMergedIssuePR(record, pr, "", false); err != nil {
+	if err := s.saveObservedIssueMerge(record, pr); err != nil {
 		return err
 	}
 	record, err := s.IssueClaims.Load(record.ID)
@@ -1279,6 +1279,24 @@ func (s Server) resolveIssuePR(record localruntime.IssueClaimRecord) (string, er
 	return "", nil
 }
 
+// Read any visible checkpoint before writing the claim. Workflow callbacks
+// already carry their receipt and call saveMergedIssuePR with the journal locked.
+func (s Server) saveObservedIssueMerge(record localruntime.IssueClaimRecord, pr issuePullRequest) error {
+	if policy := record.Run.Workflow; record.MergeCompletedAt.IsZero() && policy != nil &&
+		!policy.IsDefaultExecution() && policy.EventID != "" && s.Workflows != nil {
+		runs, starts, _ := s.Workflows.RunsAndActivationStarts()
+		for _, run := range runs {
+			if run.ID == policy.EventID && run.RequestID == record.RequestID && run.PRMergeConfirmed() &&
+				strings.EqualFold(run.LinkedPRURL(), pr.URL) {
+				pr.CompletedAt = run.MergeCompletionTime()
+				pr.WorkflowStartedAt = starts[run.ID]
+				break
+			}
+		}
+	}
+	return s.saveMergedIssuePR(record, pr, "", false)
+}
+
 func (s Server) saveMergedIssuePR(record localruntime.IssueClaimRecord, pr issuePullRequest, reviewDetail string, mergedByApp bool) error {
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if known := s.knownIssuePR(*current); known != "" && !strings.EqualFold(known, pr.URL) {
@@ -1296,6 +1314,12 @@ func (s Server) saveMergedIssuePR(record localruntime.IssueClaimRecord, pr issue
 		}
 		if current.WorkflowStartedAt.IsZero() {
 			current.WorkflowStartedAt = pr.WorkflowStartedAt
+		}
+		if policy := current.Run.Workflow; current.StartedAt.IsZero() && current.WorkflowStartedAt.IsZero() &&
+			(policy == nil || policy.IsDefaultExecution()) {
+			if task, ok := s.Broker.Task(current.RequestID); ok {
+				current.StartedAt = parseTimeOrZero(task.StartedAt)
+			}
 		}
 		current.PRMergedByApp = current.PRMergedByApp || mergedByApp
 		current.PRAlreadyMerged = true
