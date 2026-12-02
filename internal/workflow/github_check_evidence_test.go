@@ -30,7 +30,7 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 	for _, tc := range []struct {
 		name, runs, rules, flat, paginated, finalHead string
 		protection404, fullProtection, contexts       string
-		mergeState, commitStatus                      string
+		mergeState, commitStatus, configuredWorkflows string
 		want, lowQuota                                bool
 		exactReads                                    int
 	}{
@@ -40,7 +40,11 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		{name: "commit inventory omits required check in paginated rollup",
 			paginated: `[{"id":"CR_lint","name":"lint","conclusion":"SUCCESS"},` + required[1:],
 			runs:      `{"total_count":1,"check_runs":[` + lintRun + `]}`, exactReads: 2},
-		{name: "linked Actions evidence", runs: `{"total_count":1,"check_runs":[` + green + `]}`, want: true, exactReads: 2},
+		{name: "linked Actions evidence for a required check", runs: passingRuns, want: true, exactReads: 2},
+		{name: "linked Actions evidence with configured CI on an unprotected branch", runs: passingRuns, configuredWorkflows: "1",
+			protection404: "false", rules: "[]", want: true, exactReads: 2},
+		{name: "configured CI has not registered", runs: `{"total_count":0,"check_runs":[]}`, configuredWorkflows: "1",
+			protection404: "false", rules: "[]", exactReads: 2},
 		{name: "partial rollup omits a required sibling", flat: overview, mergeState: "BLOCKED",
 			paginated: required,
 			runs:      `{"total_count":2,"check_runs":[` + green + "," + lintRun + `]}`,
@@ -72,7 +76,8 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 			contexts:  `{"contexts":["CI"]}`, rules: "[]", runs: `{"total_count":1,"check_runs":[` + green + `]}`},
 		{name: "incomplete pagination", runs: `{"total_count":101,"check_runs":[` + green + `]}`, exactReads: 2},
 		{name: "ambiguous duplicate context", runs: `{"total_count":2,"check_runs":[` + green + "," + strings.NewReplacer(`"id":1,`, `"id":2,`, "CR_green", "CR_second").Replace(green) + `]}`, exactReads: 2},
-		{name: "unlinked run", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "/pulls/42", "/pulls/43", 1) + `]}`, exactReads: 2},
+		{name: "unlinked run", runs: strings.Replace(passingRuns, "/pulls/42", "/pulls/43", 1), exactReads: 2},
+		{name: "wrong-head run", runs: strings.Replace(passingRuns, `"head_sha":"current"`, `"head_sha":"older"`, 1), exactReads: 2},
 		{name: "moved head", runs: `{"total_count":1,"check_runs":[` + green + `]}`, finalHead: "newer", exactReads: 2},
 		{name: "generic protection 404 on unprotected branch without CI", protection404: "false",
 			rules: "[]", runs: `{"total_count":0,"check_runs":[]}`, want: true, exactReads: 2},
@@ -135,6 +140,9 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 					}
 					return reply(tc.fullProtection)
 				case strings.Contains(args, "/actions/workflows?per_page=1"):
+					if tc.configuredWorkflows != "" {
+						return reply(tc.configuredWorkflows)
+					}
 					return reply("0")
 				case strings.Contains(args, "/rules/branches/main?"):
 					if tc.rules != "" {

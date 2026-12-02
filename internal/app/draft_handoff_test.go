@@ -315,7 +315,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantEvidenceError: `required check "CI" is missing`},
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
-		{name: "deliver repaired head with missing check rollups", answer: localSuccess, change: true, repair: true, delivery: true,
+		{name: "deliver repaired head with clean mergeability and missing check rollups", answer: localSuccess, change: true, repair: true, delivery: true,
 			missingRollup: true, policyRepair: true, requiredChecks: `{"checks":[{"context":"CI","app_id":15368}]}`},
 		{name: "removed requirement never reported on the reviewed head", answer: localSuccess, change: true, removedCheck: true,
 			checkRollups: []string{"[]", "[]"}},
@@ -1499,7 +1499,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						draft = slices.Contains(cmd.Args, "--undo")
 						return execx.Result{}, nil
 					case args == "api repos/acme/repo/actions/workflows?per_page=1 --jq .total_count":
-						if tc.lateCI {
+						if tc.lateCI || tc.missingRollup {
 							return execx.Result{Stdout: "1"}, nil
 						}
 						return execx.Result{Stdout: "0"}, nil
@@ -1905,7 +1905,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						if tc.missingRollup && strings.Contains(args, "statusCheckRollup,mergeStateStatus") {
-							rollup, mergeState = "[]", "BLOCKED"
+							rollup = "[]"
 						}
 						mergeable := "MERGEABLE"
 						if tc.staleConflict != "" && liveBase != base && head == retainedHead && commandsEqual(cmd, prMergeabilityCommand(cmd.Dir, prURL)) {
