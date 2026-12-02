@@ -339,11 +339,16 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		task.Controls.Stop = s.canStopRetainedIssueTask(latest, task)
 		// Claim setup performs GitHub work before the scheduler takes over.
 		// Once execution is recorded, honor the worker's queue state.
+		retryingAdmission := task.IssueState == "retry_wait" && latest.Incident == "admission" &&
+			!s.Broker.now().Before(latest.NextAttemptAt)
 		inClaimSetup := latest.ID == settingUpClaim && latest.Phase != "submitted" &&
 			latest.ExecutionAgentAttempts == nil && latest.Outcome == "" && latest.Control == "" &&
-			(task.IssueState == "reserving" || task.IssueState == "queued") && isPendingTaskStatus(task.Status)
+			(task.IssueState == "reserving" || task.IssueState == "queued" || retryingAdmission) && isPendingTaskStatus(task.Status)
 		if inClaimSetup {
 			task.Status, task.ExecutionState = "running", "running"
+			if retryingAdmission {
+				task.IssueState, task.RetryAt, task.Error = "reserving", "", ""
+			}
 		}
 
 		for i, attempt := range attempts {

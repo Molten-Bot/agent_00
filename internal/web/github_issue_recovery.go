@@ -201,6 +201,10 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
 		return "", s.blockIssueClaim(record, err)
 	}
+	if s.issueAutomation != nil {
+		s.setIssueClaimSetup(record.ID)
+		defer s.setIssueClaimSetup("")
+	}
 	issue := record.Run.GitHubIssue
 	remote, err := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
 	if err != nil {
@@ -226,10 +230,6 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 	record.RemoteRecorded = true
 	if err := s.IssueClaims.Save(record); err != nil {
 		return "", err
-	}
-	if s.issueAutomation != nil {
-		s.setIssueClaimSetup(record.ID)
-		defer s.setIssueClaimSetup("")
 	}
 	if !record.BranchReserved {
 		if err := s.reserveIssueBranch(ctx, record.IssueNodeID, issue.Claim.Branch, record.ReservationSHA); err != nil {
