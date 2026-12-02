@@ -1029,6 +1029,7 @@
       completed: "circle-check",
       merged: "git-merge",
       warning: "triangle-alert",
+      paused: "pause",
       stopped: "circle-stop",
       error: "circle-alert",
       pending: "clock-3",
@@ -1246,7 +1247,10 @@
       if (status === "stopped") {
         return "stopped";
       }
-      if (status === "warning" || status === "duplicate" || status === "paused") {
+      if (status === "paused") {
+        return "paused";
+      }
+      if (status === "warning" || status === "duplicate") {
         return "warning";
       }
       if (status === "error" || status === "invalid") {
@@ -1390,7 +1394,8 @@
 
       const mergedPRURL = status === "merged" ? taskPullRequestURL(task) : "";
       const hasSeparateMergedPR = Boolean(mergedPRURL && mergedPRURL !== taskCardPullRequestURL(task));
-      const hasStatusDetails = status === "queued" && Boolean(task.issue_attempts?.length);
+      const blocker = task.issue_pr_recovery_blocker;
+      const hasStatusDetails = Boolean(blocker) || (status === "queued" && Boolean(task.issue_attempts?.length));
       const badge = document.createElement(hasSeparateMergedPR ? "a" : hasStatusDetails ? "button" : "span");
       badge.className = `badge badge-icon ${statusClass(status)}`;
       const label = hasSeparateMergedPR ? `Merged pull request: ${mergedPRURL}` : `Status: ${taskProgressStatus(task).label}.`;
@@ -1406,7 +1411,7 @@
       badge.title = label;
       badge.setAttribute("aria-label", label);
       badge.appendChild(createTaskStatusIcon(status));
-      return hasStatusDetails ? renderTaskStatusDisclosure(badge) : badge;
+      return hasStatusDetails ? renderTaskStatusDisclosure(badge, blocker ? `${label} ${blocker}` : label) : badge;
     }
 
     function taskAutoMergeStepEnabled(task) {
@@ -12398,11 +12403,11 @@
       }
     }
 
-    function renderTaskStatusDisclosure(badge) {
+    function renderTaskStatusDisclosure(badge, text = badge.title) {
       badge.classList.add("task-status-trigger");
       const details = document.createElement("span");
       details.className = "task-progress-details";
-      details.textContent = badge.title;
+      details.textContent = text;
       bindTaskStatusDetails(badge, details);
       const disclosure = document.createDocumentFragment();
       disclosure.append(badge, details);
@@ -12552,8 +12557,6 @@
         node.className = `task-result show ${statusClass(taskDisplayStatus(task))}`;
         const icon = renderTaskCurrentStateBadge(task);
         if (icon) node.appendChild(icon);
-        const blocker = renderIssueTaskBlocker(task);
-        if (blocker) node.appendChild(blocker);
         replaceLucideIcons(node);
         return;
       }
@@ -13001,15 +13004,6 @@
       return details;
     }
 
-    function renderIssueTaskBlocker(task) {
-      if (!task.issue_pr_recovery_blocker) return null;
-      const current = document.createElement("div");
-      current.className = "task-issue-current";
-      current.addEventListener("click", (event) => event.stopPropagation());
-      current.textContent = task.issue_pr_recovery_blocker;
-      return current;
-    }
-
     function renderIssueTaskHistory(task) {
       const details = document.createElement("details");
       details.className = "task-issue-history";
@@ -13372,7 +13366,6 @@
         const issueTask = Boolean(task.issue_attempts?.length);
         const showIssueRetry = issueTask && !promptOnly && canRerunTask(task) && normalizedTaskStatus(task.status) !== "merged";
         const progress = !collapsed && !promptOnly && (!issueTask || showIssueTaskProgress(task)) ? renderTaskProgress(task) : null;
-        const issueBlocker = issueTask ? renderIssueTaskBlocker(task) : null;
         if (requestID) {
           node.dataset.requestId = requestID;
         }
@@ -13456,7 +13449,6 @@
           const body = document.createElement("div");
           body.className = "task-body";
           body.appendChild(top);
-          if (issueBlocker) body.appendChild(issueBlocker);
           if (timing) body.appendChild(timing);
           if (compactState) {
             node.classList.add("task-compact-state-left");
@@ -13697,7 +13689,6 @@
           node.classList.add("task-history-status-left");
           node.appendChild(badge);
         }
-        if (issueBlocker) body.appendChild(issueBlocker);
         if (timing) body.appendChild(timing);
         node.appendChild(body);
         if (showTaskSideActions) {

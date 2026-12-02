@@ -2701,14 +2701,6 @@ select.prompt-control {
   display: block;
 }
 
-.task-issue-current {
-  margin-top: 6px;
-  color: var(--text-soft);
-  font-size: 0.78rem;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
 .task-issue-action {
   border: 0;
   padding: 0;

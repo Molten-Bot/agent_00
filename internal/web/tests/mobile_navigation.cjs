@@ -1206,13 +1206,35 @@ test('Studio keeps issue retries and completion under one task', async t => {
   }, { ...first, ...changes });
   const blocker = 'Reopen the existing pull request before using Recover / retry.';
   await update({ issue_pr_recovery_blocker: blocker, can_rerun: false, error: blocker });
-  await task.locator('.task-issue-current').getByText(blocker, { exact: true }).waitFor();
-  assert.equal(await task.getByText(blocker, { exact: true }).count(), 1);
+  const blocked = task.getByRole('button', { name: 'Status: Blocked.' });
+  await blocked.waitFor();
+  await expect(task.getByText(blocker)).toBeHidden();
+  await blocked.tap();
+  await expect(task.locator('.task-progress-details').getByText(blocker)).toBeVisible();
+  await blocked.tap();
+  await expect(task.getByText(blocker)).toBeHidden();
   await task.getByRole('link', { name: 'Open pull request on GitHub.' }).waitFor();
   assert.equal(await task.getByRole('button', { name: 'Retry task' }).count(), 0);
+
+  await task.locator('.task-output-toggle').click();
+  const result = page.locator('#task-fullscreen-result');
+  const consoleBlocked = result.getByRole('button', { name: 'Status: Blocked.' });
+  await expect(result.getByText(blocker)).toBeHidden();
+  await consoleBlocked.focus();
+  await page.keyboard.press('Enter');
+  await expect(result.locator('.task-progress-details').getByText(blocker)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(result.getByText(blocker)).toBeHidden();
+  await page.locator('#task-fullscreen-close').click();
+
   await update({});
   await task.getByRole('button', { name: 'Retry task' }).waitFor();
-  assert.equal(await task.getByText(blocker, { exact: true }).count(), 0);
+  await expect(task.getByText(blocker)).toHaveCount(0);
+  await update({ status: 'paused', issue_state: 'paused', error: '', can_rerun: false });
+  await task.getByRole('img', { name: 'Status: Paused.' }).locator('svg.lucide-pause').waitFor();
+  await task.locator('.task-output-toggle').click();
+  await result.getByRole('img', { name: 'Status: Paused.' }).locator('svg.lucide-pause').waitFor();
+  await page.locator('#task-fullscreen-close').click();
   const attempts = [...first.issue_attempts, {
     number: 2, request_id: 'issue-retry', status: 'running', stage: 'review', stages: ['checks', 'review', 'pr_verification', 'review'],
   }];
@@ -1243,7 +1265,6 @@ test('Studio keeps issue retries and completion under one task', async t => {
   await task.getByRole('button', { name: 'Status: Waiting to retry.' }).waitFor();
   assert.equal(await task.getByText(/GitHub checks unavailable|Retry after|Attempt history/).count(), 0);
   assert.equal(await cards.count(), 1);
-  assert.equal(await task.locator('.task-issue-current a').count(), 0);
   assert.equal(await task.locator('.task-top-actions').getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'), first.pr_url);
 
   await update({
