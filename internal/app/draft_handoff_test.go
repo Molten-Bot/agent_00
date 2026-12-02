@@ -183,6 +183,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		pendingChecks          int
 		earlyReady             bool
 		readyOnPassingPoll     bool
+		pauseDraftPolling      bool
 		readyDuringVerifier    bool
 		checkAfterVerification bool
 		keepDraft              bool
@@ -408,6 +409,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "restore early readiness while checks are pending", answer: localSuccess, change: true, earlyReady: true},
 		{name: "keep explicit draft after early readiness", answer: localSuccess, change: true, earlyReady: true, keepDraft: true},
 		{name: "restore readiness on the last check poll", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true},
+		{name: "pause before the next draft poll and draft restoration", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true, pauseDraftPolling: true},
 		{name: "restore readiness changed during verification", answer: localSuccess, change: true, readyDuringVerifier: true},
 		{name: "readiness starts another required check during verification", answer: localSuccess, change: true, readyDuringVerifier: true, checkAfterVerification: true, wantChecksPending: true, wantExit: ExitPR},
 		{name: "empty rollup cannot erase observed pending checks", answer: localSuccess, change: true, pendingChecks: 1, wantExit: ExitPR, wantChecksPending: true,
@@ -654,7 +656,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.reviewContention {
 				reviewContention = newDraftReviewContention(t, root)
 			}
+			draftPollingPaused := false
+			draftPollingResumes := 0
 			runner := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				if draftPollingPaused && cmd.Name == "gh" {
+					t.Fatalf("GitHub command started while draft polling was paused: %v", cmd.Args)
+				}
 				if len(cmd.Args) > 1 && cmd.Name == "gh" && cmd.Args[0] == "api" && cmd.Args[1] == "--include" {
 					cmd.Args = append([]string{"api"}, cmd.Args[2:]...)
 				}
@@ -1615,6 +1622,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, errors.New("private draft file metadata requires authentication")
 							}
 							evidenceReads++
+							if tc.pauseDraftPolling && evidenceReads == 2 {
+								// Pause while the ready PR's metadata is in flight.
+								draftPollingPaused = true
+							}
 							if tc.mergedOnEvidencePoll && evidenceReads > tc.pendingChecks {
 								state = "MERGED"
 							}
@@ -1751,6 +1762,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			h.PRChecksWatchTimeout = 10 * time.Second
+			if tc.pauseDraftPolling {
+				h.WaitForDraftPoll = func(context.Context) error {
+					if draftPollingPaused {
+						draftPollingResumes++
+						if workspaceHeld || draft || draftRestorations != 0 || evidenceReads != draftPollingResumes {
+							t.Fatalf("pause boundary %d: workspace=%t draft=%t restorations=%d reads=%d",
+								draftPollingResumes, workspaceHeld, draft, draftRestorations, evidenceReads)
+						}
+						draftPollingPaused = false
+					}
+					return nil
+				}
+			}
 			if tc.earlyReady && !tc.readyOnPassingPoll {
 				h.PRChecksWatchTimeout = 20 * time.Second
 			}
@@ -1862,6 +1886,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatalf("draft poll delay = %v, want about 15s from the learned CI estimate", delay)
 						}
 						draft = false
+						draftPollingPaused = tc.pauseDraftPolling
 					}
 				}
 				return nil
@@ -3144,6 +3169,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			if tc.earlyReady && verificationPolicyReads != 3 {
 				t.Fatalf("policy queried %d times, want initial read and two passing-rollup refreshes", verificationPolicyReads)
+			}
+			if tc.pauseDraftPolling && draftPollingResumes != 2 {
+				t.Fatalf("draft polling resumed %d times, want 2", draftPollingResumes)
 			}
 			if tc.largePatch {
 				if policy := result.ReviewReceipt.Policy; policy.FixPasses != 10 || policy.Complexity != "easy" {

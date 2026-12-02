@@ -336,7 +336,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 func (e *issueExecution) configure(ctx context.Context, h *app.Harness) (context.Context, func()) {
 	runCtx, cancel := context.WithCancelCause(ctx)
 	watchdog := localruntime.NewStepWatchdog(time.Duration(e.policy.StepTimeoutSeconds)*time.Second, cancel)
-	pauseWatchdogDuringAdmission(h, watchdog)
+	pauseWatchdogDuringTaskWaits(h, watchdog)
 	h.Workspace.Root = filepath.Dir(e.record.WorkspaceDir)
 	h.Workspace.NewGUID = func() string { return filepath.Base(e.record.WorkspaceDir) }
 	h.ResumeIssueWorkspace = true

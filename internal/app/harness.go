@@ -299,6 +299,8 @@ type Harness struct {
 	// Suspend scheduler admission while only GitHub evidence is needed.
 	ReleaseWorkspace func()
 	AcquireWorkspace func(context.Context) error
+	// WaitForDraftPoll honors operator pauses before polling or restoring a draft.
+	WaitForDraftPoll func(context.Context) error
 	// Codex model discovery and execution share the same admission boundary.
 	OnCodexSessionWait func() func()
 	OnTaskState        func(string)

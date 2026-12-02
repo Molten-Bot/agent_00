@@ -130,6 +130,9 @@ func (h Harness) waitForDraftVerificationEvidence(ctx context.Context, repo repo
 	confirmRestoredDraft := true
 	baseMetadataChecks := 0
 	for remaining := h.prChecksWatchTimeout(); ; {
+		if err := h.waitForDraftPoll(ctx); err != nil {
+			return nil, err
+		}
 		evidence, err := h.collectDraftVerificationEvidence(ctx, repo, &wait)
 		if errors.Is(err, ErrDraftBaseChanged) {
 			return nil, err
@@ -183,6 +186,15 @@ func (h Harness) waitForDraftVerificationEvidence(ctx context.Context, repo repo
 	}
 }
 
+func (h Harness) waitForDraftPoll(ctx context.Context) error {
+	if h.WaitForDraftPoll != nil {
+		if err := h.WaitForDraftPoll(ctx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
 func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repoWorkspace, wait *draftVerificationWait) (*draftVerificationEvidence, error) {
 	receipt := repo.ReviewReceipt
 	if receipt == nil || !receipt.Clean() {
@@ -223,6 +235,10 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		return nil, fmt.Errorf("draft head changed after review; collect a clean review and check results on the current head: %w", ErrReviewHeadChanged)
 	}
 	if !state.IsDraft {
+		// Pause can arrive while the metadata read is in flight.
+		if err := h.waitForDraftPoll(ctx); err != nil {
+			return nil, err
+		}
 		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {
 			return nil, err
 		}

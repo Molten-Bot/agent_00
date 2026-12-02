@@ -1585,6 +1585,9 @@ func runLocalTask(
 
 	h := app.New(runner)
 	h.Workspace = taskWorkspace
+	if taskHandle != nil {
+		h.WaitForDraftPoll = taskHandle.WaitUntilRunnable
+	}
 	lease, _ := ctx.Value(taskWorkspaceLeaseKey{}).(*taskWorkspaceLease)
 	if lease != nil {
 		h.CheckTimings = lease.timings
@@ -1633,7 +1636,7 @@ func runLocalTask(
 		ctx = repairCtx
 		defer func() { watchdog.Close(); cancel(nil) }()
 		h.OnStep = func(step string) { watchdog.Advance(step) }
-		pauseWatchdogDuringAdmission(&h, watchdog)
+		pauseWatchdogDuringTaskWaits(&h, watchdog)
 		candidateWorkspace = repairWork.workspaceDir()
 		h.Workspace.Root = filepath.Dir(candidateWorkspace)
 		h.Workspace.NewGUID = func() string { return repairWork.record.ID }
