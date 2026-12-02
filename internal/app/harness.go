@@ -233,6 +233,8 @@ type agentInvocationLogMetadata struct {
 	RepoDir string
 	Target  string
 	elapsed *time.Duration
+
+	privateOutput bool
 }
 
 // Harness executes the clone -> codex -> PR workflow.
@@ -5081,7 +5083,7 @@ func (h Harness) runFinalReviewCycle(
 				return ExitPR, "review", err
 			}
 		}
-		var exactFindings []reviewFinding
+		var exactFindings []exactFileMismatch
 		if !multiRepo {
 			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), reviewAgent.Instructions, cfg.TargetSubdir)
 			if err != nil {
@@ -5182,7 +5184,11 @@ func (h Harness) runFinalReviewCycle(
 			}
 			outcome.Status = "findings"
 			outcome.MergeReady = false
-			outcome.Findings = append(exactFindings, outcome.Findings...)
+			findings := make([]reviewFinding, 0, len(exactFindings)+len(outcome.Findings))
+			for _, mismatch := range exactFindings {
+				findings = append(findings, mismatch.finding)
+			}
+			outcome.Findings = append(findings, outcome.Findings...)
 		}
 
 		if pass > 1 {
@@ -5240,13 +5246,14 @@ func (h Harness) runFinalReviewCycle(
 			return ExitGit, "git", err
 		}
 		fixInstructions := ""
-		if slices.ContainsFunc(exactFindings, func(finding reviewFinding) bool {
-			return finding.Title == exactFilePolicyFindingTitle
+		if slices.ContainsFunc(exactFindings, func(mismatch exactFileMismatch) bool {
+			return mismatch.finding.Title == exactFilePolicyFindingTitle
 		}) {
 			fixInstructions = reviewAgent.Instructions
 		}
-		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, outcome.Findings, pass, h.FinalReviewPasses)
+		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, outcome.Findings, exactFindings, pass, h.FinalReviewPasses)
 		fixInvocation := newAgentInvocationLogMetadata(runtime, "review_fix", pass, repo.RelDir, repo.RelDir, repo.RelDir)
+		fixInvocation.privateOutput = len(exactFindings) > 0
 		if _, err := h.runCodexCapture(
 			ctx,
 			runtime,
@@ -5465,7 +5472,7 @@ func finalReviewCommentBody(outcome reviewOutcome, pass, total int) string {
 	return truncateReviewCommentBody(marker + "\n" + conciseReviewCommentBody(outcome))
 }
 
-func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
+func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWorkspace, findings []reviewFinding, exactFindings []exactFileMismatch, pass, total int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Automated review repair pass %d/%d.\n\n", pass, total)
 	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
@@ -5485,6 +5492,12 @@ func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWo
 	b.WriteString("\nIsolated findings from the current review pass:\n")
 	for i, finding := range findings {
 		b.WriteString(fmt.Sprintf("%d. %s\n", i+1, reviewFindingPoint(finding)))
+	}
+	if len(exactFindings) > 0 {
+		b.WriteString("\nWrite the exact bytes below to the corresponding repository-relative paths. The hex includes the required line ending.\n")
+		for _, mismatch := range exactFindings {
+			fmt.Fprintf(&b, "- %s expected bytes (hex): % x\n", mismatch.finding.Path, mismatch.expected)
+		}
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -6460,7 +6473,7 @@ func (h Harness) runCommandUnchecked(ctx context.Context, phase string, cmd exec
 		h.logf("event=command_finish phase=%s name=%s outcome=%s elapsed_ms=%d", phase, cmd.Name, status, time.Since(started).Milliseconds())
 	}()
 	onLine := func(stream, line string) {
-		if strings.TrimSpace(line) == "" {
+		if cmd.OmitOutputLogs || strings.TrimSpace(line) == "" {
 			return
 		}
 		h.logf("cmd phase=%s name=%s stream=%s b64=%s", phase, cmd.Name, stream, encodeLogLine(line))
@@ -7777,6 +7790,17 @@ func (h Harness) runCodexWithHeartbeat(
 	if err != nil {
 		return execx.Result{}, err
 	}
+	if invocation.privateOutput {
+		// Agent CLIs may echo the prompt or repeat its byte evidence in output.
+		cmd.OmitOutputLogs = true
+		cmd.OmitFailureDetails = true
+	}
+	diagnostic := func(detail string) string {
+		if invocation.privateOutput {
+			return "agent output withheld for exact-file repair"
+		}
+		return detail
+	}
 
 	if session != nil {
 		cmd.Env = session.Environment(cmd.Env)
@@ -7862,16 +7886,16 @@ func (h Harness) runCodexWithHeartbeat(
 			if failed {
 				detail, fullDetail := codexFailureDetailWithErrorDetails(run.res, detail)
 				if _, handoff := draftHandoffRequest(run.res.Stdout); handoff || invocation.Mode == "pr_verification" {
-					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, detail)
+					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, diagnostic(detail))
 				}
 				if isImplementationTargetFailure(detail) {
-					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, detail)
+					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, diagnostic(detail))
 				}
 				if isNonFatalValidationToolingFailure(fullDetail, run.res) {
 					h.logf(
 						"stage=%s status=warn action=validation_tooling_unavailable detail=%q%s",
 						agentStage,
-						detail,
+						diagnostic(detail),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil
@@ -7880,7 +7904,7 @@ func (h Harness) runCodexWithHeartbeat(
 					h.logf(
 						"stage=%s status=warn action=recovered_transient_registry_lookup detail=%q%s",
 						agentStage,
-						detail,
+						diagnostic(detail),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil
@@ -7889,12 +7913,12 @@ func (h Harness) runCodexWithHeartbeat(
 					h.logf(
 						"stage=%s status=warn action=remote_deployment_auth_unavailable detail=%q%s",
 						agentStage,
-						detail,
+						diagnostic(detail),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil
 				}
-				return run.res, fmt.Errorf("%s reported failure: %s", agentStage, detail)
+				return run.res, fmt.Errorf("%s reported failure: %s", agentStage, diagnostic(detail))
 			}
 			if run.err != nil {
 				if _, handoff := draftHandoffRequest(run.res.Stdout); handoff || invocation.Mode == "pr_verification" {
@@ -7907,7 +7931,7 @@ func (h Harness) runCodexWithHeartbeat(
 					h.logf(
 						"stage=%s status=warn action=validation_tooling_unavailable detail=%q%s",
 						agentStage,
-						strings.TrimSpace(strings.Join([]string{run.res.Stdout, run.res.Stderr}, "\n")),
+						diagnostic(strings.TrimSpace(strings.Join([]string{run.res.Stdout, run.res.Stderr}, "\n"))),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil

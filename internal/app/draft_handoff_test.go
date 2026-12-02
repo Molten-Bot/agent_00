@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -222,7 +223,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repair                 bool
 		policyRepair           bool
 		exactInitial           string
-		exactFinalLine         string
+		exactFinalBytes        string
 		exactPrompt            string
 		exactWorkflow          bool
 		exactPolicy            string
@@ -298,6 +299,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
+		{name: "repair bare JSON literal with local byte evidence before merge", answer: localSuccess, change: true, repair: true,
+			exactInitial: "{}\n", exactPrompt: "Create work.txt containing exactly JSON and a newline. The final byte must be ASCII 10. Make no other changes.",
+			exactWorkflow: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "repair exact task content with a second requirement before merge", answer: localSuccess, change: true,
 			repair: true, exactInitial: `{"status":"ok"}` + "\n", exactPrompt: exactTask + " Leave other files untouched.", delivery: true},
 		{name: "repair exact task content in a Markdown list before merge", answer: localSuccess, change: true,
@@ -311,6 +315,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
+		{name: "repair exact bytes including CRLF from captured review policy", answer: localSuccess, change: true,
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: "Replace work.txt with exactly VERIFIED and CRLF.",
+			exactFinalBytes: "VERIFIED\r\n", delivery: true},
 		{name: "deliver composed review policy bytes with a single clean review", answer: localSuccess, change: true,
 			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "retry verification with retained clean review for composed policy bytes", answer: localSuccess, change: true,
@@ -326,9 +333,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "repair literal after an exact line containing clause", answer: localSuccess, change: true, repair: true,
 			exactInitial: `{"status":"ok"}` + "\n", exactPrompt: "Create work.txt with exactly one line containing the literal word `JSON` followed by LF.", exactWorkflow: true, delivery: true},
 		{name: "repair intermediate task bytes to final bytes", answer: localSuccess, change: true, repair: true,
-			exactInitial: "PENDING\n", exactFinalLine: "VERIFIED", exactPrompt: sequenceTask, delivery: true},
+			exactInitial: "PENDING\n", exactFinalBytes: "VERIFIED\n", exactPrompt: sequenceTask, delivery: true},
 		{name: "deliver final task bytes with a single clean review", answer: localSuccess, change: true,
-			exactInitial: "VERIFIED\n", exactFinalLine: "VERIFIED", exactPrompt: sequenceTask, delivery: true},
+			exactInitial: "VERIFIED\n", exactFinalBytes: "VERIFIED\n", exactPrompt: sequenceTask, delivery: true},
 		{name: "deliver documentation with a fenced directive example", answer: localSuccess, change: true,
 			exactInitial: exactContent, exactPrompt: "Update work.txt with the format name used in this example. Do not create the example file.\n\n```text\nCreate example.txt containing exactly JSON and LF.\n```", delivery: true},
 		{name: "deliver documentation with an indented directive example", answer: localSuccess, change: true,
@@ -508,7 +515,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var originalComments []inlineReviewFinding
 			threadIDs := []string{"thread"}
 			wantPostsAtResolution := 3
-			repairedLine := "implemented with repair"
+			repairedBytes := "implemented with repair\n"
 			verifiedPatchLine := "+implemented"
 			if tc.deleteFile {
 				verifiedPatchLine = "+++ /dev/null\n@@ -1 +0,0 @@\n-base"
@@ -519,7 +526,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.policyRepair {
 				threadIDs = append(threadIDs, "generated-thread")
 				wantPostsAtResolution = 2
-				repairedLine = "VERIFIED"
+				repairedBytes = "VERIFIED\n"
 				verifiedPatchLine = "+VERIFIED"
 			}
 			if tc.exactInitial != "" {
@@ -527,16 +534,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					tc.exactPrompt = exactTask
 				}
 				wantPostsAtResolution = 2
-				repairedLine = "JSON"
+				repairedBytes = exactContent
 				if tc.exactPolicy != "" {
-					repairedLine = "VERIFIED"
+					repairedBytes = "VERIFIED\n"
 				}
-				if tc.exactFinalLine != "" {
-					repairedLine = tc.exactFinalLine
+				if tc.exactFinalBytes != "" {
+					repairedBytes = tc.exactFinalBytes
 				}
-				verifiedPatchLine = "+" + repairedLine
+				verifiedPatchLine = "+" + strings.TrimRight(repairedBytes, "\r\n")
 			}
 			resolvedThreads := map[string]bool{}
+			expectedHex := fmt.Sprintf("% x", repairedBytes)
+			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
 			advanceBase := func() {
 				path := "concurrent.txt"
 				if tc.staleConflict == "conflicting" || tc.staleMergeableConflict {
@@ -609,6 +618,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
+					if tc.exactInitial != "" && strings.Contains(cmd.Stdin, expectedHex) {
+						t.Fatal("local byte evidence leaked into GitHub review payload")
+					}
 					if verifyThread && api.posts == 1 && originalReview.ID == 0 {
 						if len(api.comments) != len(threadIDs) {
 							t.Fatalf("original inline findings = %v, want %d", api.comments, len(threadIDs))
@@ -669,7 +681,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							git(cmd.Dir, "rev-parse", "HEAD") != retainedHead || git(cmd.Dir, "rev-parse", "MERGE_HEAD") != base {
 							t.Fatal("conflict repair must use the confirmed pair in the original draft before review and readiness")
 						}
-						return execx.Result{Stdout: conflictResolutionConfirmation}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedLine+"\ndelivered concurrently\n"), 0o600)
+						return execx.Result{Stdout: conflictResolutionConfirmation}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes+"delivered concurrently\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Verify the requested draft-handoff criteria"):
 						verifications++
 						if !strings.Contains(cmd.Stdin, `"baseRefOid":"`+base+`"`) {
@@ -764,6 +776,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							originalReview.Head != api.head || !strings.Contains(cmd.Stdin, wantFinding)) {
 							t.Fatal("exact requirement mismatch must produce a native finding before repair and block delivery")
 						}
+						if tc.exactInitial != "" {
+							if !strings.Contains(cmd.Stdin, byteEvidence+"\n") {
+								return execx.Result{}, errors.New("repair prompt missing expected bytes for work.txt")
+							}
+							return execx.Result{Stderr: expectedHex + "\n"}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
+						}
 						if tc.policyRepair || tc.concurrentDelivery {
 							for _, want := range []string{"findings take precedence over the original task prompt", "using a filesystem operation such as `rm -- <path>`", "Do not use `git rm`", "The harness stages"} {
 								if !strings.Contains(cmd.Stdin, want) {
@@ -781,7 +799,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, err
 							}
 						}
-						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedLine+"\n"), 0o600)
+						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
 						if tc.retry && tc.exactPolicy != "" && reviewerRuns > 1 {
@@ -840,7 +858,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								(tc.exactPolicy != "" && !strings.Contains(cmd.Stdin, reviewExtra+"\n\n"+tc.exactPolicy)) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
-							if workBytes(api.head) != repairedLine+"\n" {
+							if workBytes(api.head) != repairedBytes {
 								if tc.exactReviewBlocked {
 									return execx.Result{Stdout: `{"status":"blocked","mergeReady":false,"summary":"Unable to complete inspection."}`}, nil
 								}
@@ -865,8 +883,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if verifyThread && len(resolvedThreads) < len(threadIDs) {
 							for _, id := range threadIDs {
-								if !strings.Contains(cmd.Stdin, strconv.Quote(id)+":") || !strings.Contains(cmd.Stdin, "+"+repairedLine+"\n") {
-									t.Fatal("clean review must verify the original findings on the repaired head")
+								if !strings.Contains(cmd.Stdin, strconv.Quote(id)+":") || !strings.Contains(cmd.Stdin, "+"+strings.TrimRight(repairedBytes, "\r\n")) {
+									return execx.Result{}, errors.New("clean review must verify the original findings on the repaired head")
 								}
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
@@ -1457,6 +1475,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			h.Logf = func(format string, args ...any) {
 				line := fmt.Sprintf(format, args...)
+				if tc.exactInitial != "" {
+					_, encoded, _ := strings.Cut(line, " b64=")
+					decoded, _ := base64.StdEncoding.DecodeString(encoded)
+					if strings.Contains(line, expectedHex) || strings.Contains(string(decoded), expectedHex) {
+						t.Error("local byte evidence leaked into activity logs")
+					}
+				}
 				if strings.Contains(line, "action=record_review_latency") {
 					reviewLatency = line
 				}
@@ -2364,7 +2389,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						wantWatchReads++
 					}
 					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" ||
-						reviewerRuns != wantReviews || watchReads != wantWatchReads || workBytes(api.head) != repairedLine+"\n" ||
+						reviewerRuns != wantReviews || watchReads != wantWatchReads || workBytes(api.head) != repairedBytes ||
 						git(remote, "rev-parse", branch) != api.head {
 						t.Fatalf("exact requirement did not deliver the expected reviewed head: policy=%+v, reads=%d, reviews=%d, head=%s", policy, watchReads, reviewerRuns, api.head)
 					}

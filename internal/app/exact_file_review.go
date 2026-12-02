@@ -36,6 +36,12 @@ type exactFileRequirement struct {
 	deleted        bool
 }
 
+// exactFileMismatch keeps the expected bytes out of the published finding and receipt.
+type exactFileMismatch struct {
+	finding  reviewFinding
+	expected string
+}
+
 type exactFileReviewScope uint8
 
 const (
@@ -144,8 +150,8 @@ func exactFileProse(prompt string) string {
 func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair bool) []exactFileRequirement {
 	prompt = exactFileProse(prompt)
 	type event struct {
-		start int
-		match []int
+		start  int
+		match  []int
 		delete bool
 	}
 	var events []event
@@ -241,13 +247,13 @@ func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactF
 	return overrides
 }
 
-func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head, prompt, policy, targetSubdir string) ([]reviewFinding, exactFileReviewScope, error) {
+func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head, prompt, policy, targetSubdir string) ([]exactFileMismatch, exactFileReviewScope, error) {
 	requirements := parseExactFileDirectives(prompt, targetSubdir)
 	if len(requirements) == 0 {
 		return nil, exactFileReviewUnchanged, nil
 	}
 	overrides := exactFilePolicyOverrides(policy, targetSubdir, requirements)
-	var findings []reviewFinding
+	var findings []exactFileMismatch
 	var overridden bool
 	for _, requirement := range requirements {
 		name, expected := requirement.name, requirement.expected
@@ -262,7 +268,10 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 			return nil, exactFileReviewUnchanged, err
 		}
 		if !matches {
-			findings = append(findings, reviewFinding{Severity: "High", Path: name, Line: 1, Title: title})
+			findings = append(findings, exactFileMismatch{
+				finding:  reviewFinding{Severity: "High", Path: name, Line: 1, Title: title},
+				expected: expected,
+			})
 		}
 	}
 	// Older journals may reflect only the first directive or the original

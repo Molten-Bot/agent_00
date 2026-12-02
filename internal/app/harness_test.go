@@ -9933,6 +9933,7 @@ func TestFinalReviewFixPromptRequiresMeasuredQualityTargets(t *testing.T) {
 		"",
 		repoWorkspace{PRURL: "https://example.test/org/repo/pull/1", Branch: "agent00-coverage"},
 		[]reviewFinding{{Severity: "high", Path: "apps/ube/vitest.config.ts", Line: 29, Title: "90% threshold is unsupported by current coverage"}},
+		nil,
 		1,
 		6,
 	)
