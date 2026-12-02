@@ -91,7 +91,12 @@ func TestFilterVerifiedExactFileFindings(t *testing.T) {
 		{"restore original", "docs/work.txt", "Restore the pending marker", 1, false, true},
 		{"original task attribution", "docs/work.txt", "Line 1 must remain PENDING per the original task.", 1, false, true},
 		{"original task content", "docs/work.txt", "Line 1 must contain PENDING per the original task.", 1, false, true},
+		{"different first-line literal", "docs/work.txt", "Line 1 must be RELEASED", 1, false, true},
+		{"different quoted first-line literal", "docs/work.txt", "The first line must remain `RELEASED`.", 0, false, true},
+		{"different case on first line", "docs/work.txt", "Line 1 must be verified.", 1, false, true},
 		{"verified content", "docs/work.txt", "The first line must contain VERIFIED.", 1, false, false},
+		{"substring of verified content", "docs/work.txt", "The first line must contain `VER`.", 1, false, false},
+		{"first-line requirement in another file", "docs/other.txt", "Line 1 must be RELEASED", 1, false, false},
 		{"content in generated index", "docs/work.txt", "Line 1 must contain PENDING in the generated index", 1, false, false},
 		{"set first line", "docs/work.txt", "Set line 1 to PENDING", 1, false, true},
 		{"clear first line", "docs/work.txt", "Set line 1 to \"\".", 1, false, true},
@@ -169,13 +174,16 @@ func TestRedactJSONUnicodeEscapedExactFileReview(t *testing.T) {
 	}
 }
 
-func TestRedactMixedHexEscapedExactFileReview(t *testing.T) {
+func TestRedactGoEscapedExactFileReview(t *testing.T) {
 	t.Parallel()
 	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VERIFIED\n"}}
 	redact := exactFileReviewRedactor(verified, nil, nil)
 	const finding = "Remove the executable bit"
-	const unrelated = ` (keep \x5a and \xZZ)`
-	for _, encoded := range []string{`\x56ERIFIED\n`, `VER\x49FIED`, `\x56ERIFI\x45D\x0a`} {
+	const unrelated = ` (keep \x5a, \132, \400 and \xZZ)`
+	for _, encoded := range []string{
+		`\x56ERIFIED\n`, `VER\x49FIED`, `\x56ERIFI\x45D\x0a`,
+		`\126ERIFIED\n`, `VER\111FIED`, `\126ERIFI\x45D\012`,
+	} {
 		outcome := reviewOutcome{
 			Status: "findings", Summary: `Checked "` + encoded + `"` + unrelated,
 			Findings: []reviewFinding{{Path: "docs/work.txt", Line: 1, Title: finding + " (`" + encoded + "`)"}},
@@ -184,5 +192,8 @@ func TestRedactMixedHexEscapedExactFileReview(t *testing.T) {
 		if got.Summary != `Checked "[exact-file value]"`+unrelated || got.Findings[0].Title != finding+" (`[exact-file value]`)" {
 			t.Errorf("encoded %q: summary = %q, title = %q", encoded, got.Summary, got.Findings[0].Title)
 		}
+	}
+	if got := redact.Replace(`Checked "\126ERIFIED\n"`); got != `Checked "[exact-file value]"` {
+		t.Errorf("standalone octal escape leaked: %q", got)
 	}
 }

@@ -319,8 +319,9 @@ const exactFileTitleEnd = `(?: (?:per|according to|as required by) the original 
 
 var exactFileReplacementTitle = regexp.MustCompile("(?i)^(?:replace|change) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+) (?:with|to) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)" + exactFileTitleEnd)
 var exactFileSetLineTitle = regexp.MustCompile("(?i)^(?:set|change) (?:line 1|the first line) to (?:`([^`]*)`|\"([^\"]*)\"|([a-z0-9_-]+))" + exactFileTitleEnd)
+var exactFileFirstLineRequirementTitle = regexp.MustCompile("(?i)^(?:line 1|the first line) must (be|remain|contain) (?:the )?(?:`([^`]*)`|\"([^\"]*)\"|([a-z0-9_-]+))(?: marker)?" + exactFileTitleEnd)
 var exactFileDeleteTitle = regexp.MustCompile("(?i)^(?:delete|remove) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+?)" + exactFileTitleEnd)
-var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain|contain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
+var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|the (?:line|file|content|marker) must (?:be|remain|contain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
 var exactFileRemoveEndingTitle = regexp.MustCompile(`(?i)^(?:remove|strip|drop|omit) (?:the |a )?(?:final |trailing )?newline(?: from the file| at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 
 func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, taskRequirements []exactFileRequirement) bool {
@@ -342,6 +343,13 @@ func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, t
 	literal := strings.TrimRight(file.expected, "\r\n")
 	if match := exactFileSetLineTitle.FindStringSubmatch(title); match != nil {
 		return match[1]+match[2]+match[3] != literal
+	}
+	if match := exactFileFirstLineRequirementTitle.FindStringSubmatch(title); match != nil {
+		target := match[2] + match[3] + match[4]
+		if strings.EqualFold(match[1], "contain") {
+			return !strings.Contains(literal, target)
+		}
+		return target != literal
 	}
 	if finding.Line != 1 {
 		return false
@@ -383,6 +391,7 @@ func filterVerifiedExactFileFindings(outcome reviewOutcome, verified, requiremen
 
 var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
 var escapedHexBytes = regexp.MustCompile(`(?i)(?:\\x[0-9a-f]{2})+`)
+var encodedEscapePrefix = regexp.MustCompile(`\\(?:[ux]|[0-3][0-7]{2})`)
 var decimalByteList = regexp.MustCompile(
 	`\[\]byte\{[[:space:]]*[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*,?[[:space:]]*\}|` +
 		`\b[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)+\b|\[[0-9]+(?:[[:space:]]+[0-9]+)*\]`,
@@ -404,11 +413,9 @@ func decodeExactFileEscape(text string) (string, int) {
 	case '"', '\\', 'b', 'f', 'n', 'r', 't':
 		decoded, _ := strconv.Unquote(`"` + text[:2] + `"`)
 		return decoded, 2
-	case 'x':
-		if len(text) >= 4 {
-			if value, err := strconv.ParseUint(text[2:4], 16, 8); err == nil {
-				return string([]byte{byte(value)}), 4
-			}
+	case 'x', '0', '1', '2', '3':
+		if value, _, tail, err := strconv.UnquoteChar(text, '"'); err == nil {
+			return string([]byte{byte(value)}), len(text) - len(tail)
 		}
 	case 'u':
 		if len(text) < 6 {
@@ -434,7 +441,7 @@ func decodeExactFileEscape(text string) (string, int) {
 }
 
 func (r *exactFileRedactor) redactEncodedEscapes(text string) string {
-	hasStringEscapes := strings.Contains(text, "\\u") || strings.Contains(text, "\\x")
+	hasStringEscapes := encodedEscapePrefix.MatchString(text)
 	if !hasStringEscapes && !strings.Contains(text, "%") {
 		return text
 	}
