@@ -472,6 +472,19 @@ test('initializing issue tasks show status in the aligned first workflow step', 
   await page.keyboard.press('Escape');
   await expect(progress.locator('.task-progress-details')).toBeHidden();
 
+  await page.evaluate(task => render({ ...state.snapshot, tasks: [task] }), {
+    ...issue, status: 'pending', execution_state: 'waiting_for_github',
+  });
+  await expect(first.locator('img[src="/static/logos/github.svg"]')).toBeVisible();
+  await expect(first).toHaveAttribute('aria-current', 'step');
+  await expect(first).toHaveAccessibleName(/Workflow: current\..*Waiting for GitHub/);
+  await expect(first).toHaveCSS('border-top-style', 'dashed');
+  await expect(progress.locator('.task-progress-details')).toBeHidden();
+  await first.click();
+  await expect(progress.locator('.task-progress-details').getByText(/Waiting for GitHub/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(progress.locator('.task-progress-details')).toBeHidden();
+
   await page.evaluate(task => render({ ...state.snapshot, tasks: [task] }, true), issue);
   await expect(first).toHaveCSS('border-top-style', 'solid');
   for (const width of [1280, 320]) {

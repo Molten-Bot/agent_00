@@ -12368,6 +12368,9 @@
       if (step?.id.startsWith("entry_") && !executionLabel && (status === "pending" || status === "queued")) {
         return { icon: "wait", label: "Queued", queued: true };
       }
+      if (step?.id.startsWith("entry_") && taskIsWaitingForGitHub(task)) {
+        return { icon: "github", label: executionLabel, queued: true };
+      }
       return { label: task.issue_attempts?.length ? issueTaskStatusLabel(task) : executionLabel || taskStatusLabel(taskDisplayStatus(task)) };
     }
 
@@ -12863,6 +12866,10 @@
       return normalizedTaskStatus(task?.status) === "pending" && task.execution_state === "waiting_for_codex_session";
     }
 
+    function taskIsWaitingForGitHub(task) {
+      return normalizedTaskStatus(task?.status) === "pending" && task.execution_state === "waiting_for_github";
+    }
+
     function showIssueTaskProgress(task) {
       const status = normalizedTaskStatus(task.status);
       return ["running", "active", "pending"].includes(status) ||
@@ -12874,7 +12881,7 @@
       if (taskIsWaitingForCodex(task)) {
         return "Waiting for Codex Session";
       }
-      if (status === "pending" && task.execution_state === "waiting_for_github") {
+      if (taskIsWaitingForGitHub(task)) {
         return "Waiting for GitHub";
       }
       if (status === "running" && task.execution_state === "running_agent") {
