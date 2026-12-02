@@ -2828,6 +2828,22 @@ select.prompt-control {
   padding-bottom: 8px;
 }
 
+.task.task-prompt-only.task-compact-state-left {
+  align-items: stretch;
+  padding-block: 0;
+  padding-inline-start: 0;
+}
+
+.task.task-prompt-only.task-compact-state-left > .task-body {
+  padding-block: 8px;
+}
+
+.task.task-prompt-only.task-compact-state-left > .badge-icon {
+  flex: 0 0 44px;
+  height: auto;
+  border-radius: 0;
+}
+
 .task.task-history-status-left {
   align-items: center;
 }
