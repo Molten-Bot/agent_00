@@ -22,13 +22,17 @@ func TestDispatchMissingChecksRechecksCurrentHead(t *testing.T) {
 	repo := repoWorkspace{Dir: "/repo", PRURL: "https://github.com/acme/repo/pull/42", Branch: "task", BaseBranch: "main"}
 	const head = "abc123"
 	for _, tc := range []struct {
-		name, state, prHead, checks string
-		wantErr                     error
+		name, state, prHead, checks, runs string
+		wantErr                           error
 	}{
 		{name: "pending check", state: "OPEN", prHead: head, checks: `[{"name":"CI"}]`, wantErr: errWorkflowDispatchNotNeeded},
 		{name: "passing check", state: "OPEN", prHead: head, checks: `[{"name":"CI","conclusion":"SUCCESS"}]`, wantErr: errWorkflowDispatchNotNeeded},
 		{name: "failing status", state: "OPEN", prHead: head, checks: `[{"context":"CI","state":"FAILURE"}]`, wantErr: errWorkflowDispatchNotNeeded},
 		{name: "review check only", state: "OPEN", prHead: head, checks: fmt.Sprintf(`[{"name":%q}]`, githubutil.ReviewCheckName)},
+		{name: "hidden check run", state: "OPEN", prHead: head, checks: "[]",
+			runs: `{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":"abc123"}]}`, wantErr: errCommitChecksReported},
+		{name: "incomplete commit inventory", state: "OPEN", prHead: head, checks: "[]",
+			runs: `{"total_count":1,"check_runs":[]}`, wantErr: ErrChecksUnavailable},
 		{name: "head changed", state: "OPEN", prHead: "new-head", wantErr: errCheckHeadMismatch},
 		{name: "closed", state: "CLOSED", prHead: head, wantErr: ErrChecksUnavailable},
 		{name: "merged", state: "MERGED", prHead: head, wantErr: githubutil.ErrReviewInterrupted},
@@ -43,7 +47,15 @@ func TestDispatchMissingChecksRechecksCurrentHead(t *testing.T) {
 				fake.exps = append(fake.exps, expectedRun{cmd: fallbackCheckRollupCommand(repo.Dir),
 					res: execx.Result{Stdout: checkRollupPageJSON(repo.Branch, head, head, tc.checks, false, "")}})
 			}
+			if tc.runs != "" {
+				fake.exps = append(fake.exps, expectedRun{
+					cmd: ghCommand(repo.Dir, "api", "repos/acme/repo/commits/"+head+"/check-runs?per_page=100&page=1"),
+					res: execx.Result{Stdout: tc.runs},
+				})
+			}
 			if tc.wantErr == nil {
+				reads := emptyCommitCheckReads(repo.Dir, "acme/repo", head)
+				fake.exps = append(fake.exps, reads[:]...)
 				fake.exps = append(fake.exps, expectedRun{cmd: workflowDispatchCommand(repo.Dir, repo.Branch)})
 			}
 			h := New(fake)
@@ -164,6 +176,10 @@ func TestGitHubWritesHonorPauseAfterAdmission(t *testing.T) {
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":%q}`, head)}, nil
 					case tc.dispatch && commandsEqual(cmd, fallbackCheckRollupCommand(repo.Dir)):
 						return execx.Result{Stdout: checkRollupPageJSON(repo.Branch, head, head, "[]", false, "")}, nil
+					case tc.dispatch && slices.Equal(cmd.Args, []string{"api", "repos/example/repo/commits/" + head + "/check-runs?per_page=100&page=1"}):
+						return execx.Result{Stdout: `{"total_count":0,"check_runs":[]}`}, nil
+					case tc.dispatch && slices.Equal(cmd.Args, []string{"api", "repos/example/repo/commits/" + head + "/status?per_page=1"}):
+						return execx.Result{Stdout: fmt.Sprintf(`{"sha":%q,"total_count":0,"statuses":[]}`, head)}, nil
 					case tc.dispatch && commandsEqual(cmd, workflowDispatchCommand(repo.Dir, repo.Branch)),
 						!tc.dispatch && commandsEqual(cmd, prDraftCommand(repo.Dir, repo.PRURL)):
 						writes++

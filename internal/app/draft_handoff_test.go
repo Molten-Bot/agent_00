@@ -259,6 +259,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		missingRollup          bool
 		removedCheck           bool
 		hiddenFailedCheck      bool
+		sameNameFailedCheck    bool
 		fallbackCI             string
 		operatorMerge          bool
 		mergedDuringEvidence   bool
@@ -313,6 +314,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "required check omission also hides a failed optional run", answer: localSuccess, change: true, hiddenFailedCheck: true,
 			checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR,
 			wantEvidenceError: `commit check "lint" has not passed`},
+		{name: "paginated rollup omits a failed run with the same name", answer: localSuccess, change: true,
+			hiddenFailedCheck: true, sameNameFailedCheck: true, checkRollups: []string{"[]", "[]"},
+			requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR, wantEvidenceError: `commit check "CI" has not passed`},
+		{name: "both rollups omit a failed run with the same name", answer: localSuccess, change: true,
+			hiddenFailedCheck: true, sameNameFailedCheck: true, checkRollups: []string{`[{"name":"CI","conclusion":"SUCCESS"}]`},
+			requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR, wantEvidenceError: `commit check "CI" has not passed`},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
 		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -1514,6 +1521,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							tc.wantEvidenceError == `required check "CI" is missing` && api.posts > 0 {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
 						}
+						if tc.sameNameFailedCheck && api.posts > 0 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								`[{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}]`, false, "")}, nil
+						}
 						if tc.lateCI && api.posts > 0 && !mergeChecksReady && cmd.Dir == "" {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
 						}
@@ -1568,13 +1579,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case args == "api repos/acme/repo/commits/"+api.head+"/check-runs?per_page=100&page=1":
 						alternateReads++
 						if tc.hiddenFailedCheck {
+							name := "lint"
+							if tc.sameNameFailedCheck {
+								name = "CI"
+							}
 							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":2,"check_runs":[
-								{"id":1,"name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]},
-								{"id":2,"name":"lint","head_sha":%q,"status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`,
-								api.head, api.head, api.head, api.head)}, nil
+								{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]},
+								{"id":2,"node_id":"CR_failed","name":%q,"head_sha":%q,"status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`,
+								api.head, api.head, name, api.head, api.head)}, nil
 						}
-						if tc.missingRollup && (draft || mergeChecksReady) {
-							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`, api.head, api.head)}, nil
+						if tc.missingRollup && (api.posts == 0 || draft || mergeChecksReady) {
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`, api.head, api.head)}, nil
 						}
 						return execx.Result{Stdout: `{"total_count":0,"check_runs":[]}`}, nil
 					case args == "api repos/acme/repo/commits/"+api.head+"/status?per_page=1":
@@ -1584,6 +1599,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatal("known missing draft check must use the paginated PR rollup before commit names")
 						}
 						if tc.hiddenFailedCheck {
+							if tc.sameNameFailedCheck {
+								return execx.Result{Stdout: `{"check_runs":[{"name":"CI"},{"name":"CI"}]}`}, nil
+							}
 							return execx.Result{Stdout: `{"check_runs":[{"name":"CI"},{"name":"lint"}]}`}, nil
 						}
 						if tc.checkRuns != "" {
@@ -1607,7 +1625,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "[]"}, nil
 					case tc.missingRollup && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
 						missingRollupDispatches++
-						return execx.Result{Stderr: "workflow not found"}, errors.New("exit status 1")
+						t.Error("fallback dispatch attempted despite existing CI on the current head")
+						return execx.Result{}, nil
 					case tc.fallbackCI != "" && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
 						fallbackDispatches++
 						if tc.fallbackCI != "empty" || fallbackRechecks != 1 || api.head != fallbackHead {
@@ -2318,7 +2337,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			} else {
 				h.GitHubCooldown = &githubutil.Cooldown{Logf: func(string, ...any) {}}
 				h.Runner = issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
-					if cmd.Name == "gh" && len(cmd.Args) == 2 && cmd.Args[0] == "api" && strings.Contains(cmd.Args[1], "?per_page=100") {
+					if cmd.Name == "gh" && len(cmd.Args) == 2 && cmd.Args[0] == "api" && strings.HasSuffix(cmd.Args[1], "?per_page=100") {
 						endpoint := cmd.Args[1]
 						cmd.Args = []string{"api", "--paginate", endpoint}
 						res, err := runner.Run(ctx, cmd)
@@ -3283,11 +3302,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
 				if tc.missingRollup {
-					if initialEmptyWatches < 2 || initialEmptyWatches > maxPRChecksNoReportRetries+1 || missingRollupDispatches != 1 {
-						t.Fatalf("initial watch attempts=%d, failed fallback dispatches=%d", initialEmptyWatches, missingRollupDispatches)
+					if initialEmptyWatches != 2 || missingRollupDispatches != 0 {
+						t.Fatalf("initial watch attempts=%d, fallback dispatches=%d", initialEmptyWatches, missingRollupDispatches)
 					}
 					receipt := result.ReviewReceipt
-					if alternateReads != 6 || verifications != 1 || ready != 1 || draft || api.posts != 2 || repairs != 1 ||
+					if alternateReads != 7 || verifications != 1 || ready != 1 || draft || api.posts != 2 || repairs != 1 ||
 						len(resolvedThreads) != len(threadIDs) || receipt == nil || receipt.Head != api.head || receipt.Pass != 2 ||
 						receipt.Policy.FixPasses != 1 || !confirmedMerge.ByApp || !confirmedMerge.PR.Merged ||
 						confirmedMerge.Run.RequestID != taskID || confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil {

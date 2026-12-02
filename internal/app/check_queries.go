@@ -78,6 +78,8 @@ func (h Harness) runGitHubCommandAfterWriteSlot(ctx context.Context, cooldown *g
 
 var errWorkflowDispatchNotNeeded = errors.New("checks already reported on the current pull request head")
 
+var errCommitChecksReported = errors.New("checks reported in the current head commit inventory")
+
 var errGitHubTaskPaused = errors.New("task paused during GitHub work")
 
 func (h Harness) checkGitHubPollPause(ctx context.Context) error {
@@ -149,6 +151,14 @@ func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, 
 			if check.Name != githubutil.ReviewCheckName && check.Context != githubutil.ReviewCheckName {
 				return errWorkflowDispatchNotNeeded
 			}
+		}
+		present, err := githubutil.CommitHasChecks(ctx, queries.checkEvidenceReader(repo, "checks"),
+			githubutil.PullRequestRepository(repo.PRURL), head)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		if present {
+			return errCommitChecksReported
 		}
 		return nil
 	})
@@ -444,13 +454,17 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 	}
 	verifyAll := ready || watchEmpty
 	missing, err := validateHeadChecks(checks, watched, required, verifyAll)
-	if missing || (err == nil && watchEmpty && len(githubutil.CICheckNames(githubutil.CheckStatuses(checks))) == 0) {
+	if missing || (err == nil && watchEmpty) {
+		inventory := githubutil.UsePaginatedRollup
+		if watchEmpty {
+			inventory = githubutil.CheckCommitInventory
+		}
 		number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
 		pr := githubutil.CheckPullRequest{
 			ID: state.ID, Number: number, HeadRefOID: expected, BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
 		}
 		checks, err = githubutil.ReconcileCheckRollup(ctx, h.checkEvidenceReader(*repo, "checks"),
-			githubutil.PullRequestRepository(repo.PRURL), pr, checks, watched, githubutil.UsePaginatedRollup)
+			githubutil.PullRequestRepository(repo.PRURL), pr, checks, watched, inventory)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}

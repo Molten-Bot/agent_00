@@ -18,10 +18,10 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		repo          = "acme/repo"
 		prURL         = "https://github.com/acme/repo/pull/42"
 		state         = `"id":"PR_id","number":42,"state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current"`
-		green         = `{"id":1,"name":"CI","head_sha":"current","status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}`
+		green         = `{"id":1,"node_id":"CR_green","name":"CI","head_sha":"current","status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}`
 		overview      = `[{"name":"CI","conclusion":"SUCCESS"}]`
 		rule          = `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI","integration_id":15368}]}}]`
-		required      = `[{"name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`
+		required      = `[{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`
 		failedSibling = `{"total_count":2,"check_runs":[` + green + `,{"id":2,"name":"lint","head_sha":"current","status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`
 	)
 	for _, tc := range []struct {
@@ -36,21 +36,25 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		{name: "linked Actions evidence", runs: `{"total_count":1,"check_runs":[` + green + `]}`, want: true, exactReads: 2},
 		{name: "partial rollup omits a required sibling", flat: overview, mergeState: "BLOCKED",
 			paginated: required,
-			runs:      `{"total_count":2,"check_runs":[` + green + "," + strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`).Replace(green) + `]}`,
+			runs:      `{"total_count":2,"check_runs":[` + green + "," + strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`, "CR_green", "CR_lint").Replace(green) + `]}`,
 			rules:     strings.Replace(rule, `"CI"`, `"lint"`, 1), exactReads: 2, want: true},
 		{name: "pending run", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, `"completed"`, `"in_progress"`, 1) + `]}`, exactReads: 2},
 		{name: "missing required context", runs: `{"total_count":1,"check_runs":[` + green + `]}`, rules: strings.Replace(rule, `"CI"`, `"lint"`, 1), exactReads: 2},
 		{name: "same context from different app", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "15368", "777", 1) + `]}`, exactReads: 2},
 		{name: "failed sibling", runs: failedSibling, exactReads: 2},
+		{name: "blocked rollups both omit failed optional sibling", flat: overview, mergeState: "BLOCKED",
+			paginated: required, runs: failedSibling, exactReads: 2},
 		{name: "unstable rollups both omit failed optional sibling", flat: overview, mergeState: "UNSTABLE",
 			paginated: required, runs: failedSibling, exactReads: 2},
+		{name: "blocked rollup with complete passing inventory", flat: overview, mergeState: "BLOCKED",
+			paginated: required, runs: `{"total_count":1,"check_runs":[` + green + `]}`, exactReads: 2, want: true},
 		{name: "unstable rollup with complete passing inventory", flat: overview, mergeState: "UNSTABLE",
 			paginated: required, runs: `{"total_count":1,"check_runs":[` + green + `]}`, exactReads: 2, want: true},
 		{name: "name-only required policy cannot promote a known optional check", flat: overview, mergeState: "BLOCKED",
 			paginated: strings.Replace(required, `"isRequired":true`, `"isRequired":false`, 1),
 			contexts:  `{"contexts":["CI"]}`, rules: "[]", runs: `{"total_count":1,"check_runs":[` + green + `]}`},
 		{name: "incomplete pagination", runs: `{"total_count":101,"check_runs":[` + green + `]}`, exactReads: 2},
-		{name: "ambiguous duplicate context", runs: `{"total_count":2,"check_runs":[` + green + "," + strings.Replace(green, `"id":1,`, `"id":2,`, 1) + `]}`, exactReads: 2},
+		{name: "ambiguous duplicate context", runs: `{"total_count":2,"check_runs":[` + green + "," + strings.NewReplacer(`"id":1,`, `"id":2,`, "CR_green", "CR_second").Replace(green) + `]}`, exactReads: 2},
 		{name: "unlinked run", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "/pulls/42", "/pulls/43", 1) + `]}`, exactReads: 2},
 		{name: "moved head", runs: `{"total_count":1,"check_runs":[` + green + `]}`, finalHead: "newer", exactReads: 2},
 		{name: "generic protection 404 on unprotected branch without CI", protection404: "false",

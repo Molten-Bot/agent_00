@@ -1866,7 +1866,8 @@ checkHeadAttempt:
 				}
 			}
 			// Give native checks one polling interval to register before
-			// requesting a paced fallback write.
+			// requesting a paced fallback write. The write preflight
+			// checks the exact-head inventory when the rollup is empty.
 			if noChecksReported && noReportRetry == 1 && fallbackHead != "" &&
 				(repo.PRURL != lastFallbackPR || fallbackHead != lastFallbackHead) {
 				lastFallbackPR, lastFallbackHead = repo.PRURL, fallbackHead
@@ -1880,6 +1881,19 @@ checkHeadAttempt:
 				)
 				dispatchErr := h.dispatchMissingChecks(ctx, *repo, fallbackHead)
 				switch {
+				case errors.Is(dispatchErr, errCommitChecksReported):
+					if repo.IssueClaimBranch {
+						reconcileEmptyWatch = true
+						return ExitSuccess, "", nil
+					}
+					if err := h.confirmHeadChecks(ctx, repo, fallbackHead, false, true); err != nil {
+						if errors.Is(err, githubutil.ErrReviewInterrupted) {
+							h.recordObservedMerge(repo)
+							return ExitSuccess, "", nil
+						}
+						return ExitPR, "checks", err
+					}
+					return ExitSuccess, "", nil
 				case errors.Is(dispatchErr, errWorkflowDispatchNotNeeded):
 					h.logf("stage=checks status=skip action=workflow_dispatch reason=checks_reported pr_url=%s", repo.PRURL)
 					continue
