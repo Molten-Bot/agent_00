@@ -245,9 +245,15 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return nil, err
 		}
 		if len(runs) > 0 || len(visible) > 0 {
-			workflowSuites, err = verifyCIWorkflowChecks(ctx, gh, repo, pr, runs)
+			workflowSuites, err = readLinkedWorkflowSuites(ctx, gh, repo, pr, true)
 			if err != nil {
 				return nil, err
+			}
+			if workflowSuites != nil && !slices.ContainsFunc(runs, func(run commitCheckRun) bool {
+				return run.Name != ReviewCheckName && run.Status == "completed" && run.Conclusion == "success" &&
+					workflowSuites[run.CheckSuite.ID] && run.linkedThroughWorkflow(repo, pr, workflowSuites)
+			}) {
+				return nil, fmt.Errorf("no successful pull request check belongs to the CI workflow")
 			}
 		}
 	}
@@ -322,6 +328,14 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return nil, err
 		}
 	}
+	if inventory == CheckDeliveryInventory && len(required) > 0 && slices.ContainsFunc(runs, func(run commitCheckRun) bool {
+		return run.Name != ReviewCheckName && run.passed() && len(run.PullRequests) == 0 && run.CheckSuite.ID > 0
+	}) {
+		workflowSuites, err = readLinkedWorkflowSuites(ctx, gh, repo, pr, false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	checks, err := linkedPassingCheckRuns(runs, repo, pr, workflowSuites)
 	if err != nil {
 		return nil, err
@@ -385,10 +399,10 @@ func recheckPRCheckHead(ctx context.Context, gh ReviewCommand, repo string, pr C
 	return pr.matches(current)
 }
 
-func resolveCIWorkflow(ctx context.Context, gh ReviewCommand, repo string) (int64, error) {
+func resolveCIWorkflows(ctx context.Context, gh ReviewCommand, repo string, preferDefault bool) ([]int64, error) {
 	raw, err := gh(ctx, "api", "repos/"+repo+"/actions/workflows?per_page=100")
 	if err != nil {
-		return 0, fmt.Errorf("read repository workflows: %w", err)
+		return nil, fmt.Errorf("read repository workflows: %w", err)
 	}
 	var result struct {
 		TotalCount *int `json:"total_count"`
@@ -399,51 +413,59 @@ func resolveCIWorkflow(ctx context.Context, gh ReviewCommand, repo string) (int6
 	}
 	if json.Unmarshal([]byte(raw), &result) != nil || result.TotalCount == nil ||
 		result.Workflows == nil || len(result.Workflows) != *result.TotalCount || len(result.Workflows) > 100 {
-		return 0, fmt.Errorf("incomplete repository workflow inventory")
+		return nil, fmt.Errorf("incomplete repository workflow inventory")
 	}
 	if len(result.Workflows) == 0 {
-		return 0, nil
+		return nil, nil
 	}
-	// Keep the harness's CI convention when present. A single active workflow
-	// also identifies CI on repositories that use a custom workflow filename.
-	var defaultID, activeID int64
-	var active int
+	// Keep the harness's CI convention when branch policy does not name the
+	// required checks. Otherwise any active workflow may supply PR linkage.
+	var defaultID int64
+	var activeIDs []int64
 	for _, workflow := range result.Workflows {
 		if workflow.ID <= 0 || workflow.Path == "" || workflow.State == "" {
-			return 0, fmt.Errorf("invalid repository workflow")
+			return nil, fmt.Errorf("invalid repository workflow")
 		}
-		if workflow.Path == DefaultCIWorkflowPath {
+		if preferDefault && workflow.Path == DefaultCIWorkflowPath {
 			if workflow.State != "active" {
-				return 0, fmt.Errorf("configured CI workflow is disabled")
+				return nil, fmt.Errorf("configured CI workflow is disabled")
 			}
 			defaultID = workflow.ID
 		}
 		if workflow.State == "active" {
-			active++
-			activeID = workflow.ID
+			activeIDs = append(activeIDs, workflow.ID)
 		}
 	}
 	if defaultID > 0 {
-		return defaultID, nil
+		return []int64{defaultID}, nil
 	}
-	if active == 1 {
-		return activeID, nil
+	if len(activeIDs) == 0 {
+		return nil, fmt.Errorf("cannot identify an active CI workflow")
 	}
-	return 0, fmt.Errorf("cannot identify the configured CI workflow")
+	return activeIDs, nil
 }
 
-// The returned suite map records whether the Actions run can supply missing
-// PR linkage for check runs in that suite.
-func verifyCIWorkflowChecks(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, checks []commitCheckRun) (map[int64]bool, error) {
-	workflowID, err := resolveCIWorkflow(ctx, gh, repo)
-	if err != nil || workflowID == 0 {
+// A nil map means no workflows are configured.
+func readLinkedWorkflowSuites(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, preferDefault bool) (map[int64]bool, error) {
+	workflowIDs, err := resolveCIWorkflows(ctx, gh, repo, preferDefault)
+	if err != nil || len(workflowIDs) == 0 {
 		return nil, err
 	}
+	suites := make(map[int64]bool)
+	for _, id := range workflowIDs {
+		if err := addLinkedWorkflowSuites(ctx, gh, repo, pr, id, suites); err != nil {
+			return nil, err
+		}
+	}
+	return suites, nil
+}
+
+func addLinkedWorkflowSuites(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, workflowID int64, suites map[int64]bool) error {
 	// A check's name and GitHub App do not identify the workflow that ran it.
 	endpoint := "repos/" + repo + "/actions/workflows/" + strconv.FormatInt(workflowID, 10) + "/runs?head_sha=" + url.QueryEscape(pr.HeadRefOID) + "&per_page=100"
 	raw, err := gh(ctx, "api", endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("read CI workflow runs: %w", err)
+		return fmt.Errorf("read CI workflow runs: %w", err)
 	}
 	var result struct {
 		TotalCount *int `json:"total_count"`
@@ -461,27 +483,22 @@ func verifyCIWorkflowChecks(ctx context.Context, gh ReviewCommand, repo string, 
 	}
 	if json.Unmarshal([]byte(raw), &result) != nil || result.TotalCount == nil ||
 		result.Runs == nil || len(result.Runs) != *result.TotalCount || len(result.Runs) > 100 {
-		return nil, fmt.Errorf("incomplete CI workflow run inventory")
+		return fmt.Errorf("incomplete CI workflow run inventory")
 	}
-	suites := make(map[int64]bool, len(result.Runs))
 	for _, run := range result.Runs {
 		if run.HeadSHA != pr.HeadRefOID || run.CheckSuiteID <= 0 || run.Status != "completed" || run.Conclusion != "success" {
-			return nil, fmt.Errorf("CI workflow run has not passed on the current pull request head")
+			return fmt.Errorf("CI workflow run has not passed on the current pull request head")
 		}
 		// Push and dispatch runs can omit pull_requests. A same-repository PR
 		// can still be linked by its exact head branch and commit.
-		suites[run.CheckSuiteID] = checkRunLinkedTo(run.PullRequests, repo, pr) ||
+		if checkRunLinkedTo(run.PullRequests, repo, pr) ||
 			(len(run.PullRequests) == 0 && (run.Event == "push" || run.Event == "workflow_dispatch") &&
 				pr.IsCrossRepository != nil && !*pr.IsCrossRepository && run.HeadBranch == pr.HeadRefName &&
-				strings.EqualFold(run.HeadRepository.FullName, repo))
+				strings.EqualFold(run.HeadRepository.FullName, repo)) {
+			suites[run.CheckSuiteID] = true
+		}
 	}
-	if !slices.ContainsFunc(checks, func(check commitCheckRun) bool {
-		_, belongsToWorkflow := suites[check.CheckSuite.ID]
-		return check.Name != ReviewCheckName && check.Status == "completed" && check.Conclusion == "success" && belongsToWorkflow
-	}) {
-		return nil, fmt.Errorf("no successful pull request check belongs to the CI workflow")
-	}
-	return suites, nil
+	return nil
 }
 
 type requiredCheckSource struct {
@@ -759,8 +776,7 @@ func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequ
 		if !check.passed() {
 			return nil, fmt.Errorf("commit check %q has not passed", check.Name)
 		}
-		linked := check.linkedTo(repo, pr) || (len(check.PullRequests) == 0 && workflowSuites[check.CheckSuite.ID])
-		if check.App.ID <= 0 || names[check.Name] || !linked {
+		if check.App.ID <= 0 || names[check.Name] || !check.linkedThroughWorkflow(repo, pr, workflowSuites) {
 			return nil, fmt.Errorf("cannot establish app and pull request linkage for check %q", check.Name)
 		}
 		names[check.Name] = true
@@ -771,6 +787,10 @@ func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequ
 
 func (run commitCheckRun) linkedTo(repo string, pr CheckPullRequest) bool {
 	return checkRunLinkedTo(run.PullRequests, repo, pr)
+}
+
+func (run commitCheckRun) linkedThroughWorkflow(repo string, pr CheckPullRequest, workflowSuites map[int64]bool) bool {
+	return run.linkedTo(repo, pr) || (len(run.PullRequests) == 0 && workflowSuites[run.CheckSuite.ID])
 }
 
 func checkRunLinkedTo(links []checkRunPullRequest, repo string, pr CheckPullRequest) bool {

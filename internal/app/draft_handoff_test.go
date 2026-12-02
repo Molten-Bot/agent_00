@@ -350,7 +350,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
 		{name: "hidden pending run continues the checks watch", answer: localSuccess, change: true, delivery: true, fallbackCI: "pending"},
 		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
-		{name: "wait for configured CI when a missing rollup hides an unrelated check", answer: localSuccess, change: true, delivery: true, lateCI: true},
+		{name: "wait for custom CI when a missing rollup hides an unrelated check", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
@@ -1500,12 +1500,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						draft = slices.Contains(cmd.Args, "--undo")
 						return execx.Result{}, nil
 					case args == "api repos/acme/repo/actions/workflows?per_page=1 --jq .total_count":
-						if tc.lateCI || tc.missingRollup {
+						if tc.lateCI {
+							return execx.Result{Stdout: "2"}, nil
+						}
+						if tc.missingRollup {
 							return execx.Result{Stdout: "1"}, nil
 						}
 						return execx.Result{Stdout: "0"}, nil
 					case tc.lateCI && args == "api repos/acme/repo/actions/workflows?per_page=100":
-						return execx.Result{Stdout: `{"total_count":1,"workflows":[{"id":17,"path":".github/workflows/build.yml","state":"active"}]}`}, nil
+						return execx.Result{Stdout: `{"total_count":2,"workflows":[{"id":16,"path":".github/workflows/lint.yml","state":"active"},{"id":17,"path":".github/workflows/build.yml","state":"active"}]}`}, nil
+					case tc.lateCI && args == "api repos/acme/repo/actions/workflows/16/runs?head_sha="+api.head+"&per_page=100":
+						return execx.Result{Stdout: `{"total_count":0,"workflow_runs":[]}`}, nil
 					case tc.lateCI && args == "api repos/acme/repo/actions/workflows/17/runs?head_sha="+api.head+"&per_page=100":
 						deliveryCIRunReads++
 						if !mergeChecksReady {
