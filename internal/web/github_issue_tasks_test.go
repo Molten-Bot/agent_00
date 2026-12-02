@@ -1,12 +1,16 @@
 package web
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,5 +236,180 @@ func TestIssueTaskDeleteGenerationSurvivesBrokerRestart(t *testing.T) {
 	readTask()
 	if cleanups != 1 {
 		t.Fatalf("expected cleanup for only the matching result, got %d calls", cleanups)
+	}
+}
+
+func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, source := range []string{"claim", "queued default execution", "workflow callback", "PR monitor", "issue recovery"} {
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+
+			start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+			retryStart, completed := start.Add(time.Minute), start.Add(3*time.Minute)
+			var clock atomic.Int64
+			setNow := func(now time.Time) { clock.Store(now.UnixNano()) }
+			newBroker := func() *Broker {
+				b := NewBroker()
+				b.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+				return b
+			}
+			setNow(start)
+			s := NewServer("", newBroker())
+			claimRoot := t.TempDir()
+			s.IssueClaims = &localruntime.IssueClaimStore{Root: claimRoot}
+			statePath := filepath.Join(t.TempDir(), "workflow-state.json")
+			s.Workflows = &workflow.Engine{StatePath: statePath}
+
+			const prURL = "https://github.com/acme/repo/pull/1"
+			defaultExecution := source == "queued default execution"
+			claim := localruntime.IssueClaimRecord{
+				Version: 2, ID: strings.Repeat("a", 32), RequestID: "first",
+				State: "retry_wait", Outcome: "error", StartedAt: start,
+				Run: config.Config{
+					RepoURL: "https://github.com/acme/repo",
+					GitHubIssue: &config.GitHubIssueConfig{
+						Repository: "acme/repo", Number: 1,
+						Claim: &config.GitHubIssueClaim{ID: strings.Repeat("a", 32), Attempt: 1},
+					},
+					Workflow: &config.WorkflowRunConfig{ID: "delivery", EventID: "first-run"},
+				},
+			}
+			wantSaved := float64(180)
+			if defaultExecution {
+				wantSaved = 120
+			} else {
+				if err := s.IssueClaims.Save(claim); err != nil {
+					t.Fatal(err)
+				}
+				s.Broker.IngestLog("task status=error request_id=first")
+			}
+			claim.ID, claim.RequestID = strings.Repeat("b", 32), "retry"
+			claim.State, claim.Outcome, claim.PRURL, claim.StartedAt = "queued", "", prURL, retryStart
+			claim.Run.GitHubIssue.Claim = &config.GitHubIssueClaim{ID: claim.ID, Attempt: 2}
+			claim.Run.Workflow = &config.WorkflowRunConfig{ID: "delivery", EventID: "retry-run"}
+			if defaultExecution {
+				claim.Run.Workflow.ID = config.DefaultExecutionWorkflowID
+				claim.StartedAt, claim.PRMergedAt, claim.PRAlreadyMerged = time.Time{}, completed, true
+			}
+			setNow(retryStart)
+			s.Broker.IngestLog("task status=queued request_id=retry")
+			if source == "claim" {
+				claim.State, claim.PRMergedAt = localruntime.IssueStateMerged, completed
+			}
+			if err := s.IssueClaims.Save(claim); err != nil {
+				t.Fatal(err)
+			}
+			var run workflow.Run
+			checkpoint := source != "claim" && !defaultExecution
+			if checkpoint {
+				run = workflow.Run{
+					ID: "retry-run", RequestID: claim.RequestID, PRURL: prURL,
+					Status: "waiting", UpdatedAt: retryStart, StartedAt: &retryStart, MergeCompletedAt: completed,
+				}
+				if err := json.Unmarshal([]byte(`{"appMerge":{"title":"Published PR"}}`), &run); err != nil {
+					t.Fatal(err)
+				}
+				body, err := json.Marshal(map[string]any{
+					"version": 2, "observations": map[string]any{}, "baselines": map[string]bool{},
+					"runs": []workflow.Run{run},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(statePath, body, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if task, _ := s.Broker.Task(claim.RequestID); !isPendingTaskStatus(task.Status) {
+				t.Fatalf("worker status = %q, want pending", task.Status)
+			}
+
+			checkEndpoints := func(server Server, restored bool) {
+				t.Helper()
+				ts := httptest.NewServer(server.Handler())
+				defer ts.Close()
+				for _, endpoint := range []string{"/api/status", "/api/stream"} {
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+endpoint, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp, err := ts.Client().Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						t.Fatalf("%s status = %d", endpoint, resp.StatusCode)
+					}
+					decoder := json.NewDecoder(resp.Body)
+					if endpoint == "/api/stream" {
+						line, err := bufio.NewReader(resp.Body).ReadString('\n')
+						if err != nil || !strings.HasPrefix(line, "data: ") {
+							t.Fatalf("initial stream snapshot = %q, error = %v", line, err)
+						}
+						decoder = json.NewDecoder(strings.NewReader(strings.TrimPrefix(line, "data: ")))
+					}
+					var got Snapshot
+					if err := decoder.Decode(&got); err != nil {
+						t.Fatal(err)
+					}
+					if len(got.Tasks) != 1 {
+						t.Fatalf("%s tasks = %+v, want one logical task", endpoint, got.Tasks)
+					}
+					task := got.Tasks[0]
+					if task.Status != "merged" || task.TaskID != issueTaskID(claim.Run.GitHubIssue, claim.Run.Workflow) ||
+						task.HistoryOnly != restored || task.DurationSeconds != 120 {
+						t.Fatalf("%s merged task = %+v, want 120 seconds", endpoint, task)
+					}
+					stats := got.Stats
+					if stats.TotalTasks != 1 || stats.CompletedTasks != 1 || stats.ActiveTasks != 0 ||
+						stats.PendingTasks != 0 || stats.FailedTasks != 0 || stats.TotalSavedSeconds != wantSaved ||
+						stats.AverageDurationSeconds != 120 || stats.SuccessRate != 1 {
+						t.Fatalf("%s dashboard stats = %+v", endpoint, stats)
+					}
+				}
+			}
+
+			setNow(completed.Add(time.Minute))
+			checkEndpoints(s, false)
+			if defaultExecution {
+				if err := s.recordMergedIssuePR(t.Context(), claim, issuePullRequest{URL: prURL, MergedAt: completed}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setNow(completed.Add(time.Hour))
+			checkEndpoints(s, false)
+			restarted := NewServer("", newBroker())
+			restarted.IssueClaims = &localruntime.IssueClaimStore{Root: claimRoot}
+			restarted.Workflows = &workflow.Engine{StatePath: statePath}
+			checkEndpoints(restarted, true)
+			if checkpoint {
+				// A later GitHub timestamp may enrich history. It must not move the
+				// completion time already exposed by the workflow checkpoint.
+				pr := workflow.Item{URL: prURL, MergedAt: completed.Add(-30 * time.Second)}
+				var err error
+				switch source {
+				case "workflow callback":
+					err = restarted.RecordIssueMerge(run, pr, true)
+				case "PR monitor":
+					worker, _ := s.Broker.Task(claim.RequestID)
+					worker.PRURL = pr.URL
+					_, err = s.RecordMonitoredIssueMerge(t.Context(), worker, pr.Title, pr.MergedAt)
+				case "issue recovery":
+					err = restarted.recordMergedIssuePR(t.Context(), claim, issuePullRequest{URL: pr.URL, MergedAt: pr.MergedAt})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(statePath); err != nil {
+					t.Fatal(err)
+				}
+				checkEndpoints(restarted, true)
+			}
+		})
 	}
 }

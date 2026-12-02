@@ -124,6 +124,19 @@ func TestLegacyMergeObservationSurvivesClaimUpdates(t *testing.T) {
 		t.Fatalf("history time = %s, updated time = %s, error = %v, want history at %s",
 			got.MergeHistoryTime(), got.UpdatedAt, err, legacy.UpdatedAt)
 	}
+	githubMergedAt := legacy.UpdatedAt.Add(-time.Minute)
+	if err := restarted.Update(id, func(record *IssueClaimRecord) error {
+		record.PRMergedAt = githubMergedAt
+		record.PRAlreadyMerged = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load(id)
+	if err != nil || !got.MergeCompletedAt.Equal(legacy.UpdatedAt) || !got.MergeHistoryTime().Equal(githubMergedAt) {
+		t.Fatalf("completion time = %s, history time = %s, error = %v, want %s and %s",
+			got.MergeCompletedAt, got.MergeHistoryTime(), err, legacy.UpdatedAt, githubMergedAt)
+	}
 }
 
 func TestBeginExecutionRejectsStaleSnapshotAfterMerge(t *testing.T) {

@@ -2051,17 +2051,19 @@ func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s Server) snapshot() Snapshot {
-	if s.Broker == nil {
-		return Snapshot{}
-	}
-	return s.withTaskControls(s.withIssueTasks(s.Broker.Snapshot()))
+	return s.projectedSnapshot(snapshotOptions{events: true, logs: snapshotLogsFull, aggregates: true})
 }
 
 func (s Server) streamSnapshot() Snapshot {
+	return s.projectedSnapshot(snapshotOptions{logs: snapshotLogsStream, aggregates: true})
+}
+
+func (s Server) projectedSnapshot(opts snapshotOptions) Snapshot {
 	if s.Broker == nil {
 		return Snapshot{}
 	}
-	return s.withTaskControls(s.withIssueTasks(s.Broker.StreamSnapshot()))
+	opts.issueTasks = s.issueTaskProjector(nil)
+	return s.withTaskControls(s.Broker.snapshot(opts))
 }
 
 func (s Server) withTaskControls(snapshot Snapshot) Snapshot {
