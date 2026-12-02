@@ -391,7 +391,7 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...), decimal: decimal}
 }
 
-func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor) reviewOutcome {
+func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, requirements []exactFileRequirement, overrides map[string]string) reviewOutcome {
 	redactText := func(value string) string { return redact.Replace(normalizeReviewWhitespace(value)) }
 	outcome.Summary = redactText(outcome.Summary)
 	outcome.Positives = slices.Clone(outcome.Positives)
@@ -401,7 +401,17 @@ func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor) rev
 	outcome.Findings = slices.Clone(outcome.Findings)
 	for i := range outcome.Findings {
 		finding := &outcome.Findings[i]
-		finding.Title = redactText(finding.Title)
+		name := path.Clean(strings.TrimSpace(finding.Path))
+		_, overridden := overrides[name]
+		if overridden || slices.ContainsFunc(requirements, func(requirement exactFileRequirement) bool {
+			return requirement.name == name
+		}) {
+			// Exact-file finding titles can express bytes in arbitrary formats.
+			// The original title stays available to the repair agent.
+			finding.Title = "Check the file against the exact content requirement, including its line ending"
+		} else {
+			finding.Title = redactText(finding.Title)
+		}
 		finding.Severity = redactText(finding.Severity)
 	}
 	return outcome

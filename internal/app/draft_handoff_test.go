@@ -577,6 +577,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			resolvedThreads := map[string]bool{}
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
+			colonHex := strings.ReplaceAll(expectedHex, " ", ":")
 			encodedBytes := base64.StdEncoding.EncodeToString([]byte(repairedBytes))
 			prefixedHex := fmt.Sprintf("%# x", repairedBytes)
 			commaHex := strings.ReplaceAll(prefixedHex, " ", ", ")
@@ -678,6 +679,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if tc.exactWorkflow && tc.exactReviewerEcho && strings.Contains(cmd.Stdin, encodedBytes) {
 						t.Error("Base64 bytes leaked into GitHub review payload")
+					}
+					if tc.exactWorkflow && tc.exactReviewerEcho && strings.Contains(cmd.Stdin, colonHex) {
+						t.Error("colon-separated bytes leaked into GitHub review payload")
+					}
+					if tc.exactWorkflow && tc.exactReviewerEcho && strings.Contains(cmd.Stdin, reviewerTarget) {
+						t.Error("exact-file finding published the original reviewer title")
 					}
 					if tc.exactReviewerEcho {
 						// The first line is the receipt marker, whose hash can contain the literal 42.
@@ -889,7 +896,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if tc.exactReviewerEcho && !tc.exactFindingCollision && !strings.Contains(cmd.Stdin, "[]byte{"+decimalBytes+"}") {
 								t.Error("repair prompt lost the original reviewer's decimal byte evidence")
 							}
-							if tc.exactReviewerEcho && tc.exactWorkflow && (!strings.Contains(cmd.Stdin, escapedHex) || !strings.Contains(cmd.Stdin, encodedBytes)) {
+							if tc.exactReviewerEcho && tc.exactWorkflow && (!strings.Contains(cmd.Stdin, escapedHex) ||
+								!strings.Contains(cmd.Stdin, encodedBytes) || !strings.Contains(cmd.Stdin, colonHex)) {
 								t.Error("repair prompt lost the original reviewer's encoded byte evidence")
 							}
 							if tc.exactRepairConflict {
@@ -1000,7 +1008,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if tc.exactReviewerEcho && (!tc.resumeSubmittedReview || reviewerRuns == 1) {
 									required := strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + " or " + prefixedHex + ")"
 									if tc.exactWorkflow {
-										required = encodedBytes + " or " + escapedHex + " or " + required
+										required = colonHex + " or " + encodedBytes + " or " + escapedHex + " or " + required
 									}
 									if !tc.exactFindingCollision {
 										required = "[]byte{" + decimalBytes + "} or []byte{" + commaHex + "} or " + required

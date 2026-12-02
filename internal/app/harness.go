@@ -1538,11 +1538,9 @@ func (h Harness) checkPublishedPullRequest(
 		return ExitSuccess, "", nil
 	}
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
-	if repo.ResumeWorkflowPR || (repo.IssueClaimBranch && h.ResumeIssueWorkspace) {
-		// Resumed checks may invoke remediation before the review cycle runs.
-		requirements, directives := exactFileReviewDirectives(cfg)
-		repo.PrivateReviewOutput = exactFileReviewRedactor(requirements, directives, nil) != nil
-	}
+	// Checks may invoke remediation with the original prompt before review runs.
+	requirements, directives := exactFileReviewDirectives(cfg)
+	repo.PrivateReviewOutput = exactFileReviewRedactor(requirements, directives, nil) != nil
 	previousChecks := repo.ReviewChecks
 	repo.ReviewChecks = reviewCheckTiming{}
 	preserveIssueTitle := cfg.GitHubIssue != nil
@@ -5236,7 +5234,7 @@ func (h Harness) runFinalReviewCycle(
 		}
 		publishedOutcome := outcome
 		if exactFileRedactor != nil {
-			publishedOutcome = redactExactFileReview(outcome, exactFileRedactor)
+			publishedOutcome = redactExactFileReview(outcome, exactFileRedactor, exactRequirements, exactOverrides)
 		}
 		publishedOutcome.Positives = normalizeReviewCommentPoints(publishedOutcome.Positives, 3)
 		commentBody := finalReviewCommentBody(publishedOutcome, pass, passLabelTotal, exactFileRedactor)
