@@ -1034,7 +1034,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			}
 			*current = r
 			if r.Status == "merged" {
-				s.retireIssueReviewRetryFailures(r)
+				s.retireIssueRetryFailures(r)
 			}
 			expected = r
 			return nil
@@ -1809,14 +1809,15 @@ func (e *Engine) recordIssueMerge(r Run, prURL string, pr Item, mergedByApp bool
 	return e.RecordIssueMerge(r, pr, mergedByApp)
 }
 
-func (s *State) retireIssueReviewRetryFailures(merged Run) {
+func (s *State) retireIssueRetryFailures(merged Run) {
 	if merged.Item.Kind != "issue" || merged.RequestID == "" || merged.PRURL == "" {
 		return
 	}
-	// Review recovery can use a new event while retaining the task and PR.
+	// Issue recovery can use a new event while retaining the task and PR.
 	for i := range s.Runs {
 		run := &s.Runs[i]
-		if run.Status == "failed" && run.Outcome != nil && run.Outcome.Status == outcomeReviewRetryFailed &&
+		if run.Status == "failed" && run.Outcome != nil &&
+			(run.Outcome.Status == outcomeReviewRetryFailed || run.Outcome.Status == outcomeCheckObservationFailed) &&
 			run.Item.Kind == "issue" && run.Workflow.ID == merged.Workflow.ID && run.Item.Number == merged.Item.Number &&
 			strings.EqualFold(run.Item.Repository, merged.Item.Repository) && run.RequestID == merged.RequestID &&
 			strings.EqualFold(run.LinkedPRURL(), merged.PRURL) {
@@ -1858,7 +1859,7 @@ func (e *Engine) ObserveIssueMerge(id, requestID, prURL string, mergedAt time.Ti
 		}
 		r.Status, r.Reason, r.PRURL = "merged", reason, prURL
 		r.RequestID, r.UpdatedAt, r.GitHubRetryAt = requestID, e.now(), time.Time{}
-		s.retireIssueReviewRetryFailures(*r)
+		s.retireIssueRetryFailures(*r)
 		finishedAt = mergedAt
 		if finishedAt.IsZero() {
 			finishedAt = r.UpdatedAt

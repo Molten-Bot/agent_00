@@ -2505,6 +2505,28 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					partialWatchedRollup = false
 					greenWatchedHead = repairedHead
+					const successor = "check-recovery"
+					prior := activation.ID
+					if err := delivery.SetIssueCheckFailure(prior, taskID, "saved issue task has no prompt", false); err != nil {
+						t.Fatal(err)
+					}
+					if err := delivery.PrepareIssueRecovery(cfg.Workflow.ID, cfg.Workflow.PolicyHash, successor, prior, activation.Item, workflow.CapturedExecution(cfg.Workflow)); err != nil {
+						t.Fatal(err)
+					}
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 2 || runs[0].ID != prior || runs[0].Status != "failed" ||
+						runs[0].RequestID != taskID || runs[0].LinkedPRURL() != prURL ||
+						runs[1].ID != successor || runs[1].RetryOf != prior {
+						t.Fatalf("recovery did not preserve the prior check failure while pending: %+v, %v", runs, err)
+					}
+					activation = runs[1]
+					delivery.Reconcile = func(id string) (string, error) {
+						if id == successor {
+							return taskID, nil
+						}
+						return "", nil
+					}
+					cfg.Workflow.EventID = successor
 					result = run(t.Context())
 				}
 				wantObservations := 3
@@ -3241,11 +3263,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
-				if tc.deliveryRefresh == "readiness" {
+				if tc.deliveryRefresh == "readiness" || (tc.watchedWake && tc.repair) {
 					runs, err := delivery.Runs()
 					if err != nil || len(runs) != 0 || !confirmedMerge.ByApp || confirmedMerge.Run.MergeHead != api.head ||
 						draft || ready == 0 || len(resolvedThreads) != len(threadIDs) {
-						t.Fatalf("recovered review did not retire the failure and deliver the repaired head: runs=%+v, merge=%+v, ready=%d, threads=%v, err=%v",
+						t.Fatalf("recovery did not retire the failure and deliver the repaired head: runs=%+v, merge=%+v, ready=%d, threads=%v, err=%v",
 							runs, confirmedMerge, ready, resolvedThreads, err)
 					}
 				}

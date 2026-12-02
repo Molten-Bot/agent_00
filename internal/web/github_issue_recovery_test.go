@@ -3699,12 +3699,14 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 		name, state string
 		blankPrompt bool
 		checks      bool
+		noPR        bool
 		prTimeout   bool
 		want        error
 	}{
 		{name: "missing saved prompt", state: "open", blankPrompt: true, want: errIssueRetryMissingPrompt},
 		{name: "closed issue", state: "closed", want: errIssueRetryClosed},
 		{name: "closed issue awaiting checks", state: "closed", checks: true, want: errIssueRetryClosed},
+		{name: "closed issue awaiting checks before PR publication", state: "closed", checks: true, noPR: true, want: errIssueRetryClosed},
 		{name: "missing prompt while awaiting checks", state: "open", blankPrompt: true, checks: true, want: errIssueRetryMissingPrompt},
 		{name: "missing prompt when linked PR lookup times out", state: "open", blankPrompt: true, checks: true, prTimeout: true, want: errIssueRetryMissingPrompt},
 		{name: "missing prompt when retry wait PR lookup times out", state: "open", blankPrompt: true, prTimeout: true, want: errIssueRetryMissingPrompt},
@@ -3715,6 +3717,10 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 			var record localruntime.IssueClaimRecord
 			if tc.checks {
 				record = savedWatchedIssue(t, s, f)
+				if tc.noPR {
+					record.PRURL, record.PRVerification, record.WatchedChecks = "", "", nil
+					f.prs = "[]"
+				}
 				policy := record.Run.Workflow
 				if err := s.prepareWorkflowIssueRecovery(record.Run, ""); err != nil {
 					t.Fatal(err)
@@ -3803,13 +3809,32 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 					t.Fatalf("workflow check wait still active: runs=%+v err=%v", runs, err)
 				}
 				if !tc.blankPrompt {
+					if tc.noPR {
+						response := retryIssue(t, restarted, record.ID, true)
+						if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), errIssueRetryClosed.Error()) {
+							t.Fatalf("retry accepted a closed issue before PR publication: %d %s", response.Code, response.Body)
+						}
+					}
 					f.issue.State = "open"
 					response := retryIssue(t, restarted, record.ID, true)
 					got := latestRecoveryRecord(t, restarted)
-					if response.Code != http.StatusAccepted || got.ID != record.ID || got.State != localruntime.IssueChecksPending ||
+					if response.Code != http.StatusAccepted || got.ID != record.ID || got.RequestID != record.RequestID ||
+						got.State != localruntime.IssueChecksPending || got.PRURL != record.PRURL ||
 						len(f.submissions) != before {
 						t.Fatalf("reopened issue did not rearm the original check wait: response=%d %s state=%q submissions=%d",
 							response.Code, response.Body, got.State, len(f.submissions))
+					}
+					if tc.noPR {
+						if err := restarted.ReconcileIssueWork(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if len(f.submissions) != before+1 {
+							t.Fatalf("rearmed check wait did not submit a continuation: submissions=%d", len(f.submissions))
+						}
+						run := f.submissions[before]
+						if *run.GitHubIssue.Claim != *record.Run.GitHubIssue.Claim || run.Workflow.EventID != record.Run.Workflow.EventID {
+							t.Fatalf("continuation changed claim or activation: %+v", run)
+						}
 					}
 				}
 			}

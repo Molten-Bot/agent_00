@@ -1733,11 +1733,17 @@ func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime
 	if err != nil {
 		return issueRetryResult{}, http.StatusServiceUnavailable, err
 	}
-	pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, prURL)
+	issue := record.Run.GitHubIssue
+	var pr issuePullRequest
+	if prURL == "" {
+		pr, err = s.findIssuePR(ctx, issue)
+	} else {
+		pr, err = s.linkedIssuePR(ctx, issue.Repository, prURL)
+	}
 	if err != nil {
 		return issueRetryResult{}, http.StatusBadGateway, err
 	}
-	if !strings.EqualFold(pr.URL, prURL) {
+	if prURL != "" && !strings.EqualFold(pr.URL, prURL) {
 		return issueRetryResult{}, http.StatusBadGateway, fmt.Errorf("GitHub did not return the retained pull request")
 	}
 	if pr.Merged {
@@ -1746,8 +1752,11 @@ func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime
 		}
 		return issueRetryResult{}, http.StatusConflict, errors.New("issue task pull request is already merged")
 	}
-	if err := pr.recoveryBlocker(record.Run.GitHubIssue); err != nil {
+	if err := pr.recoveryBlocker(issue); err != nil {
 		return issueRetryResult{}, http.StatusConflict, err
+	}
+	if pr.URL == "" && record.WatchedChecks != nil {
+		return issueRetryResult{}, http.StatusConflict, fmt.Errorf("could not find the pull request for the retained checks")
 	}
 	if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
 		return issueRetryResult{}, http.StatusConflict, err
