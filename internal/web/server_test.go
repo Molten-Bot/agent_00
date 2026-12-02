@@ -1313,8 +1313,9 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	}
 	if !strings.Contains(markup, `const isGitHubStep = String(step?.icon || "").trim().toLowerCase() === "github";`) ||
 		!strings.Contains(markup, `const githubHref = isIssueStep ? taskIssueURL(task) : isGitHubStep ? taskGitHubLinkURL(task) : "";`) ||
-		!strings.Contains(markup, `const marker = document.createElement(githubHref ? "a" : "span");`) ||
-		!strings.Contains(markup, `marker.href = githubHref;`) {
+		!strings.Contains(markup, `const link = isCurrent ? document.createElement("a") : marker;`) ||
+		!strings.Contains(markup, `link.href = githubHref;`) ||
+		!strings.Contains(markup, `details.appendChild(link);`) {
 		t.Fatalf("expected index html to link the final GitHub progress step to the repo before PR creation and the PR once available")
 	}
 	if strings.Contains(markup, "function createTaskGitHubLink(") ||

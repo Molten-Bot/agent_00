@@ -1042,6 +1042,7 @@
       entry_json: "braces",
       entry_review: "git-pull-request",
       wait: "clock-3",
+      pause: "pause",
       prepare: "wrench",
       clone: "git-branch-plus",
       branch: "git-branch",
@@ -12328,6 +12329,9 @@
     function taskProgressStatus(task) {
       const status = normalizedTaskStatus(task.status);
       const executionLabel = taskExecutionStateLabel(task);
+      if (status === "paused") {
+        return { icon: "pause", label: "Paused" };
+      }
       if (taskIsWaitingForCodex(task)) {
         return { icon: "wait", label: executionLabel };
       }
@@ -12393,19 +12397,32 @@
 
       const steps = document.createElement("div");
       steps.className = "task-progress-steps";
+      const details = document.createElement("div");
+      details.className = "task-progress-details";
+      const nativePopover = typeof details.showPopover === "function";
+      if (nativePopover) details.popover = "auto";
+      else details.hidden = true;
       for (let i = 0; i < stepsModel.length; i += 1) {
         const step = stepsModel[i];
         const isIssueStep = step.id === "entry_github_issue";
         const isGitHubStep = String(step?.icon || "").trim().toLowerCase() === "github";
         const githubHref = isIssueStep ? taskIssueURL(task) : isGitHubStep ? taskGitHubLinkURL(task) : "";
-        const marker = document.createElement(githubHref ? "a" : "span");
+        const isCurrent = i === index;
+        const marker = document.createElement(isCurrent ? "button" : githubHref ? "a" : "span");
         marker.className = "task-progress-step";
         if (githubHref) {
-          marker.href = githubHref;
-          marker.target = "_blank";
-          marker.rel = "noopener noreferrer";
-          if (isIssueStep) marker.setAttribute("aria-label", "Open issue on GitHub.");
-          marker.addEventListener("click", (event) => {
+          const link = isCurrent ? document.createElement("a") : marker;
+          link.href = githubHref;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          const linkLabel = isIssueStep ? "Open issue on GitHub." : "Open on GitHub";
+          if (isCurrent) {
+            link.textContent = linkLabel;
+            details.appendChild(link);
+          } else if (isIssueStep) {
+            link.setAttribute("aria-label", linkLabel);
+          }
+          link.addEventListener("click", (event) => {
             openExternalTaskLink(event, githubHref, () => {
               trackAnalyticsEvent("task_github_step_opened", {
                 progress_step: step.id,
@@ -12415,15 +12432,15 @@
         }
 
         let stateText = "upcoming";
-        if (i < index || step.done) {
-          marker.classList.add("done");
-          stateText = "done";
-        } else if (i === index) {
+        if (isCurrent) {
           marker.classList.add("current");
           stateText = "current";
+        } else if (i < index || step.done) {
+          marker.classList.add("done");
+          stateText = "done";
         }
 
-        appendTaskStepIcon(marker, i === index && current.icon ? { ...step, icon: current.icon } : step, task);
+        appendTaskStepIcon(marker, isCurrent && current.icon ? { ...step, icon: current.icon } : step, task);
         if (step.pass) {
           const pass = document.createElement("span");
           pass.className = "task-progress-step-pass";
@@ -12433,21 +12450,36 @@
         }
 
         marker.title = `${step.label}: ${stateText}. ${step.detail}`;
-        if (i === index) {
+        if (isCurrent) {
           marker.title += ` · ${current.label}`;
+          marker.type = "button";
           marker.setAttribute("aria-current", "step");
-          if (githubHref) {
-            marker.setAttribute("aria-description", marker.title);
+          marker.setAttribute("aria-label", marker.title);
+          details.prepend(document.createTextNode(marker.title));
+          details.addEventListener("click", (event) => event.stopPropagation());
+          marker.addEventListener("click", (event) => event.stopPropagation());
+          if (nativePopover) {
+            marker.popoverTargetElement = details;
           } else {
-            marker.setAttribute("role", "img");
-            marker.setAttribute("aria-label", marker.title);
+            marker.setAttribute("aria-expanded", "false");
+            marker.addEventListener("click", () => {
+              details.hidden = !details.hidden;
+              marker.setAttribute("aria-expanded", String(!details.hidden));
+            });
+            progress.addEventListener("keydown", (event) => {
+              if (event.key !== "Escape" || details.hidden) return;
+              event.preventDefault();
+              details.hidden = true;
+              marker.setAttribute("aria-expanded", "false");
+              marker.focus({ preventScroll: true });
+            });
           }
         }
         steps.appendChild(marker);
       }
 
       track.append(line, steps);
-      progress.append(track);
+      progress.append(track, details);
       return progress;
     }
 
@@ -13091,17 +13123,25 @@
       const previousTaskRects = shouldAnimateReflow ? captureTaskRects(listNode) : new Map();
       const scrollAnchor = captureTaskScrollAnchor(listNode);
       const previousProgressByTask = new Map();
+      const nativeTaskPopover = typeof HTMLElement.prototype.showPopover === "function";
+      const openStatusSelector = nativeTaskPopover ? ".task-progress-details:popover-open" : ".task-progress-details:not([hidden])";
+      const activeElement = document.activeElement;
+      const focusedProgress = activeElement?.matches(".task-progress-step.current, .task-progress-details a")
+        ? activeElement.closest(".task-progress")
+        : null;
       for (const progress of listNode.querySelectorAll(".task[data-request-id] .task-progress")) {
         previousProgressByTask.set(progress.closest(".task").dataset.requestId, {
           stepID: progress.dataset.currentStepId,
           scrollLeft: progress.scrollLeft,
+          focused: focusedProgress === progress,
+          focusedLink: focusedProgress === progress && activeElement.matches("a"),
+          detailsOpen: Boolean(progress.querySelector(openStatusSelector)),
         });
       }
       listNode.dataset.renderSig = renderSig;
       listNode.dataset.taskOrderSig = nextOrderSig;
       listNode.dataset.pendingRenderSig = "";
-      const nativeRuntimePopover = typeof HTMLElement.prototype.showPopover === "function";
-      const openSelector = nativeRuntimePopover ? ".task-runtime-details:popover-open" : ".task-runtime-details:not([hidden])";
+      const openSelector = nativeTaskPopover ? ".task-runtime-details:popover-open" : ".task-runtime-details:not([hidden])";
       const openRuntimeID = listNode.querySelector(openSelector)?.closest(".task")?.dataset.requestId;
       const focusedRuntimeID = listNode.contains(document.activeElement) &&
         document.activeElement.matches(".task-runtime-complexity button") &&
@@ -13548,7 +13588,7 @@
             const details = document.createElement("span");
             details.className = "task-runtime-details";
             details.textContent = text;
-            if (nativeRuntimePopover) {
+            if (nativeTaskPopover) {
               details.popover = "auto";
               trigger.popoverTargetElement = details;
               details.addEventListener("beforetoggle", (event) => {
@@ -13566,11 +13606,11 @@
             }
             trigger.addEventListener("focus", () => {
               if (!trigger.matches(":focus-visible")) return;
-              if (nativeRuntimePopover) details.showPopover({ source: trigger });
+              if (nativeTaskPopover) details.showPopover({ source: trigger });
               else details.hidden = false;
             });
             trigger.addEventListener("blur", () => {
-              if (nativeRuntimePopover) details.hidePopover();
+              if (nativeTaskPopover) details.hidePopover();
               else details.hidden = true;
             });
             runtime.addEventListener("click", (event) => event.stopPropagation());
@@ -13626,14 +13666,23 @@
       animateTaskReflow(listNode, previousTaskRects);
       for (const progress of listNode.querySelectorAll(".task-progress")) {
         const previous = previousProgressByTask.get(progress.closest(".task").dataset.requestId);
+        const marker = progress.querySelector(".task-progress-step.current");
+        let focusTarget = marker;
         if (previous?.stepID === progress.dataset.currentStepId) {
           progress.scrollLeft = previous.scrollLeft;
-        } else if (progress.classList.contains("is-running")) {
-          const marker = progress.querySelector(".task-progress-step.current");
-          if (marker) {
-            progress.scrollLeft = Math.max(0, marker.offsetLeft + marker.offsetWidth + 8 - progress.clientWidth);
+          if (previous.detailsOpen) {
+            const details = progress.querySelector(".task-progress-details");
+            if (nativeTaskPopover) details.showPopover({ source: marker });
+            else {
+              details.hidden = false;
+              marker.setAttribute("aria-expanded", "true");
+            }
+            if (previous.focusedLink) focusTarget = details.querySelector("a") || marker;
           }
+        } else if (marker) {
+          progress.scrollLeft = Math.max(0, marker.offsetLeft + marker.offsetWidth + 8 - progress.clientWidth);
         }
+        if (previous?.focused) focusTarget?.focus({ preventScroll: true });
       }
       applyTaskIconActivityClasses(listNode, tasks);
       replaceLucideIcons(listNode);
@@ -13643,7 +13692,7 @@
           const button = runtime.querySelector("button");
           const details = runtime.querySelector(".task-runtime-details");
           if (id === focusedRuntimeID) button.focus({ preventScroll: true });
-          if (nativeRuntimePopover) {
+          if (nativeTaskPopover) {
             if (id === openRuntimeID) details.showPopover({ source: button });
             else if (id === focusedRuntimeID) details.hidePopover();
           } else {
@@ -15228,8 +15277,9 @@
         }
       }
       if (event.key === "Escape" && !event.defaultPrevented && (state.taskFullscreenOpen || state.workflowFullscreenTrigger)) {
-        // Let the browser dismiss the runtime popover before closing fullscreen.
-        if (typeof HTMLElement.prototype.showPopover === "function" && document.querySelector(".task-runtime-details:popover-open")) return;
+        // Let the browser dismiss task details before closing fullscreen.
+        if (typeof HTMLElement.prototype.showPopover === "function" &&
+            document.querySelector(".task-runtime-details:popover-open, .task-progress-details:popover-open")) return;
         event.preventDefault();
         closeFullscreen("escape_key");
         return;

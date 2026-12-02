@@ -4666,7 +4666,8 @@ select.prompt-control {
   height: 16px;
 }
 
-.task-runtime-details {
+.task-runtime-details,
+.task-progress-details {
   max-width: min(24rem, calc(100vw - 24px));
   padding: 7px 9px;
   border: 1px solid var(--border);
@@ -4680,7 +4681,8 @@ select.prompt-control {
 }
 
 @supports (position-area: block-start) {
-  .task-runtime-details {
+  .task-runtime-details,
+  .task-progress-details {
     position-area: block-start span-inline-end;
     position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
     justify-self: start;
@@ -4817,6 +4819,28 @@ select.prompt-control {
 
 a.task-progress-step {
   text-decoration: none;
+}
+
+button.task-progress-step {
+  padding: 0;
+  cursor: pointer;
+}
+
+button.task-progress-step:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.task-progress-details a {
+  display: block;
+  margin-top: 4px;
+}
+
+.task-progress-details:not([popover]) {
+  position: sticky;
+  left: 0;
+  width: fit-content;
+  max-width: 100%;
 }
 
 .task-progress-step.has-icon {

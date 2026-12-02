@@ -383,6 +383,11 @@ test('queued and paused tasks keep Stop in both task views', async t => {
   for (const status of ['queued', 'paused']) {
     await page.locator(`#task-list .task[data-request-id="stop-${status}"] .task-stop`).waitFor();
   }
+  const paused = page.locator('#task-list .task[data-request-id="stop-paused"]');
+  const pausedStep = paused.getByRole('button', { name: /current\..*Paused/ });
+  await pausedStep.locator('svg.lucide-pause').waitFor();
+  assert.equal(await paused.locator('.task-progress.is-running').count(), 0);
+  assert.equal(await paused.getByText('Paused', { exact: true }).count(), 0);
   await page.evaluate(() => {
     state.taskPanelView = 'prompt';
     render(state.snapshot, true);
@@ -525,9 +530,12 @@ test('workflow-triggered tasks start with the Workflow icon and keep their task 
   assert.match(await workflowSteps.and(current).getAttribute('title'), /^Agent Run: current\./);
 
   const directSteps = stepsFor('direct-issue');
-  assert.equal(await directSteps.first().getAttribute('href'), issueURL);
   assert.equal(await directSteps.first().getAttribute('aria-current'), 'step');
-  assert.match(await directSteps.first().getAttribute('aria-description'), /^GitHub issue: current\./);
+  assert.match(await directSteps.first().getAttribute('aria-label'), /^GitHub issue: current\./);
+  await directSteps.first().click();
+  const directDetails = page.locator('#task-list .task[data-request-id="direct-issue"] .task-progress-details');
+  assert.equal(await directDetails.getByRole('link', { name: 'Open issue on GitHub.' }).getAttribute('href'), issueURL);
+  await page.keyboard.press('Escape');
   assert.match(await directSteps.nth(1).getAttribute('title'), /^Prepare: upcoming\./);
 
   const reviewSteps = stepsFor('workflow-review');
@@ -767,11 +775,13 @@ test('legacy issue prompts restore task actions and workflow links', async t => 
   await page.reload();
 
   const runningCard = page.locator('#task-list .task[data-request-id="legacy-running"]');
-  const workflowLink = runningCard.locator('.task-progress-step').first();
+  await runningCard.locator('.task-progress-step').first().click();
+  const workflowLink = runningCard.locator('.task-progress-details').getByRole('link', { name: 'Open issue on GitHub.' });
   const actionLink = runningCard.locator('.task-footer').getByRole('link', { name: 'Open issue on GitHub.' });
   for (const link of [workflowLink, actionLink]) {
     assert.equal(await link.getAttribute('href'), 'https://github.com/example/project/issues/17');
   }
+  await page.keyboard.press('Escape');
 
   const chatCard = page.locator('#task-list .task[data-request-id="local-chat-issue-prompt"]');
   await chatCard.locator('.task-progress-step').first().waitFor();
@@ -1208,25 +1218,43 @@ test('Studio shows pending draft verification on the same issue task', async t =
     stream: 'meta', time: refreshed,
     text: `task request_id=issue-run stage=pr_verification status=waiting action=wait_for_reviewed_head_evidence reviewed_head="${head}" pending_checks="Web and browser tests" last_github_refresh="${refreshed}"`,
   });
-  const { page } = await openPage(t, 'current-work', { width: 430, height: 932 }, true, [
-    { ...first, logs: [waitLog('2026-11-26T16:00:00Z')] },
+  const { page } = await openPage(t, 'current-work', { width: 320, height: 844 }, true, [
+    { ...first, status: 'pending', logs: [waitLog('2026-11-26T16:00:00Z')] },
   ]);
   const cards = page.locator('#task-list .task');
   const task = cards.locator('xpath=self::*[@data-task-id="issue-verification"]');
   const progress = task.locator('.task-progress[data-current-step-id="pr_verification"]');
-  await progress.getByRole('img', { name: /Waiting for GitHub checks: Web and browser tests/ }).waitFor();
-  await task.locator('.task-progress.is-running').waitFor();
-  await task.getByRole('button', { name: 'Pause task' }).waitFor();
-  assert.equal(await task.getByRole('button', { name: /^(Force start|Run) task$/ }).count(), 0);
+  const current = progress.getByRole('button', { name: /Waiting for GitHub checks: Web and browser tests/ });
+  const details = progress.locator('.task-progress-details');
+  await current.waitFor();
+  assert.equal(await current.evaluate(marker => {
+    const strip = marker.closest('.task-progress');
+    const bounds = strip.getBoundingClientRect();
+    const step = marker.getBoundingClientRect();
+    return strip.scrollWidth > strip.clientWidth && step.left >= bounds.left && step.right <= bounds.right;
+  }), true, 'the pending current step starts within the scroll strip');
+  assert.equal(await details.isVisible(), false);
   await progress.locator('.current img[src="/static/logos/github.svg"]').waitFor();
-  await progress.getByRole('img', { name: new RegExp(`Reviewed head: ${head}.*Last GitHub refresh: 2026-11-26T16:00:00Z`) }).waitFor();
+  await current.tap();
+  await details.getByText(new RegExp(`Reviewed head: ${head}.*Last GitHub refresh: 2026-11-26T16:00:00Z`)).waitFor();
+  await current.tap();
+  await details.waitFor({ state: 'hidden' });
+  await current.focus();
+  await page.keyboard.press('Enter');
+  await details.waitFor();
 
   const update = changes => page.evaluate(next => {
     const snapshot = { ...state.snapshot, tasks: [next] };
     if (observeTaskSnapshot(snapshot)) render(snapshot);
   }, { ...first, ...changes });
   await update({ logs: [waitLog('2026-11-26T16:00:00Z'), waitLog('2026-11-26T16:00:10Z')] });
-  await progress.getByRole('img', { name: /Last GitHub refresh: 2026-11-26T16:00:10Z/ }).waitFor();
+  await details.getByText(/Last GitHub refresh: 2026-11-26T16:00:10Z/).waitFor();
+  assert.equal(await current.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await details.waitFor({ state: 'hidden' });
+  await task.locator('.task-progress.is-running').waitFor();
+  await task.getByRole('button', { name: 'Pause task' }).waitFor();
+  assert.equal(await task.getByRole('button', { name: /^(Force start|Run) task$/ }).count(), 0);
   assert.equal(await cards.count(), 1);
 
   await update({
@@ -1237,7 +1265,7 @@ test('Studio shows pending draft verification on the same issue task', async t =
   });
   const checks = task.locator('.task-progress[data-current-step-id="checks"]');
   await checks.locator('.current img[src="/static/logos/github.svg"]').waitFor();
-  await checks.getByRole('img', { name: /Waiting for GitHub checks: Build and Go tests.*Last GitHub refresh: 2026-11-26T16:00:20Z/ }).waitFor();
+  await checks.getByRole('button', { name: /Waiting for GitHub checks: Build and Go tests.*Last GitHub refresh: 2026-11-26T16:00:20Z/ }).waitFor();
 
   await update({
     status: 'pending', stage: 'checks', stage_status: 'waiting_workspace',
@@ -1245,7 +1273,10 @@ test('Studio shows pending draft verification on the same issue task', async t =
     controls: { pause: true, stop: true, force_run: true },
     logs: [{ stream: 'meta', time: now, text: 'task status=queued request_id=issue-run reason=disk_space' }],
   });
-  await checks.getByRole('img', { name: /Waiting for workspace disk space/ }).waitFor();
+  const diskWait = checks.getByRole('button', { name: /Waiting for workspace disk space/ });
+  await diskWait.tap();
+  await checks.locator('.task-progress-details').getByText(/Waiting for workspace disk space/).waitFor();
+  await diskWait.tap();
   await task.getByRole('button', { name: 'Force start task' }).waitFor();
   await checks.locator('.current svg.lucide-clock-3').waitFor();
 
@@ -1255,11 +1286,11 @@ test('Studio shows pending draft verification on the same issue task', async t =
     review_policy: { name: 'Default execution', complexity: 'easy', fix_passes: 1 },
     complexity: 'easy',
   });
-  await progress.getByRole('img', { name: /Waiting for Codex Session/ }).waitFor();
+  await progress.getByRole('button', { name: /Waiting for Codex Session/ }).waitFor();
   await progress.locator('.current svg.lucide-clock-3').waitFor();
   await task.getByText('Default execution · Easy reviewer · 1 fix pass').waitFor();
   await task.getByRole('button', { name: 'Task runtime details' }).waitFor();
-  assert.equal(await task.getByText(/Waiting for Codex Session/).count(), 0);
+  assert.equal(await task.getByText(/Waiting for Codex Session/).isVisible(), false);
   assert.equal(await task.getByText('View issue', { exact: true }).count(), 0);
   const issueLink = task.locator('.task-footer').getByRole('link', { name: 'Open issue on GitHub.' });
   assert.equal(await issueLink.getAttribute('href'), first.github_issue_url);
@@ -1270,7 +1301,7 @@ test('Studio shows pending draft verification on the same issue task', async t =
     stage_status: 'start',
   });
   await progress.and(page.locator('.is-running')).waitFor();
-  await progress.getByRole('img', { name: /Agent running/ }).waitFor();
+  await progress.getByRole('button', { name: /Agent running/ }).waitFor();
   assert.equal(await task.getByText(/Waiting for Codex Session/).count(), 0);
   assert.equal(await task.getByText('Agent running', { exact: true }).count(), 0);
 
