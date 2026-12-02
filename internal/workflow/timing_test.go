@@ -248,10 +248,12 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 		name        string
 		tickFirst   bool
 		reloadFirst bool
+		legacy      bool
 	}{
 		{name: "tick before acceptance", tickFirst: true},
 		{name: "acceptance before tick"},
 		{name: "reload before acceptance", reloadFirst: true},
+		{name: "legacy outcome observed before acceptance", tickFirst: true, reloadFirst: true, legacy: true},
 	} {
 		t.Run(sequence.name, func(t *testing.T) {
 			w := definition("delivery")
@@ -260,6 +262,7 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 			acceptedAt := time.Date(2026, 12, 1, 14, 21, 52, 0, time.UTC)
 			handoff := acceptedAt.Add(-12 * time.Second)
 			now := handoff
+			waitStart := handoff
 			e.Now = func() time.Time { return now }
 			var log strings.Builder
 			e.TimingLog = func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) }
@@ -268,15 +271,25 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 				t.Fatal(err)
 			}
 			state.Runs = []Run{{ID: id, RequestID: requestID, Status: "running", Workflow: w}}
+			pending := Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt}
+			if sequence.legacy {
+				// Older workers persisted the pending outcome without CompletedAt.
+				state.Runs[0].Outcome = &pending
+			}
 			if err := e.save(state); err != nil {
 				t.Fatal(err)
 			}
-			if err := e.Complete(id, Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt}); err != nil {
-				t.Fatal(err)
+			if !sequence.legacy {
+				if err := e.Complete(id, pending); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if sequence.tickFirst {
 				now = handoff.Add(5 * time.Second)
 				tick(t, e)
+				if sequence.legacy {
+					waitStart = now
+				}
 			}
 			if sequence.reloadFirst {
 				e = &Engine{Store: e.Store, StatePath: e.StatePath, Enabled: e.Enabled, Allowed: e.Allowed,
@@ -297,15 +310,15 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 				t.Helper()
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
 				if err != nil || len(spans) != wantSpans || spans[0].Attempt != priorAttempt || spans[0].Stage != tasktiming.Checks ||
-					spans[0].StartedAt == nil || !spans[0].StartedAt.Equal(handoff) ||
+					spans[0].StartedAt == nil || !spans[0].StartedAt.Equal(waitStart) ||
 					spans[0].EndedAt == nil || !spans[0].EndedAt.Equal(acceptedAt) ||
-					spans[0].WallMS == nil || *spans[0].WallMS != 12000 ||
+					spans[0].WallMS == nil || *spans[0].WallMS != acceptedAt.Sub(waitStart).Milliseconds() ||
 					spans[1].Stage != tasktiming.Queue || spans[1].Attempt != retryAttempt ||
 					spans[1].StartedAt == nil || !spans[1].StartedAt.Equal(*spans[0].EndedAt) {
 					t.Fatalf("retry did not join prior CI wait: %+v, err = %v\n%s", spans, err, log.String())
 				}
 				if strings.Count(log.String(), "attempt=prior span="+spans[0].ID+" stage=ci_wait started_at="+
-					handoff.Format(time.RFC3339)+" ended_at="+acceptedAt.Format(time.RFC3339)) != 1 {
+					waitStart.Format(time.RFC3339)+" ended_at="+acceptedAt.Format(time.RFC3339)) != 1 {
 					t.Fatalf("prior CI wait finished more than once:\n%s", log.String())
 				}
 				return spans

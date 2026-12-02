@@ -73,7 +73,7 @@ func (e *Engine) updateTimingWait(r *Run, waitEnd time.Time) (closed, opened *ta
 	if stage != "" {
 		var span tasktiming.Span
 		if stage == tasktiming.Checks && prior == nil && r.Status == OutcomeChecksPending && r.Outcome != nil {
-			span = r.pendingChecksWait()
+			span = r.pendingChecksWait(r.UpdatedAt)
 		} else {
 			span = tasktiming.Start(r.timingAttempt(), "wait-"+rand.Text(), stage, r.UpdatedAt)
 		}
@@ -112,8 +112,12 @@ func (e *Engine) AcceptTimingAttempt(id, requestID, attempt string, acceptedAt t
 	})
 }
 
-func (r Run) pendingChecksWait() tasktiming.Span {
+func (r Run) pendingChecksWait(observedAt time.Time) tasktiming.Span {
 	handoff := r.Outcome.CompletedAt
+	if handoff.IsZero() {
+		// Older outcomes have no worker handoff timestamp.
+		handoff = observedAt
+	}
 	// Replay after a failed journal write must close the same span.
 	return tasktiming.Start(r.timingAttempt(), "checks-wait-"+handoff.UTC().Format(time.RFC3339Nano), tasktiming.Checks, handoff)
 }
@@ -124,8 +128,8 @@ func (r *Run) resumeTimingWait(logf tasktiming.Logf, attempt string, acceptedAt 
 	}
 	checksPending := r.Outcome != nil && r.Outcome.Status == OutcomeChecksPending && r.timingAttempt() != attempt
 	if r.TimingWait == nil && checksPending && !r.TimingChecksResumed {
-		// Acceptance can beat the first coordinator tick for this outcome.
-		wait := r.pendingChecksWait()
+		// Acceptance can beat the first tick, leaving legacy outcomes without a known start.
+		wait := r.pendingChecksWait(time.Time{})
 		r.TimingWait = &wait
 	}
 	if r.TimingWait == nil || r.TimingWait.Attempt == attempt {
