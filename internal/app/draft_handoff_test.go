@@ -228,6 +228,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactPolicy            string
 		exactLater             bool
 		exactReviewBlocked     bool
+		recoverReviewEvidence  bool
+		missingReviewEvidence  bool
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
@@ -307,6 +309,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactLater: true, delivery: true},
 		{name: "repair exact bytes when reviewer inspection is blocked", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactReviewBlocked: true, delivery: true},
+		{name: "recover repaired head review from a mistyped Git range", answer: localSuccess, change: true,
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true, recoverReviewEvidence: true},
+		{name: "unavailable review evidence preserves fix budget", answer: localSuccess, change: true, repair: true,
+			delivery: true, largePatch: true, missingReviewEvidence: true, wantExit: ExitCodex},
 		{name: "repair original bytes that conflict with composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
@@ -500,6 +506,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			assignees := []string{"creator"}
 			var savedRequirement string
 			var artifactPath string
+			var evidenceCommandRan, fixPassesExhausted bool
 			liveBase := base
 			var refreshLogged, metadataWaitLogged bool
 			var baseWaits int
@@ -813,6 +820,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						wantRange := fmt.Sprintf("- Local merge-base diff range: %q", base+"..."+api.head)
 						if !strings.Contains(cmd.Stdin, `- Local base branch ref: "refs/remotes/origin/main"`) || !strings.Contains(cmd.Stdin, wantRange) {
 							t.Errorf("draft reviewer did not receive the fetched base ref and commit range %s", wantRange)
+						}
+						if (tc.recoverReviewEvidence && reviewerRuns == 2) || tc.missingReviewEvidence {
+							evidence, available := inspectPreparedReviewPatch(t, ctx, cmd, base, api.head, tc.missingReviewEvidence)
+							evidenceCommandRan = true
+							if !available {
+								return execx.Result{Stdout: `{"status":"blocked","mergeReady":false,"summary":"The complete current-head patch is unavailable.","findings":[]}`}, nil
+							}
+							if !strings.Contains(evidence, "+VERIFIED\n") || strings.Contains(evidence, "+PENDING\n") {
+								t.Fatal("recovered patch must show the verified repair")
+							}
 						}
 						if tc.policyRepair {
 							for _, want := range []string{policyTask, policyReview, "review instructions take precedence over the original task prompt"} {
@@ -1461,6 +1478,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					reviewLatency = line
 				}
 				refreshLogged = refreshLogged || strings.Contains(line, "action=refresh_draft_base")
+				fixPassesExhausted = fixPassesExhausted || strings.Contains(line, "reason=fix_passes_exhausted")
 				metadataWaitLogged = strings.Contains(line, "action=wait_for_base_metadata") || strings.Contains(line, "action=wait_for_review_base_metadata")
 				if strings.Contains(line, "action=wait_for_reviewed_head_evidence") {
 					lastWait = line
@@ -2033,6 +2051,30 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("retained observations = %d, want %d", watchedObservations, wantObservations)
 				}
 			}
+			if tc.missingReviewEvidence {
+				if !evidenceCommandRan || !errors.Is(result.Err, ErrReviewPending) || !strings.Contains(result.Err.Error(), "review inspection blocked") ||
+					fixPassesExhausted || !draft || ready != 0 || verifications != 0 || api.posts != 0 || repairs != 0 ||
+					reviewerRuns != 1 || implementations != 1 || creates != 1 || result.PRURL != prURL || result.ReviewReceipt != nil {
+					t.Fatalf("missing evidence advanced the review or used a fix pass: %+v", result)
+				}
+				if _, err := os.Stat(filepath.Join(h.IssueWorkspaceDir, "review-repair.json")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("blocked review recorded a repair: %v", err)
+				}
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeReviewPending, PRURL: prURL, Reason: result.Err.Error()}); err != nil {
+					t.Fatal(err)
+				}
+				mergeChecksReady = true
+				if err := delivery.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				runs, err := delivery.Runs()
+				if err != nil || len(runs) != 1 || runs[0].Status != "awaiting_review" || runs[0].ID != activation.ID ||
+					runs[0].RequestID != taskID || runs[0].PRURL != prURL || runs[0].ReviewPolicy().ReviewCycles != 1 ||
+					dispatches != 1 || merges != 0 || mergeReceipts != 0 || !draft || ready != 0 {
+					t.Fatalf("blocked review must retain the same gated task and draft: runs=%+v, err=%v", runs, err)
+				}
+				return
+			}
 			if !tc.change || tc.wantExit == ExitCodex {
 				if creates != 0 || accepted || git(remote, "rev-parse", branch) != base || result.NoChanges != !tc.change {
 					t.Fatalf("unaccepted work was published or no-change result lost: %+v", result)
@@ -2295,6 +2337,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("exhausted repair left its draft or ran more work: repairs=%d, reviews=%d, draft=%t, result=%+v", repairs, reviewerRuns, draft, result)
 				}
 				return
+			}
+			if tc.recoverReviewEvidence && (!evidenceCommandRan || fixPassesExhausted || result.ReviewReceipt == nil || !result.ReviewReceipt.Clean()) {
+				t.Fatalf("expected successful patch recovery and a clean confirmation review: %+v", result)
 			}
 			if tc.watchOutages == 1 && (watchReads != 2 || waits != 1) {
 				t.Fatalf("watch reads = %d, waits = %d, want 2 reads and 1 wait", watchReads, waits)
@@ -2737,6 +2782,56 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func inspectPreparedReviewPatch(t *testing.T, ctx context.Context, reviewer execx.Command, base, head string, unavailable bool) (string, bool) {
+	t.Helper()
+	_, block, found := strings.Cut(reviewer.Stdin, "Read-only patch command:\n```sh\n")
+	command, _, closed := strings.Cut(block, "\n```")
+	if !found || !closed || command == "" {
+		t.Fatal("review prompt omitted a copyable patch command")
+	}
+	runner := execx.OSRunner{}
+	// Mistype a single digit as the reviewer did, leaving the actual commits intact.
+	digit := "0"
+	if base[0] == '0' {
+		digit = "1"
+	}
+	probe := gitCommand(reviewer.Dir, "diff", digit+base[1:]+"..."+head)
+	probe.Env = append(os.Environ(), "LC_ALL=C")
+	if res, err := runner.Run(ctx, probe); err == nil || !strings.Contains(res.Stderr, "Invalid symmetric difference expression") {
+		t.Fatalf("mistyped Git probe did not fail as expected: %v, %s", err, res.Stderr)
+	}
+	correct := reviewDiffPatchCommand(reviewer.Dir, base, head)
+	correct.Args = append(correct.Args, "--no-textconv", "--binary", "--no-color")
+	if unavailable {
+		// Model loss of both the artifact and the reviewer's access to Git objects.
+		if strings.Contains(reviewer.Stdin, "Complete prepared patch:") {
+			t.Fatal("unavailable-evidence case requires artifact-only evidence")
+		}
+		_, ref, _ := strings.Cut(reviewer.Stdin, "Read the complete patch in the read-only file ")
+		quotedPath, _, _ := strings.Cut(ref, ". Read it")
+		path, err := strconv.Unquote(quotedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		correct.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+t.TempDir())
+	}
+	recovered, readErr := runner.Run(ctx, execx.Command{Name: "sh", Dir: reviewer.Dir, Args: []string{"-c", command}})
+	expected, gitErr := runner.Run(ctx, correct)
+	if unavailable {
+		if readErr == nil || gitErr == nil {
+			t.Fatalf("inspection should lack both sources: read error=%v, git error=%v", readErr, gitErr)
+		}
+		return "", false
+	}
+	if readErr != nil || gitErr != nil || recovered.Stdout != expected.Stdout {
+		t.Fatalf("copyable command did not recover the complete current-head patch: read error=%v, git error=%v", readErr, gitErr)
+	}
+	return recovered.Stdout, true
 }
 
 // The app fixture owns the scripted GitHub and workflow state. The web test
