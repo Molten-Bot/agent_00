@@ -34,6 +34,8 @@ func checkLocalIssueOwnership(ctx context.Context, run config.Config, requestID 
 	if verify == nil {
 		return localTaskOutcome{}
 	}
+	// Ownership verification is active work after admission.
+	logf("task request_id=%s task_state=running", requestID)
 	err := verify(ctx, run)
 	if err == nil {
 		return localTaskOutcome{}
