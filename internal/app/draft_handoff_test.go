@@ -135,6 +135,8 @@ func TestPrepareDraftReviewPatchBoundsArtifact(t *testing.T) {
 	}
 }
 
+const draftHandoffWorkspaceID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
 func TestClaimedIssueDraftHandoff(t *testing.T) {
 	t.Run("labeled issue batch reaches workers in priority order", testLabeledIssueBatchAdmission)
 
@@ -1009,7 +1011,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{}, errors.New("reviewer unavailable during verification retry")
 						}
 						if tc.reviewContention {
-							if !workspaceHeld || cmd.Dir != filepath.Join(root, "issue-workspace", "repo") ||
+							if !workspaceHeld || cmd.Dir != filepath.Join(root, draftHandoffWorkspaceID, "repo") ||
 								!strings.Contains(cmd.Stdin, "+implemented\n") ||
 								!strings.Contains(cmd.Stdin, "Inspect nearby code and tests only as needed") ||
 								strings.Contains(cmd.Stdin, "Existing pull request discussion:\n") ||
@@ -1988,7 +1990,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			})
 			h.SaveWorkflowPRResume = func(url string) error { savedResume = url; return nil }
-			h.Workspace = workspace.Manager{Root: root, NewGUID: func() string { return "issue-workspace" }}
+			h.Workspace = workspace.Manager{Root: root, NewGUID: func() string { return draftHandoffWorkspaceID }}
 			if tc.queued {
 				h.IssuePRVerification = requirement
 				savedRequirement = requirement
@@ -2043,16 +2045,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var activation workflow.Run
 			var terminalDelivery workflow.Run
 			var confirmedMerge struct {
-				Run    workflow.Run
-				PR     workflow.Item
-				ByApp  bool
-				Timing string
+				Run            workflow.Run
+				PR             workflow.Item
+				ByApp          bool
+				Timing         string
+				WorkspaceID    string
+				ReviewJournals map[string][]byte
 			}
 			var dispatches, mergeReceipts int
 			receiptWriteErr := errors.New("temporary issue claim write failure")
 			if tc.delivery {
 				h.ResumeIssueWorkspace = true
-				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
+				h.IssueWorkspaceDir = filepath.Join(root, draftHandoffWorkspaceID)
 				passes := 10
 				if tc.repair || tc.guideFinding || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry || tc.retryWithoutCheckout {
 					passes = 1
@@ -3280,6 +3284,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if *draftHandoffTimingOutput != "" {
 						confirmedMerge.Timing = timing.String()
+						confirmedMerge.WorkspaceID = draftHandoffWorkspaceID
+						confirmedMerge.ReviewJournals = make(map[string][]byte)
+						journals, err := filepath.Glob(filepath.Join(h.IssueWorkspaceDir, "review-*.json"))
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, path := range journals {
+							data, err := os.ReadFile(path)
+							if err != nil {
+								t.Fatal(err)
+							}
+							confirmedMerge.ReviewJournals[filepath.Base(path)] = data
+						}
 						body, err := json.Marshal(confirmedMerge)
 						if err != nil {
 							t.Fatal(err)
@@ -3633,7 +3650,7 @@ func (c *draftReviewContention) acquire(ctx context.Context, taskID string) erro
 	disk := c.disk
 	disk.Review = IsReviewContinuation(ctx)
 	if disk.Review {
-		disk.ExistingDir = filepath.Join(disk.Workspace.Root, "issue-workspace")
+		disk.ExistingDir = filepath.Join(disk.Workspace.Root, draftHandoffWorkspaceID)
 	}
 	_, release, err := c.scheduler.AcquireWorkspace(c.ctx, taskID, disk, false)
 	c.release = release
