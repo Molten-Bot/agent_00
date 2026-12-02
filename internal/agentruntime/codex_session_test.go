@@ -355,10 +355,26 @@ func TestSignedInHomesKeepsPrimaryUntilExtraLogin(t *testing.T) {
 	writeAuth(`{}`)
 	expectHome(primary)
 	writeAuth(`{"tokens":{"refresh_token":"extra"}}`)
+	configPath := filepath.Join(extra, "config.toml")
+	if err := os.Mkdir(configPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	expectHome(primary)
+	session, err := AcquireSignedInSession(t.Context(), primary, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Release()
+	if session.Home() != primary {
+		t.Fatalf("leased %s, want %s", session.Home(), primary)
+	}
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
 	writeStore := func(store string) {
 		t.Helper()
 		config := fmt.Sprintf("cli_auth_credentials_store = %q", store)
-		if err := os.WriteFile(filepath.Join(extra, "config.toml"), []byte(config), 0600); err != nil {
+		if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

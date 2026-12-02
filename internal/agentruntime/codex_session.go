@@ -208,6 +208,9 @@ func signedInHomes(primary string) ([]string, bool, error) {
 		}
 		fileBacked, err := codexUsesFileCredentials(home)
 		if err != nil {
+			if home != primary {
+				continue
+			}
 			return nil, true, err
 		}
 		if !fileBacked {
