@@ -1218,7 +1218,8 @@ verifyReviewedMergeability:
 		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
 			// start new required checks without changing the reviewed head.
-			_, err = h.waitForDraftVerificationEvidence(ctx, *repo)
+			repo.ReviewReceipt.DraftCheckNames = evidence.checkNames
+			evidence, err = h.waitForDraftVerificationEvidence(ctx, *repo)
 		}
 		if err == nil {
 			err = h.confirmDraftPatchCommits(reviewCtx, *repo)
@@ -1242,6 +1243,7 @@ verifyReviewedMergeability:
 			}
 			return ExitPR, "pr_verification", err
 		}
+		repo.ReviewReceipt.DraftCheckNames = evidence.checkNames
 		repo.ReviewReceipt.Base = repo.ReviewedPatch.commits.Base
 		repo.ReviewReceipt.BaseBranch = repo.BaseBranch
 		h.logf("stage=pr_verification status=ok")
@@ -1550,16 +1552,22 @@ func (h Harness) checkPublishedPullRequest(
 	repo.ReviewChecks = reviewCheckTiming{}
 	preserveIssueTitle := cfg.GitHubIssue != nil
 	var checkHead string
+	reconcileEmptyWatch := false
 	// A watch follows a PR number, so bracket its result with reads of the
 	// published commit. Review only starts once checks are tied to that head.
 	if repo.IssueClaimBranch {
 		defer func() {
 			if resultErr == nil && !repo.PRAlreadyMerged {
 				repo.ReviewChecks = reviewCheckTiming{head: checkHead, observedAt: h.Now()}
-				if err := h.confirmHeadChecks(ctx, repo, checkHead, false); err != nil {
+				if err := h.confirmHeadChecks(ctx, repo, checkHead, false, reconcileEmptyWatch); err != nil {
 					exitCode, stage, resultErr = ExitPR, "checks", err
-				} else if previousChecks.head == checkHead && !previousChecks.observedAt.Before(repo.ReviewChecks.greenAt) {
-					repo.ReviewChecks.observedAt = previousChecks.observedAt
+				} else {
+					if reconcileEmptyWatch {
+						h.logf("stage=checks status=ok reason=reconciled_head_checks pr_url=%s", repo.PRURL)
+					}
+					if previousChecks.head == checkHead && !previousChecks.observedAt.Before(repo.ReviewChecks.greenAt) {
+						repo.ReviewChecks.observedAt = previousChecks.observedAt
+					}
 				}
 			}
 			if errors.Is(resultErr, githubutil.ErrReviewInterrupted) {
@@ -1620,6 +1628,21 @@ checkHeadAttempt:
 		)
 		noReportBudget := maxPRChecksNoReportRetries * prChecksNoReportRetryDelay
 		var fallbackHead string
+		commitChecksPending := false
+		finishWithCommitChecks := func() (int, string, error) {
+			if repo.IssueClaimBranch {
+				reconcileEmptyWatch = true
+				return ExitSuccess, "", nil
+			}
+			if err := h.confirmHeadChecks(ctx, repo, fallbackHead, false, true); err != nil {
+				if errors.Is(err, githubutil.ErrReviewInterrupted) {
+					h.recordObservedMerge(repo)
+					return ExitSuccess, "", nil
+				}
+				return ExitPR, "checks", err
+			}
+			return ExitSuccess, "", nil
+		}
 		// Check propagation and execution share one timing sample for this head.
 		poll := newCheckPoll("checks", repo.PRURL)
 		if repo.IssueClaimBranch {
@@ -1656,7 +1679,7 @@ checkHeadAttempt:
 				)
 				return ExitSuccess, "", nil
 			}
-			if !errors.Is(checkErr, errPRChecksWatchTimeout) && isNoRequiredChecksReported(checkRes, checkErr) {
+			if !commitChecksPending && !errors.Is(checkErr, errPRChecksWatchTimeout) && isNoRequiredChecksReported(checkRes, checkErr) {
 				h.logf(
 					"stage=checks status=fallback reason=no_required_checks repo=%s repo_dir=%s pr_url=%s attempt=%d",
 					repo.URL,
@@ -1762,6 +1785,9 @@ checkHeadAttempt:
 						checkSummary = timedOutChecksSummary
 					}
 					if timedOutChecksPassing {
+						if commitChecksPending {
+							return finishWithCommitChecks()
+						}
 						h.logf("stage=checks status=ok reason=watch_timeout repo=%s repo_dir=%s pr_url=%s attempt=%d", repo.URL, repo.RelDir, repo.PRURL, attempt+1)
 						return ExitSuccess, "", nil
 					}
@@ -1773,6 +1799,9 @@ checkHeadAttempt:
 				return ExitPR, "checks", checkErr
 			}
 			if checkErr == nil {
+				if commitChecksPending {
+					return finishWithCommitChecks()
+				}
 				h.logf("stage=checks status=ok repo=%s repo_dir=%s pr_url=%s attempt=%d", repo.URL, repo.RelDir, repo.PRURL, attempt+1)
 				return ExitSuccess, "", nil
 			}
@@ -1786,6 +1815,9 @@ checkHeadAttempt:
 						checkSummary = latestSummary
 					}
 					if reconciled {
+						if commitChecksPending {
+							return finishWithCommitChecks()
+						}
 						h.logf(
 							"stage=checks status=ok reason=latest_snapshot repo=%s repo_dir=%s pr_url=%s attempt=%d",
 							repo.URL,
@@ -1809,7 +1841,8 @@ checkHeadAttempt:
 					)
 				}
 			}
-			noChecksReported := !confirmedFailure && isNoChecksReported(checkRes, checkErr)
+			noChecksReported := !confirmedFailure && (isNoChecksReported(checkRes, checkErr) ||
+				commitChecksPending && isNoRequiredChecksReported(checkRes, checkErr))
 			if noChecksReported && h.IssueChecksPRURL == repo.PRURL && repo.IssueClaimBranch {
 				bucket, summary, err := h.readWorkflowDispatchResult(ctx, *repo, checkHead)
 				if err != nil {
@@ -1858,7 +1891,8 @@ checkHeadAttempt:
 				}
 			}
 			// Give native checks one polling interval to register before
-			// requesting a paced fallback write.
+			// requesting a paced fallback write. The write preflight
+			// checks the exact-head inventory when the rollup is empty.
 			if noChecksReported && noReportRetry == 1 && fallbackHead != "" &&
 				(repo.PRURL != lastFallbackPR || fallbackHead != lastFallbackHead) {
 				lastFallbackPR, lastFallbackHead = repo.PRURL, fallbackHead
@@ -1872,6 +1906,10 @@ checkHeadAttempt:
 				)
 				dispatchErr := h.dispatchMissingChecks(ctx, *repo, fallbackHead)
 				switch {
+				case errors.Is(dispatchErr, errCommitChecksPending):
+					commitChecksPending = true
+				case errors.Is(dispatchErr, errCommitChecksReported):
+					return finishWithCommitChecks()
 				case errors.Is(dispatchErr, errWorkflowDispatchNotNeeded):
 					h.logf("stage=checks status=skip action=workflow_dispatch reason=checks_reported pr_url=%s", repo.PRURL)
 					continue
@@ -1900,6 +1938,9 @@ checkHeadAttempt:
 						attempt+1,
 					)
 				}
+			}
+			if noChecksReported && noReportBudget <= 0 && commitChecksPending {
+				return finishWithCommitChecks()
 			}
 			if noChecksReported && noReportBudget <= 0 {
 				if noRequired, noRequiredSummary, requiredErr := h.reconcileNoChecksWithRequiredStatusChecks(ctx, *repo); requiredErr == nil {
@@ -1961,7 +2002,13 @@ checkHeadAttempt:
 				if repo.IssueClaimBranch && !confirmedFailure {
 					snapshot, _ := latestCheckSnapshotFromText(checkRes.Stdout)
 					if !snapshot.HasFailures {
-						if noChecksReported || strings.Contains(checkErr.Error(), "exit status 8") {
+						if noChecksReported {
+							// The deferred gate must find passing evidence when
+							// neither the watch nor its fallbacks found results.
+							reconcileEmptyWatch = true
+							return ExitSuccess, "", nil
+						}
+						if strings.Contains(checkErr.Error(), "exit status 8") {
 							return ExitPR, "checks", fmt.Errorf("%w: current check results are pending or missing", ErrChecksUnavailable)
 						}
 						return ExitPR, "checks", commandErrorWithDetails("read PR checks", checkErr, checkRes, maxGitErrorDetailChars)
@@ -11087,7 +11134,7 @@ func (h Harness) reconcileNoChecksWithRequiredStatusChecks(ctx context.Context, 
 		return false, "", nil
 	}
 
-	names, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, targetRepo, baseBranch, false, false)
+	names, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, targetRepo, baseBranch, false)
 	if err != nil {
 		return false, "", err
 	}
@@ -11097,7 +11144,7 @@ func (h Harness) reconcileNoChecksWithRequiredStatusChecks(ctx context.Context, 
 	return false, strings.Join(names, "\n"), nil
 }
 
-func (h Harness) configuredRequiredStatusChecks(ctx context.Context, repoDir, targetRepo, baseBranch string, sanitized, requireEvidence bool) ([]string, error) {
+func (h Harness) configuredRequiredStatusChecks(ctx context.Context, repoDir, targetRepo, baseBranch string, sanitized bool) ([]string, error) {
 	cmd := requiredStatusChecksCommand(repoDir, targetRepo, baseBranch)
 	if sanitized {
 		cmd = commandWithoutGitHubTokenEnv(cmd)
@@ -11106,21 +11153,11 @@ func (h Harness) configuredRequiredStatusChecks(ctx context.Context, repoDir, ta
 	if errors.Is(err, ErrChecksUnavailable) {
 		return nil, err
 	}
-	if err != nil && requireEvidence {
-		// A generic 404 can also hide branch protection from this credential.
-		if explicitNoRequiredStatusChecks(requiredStatusChecksErrorText(res, err)) {
-			return nil, nil
-		}
-		return nil, err
-	}
 	if isRequiredStatusChecksNotConfigured(res, err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	if requireEvidence && strings.TrimSpace(res.Stdout) == "" {
-		return nil, fmt.Errorf("missing branch protection check configuration")
 	}
 	return parseRequiredStatusCheckNames(res.Stdout)
 }

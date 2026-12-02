@@ -263,6 +263,8 @@ func TestRunFallsBackToNoChecksWorkflowDispatchWhenRecreateStateLookupFails(t *t
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
 		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
+		emptyCommitCheckReads(repoDir, "acme/repo", "abcdef123456")[0],
+		emptyCommitCheckReads(repoDir, "acme/repo", "abcdef123456")[1],
 		{cmd: workflowDispatchCommand(repoDir, branch)},
 		{cmd: prChecksCommand(repoDir, prURL)},
 	}}
@@ -322,6 +324,8 @@ func TestRunFallsBackToNoChecksWorkflowDispatchWhenRecreateStateDecodeFails(t *t
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stderr: noChecks}, err: errors.New("checks unavailable")},
 		{cmd: prStateViewCommand(repoDir, prURL, "id"), res: execx.Result{Stdout: fallbackPRStateJSON(branch, "abcdef123456")}},
 		{cmd: fallbackCheckRollupCommand(repoDir), res: execx.Result{Stdout: checkRollupPageJSON(branch, "abcdef123456", "abcdef123456", "[]", false, "")}},
+		emptyCommitCheckReads(repoDir, "acme/repo", "abcdef123456")[0],
+		emptyCommitCheckReads(repoDir, "acme/repo", "abcdef123456")[1],
 		{cmd: workflowDispatchCommand(repoDir, branch)},
 		{cmd: prChecksCommand(repoDir, prURL)},
 	}}

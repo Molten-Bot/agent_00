@@ -48,6 +48,9 @@ type ReviewReceipt struct {
 	ReviewNodeID string          `json:"reviewNodeId,omitempty"`
 	URL          string          `json:"url"`
 
+	// DraftCheckNames records CI contexts verified on Head before readiness.
+	DraftCheckNames []string `json:"draftCheckNames,omitempty"`
+
 	// VerifiedThreads maps each approved thread ID to its original finding fingerprint.
 	VerifiedThreads map[string]string `json:"verifiedThreads,omitempty"`
 }

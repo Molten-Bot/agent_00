@@ -158,6 +158,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
 		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
 		oneLineTask  = "Create work.txt containing a single line with the literal word `JSON` followed by LF."
+		greenCI      = `{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}`
+		greenBrowser = `{"id":"CR_browser","name":"Web and browser tests","conclusion":"SUCCESS","isRequired":true}`
 		sequenceTask = "Create work.txt with exactly PENDING and LF. Then replace ./work.txt with exactly VERIFIED and LF."
 		taskExtra    = "Keep this change focused."
 		reviewExtra  = "Verify tests."
@@ -202,10 +204,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		evidenceOutage         bool
 		checkRollups           []string
 		checkRuns              string
+		staleCheckRunStatus    string
 		commitStatuses         string
 		requiredChecks         string
 		ruleset                string
 		wantChecksPending      bool
+		wrongCheckApp          bool
 		checksFail             bool
 		filesPartial           bool
 		filesTruncated         bool
@@ -258,6 +262,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		reviewContention       bool
 		noCI                   bool
 		lateCI                 bool
+		missingRollup          bool
+		removedCheck           bool
+		hiddenFailedCheck      bool
+		sameNameFailedCheck    bool
 		fallbackCI             string
 		operatorMerge          bool
 		mergedDuringEvidence   bool
@@ -302,9 +310,25 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantEvidenceError: "unnamed check result for the current draft head"},
 		{name: "verify standard handoff with no configured checks", answer: "Draft handoff: " + draftHandoffStandard, change: true, checkRollups: []string{"[]"}},
 		{name: "configured check has not reported", answer: localSuccess, change: true, checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR,
-			wantEvidenceError: "missing result for configured draft check"},
+			wantEvidenceError: `required check "CI" is missing`},
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
+		{name: "deliver repaired head with missing check rollups", answer: localSuccess, change: true, repair: true, delivery: true,
+			missingRollup: true, policyRepair: true, requiredChecks: `{"checks":[{"context":"CI","app_id":15368}]}`},
+		{name: "removed requirement never reported on the reviewed head", answer: localSuccess, change: true, removedCheck: true,
+			checkRollups: []string{"[]", "[]"}},
+		{name: "required check omission also hides a failed optional run", answer: localSuccess, change: true, hiddenFailedCheck: true,
+			checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR,
+			wantEvidenceError: `commit check "lint" has not passed`},
+		{name: "paginated rollup omits a failed run with the same name", answer: localSuccess, change: true,
+			hiddenFailedCheck: true, sameNameFailedCheck: true, checkRollups: []string{"[]", "[]"},
+			requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR, wantEvidenceError: `commit check "CI" has not passed`},
+		{name: "both rollups omit a failed run with the same name", answer: localSuccess, change: true,
+			hiddenFailedCheck: true, sameNameFailedCheck: true, checkRollups: []string{`[{"name":"CI","conclusion":"SUCCESS"}]`},
+			requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR, wantEvidenceError: `commit check "CI" has not passed`},
+		{name: "green draft check comes from an optional app", answer: localSuccess, change: true,
+			requiredChecks: `{"checks":[{"context":"CI","app_id":15368}]}`, wrongCheckApp: true,
+			wantExit: ExitPR, wantChecksPending: true, wantEvidenceError: `required check "CI" is missing or from a different GitHub App`},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
 		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -322,6 +346,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
 		{name: "deliver after create recovers an existing ready PR", answer: localSuccess, change: true, delivery: true, recoverReadyPR: true},
 		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
+		{name: "hidden pending run continues the checks watch", answer: localSuccess, change: true, delivery: true, fallbackCI: "pending"},
 		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
 		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
@@ -438,10 +463,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "successful partial rollup omits previously observed check", answer: localSuccess, change: true, pendingChecks: 1, wantExit: ExitPR, wantChecksPending: true,
 			checkRollups: []string{`[{"name":"CI","conclusion":"SUCCESS"},{"context":"lint","state":"PENDING"}]`, `[{"name":"CI","conclusion":"SUCCESS"}]`}},
 		{name: "successful partial rollup omits optional check run", answer: localSuccess, change: true, wantExit: ExitPR, wantChecksPending: true,
-			checkRuns: `{"check_runs":[{"name":"CI"}]} {"check_runs":[{"name":"lint"}]}`},
+			checkRuns: `{"check_runs":[{"name":"CI","status":"completed","conclusion":"success"}]} {"check_runs":[{"name":"lint","status":"completed","conclusion":"success"}]}`},
+		{name: "optional stale green PR check hides a failed run", answer: localSuccess, change: true, wantExit: ExitPR, wantChecksPending: true,
+			staleCheckRunStatus: `"status":"completed","conclusion":"failure"`, wantEvidenceError: `commit check "lint" has not passed`,
+			checkRollups: []string{`[{"name":"lint","conclusion":"SUCCESS"}]`}},
+		{name: "optional stale green PR check hides a pending run", answer: localSuccess, change: true, wantExit: ExitPR, wantChecksPending: true,
+			staleCheckRunStatus: `"status":"in_progress"`, wantEvidenceError: `commit check "lint" has not passed`,
+			checkRollups: []string{`[{"name":"lint","conclusion":"SUCCESS"}]`}},
 		{name: "optional commit status appears after partial rollup", answer: localSuccess, change: true, pendingChecks: 1,
-			commitStatuses: `{"statuses":[{"context":"lint"}]}`,
+			commitStatuses: "success",
 			checkRollups:   []string{`[{"name":"CI","conclusion":"SUCCESS"}]`, `[{"name":"CI","conclusion":"SUCCESS"},{"context":"lint","state":"SUCCESS"}]`}},
+		{name: "optional stale green PR status hides commit failure", answer: localSuccess, change: true, wantExit: ExitPR, wantChecksPending: true,
+			commitStatuses: "failure", checkRollups: []string{`[{"name":"CI","conclusion":"SUCCESS"},{"context":"lint","state":"SUCCESS"}]`}},
+		{name: "optional stale green PR status hides pending commit status", answer: localSuccess, change: true, wantExit: ExitPR, wantChecksPending: true,
+			commitStatuses: "pending", checkRollups: []string{`[{"name":"CI","conclusion":"SUCCESS"},{"context":"lint","state":"SUCCESS"}]`}},
 		{name: "required status context appears after partial rollup", answer: localSuccess, change: true, pendingChecks: 1,
 			requiredChecks: `{"contexts":["CI","lint"]}`,
 			checkRollups:   []string{`[{"name":"CI","conclusion":"SUCCESS"}]`, `[{"name":"CI","conclusion":"SUCCESS"},{"context":"lint","state":"SUCCESS"}]`}},
@@ -535,6 +570,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
+			var alternateReads, initialEmptyWatches, missingRollupDispatches int
 			var publicationDraftWrites int
 			var createStarted time.Time
 			var publicationReported bool
@@ -891,7 +927,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							strings.Contains(cmd.Stdin, "AGENTS.md") || strings.Contains(cmd.Stdin, "Backpressure") {
 							t.Error("verification prompt must be self-contained and forbid live lookups")
 						}
-						if tc.requiredChecks == `{"contexts":["CI"]}` && !strings.Contains(cmd.Stdin, "Configured CI check names:\n[\"CI\"]") {
+						if (tc.requiredChecks == `{"contexts":["CI"]}` || tc.removedCheck) && !strings.Contains(cmd.Stdin, "Configured CI check names:\n[\"CI\"]") {
 							t.Error("verification prompt omitted configured CI checks")
 						}
 						if slices.Equal(tc.checkRollups, []string{"[]"}) && !strings.Contains(cmd.Stdin, "Configured CI check names:\n[]") {
@@ -1468,6 +1504,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case args == "api repos/acme/repo/branches/main --jq .protected":
 						return execx.Result{Stdout: "false"}, nil
 					case args == "api repos/acme/repo/branches/main/protection/required_status_checks":
+						if tc.removedCheck && evidenceReads == 1 {
+							return execx.Result{Stdout: `{"contexts":["CI","lint"]}`}, nil
+						}
+						if tc.removedCheck {
+							return execx.Result{Stdout: `{"contexts":["CI"]}`}, nil
+						}
 						if failedFallbackRun {
 							return execx.Result{Stdout: `{"contexts":["CI"]}`}, nil
 						}
@@ -1489,12 +1531,43 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: tc.requiredChecks}, nil
 						}
 						return execx.Result{Stderr: "Branch not protected"}, errors.New("exit status 1")
-					case args == "api --paginate repos/acme/repo/rules/branches/main?per_page=100":
+					case args == "api --paginate repos/acme/repo/rules/branches/main?per_page=100" || args == "api repos/acme/repo/rules/branches/main?per_page=100":
 						if tc.ruleset != "" && api.posts > 0 {
 							return execx.Result{Stdout: tc.ruleset}, nil
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
+						if tc.missingRollup && (api.posts == 0 || evidenceReads > 0 || verifications > 0) ||
+							tc.wantEvidenceError == `required check "CI" is missing` && api.posts > 0 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
+						}
+						if tc.wrongCheckApp && api.posts > 0 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								`[{"id":"CR_optional","name":"CI","conclusion":"SUCCESS","isRequired":false,"checkSuite":{"app":{"databaseId":777}}}]`, false, "")}, nil
+						}
+						if tc.earlyReady && api.posts > 0 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								"["+greenCI+","+greenBrowser+"]", false, "")}, nil
+						}
+						if tc.pendingChecks == 1 && tc.requiredChecks == `{"contexts":["CI","lint"]}` && evidenceReads > 1 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								"["+greenCI+`,{"context":"lint","state":"SUCCESS","isRequired":true}]`, false, "")}, nil
+						}
+						if tc.commitStatuses != "" && evidenceReads > 1 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								"["+greenCI+`,{"context":"lint","state":"SUCCESS"}]`, false, "")}, nil
+						}
+						if tc.sameNameFailedCheck && api.posts > 0 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								`[{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}]`, false, "")}, nil
+						}
+						if tc.staleCheckRunStatus != "" && api.posts > 0 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								`[{"id":"CR_old","name":"lint","conclusion":"SUCCESS"}]`, false, "")}, nil
+						}
+						if tc.lateCI && api.posts > 0 && !mergeChecksReady && cmd.Dir == "" {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
+						}
 						if tc.checkAuthOutage != "" && cmd.Dir == "" && staleAuthRecoveryChecks {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, headBeforeRepair,
 								`[{"name":"CI","conclusion":"SUCCESS","isRequired":true}]`, false, "")}, nil
@@ -1523,6 +1596,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							checks := fmt.Sprintf(`[{"name":"CI","conclusion":"SUCCESS","isRequired":true,"completedAt":%q}]`, greenAt.Format(time.RFC3339))
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, checks, false, "")}, nil
 						}
+						if tc.fallbackCI == "pending" && watchReads > 2 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
+								`[{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}]`, false, "")}, nil
+						}
 						if tc.fallbackCI != "" && watchReads == 2 {
 							fallbackRechecks++
 							if workspaceHeld || time.Since(pacedAt) < 8*time.Second || api.head != fallbackHead {
@@ -1542,22 +1619,84 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.noCI {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
 						}
-						return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, `[{"name":"CI","conclusion":"SUCCESS","isRequired":true}]`, false, "")}, nil
+						return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "["+greenCI+"]", false, "")}, nil
+					case args == "api repos/acme/repo/commits/"+api.head+"/check-runs?per_page=100&page=1":
+						alternateReads++
+						if tc.fallbackCI == "pending" {
+							if watchReads == 2 {
+								return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":%q,"status":"in_progress","pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`, api.head, api.head)}, nil
+							}
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success"}]}`, api.head)}, nil
+						}
+						if tc.staleCheckRunStatus != "" && api.posts > 0 {
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":1,"node_id":"CR_new","name":"lint","head_sha":%q,%s}]}`,
+								api.head, tc.staleCheckRunStatus)}, nil
+						}
+						if tc.wrongCheckApp {
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":1,"node_id":"CR_optional","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":777},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`, api.head, api.head)}, nil
+						}
+						if tc.hiddenFailedCheck {
+							name := "lint"
+							if tc.sameNameFailedCheck {
+								name = "CI"
+							}
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":2,"check_runs":[
+								{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]},
+								{"id":2,"node_id":"CR_failed","name":%q,"head_sha":%q,"status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`,
+								api.head, api.head, name, api.head, api.head)}, nil
+						}
+						if tc.missingRollup && (api.posts == 0 || draft || mergeChecksReady) ||
+							api.posts > 0 && !tc.noCI && tc.wantEvidenceError != `required check "CI" is missing` {
+							passingRun := func(id int, nodeID, name string) string {
+								return fmt.Sprintf(`{"id":%d,"node_id":%q,"name":%q,"head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}`,
+									id, nodeID, name, api.head, api.head)
+							}
+							runs := []string{passingRun(1, "CR_green", "CI")}
+							if tc.earlyReady && api.posts > 0 {
+								runs = append(runs, passingRun(2, "CR_browser", "Web and browser tests"))
+							}
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, len(runs), strings.Join(runs, ","))}, nil
+						}
+						return execx.Result{Stdout: `{"total_count":0,"check_runs":[]}`}, nil
+					case args == "api repos/acme/repo/commits/"+api.head+"/status?per_page=100&page=1":
+						commitStatus := tc.commitStatuses
+						if tc.pendingChecks == 1 && tc.requiredChecks == `{"contexts":["CI","lint"]}` {
+							commitStatus = "success"
+						}
+						if commitStatus != "" {
+							return execx.Result{Stdout: fmt.Sprintf(`{"sha":%q,"total_count":1,"statuses":[{"context":"lint","state":%q}]}`, api.head, commitStatus)}, nil
+						}
+						return execx.Result{Stdout: fmt.Sprintf(`{"sha":%q,"total_count":0,"statuses":[]}`, api.head)}, nil
+					case args == "api repos/acme/repo/commits/"+api.head+"/status?per_page=1":
+						return execx.Result{Stdout: fmt.Sprintf(`{"sha":%q,"total_count":0,"statuses":[]}`, api.head)}, nil
 					case args == "api --paginate repos/acme/repo/commits/"+api.head+"/check-runs?per_page=100":
+						if tc.missingRollup {
+							t.Fatal("known missing draft check must use the paginated PR rollup before commit names")
+						}
+						if tc.hiddenFailedCheck {
+							if tc.sameNameFailedCheck {
+								return execx.Result{Stdout: `{"check_runs":[{"name":"CI"},{"name":"CI"}]}`}, nil
+							}
+							return execx.Result{Stdout: `{"check_runs":[{"name":"CI"},{"name":"lint"}]}`}, nil
+						}
 						if tc.checkRuns != "" {
 							return execx.Result{Stdout: tc.checkRuns}, nil
 						}
-						return execx.Result{Stdout: `{"check_runs":[]}`}, nil
-					case args == "api --paginate repos/acme/repo/commits/"+api.head+"/status?per_page=100":
-						if tc.commitStatuses != "" {
-							return execx.Result{Stdout: tc.commitStatuses}, nil
+						if tc.staleCheckRunStatus != "" {
+							return execx.Result{Stdout: `{"check_runs":[{"name":"lint",` + tc.staleCheckRunStatus + `}]}`}, nil
 						}
-						return execx.Result{Stdout: `{"statuses":[]}`}, nil
+						return execx.Result{Stdout: `{"check_runs":[]}`}, nil
 					case slices.Equal(cmd.Args, append(workflowDispatchRunsCommand("", branch).Args, "--repo", "acme/repo", "--commit", api.head)):
 						if failedFallbackRun {
 							return execx.Result{Stdout: fmt.Sprintf(`[{"headSha":%q,"status":"completed","conclusion":"failure"}]`, api.head)}, nil
 						}
 						return execx.Result{Stdout: "[]"}, nil
+					case tc.missingRollup && slices.Equal(cmd.Args, workflowDispatchRunsCommand("", branch).Args):
+						return execx.Result{Stdout: "[]"}, nil
+					case tc.missingRollup && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
+						missingRollupDispatches++
+						t.Error("fallback dispatch attempted despite existing CI on the current head")
+						return execx.Result{}, nil
 					case tc.fallbackCI != "" && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
 						fallbackDispatches++
 						if tc.fallbackCI != "empty" || fallbackRechecks != 1 || api.head != fallbackHead {
@@ -1639,6 +1778,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.noCI {
 							return execx.Result{Stderr: "no required checks reported"}, errors.New("exit status 1")
 						}
+						if tc.missingRollup && api.posts == 0 {
+							initialEmptyWatches++
+							return execx.Result{Stderr: "no checks reported"}, errors.New("exit status 1")
+						}
 						if watchReads <= tc.watchOutages {
 							return execx.Result{Stderr: "HTTP 503: service unavailable"}, errors.New("exit status 1")
 						}
@@ -1710,6 +1853,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								state = "MERGED"
 							}
 							switch {
+							case tc.missingRollup:
+								rollup = "[]"
 							case tc.checkAfterVerification && verifications > 0:
 								rollup = `[{"name":"CI","conclusion":"SUCCESS"},{"name":"Web and browser tests","status":"IN_PROGRESS"}]`
 							case tc.earlyReady && (evidenceReads == 1 || (!tc.readyOnPassingPoll && evidenceReads == 2)):
@@ -1756,6 +1901,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							} else {
 								rollup = `[{"name":"CI","status":"IN_PROGRESS"}]`
 							}
+						}
+						if tc.missingRollup && strings.Contains(args, "statusCheckRollup,mergeStateStatus") {
+							rollup, mergeState = "[]", "BLOCKED"
 						}
 						mergeable := "MERGEABLE"
 						if tc.staleConflict != "" && liveBase != base && head == retainedHead && commandsEqual(cmd, prMergeabilityCommand(cmd.Dir, prURL)) {
@@ -2261,7 +2409,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			} else {
 				h.GitHubCooldown = &githubutil.Cooldown{Logf: func(string, ...any) {}}
 				h.Runner = issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
-					if cmd.Name == "gh" && len(cmd.Args) == 2 && cmd.Args[0] == "api" && strings.Contains(cmd.Args[1], "?per_page=100") {
+					if cmd.Name == "gh" && len(cmd.Args) == 2 && cmd.Args[0] == "api" && strings.HasSuffix(cmd.Args[1], "?per_page=100") {
 						endpoint := cmd.Args[1]
 						cmd.Args = []string{"api", "--paginate", endpoint}
 						res, err := runner.Run(ctx, cmd)
@@ -2279,6 +2427,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if draftPollingResumes != 1 {
 						t.Fatalf("no-checks retry resumed %d times, want 1", draftPollingResumes)
 					}
+				}
+				if tc.fallbackCI == "pending" && (watchReads != 3 || alternateReads != 2) {
+					t.Fatalf("hidden pending CI used %d watch polls and %d inventory reads, want 3 and 2", watchReads, alternateReads)
 				}
 				if fallbackRechecks != 1 || fallbackDispatches != wantDispatches || watchReads < 3 || fallbackHead == "" ||
 					api.head != fallbackHead || reviewerRuns != 1 || repairs != 0 {
@@ -2934,6 +3085,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if tc.policyRepair {
 					wantTree, wantWatchReads := "work.txt", 2
+					if tc.missingRollup {
+						wantWatchReads += initialEmptyWatches - 1
+					}
 					if tc.queuedReviewBase {
 						wantTree, wantWatchReads = "concurrent.txt\nwork.txt", 3
 					}
@@ -3222,6 +3376,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
+				if tc.missingRollup {
+					if initialEmptyWatches != 2 || missingRollupDispatches != 0 {
+						t.Fatalf("initial watch attempts=%d, fallback dispatches=%d", initialEmptyWatches, missingRollupDispatches)
+					}
+					receipt := result.ReviewReceipt
+					if alternateReads != 7 || verifications != 1 || ready != 1 || draft || api.posts != 2 || repairs != 1 ||
+						len(resolvedThreads) != len(threadIDs) || receipt == nil || receipt.Head != api.head || receipt.Pass != 2 ||
+						receipt.Policy.FixPasses != 1 || !confirmedMerge.ByApp || !confirmedMerge.PR.Merged ||
+						confirmedMerge.Run.RequestID != taskID || confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil {
+						t.Fatalf("alternate delivery evidence: reads=%d, verifications=%d, ready=%d, draft=%t, reviews=%d, repairs=%d, resolved=%v, receipt=%+v, merge=%+v",
+							alternateReads, verifications, ready, draft, api.posts, repairs, resolvedThreads, receipt, confirmedMerge)
+					}
+				}
 				if tc.retryBeforeCheckTick {
 					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
 					firstWait := slices.IndexFunc(spans, func(span tasktiming.Span) bool {
@@ -3323,8 +3490,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.retry && reviewerRuns != wantReviews {
 				t.Fatalf("same-head verification retry invoked the reviewer %d times", reviewerRuns)
 			}
-			if tc.earlyReady && verificationPolicyReads != 3 {
-				t.Fatalf("policy queried %d times, want initial read and two passing-rollup refreshes", verificationPolicyReads)
+			if tc.earlyReady && verificationPolicyReads != 4 {
+				t.Fatalf("policy queried %d times, want four reads including required-source verification", verificationPolicyReads)
 			}
 			if (tc.pauseDraftPolling || tc.pauseDraftPatchPolling) && draftPollingResumes != 2 {
 				t.Fatalf("draft polling resumed %d times, want 2", draftPollingResumes)

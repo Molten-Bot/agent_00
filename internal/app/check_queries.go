@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,6 +77,10 @@ func (h Harness) runGitHubCommandAfterWriteSlot(ctx context.Context, cooldown *g
 }
 
 var errWorkflowDispatchNotNeeded = errors.New("checks already reported on the current pull request head")
+
+var errCommitChecksReported = errors.New("completed checks reported in the current head commit inventory")
+
+var errCommitChecksPending = errors.New("pending checks reported in the current head commit inventory")
 
 var errGitHubTaskPaused = errors.New("task paused during GitHub work")
 
@@ -148,6 +153,19 @@ func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, 
 			if check.Name != githubutil.ReviewCheckName && check.Context != githubutil.ReviewCheckName {
 				return errWorkflowDispatchNotNeeded
 			}
+		}
+		number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
+		pr := githubutil.CheckPullRequest{Number: number, HeadRefOID: head}
+		present, pending, err := githubutil.CommitChecksForDispatch(ctx, queries.checkEvidenceReader(repo, "checks"),
+			githubutil.PullRequestRepository(repo.PRURL), pr)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		if pending {
+			return errCommitChecksPending
+		}
+		if present {
+			return errCommitChecksReported
 		}
 		return nil
 	})
@@ -354,122 +372,47 @@ func checkPRMatches(state prStateView, repo repoWorkspace, expected string) erro
 	return nil
 }
 
-// Read GitHub's required flag alongside the commit OID so that a same-name
-// optional check or a result from a different commit cannot satisfy the gate.
-const prCheckRollupQuery = `query($id: ID!, $endCursor: String) {
-  node(id: $id) {
-    ... on PullRequest {
-      state baseRefName headRefName headRefOid
-      commits(last: 1) {
-        nodes {
-          commit {
-            oid
-            statusCheckRollup {
-              contexts(first: 100, after: $endCursor) {
-                pageInfo { hasNextPage endCursor }
-                nodes {
-                  ... on CheckRun { name conclusion completedAt isRequired(pullRequestId: $id) }
-                  ... on StatusContext { context state createdAt isRequired(pullRequestId: $id) }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}`
+const prCheckRollupQuery = githubutil.PRCheckRollupQuery
 
-type prCheckRollupEntry struct {
-	githubutil.StatusCheck
-	IsRequired             bool
-	CompletedAt, CreatedAt string
-}
+type prCheckRollupEntry = githubutil.PRCheck
 
 type reviewCheckTiming struct {
 	head                string
 	greenAt, observedAt time.Time
 }
 
-type prCheckRollupContexts struct {
-	PageInfo struct {
-		HasNextPage *bool
-		EndCursor   string
+func (h Harness) readPRCheckRollup(ctx context.Context, repo repoWorkspace, id, expected string) ([]prCheckRollupEntry, error) {
+	pr := githubutil.CheckPullRequest{ID: id, HeadRefOID: expected, BaseRefName: repo.BaseBranch, HeadRefName: repo.Branch}
+	checks, err := githubutil.ReadPRCheckRollup(ctx, h.checkEvidenceReader(repo, "checks"), pr)
+	switch {
+	case err == nil, errors.Is(err, githubutil.ErrReviewInterrupted):
+		return checks, err
+	case errors.Is(err, githubutil.ErrReviewHeadChanged):
+		return nil, errCheckHeadMismatch
+	case errors.Is(err, githubutil.ErrReviewBaseChanged):
+		return nil, fmt.Errorf("%w: pull request branches changed while verifying checks", ErrIssueBranchRecovery)
+	case errors.Is(err, errCheckQueryAuthRequired):
+		return nil, err
+	default:
+		return nil, fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 	}
-	Nodes []prCheckRollupEntry
 }
 
-func (h Harness) readPRCheckRollup(ctx context.Context, repo repoWorkspace, id, expected string) ([]prCheckRollupEntry, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: pull request ID was missing", ErrChecksUnavailable)
-	}
-	var checks []prCheckRollupEntry
-	var cursor string
-	seenCursors := make(map[string]bool)
-	for {
-		// Read each page through the check retry and rate-limit policy.
-		cmd := ghCommand(repo.Dir, "api", "graphql", "-f", "id="+id, "-f", "query="+prCheckRollupQuery)
-		if cursor != "" {
-			cmd.Args = append(cmd.Args, "-f", "endCursor="+cursor)
-		}
+func (h Harness) checkEvidenceReader(repo repoWorkspace, phase string) githubutil.ReviewCommand {
+	return func(ctx context.Context, args ...string) (string, error) {
+		cmd := ghCommand(repo.Dir, args...)
 		if repo.ReviewSanitize {
 			cmd = commandWithoutGitHubTokenEnv(cmd)
 		}
-		res, err := h.runCheckQuery(ctx, "checks", cmd, checkQueryTimeout)
-		if err != nil {
-			return nil, fmt.Errorf("read pull request check rollup: %w", err)
+		res, err := h.runCheckQuery(ctx, phase, cmd, checkQueryTimeout)
+		if err != nil && res.Stderr != "" {
+			return res.Stdout, fmt.Errorf("%w: %s", err, res.Stderr)
 		}
-		var response struct {
-			Data struct {
-				Node struct {
-					prStateView
-					Commits struct {
-						Nodes []struct {
-							Commit struct {
-								OID               string
-								StatusCheckRollup *struct {
-									Contexts prCheckRollupContexts
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		if err := json.Unmarshal([]byte(res.Stdout), &response); err != nil {
-			return nil, fmt.Errorf("%w: decode pull request check rollup: %w", ErrChecksUnavailable, err)
-		}
-		page := response.Data.Node
-		if err := checkPRMatches(page.prStateView, repo, expected); err != nil {
-			return nil, err
-		}
-		if len(page.Commits.Nodes) != 1 || page.Commits.Nodes[0].Commit.OID != expected {
-			return nil, fmt.Errorf("%w: check rollup did not match the current pull request head", ErrChecksUnavailable)
-		}
-		rollup := page.Commits.Nodes[0].Commit.StatusCheckRollup
-		if rollup == nil && cursor == "" {
-			return nil, nil
-		}
-		if rollup == nil || rollup.Contexts.PageInfo.HasNextPage == nil {
-			return nil, fmt.Errorf("%w: check rollup pagination metadata was missing", ErrChecksUnavailable)
-		}
-		checks = append(checks, rollup.Contexts.Nodes...)
-		info := rollup.Contexts.PageInfo
-		if !*info.HasNextPage {
-			return checks, nil
-		}
-		if info.EndCursor == "" {
-			return nil, fmt.Errorf("%w: check rollup pagination cursor was missing", ErrChecksUnavailable)
-		}
-		if seenCursors[info.EndCursor] {
-			return nil, fmt.Errorf("%w: check rollup pagination cursor repeated", ErrChecksUnavailable)
-		}
-		cursor = info.EndCursor
-		seenCursors[cursor] = true
+		return res.Stdout, err
 	}
 }
 
-func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, expected string, ready bool) error {
+func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, expected string, ready, watchEmpty bool) error {
 	stateCmd := prStateViewCommand(repo.Dir, repo.PRURL, "id")
 	if repo.ReviewSanitize {
 		stateCmd = commandWithoutGitHubTokenEnv(stateCmd)
@@ -511,6 +454,48 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 	if scope := h.IssueWatchedChecks; scope != nil && scope.Head == expected && repo.PRURL == h.IssueChecksPRURL {
 		watched = scope.Names
 	}
+	if ready {
+		if receipt := repo.ReviewReceipt; receipt != nil && receipt.Head == expected && receipt.PRURL == repo.PRURL {
+			watched = append(slices.Clone(watched), receipt.DraftCheckNames...)
+		}
+	}
+	verifyAll := ready || watchEmpty
+	missing, err := validateHeadChecks(checks, watched, required, verifyAll)
+	if missing || (err == nil && watchEmpty) {
+		inventory := githubutil.UsePaginatedRollup
+		if watchEmpty {
+			inventory = githubutil.CheckCommitInventory
+		}
+		checks, err = h.reconcileCurrentCheckRollup(ctx, *repo, state, checks, watched, inventory)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		_, err = validateHeadChecks(checks, watched, required, verifyAll)
+	}
+	if err != nil {
+		return err
+	}
+	if watchEmpty {
+		if passed, _ := githubutil.CIStatus(githubutil.CheckStatuses(checks)); !passed {
+			return fmt.Errorf("%w: current check results are pending or missing", ErrChecksUnavailable)
+		}
+	}
+	if !ready {
+		repo.ReviewChecks.greenAt = checksGreenAt(checks)
+	}
+	return nil
+}
+
+func (h Harness) reconcileCurrentCheckRollup(ctx context.Context, repo repoWorkspace, state prStateView, checks []prCheckRollupEntry, observed []string, inventory githubutil.CheckInventoryMode) ([]prCheckRollupEntry, error) {
+	number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
+	pr := githubutil.CheckPullRequest{
+		ID: state.ID, Number: number, HeadRefOID: state.HeadRefOID, BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
+	}
+	return githubutil.ReconcileCheckRollup(ctx, h.checkEvidenceReader(repo, "checks"),
+		githubutil.PullRequestRepository(repo.PRURL), pr, checks, observed, inventory)
+}
+
+func validateHeadChecks(checks []prCheckRollupEntry, watched, required []string, ready bool) (missing bool, err error) {
 	visible := make(map[string]bool, len(watched))
 	passing := make(map[string]bool, len(required))
 	for _, check := range checks {
@@ -526,10 +511,10 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		}
 		passed, failed := githubutil.CIStatus([]githubutil.StatusCheck{check.StatusCheck})
 		if failed {
-			return fmt.Errorf("check %q failed on the current pull request head", name)
+			return false, fmt.Errorf("check %q failed on the current pull request head", name)
 		}
 		if (ready || len(watched) > 0) && !passed {
-			return fmt.Errorf("%w: check %q is still pending on the reviewed head", ErrChecksUnavailable, name)
+			return false, fmt.Errorf("%w: check %q is still pending on the reviewed head", ErrChecksUnavailable, name)
 		}
 		visible[name] = true
 		if !check.IsRequired {
@@ -542,18 +527,15 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 	}
 	for _, name := range watched {
 		if !visible[name] {
-			return fmt.Errorf("%w: watched check %q is missing", ErrChecksUnavailable, name)
+			return true, fmt.Errorf("%w: watched check %q is missing", ErrChecksUnavailable, name)
 		}
 	}
 	for _, name := range required {
-		if !passing[name] {
-			return fmt.Errorf("%w: required check %q has no passing result on the current head", ErrChecksUnavailable, name)
+		if passed, present := passing[name]; !passed {
+			return !present, fmt.Errorf("%w: required check %q has no passing result on the current head", ErrChecksUnavailable, name)
 		}
 	}
-	if !ready {
-		repo.ReviewChecks.greenAt = checksGreenAt(checks)
-	}
-	return nil
+	return false, nil
 }
 
 func checksGreenAt(checks []prCheckRollupEntry) time.Time {
@@ -576,7 +558,14 @@ func checksGreenAt(checks []prCheckRollupEntry) time.Time {
 
 func (h Harness) requiredCIStatusChecks(ctx context.Context, repo repoWorkspace, requireEvidence bool) ([]string, error) {
 	target := githubutil.PullRequestRepository(repo.PRURL)
-	required, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, target, repo.BaseBranch, repo.ReviewSanitize, requireEvidence)
+	if requireEvidence {
+		required, err := githubutil.RequiredCheckNames(ctx, h.checkEvidenceReader(repo, "checks"), target, repo.BaseBranch)
+		if err != nil {
+			return nil, fmt.Errorf("load required checks: %w", err)
+		}
+		return required, nil
+	}
+	required, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, target, repo.BaseBranch, repo.ReviewSanitize)
 	if err != nil {
 		return nil, fmt.Errorf("load required checks: %w", err)
 	}
@@ -586,9 +575,6 @@ func (h Harness) requiredCIStatusChecks(ctx context.Context, repo repoWorkspace,
 			cmd = commandWithoutGitHubTokenEnv(cmd)
 		}
 		res, err := h.runCheckQuery(ctx, "checks", cmd, checkQueryTimeout)
-		if requireEvidence && err == nil && strings.TrimSpace(res.Stdout) == "" {
-			return "", fmt.Errorf("missing active branch rules")
-		}
 		return res.Stdout, err
 	}, target, repo.BaseBranch)
 	if err != nil {

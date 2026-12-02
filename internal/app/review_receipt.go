@@ -676,7 +676,7 @@ func (h Harness) resumeReviewGate(ctx context.Context, repo repoWorkspace, recei
 	}
 	if gate.MarkReady {
 		if gate.VerifyHeadChecks {
-			if err := h.confirmHeadChecks(ctx, &repo, receipt.Head, true); err != nil {
+			if err := h.confirmHeadChecks(ctx, &repo, receipt.Head, true, false); err != nil {
 				return errors.Join(ErrReviewPending, err)
 			}
 		}
