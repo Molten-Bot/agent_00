@@ -135,6 +135,12 @@ func (r *Run) resumeTimingWait(logf tasktiming.Logf, attempt string, acceptedAt 
 	if r.TimingWait == nil || r.TimingWait.Attempt == attempt {
 		return false
 	}
+	if checksPending && r.Outcome.CompletedAt.IsZero() && r.TimingWait.Stage == tasktiming.Checks &&
+		r.TimingWait.StartedAt != nil && acceptedAt.Before(*r.TimingWait.StartedAt) {
+		// A tick observed this legacy wait after the worker captured acceptance.
+		// Keep the span ID so its finish replaces the observation in history.
+		r.TimingWait.StartedAt = nil
+	}
 	r.closeTimingWait(logf, acceptedAt)
 	if checksPending {
 		r.TimingChecksResumed = true

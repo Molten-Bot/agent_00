@@ -246,14 +246,15 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 	t.Parallel()
 	for _, sequence := range []struct {
 		name        string
-		tickFirst   bool
+		tickOffset  time.Duration
 		reloadFirst bool
 		legacy      bool
 	}{
-		{name: "tick before acceptance", tickFirst: true},
+		{name: "tick before acceptance", tickOffset: -7 * time.Second},
 		{name: "acceptance before tick"},
 		{name: "reload before acceptance", reloadFirst: true},
-		{name: "legacy outcome observed before acceptance", tickFirst: true, reloadFirst: true, legacy: true},
+		{name: "legacy outcome observed before acceptance", tickOffset: -7 * time.Second, reloadFirst: true, legacy: true},
+		{name: "legacy outcome observed after acceptance timestamp", tickOffset: 17 * time.Second, reloadFirst: true, legacy: true},
 	} {
 		t.Run(sequence.name, func(t *testing.T) {
 			w := definition("delivery")
@@ -284,10 +285,13 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if sequence.tickFirst {
-				now = handoff.Add(5 * time.Second)
+			if sequence.tickOffset != 0 {
+				now = acceptedAt.Add(sequence.tickOffset)
 				tick(t, e)
-				if sequence.legacy {
+			}
+			if sequence.legacy {
+				waitStart = time.Time{}
+				if sequence.tickOffset < 0 {
 					waitStart = now
 				}
 			}
@@ -296,7 +300,7 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 					Now: e.Now, Fetch: e.Fetch, Status: e.Status, TimingLog: e.TimingLog}
 			}
 
-			now = acceptedAt
+			now = acceptedAt.Add(max(0, sequence.tickOffset))
 			ctx := tasktiming.WithRecorder(t.Context(), requestID, retryAttempt, e.now, e.TimingLog)
 			for range 2 {
 				if err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt); err != nil {
@@ -310,15 +314,25 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 				t.Helper()
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
 				if err != nil || len(spans) != wantSpans || spans[0].Attempt != priorAttempt || spans[0].Stage != tasktiming.Checks ||
-					spans[0].StartedAt == nil || !spans[0].StartedAt.Equal(waitStart) ||
 					spans[0].EndedAt == nil || !spans[0].EndedAt.Equal(acceptedAt) ||
-					spans[0].WallMS == nil || *spans[0].WallMS != acceptedAt.Sub(waitStart).Milliseconds() ||
 					spans[1].Stage != tasktiming.Queue || spans[1].Attempt != retryAttempt ||
 					spans[1].StartedAt == nil || !spans[1].StartedAt.Equal(*spans[0].EndedAt) {
 					t.Fatalf("retry did not join prior CI wait: %+v, err = %v\n%s", spans, err, log.String())
 				}
+				startField := "unknown"
+				if waitStart.IsZero() {
+					if spans[0].StartedAt != nil || spans[0].WallMS != nil {
+						t.Fatalf("late observation should leave the legacy start and duration unknown:\n%s", log.String())
+					}
+				} else {
+					startField = waitStart.Format(time.RFC3339)
+					if spans[0].StartedAt == nil || !spans[0].StartedAt.Equal(waitStart) ||
+						spans[0].WallMS == nil || *spans[0].WallMS != acceptedAt.Sub(waitStart).Milliseconds() {
+						t.Fatalf("CI wait start or duration mismatch:\n%s", log.String())
+					}
+				}
 				if strings.Count(log.String(), "attempt=prior span="+spans[0].ID+" stage=ci_wait started_at="+
-					waitStart.Format(time.RFC3339)+" ended_at="+acceptedAt.Format(time.RFC3339)) != 1 {
+					startField+" ended_at="+acceptedAt.Format(time.RFC3339)) != 1 {
 					t.Fatalf("prior CI wait finished more than once:\n%s", log.String())
 				}
 				return spans
