@@ -352,6 +352,14 @@ func TestSignedInHomesKeepsPrimaryUntilExtraLogin(t *testing.T) {
 		}
 	}
 	expectHome(primary)
+	authPath := filepath.Join(extra, "auth.json")
+	if err := os.Mkdir(authPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	expectHome(primary)
+	if err := os.Remove(authPath); err != nil {
+		t.Fatal(err)
+	}
 	writeAuth(`{}`)
 	expectHome(primary)
 	writeAuth(`{"tokens":{"refresh_token":"extra"}}`)

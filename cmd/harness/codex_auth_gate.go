@@ -40,10 +40,11 @@ type codexAuthGate struct {
 	initCfg            localruntime.InitConfig
 	requireGitHubToken bool
 
-	required bool
-	ready    bool
-	state    string
-	message  string
+	required  bool
+	ready     bool
+	readyHome string
+	state     string
+	message   string
 
 	authURL    string
 	deviceCode string
@@ -107,7 +108,7 @@ func newCodexAuthGateWithConfig(
 		return g
 	}
 
-	ready, probeMessage, probeErr := g.probe(ctx)
+	ready, probeMessage, home, probeErr := g.probe(ctx)
 	autoStartDeviceAuth := false
 	g.mu.Lock()
 	if probeErr != nil {
@@ -119,6 +120,7 @@ func newCodexAuthGateWithConfig(
 	}
 	if ready {
 		g.ready = true
+		g.readyHome = home
 		g.state = "ready"
 		if strings.TrimSpace(probeMessage) == "" {
 			g.message = "Codex authorization is ready."
@@ -157,18 +159,24 @@ func (g *codexAuthGate) Status(ctx context.Context) (web.AgentAuthState, error) 
 		return g.apiKeyStatus(), nil
 	}
 
-	if err := g.updateAuthenticationFailure(); err != nil {
+	home, err := g.updateAuthenticationFailure()
+	if err != nil {
 		return web.AgentAuthState{}, err
 	}
 	needsProbe := false
 	g.mu.Lock()
+	// A fallback home needs its own login check before admitting work.
+	if g.ready && g.readyHome != "" && g.readyHome != home {
+		g.ready = false
+		g.authBlocked = true
+	}
 	if !g.ready && !g.procRunning && (strings.TrimSpace(g.state) == "needs_configure" || g.authBlocked) {
 		needsProbe = true
 	}
 	g.mu.Unlock()
 
 	if needsProbe {
-		ready, probeMessage, probeErr := g.probe(ctx)
+		ready, probeMessage, home, probeErr := g.probe(ctx)
 		g.mu.Lock()
 		if probeErr != nil {
 			g.ready = false
@@ -178,6 +186,7 @@ func (g *codexAuthGate) Status(ctx context.Context) (web.AgentAuthState, error) 
 		} else if ready {
 			g.authBlocked = false
 			g.ready = true
+			g.readyHome = home
 			g.state = "ready"
 			g.message = normalizeCodexStatusMessage(probeMessage)
 			g.updatedAt = time.Now().UTC()
@@ -239,7 +248,7 @@ func (g *codexAuthGate) startDeviceAuth(ctx context.Context, reauthenticate bool
 		return g.apiKeyStatus(), nil
 	}
 
-	if err := g.updateAuthenticationFailure(); err != nil {
+	if _, err := g.updateAuthenticationFailure(); err != nil {
 		return web.AgentAuthState{}, err
 	}
 	g.mu.Lock()
@@ -388,12 +397,13 @@ func (g *codexAuthGate) Verify(ctx context.Context) (web.AgentAuthState, error) 
 	}
 	g.mu.Unlock()
 
-	ready, probeMessage, probeErr := g.probe(ctx)
+	ready, probeMessage, home, probeErr := g.probe(ctx)
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	if probeErr != nil {
+		g.ready = false
 		g.state = "error"
 		g.message = probeErr.Error()
 		g.updatedAt = time.Now().UTC()
@@ -402,6 +412,7 @@ func (g *codexAuthGate) Verify(ctx context.Context) (web.AgentAuthState, error) 
 
 	if ready {
 		g.ready = true
+		g.readyHome = home
 		g.state = "ready"
 		if strings.TrimSpace(probeMessage) == "" {
 			g.message = "Codex authorization is ready."
@@ -517,6 +528,7 @@ func (g *codexAuthGate) waitDeviceAuth(cmd *exec.Cmd, tempDir string) {
 			return
 		}
 		g.authBlocked = false
+		g.readyHome = home
 	}
 	if g.ready {
 		return
@@ -552,25 +564,23 @@ func (g *codexAuthGate) apiKeyStatus() web.AgentAuthState {
 	return g.snapshotLocked()
 }
 
-func (g *codexAuthGate) probe(ctx context.Context) (bool, string, error) {
+func (g *codexAuthGate) probe(ctx context.Context) (ready bool, message, home string, err error) {
 	if g == nil {
-		return true, "Codex authorization is ready.", nil
+		return true, "Codex authorization is ready.", "", nil
 	}
 
-	home, err := agentruntime.CodexHome(os.Environ())
-	if err == nil {
-		var homes []string
-		homes, err = agentruntime.SignedInHomes(home)
-		if err == nil {
-			home = homes[0]
-		}
-	}
+	home, err = selectedCodexAuthHome()
 	if errors.Is(err, agentruntime.ErrCodexAuthRequired) {
-		return false, agentruntime.ErrCodexAuthRequired.Error(), nil
+		return false, agentruntime.ErrCodexAuthRequired.Error(), "", nil
 	}
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
+	ready, message, err = g.probeHome(ctx, home)
+	return ready, message, home, err
+}
+
+func (g *codexAuthGate) probeHome(ctx context.Context, home string) (bool, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -621,18 +631,27 @@ func (g *codexAuthGate) probe(ctx context.Context) (bool, string, error) {
 	return false, stringsx.FirstNonEmpty(combined, "Unable to verify Codex authorization status."), nil
 }
 
+func selectedCodexAuthHome() (string, error) {
+	home, err := agentruntime.CodexHome(os.Environ())
+	if err != nil {
+		return "", err
+	}
+	homes, err := agentruntime.SignedInHomes(home)
+	if err != nil {
+		return "", err
+	}
+	return homes[0], nil
+}
+
 // Re-read the shared failure marker even when the cached login status is ready.
 // Task execution is the authority on whether the cached credentials still work.
-func (g *codexAuthGate) updateAuthenticationFailure() error {
-	home, err := agentruntime.CodexHome(os.Environ())
+func (g *codexAuthGate) updateAuthenticationFailure() (string, error) {
+	home, err := selectedCodexAuthHome()
 	if err == nil {
-		_, err = agentruntime.SignedInHomes(home)
-	}
-	if err == nil {
-		return nil
+		return home, nil
 	}
 	if !errors.Is(err, agentruntime.ErrCodexAuthRequired) {
-		return err
+		return "", err
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -643,7 +662,7 @@ func (g *codexAuthGate) updateAuthenticationFailure() error {
 		g.message = agentruntime.ErrCodexAuthRequired.Error()
 	}
 	g.updatedAt = time.Now().UTC()
-	return nil
+	return "", nil
 }
 
 func (g *codexAuthGate) snapshotLocked() web.AgentAuthState {

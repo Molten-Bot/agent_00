@@ -491,7 +491,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 	t.Parallel()
 
 	var nilGate *codexAuthGate
-	if ready, msg, err := nilGate.probe(context.Background()); !ready || err != nil || msg == "" {
+	if ready, msg, _, err := nilGate.probe(context.Background()); !ready || err != nil || msg == "" {
 		t.Fatalf("nil probe = (%v, %q, %v)", ready, msg, err)
 	}
 
@@ -501,7 +501,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{Stderr: "auth check failed"}, errors.New("exit status 1")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(nil)
+		ready, msg, _, err := g.probe(nil)
 		if err != nil || ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}
@@ -516,7 +516,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("logged in using api key")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err != nil || !ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}
@@ -531,7 +531,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("NOT LOGGED IN")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err != nil || ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}
@@ -546,7 +546,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("command not found")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err == nil || ready || msg != "" {
 			t.Fatalf("probe() = (%v, %q, %v), want command-not-found error", ready, msg, err)
 		}
@@ -558,7 +558,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("already logged in")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err != nil || !ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}

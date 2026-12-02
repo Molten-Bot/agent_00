@@ -46,7 +46,7 @@ func TestCodexAuthGatePropagatesGenericAuthCheckErrors(t *testing.T) {
 		initCfg:   codexGitHubReadyInitCfg(),
 	}
 
-	if err := g.updateAuthenticationFailure(); err == nil || errors.Is(err, agentruntime.ErrCodexAuthRequired) {
+	if _, err := g.updateAuthenticationFailure(); err == nil || errors.Is(err, agentruntime.ErrCodexAuthRequired) {
 		t.Fatalf("updateAuthenticationFailure() error = %v, want generic non-auth-required error", err)
 	}
 
@@ -58,7 +58,7 @@ func TestCodexAuthGatePropagatesGenericAuthCheckErrors(t *testing.T) {
 		t.Fatal("StartDeviceAuth() error = nil, want generic error from auth check")
 	}
 
-	ready, msg, err := g.probe(context.Background())
+	ready, msg, _, err := g.probe(context.Background())
 	if err == nil || ready || msg != "" {
 		t.Fatalf("probe() = (%v, %q, %v), want generic error", ready, msg, err)
 	}
@@ -72,7 +72,7 @@ func TestProbeClassifiesAPIKeyMentionWithoutLoggedInPhrase(t *testing.T) {
 	}}
 	g := &codexAuthGate{runner: runner, command: "codex"}
 
-	ready, msg, err := g.probe(context.Background())
+	ready, msg, _, err := g.probe(context.Background())
 	if err != nil || !ready {
 		t.Fatalf("probe() = (%v, %q, %v), want ready classification from api key mention", ready, msg, err)
 	}
@@ -379,7 +379,7 @@ func TestProbeFailsWhenTempDirCannotBeCreated(t *testing.T) {
 	t.Setenv("CODEX_HOME", t.TempDir())
 
 	g := &codexAuthGate{runner: &authGateRunnerStub{}, command: "codex"}
-	ready, msg, err := g.probe(context.Background())
+	ready, msg, _, err := g.probe(context.Background())
 	if err == nil || ready || msg != "" {
 		t.Fatalf("probe() = (%v, %q, %v), want temp dir creation failure", ready, msg, err)
 	}
@@ -396,7 +396,7 @@ func TestProbeClassifiesRefreshTokenFailureWithoutNotLoggedInPhrase(t *testing.T
 	}}
 	g := &codexAuthGate{runner: runner, command: "codex"}
 
-	ready, msg, err := g.probe(context.Background())
+	ready, msg, _, err := g.probe(context.Background())
 	if err != nil || ready {
 		t.Fatalf("probe() = (%v, %q, %v), want auth-required classification", ready, msg, err)
 	}

@@ -216,27 +216,36 @@ func signedInHomes(primary string) ([]string, bool, error) {
 		if !fileBacked {
 			continue
 		}
-		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
-			continue
-		} else if err != nil {
-			return nil, true, err
-		}
 		authPath := filepath.Join(home, "auth.json")
 		info, err := os.Lstat(authPath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
+			if home != primary {
+				continue
+			}
 			return nil, true, err
 		}
 		if !info.Mode().IsRegular() {
+			if home != primary {
+				continue
+			}
 			return nil, true, errors.New("pooled Codex homes require regular auth.json files")
 		}
-		data, err := os.ReadFile(authPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
 			continue
+		} else if err != nil {
+			if home != primary {
+				continue
+			}
+			return nil, true, err
 		}
+		data, err := os.ReadFile(authPath)
 		if err != nil {
+			if home != primary || errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, true, err
 		}
 		var auth struct {
