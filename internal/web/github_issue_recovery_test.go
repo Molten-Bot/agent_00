@@ -1291,21 +1291,28 @@ func TestWatchedIssueRecoveryReschedulesClaimsSkippedByScanLimit(t *testing.T) {
 		firstRunner := watchedIssueRunner(f, first.Run.GitHubIssue.Claim.Branch, head, pending, required)
 		secondRunner := watchedIssueRunner(f, claim.Branch, head, pending, required)
 		var firstAt, secondAt time.Time
+		fullScans := 0
+		s.MaintainIssueWorkspaces = func(context.Context) { fullScans++ }
 		checkRunner := firstRunner
 		const slowPoll = 40 * time.Second
 		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 			args := strings.Join(cmd.Args, " ")
 			if strings.HasPrefix(args, "pr view") {
 				if cmd.Args[2] == "43" {
-					secondAt, checkRunner = time.Now(), secondRunner
+					if secondAt.IsZero() {
+						secondAt = time.Now()
+					}
+					checkRunner = secondRunner
 				} else {
-					firstAt, checkRunner = time.Now(), firstRunner
-					time.Sleep(slowPoll / 2)
+					if firstAt.IsZero() {
+						firstAt = time.Now()
+					}
+					checkRunner = firstRunner
 				}
+				time.Sleep(slowPoll / 2)
 			}
-			// The first observation's two slow reads each finish within
-			// their own command timeout.
-			if secondAt.IsZero() && strings.Contains(args, "id=PR_id") {
+			// Each observation has two slow reads within their own timeouts.
+			if strings.Contains(args, "id=PR_id") {
 				time.Sleep(slowPoll / 2)
 			}
 			return checkRunner.Run(ctx, cmd)
@@ -1326,6 +1333,13 @@ func TestWatchedIssueRecoveryReschedulesClaimsSkippedByScanLimit(t *testing.T) {
 		if !firstAt.Equal(first.NextAttemptAt) || !secondAt.Equal(wantSecond) {
 			t.Fatalf("observed at %v and %v, want %v and %v", firstAt, secondAt, first.NextAttemptAt, wantSecond)
 		}
+		// By the time the second observation finishes, both the ticker and
+		// the first claim are due. The full scan must get a turn.
+		time.Sleep(2 * slowPoll)
+		synctest.Wait()
+		if fullScans < 2 {
+			t.Fatalf("overdue watches starved full recovery: %d full scans", fullScans)
+		}
 	})
 }
 
@@ -1333,16 +1347,42 @@ func TestWatchedIssueRecoveryBlocksOnTerminalWorkflowRunQueryFailure(t *testing.
 	t.Parallel()
 	s, f := recoveryServer(t)
 	record := savedWatchedIssue(t, s, f)
+	record.CheckAccessRetryUsed = true
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(record.Run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Broker.RecordTaskRunConfig(record.RequestID, body)
+	s.Broker.IngestLog(fmt.Sprintf("task status=queued request_id=%s action=wait_for_github_checks", record.RequestID))
+	policy := record.Run.Workflow
+	item := workflow.Item{Kind: "issue", Repository: record.Run.GitHubIssue.Repository, Number: record.Run.GitHubIssue.Number}
+	if err := s.Workflows.PrepareIssueRecovery(policy.ID, policy.PolicyHash, policy.EventID, "", item, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.Workflows.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) { return nil, nil }
+	s.Workflows.Reconcile = s.ReconcileWorkflowIssue
+	if err := s.Workflows.Complete(policy.EventID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: record.PRURL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Workflows.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	expireIssueRetry(t, s, record.ID)
 	runner := watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch,
 		func() string { return record.WatchedChecks.Head }, func() string { return watchedIssueGreen },
 		func() string { return `["Browser","CI"]` })
 	denied := errors.New("HTTP 403: Resource not accessible by integration")
+	accessRestored := false
 	probes := 0
 	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 		if strings.HasPrefix(strings.Join(cmd.Args, " "), "run list") {
 			probes++
-			return execx.Result{}, denied
+			if !accessRestored {
+				return execx.Result{}, denied
+			}
 		}
 		return runner.Run(ctx, cmd)
 	})
@@ -1361,6 +1401,37 @@ func TestWatchedIssueRecoveryBlocksOnTerminalWorkflowRunQueryFailure(t *testing.
 	tasks := s.withIssueTasks(Snapshot{Tasks: s.Broker.TaskList()}).Tasks
 	if len(tasks) != 1 || tasks[0].Status != "error" || tasks[0].Error != blocked.Error || tasks[0].RetryAt != "" {
 		t.Fatalf("query failure not visible in task state: %+v", tasks)
+	}
+	if task, ok := s.Broker.Task(record.RequestID); !ok || task.Status != "error" {
+		t.Fatalf("broker task still active: %+v", task)
+	}
+	if runs, err := s.Workflows.Runs(); err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].Reason != blocked.Error {
+		t.Fatalf("workflow failure = %+v, %v", runs, err)
+	}
+
+	accessRestored = true
+	if response := retryIssue(t, s, record.ID, true); response.Code != http.StatusAccepted {
+		t.Fatalf("recover blocked checks = %d %s", response.Code, response.Body.String())
+	}
+	if pending := latestRecoveryRecord(t, s); pending.State != localruntime.IssueChecksPending || pending.CheckAccessRetryUsed {
+		t.Fatalf("operator retry did not rearm check access: %+v", pending)
+	}
+	if runs, err := s.Workflows.Runs(); err != nil || len(runs) != 1 || runs[0].Status != workflow.OutcomeChecksPending ||
+		runs[0].ID != policy.EventID || runs[0].RequestID != record.RequestID {
+		t.Fatalf("workflow check recovery = %+v, %v", runs, err)
+	}
+	if len(f.submissions) != 1 {
+		t.Fatalf("operator retry dispatched a worker before observing checks: %d submissions", len(f.submissions))
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := latestRecoveryRecord(t, s)
+	if len(f.submissions) != 2 || probes != 2 || f.deletes != 0 || len(f.refs) != 1 ||
+		got.ID != record.ID || got.RequestID != record.RequestID || got.PRURL != record.PRURL ||
+		got.AgentAttempts != record.AgentAttempts || got.Failures != record.Failures ||
+		!reflect.DeepEqual(f.submissions[1].Workflow, policy) {
+		t.Fatalf("recovery lost retained check state: %+v, probes=%d submissions=%d deletes=%d", got, probes, len(f.submissions), f.deletes)
 	}
 }
 

@@ -977,6 +977,17 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	if previous.PRAlreadyMerged || previous.PRMerged() {
 		return issueRetryResult{}, http.StatusConflict, errors.New(issueAlreadyMergedError)
 	}
+	if !automatic && previous.State == "blocked" && previous.Incident == issueCheckObservationIncident &&
+		previous.Outcome == localruntime.IssueChecksPending && previous.Control == "" &&
+		previous.ID == remote.Claim.ID && previous.InstanceID == remote.InstanceID && previous.InstanceID == s.instanceID() {
+		if requestedRun != nil {
+			return issueRetryResult{}, http.StatusConflict, errIssueRecoveryRequired
+		}
+		if previous.Run.Workflow == nil && !settings.GitHubIssuesEnabled {
+			return issueRetryResult{}, http.StatusConflict, fmt.Errorf("GitHub Issues is disabled")
+		}
+		return s.retryBlockedIssueChecks(ctx, previous)
+	}
 	if requestedRun != nil && latest.Version == 2 && latest.InstanceID == s.instanceID() &&
 		((latest.ID == remote.Claim.ID && latest.InstanceID == remote.InstanceID) ||
 			(!latest.RemoteRecorded && latest.Run.GitHubIssue.Claim.Attempt > remote.Claim.Attempt)) {

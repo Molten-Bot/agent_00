@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -56,6 +57,8 @@ func (s Server) WakeIssueRecovery() {
 var errIssueRecoveryDeferred = errors.New("issue recovery deferred during memory pressure")
 var errTerminalIssueCheckObservation = errors.New("GitHub check observation failed")
 
+const issueCheckObservationIncident = "check_observation_failed"
+
 const issueAlreadyMergedError = "issue already has a merged PR"
 const mergedUnverifiedIssueError = "pull request merged before draft verification passed"
 
@@ -96,9 +99,21 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 		if next := s.nextWatchedIssueCheck(attempted); !next.IsZero() {
 			delay := time.Until(next)
 			if delay <= 0 {
-				// Drain overdue observations before a queued full scan can
-				// revisit a claim that just consumed the scan budget.
-				watchedOnly = true
+				// Alternate when both kinds of scans have work. An overdue
+				// watch skipped by a full scan still gets the next turn.
+				if watchedOnly {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						watchedOnly = false
+					case <-s.issueRecoveryWake:
+						watchedOnly = false
+					default:
+					}
+				} else {
+					watchedOnly = true
+				}
 				continue
 			}
 			timer = time.NewTimer(delay)
@@ -540,6 +555,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if record.Fulfilled() || record.State == "blocked" || record.PRRecoveryBlocker != "" {
 			s.deferLinkedIssuePRPoll(record.ID, knownPR)
 		}
+	}
+	if record.Incident == issueCheckObservationIncident && record.State == "blocked" {
+		return errors.Join(linkedPRErr, s.publishIssueCheckFailure(record))
 	}
 	if linkedPRErr != nil && !cleanupPending {
 		if knownPR != "" {
@@ -1450,6 +1468,7 @@ func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause 
 func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause error) error {
 	// Merge, because submission may have launched a worker before returning an
 	// ambiguous receipt. Never overwrite a running or completed worker here.
+	var blocked localruntime.IssueClaimRecord
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if current.PRMerged() {
 			return nil
@@ -1481,8 +1500,10 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			}
 			if rate == nil && action != "" {
 				current.State = "blocked"
+				current.Incident = issueCheckObservationIncident
 				current.Error = fmt.Sprintf("%s: %v", action, cause)
 				current.NextAttemptAt = time.Time{}
+				blocked = *current
 				return nil
 			}
 			current.State = localruntime.IssueChecksPending
@@ -1520,7 +1541,77 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 		s.scheduleIssueRetry(current, cause)
 		return nil
 	})
+	if err == nil && blocked.ID != "" {
+		err = s.publishIssueCheckFailure(blocked)
+	}
 	return errors.Join(cause, err)
+}
+
+func (s Server) publishIssueCheckFailure(record localruntime.IssueClaimRecord) error {
+	s.Broker.recordRetainedIssueCheckState(record.RequestID, record.PRURL, record.Error)
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		return s.Workflows.SetIssueCheckFailure(policy.EventID, record.RequestID, record.Error, false)
+	}
+	return nil
+}
+
+func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime.IssueClaimRecord) (issueRetryResult, int, error) {
+	lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+	if err != nil {
+		return issueRetryResult{}, http.StatusServiceUnavailable, err
+	}
+	if lock == nil {
+		return issueRetryResult{}, http.StatusConflict, fmt.Errorf("stop the active worker and its subprocesses before retrying")
+	}
+	defer lock.Close()
+	if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
+		return issueRetryResult{}, http.StatusConflict, err
+	}
+	prURL, err := s.resolveIssuePR(record)
+	if err != nil {
+		return issueRetryResult{}, http.StatusServiceUnavailable, err
+	}
+	pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, prURL)
+	if err != nil {
+		return issueRetryResult{}, http.StatusBadGateway, err
+	}
+	if !strings.EqualFold(pr.URL, prURL) {
+		return issueRetryResult{}, http.StatusBadGateway, fmt.Errorf("GitHub did not return the retained pull request")
+	}
+	if pr.Merged {
+		if err := s.recordMergedIssuePR(ctx, record, pr); err != nil {
+			return issueRetryResult{}, http.StatusServiceUnavailable, err
+		}
+		return issueRetryResult{}, http.StatusConflict, errors.New("issue task pull request is already merged")
+	}
+	if err := pr.recoveryBlocker(record.Run.GitHubIssue); err != nil {
+		return issueRetryResult{}, http.StatusConflict, err
+	}
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		if err := s.Workflows.SetIssueCheckFailure(policy.EventID, record.RequestID, record.Error, true); err != nil {
+			return issueRetryResult{}, http.StatusConflict, err
+		}
+	}
+	if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+		if current.PRMerged() {
+			return localruntime.ErrIssuePRMerged
+		}
+		current.State, current.Error, current.Incident = localruntime.IssueChecksPending, "", ""
+		current.PRURL, current.PRRecoveryBlocker = pr.URL, ""
+		current.CheckAccessRetryUsed = false
+		return nil
+	}); err != nil {
+		if errors.Is(err, localruntime.ErrIssuePRMerged) {
+			return issueRetryResult{}, http.StatusConflict, err
+		}
+		return issueRetryResult{}, http.StatusServiceUnavailable, err
+	}
+	s.issueAutomation.mu.Lock()
+	delete(s.issueAutomation.linkedPRPollAfter, record.ID+" "+strings.ToLower(pr.URL))
+	s.issueAutomation.mu.Unlock()
+	s.Broker.recordRetainedIssueCheckState(record.RequestID, pr.URL, "")
+	s.WakeIssueRecovery()
+	return issueRetryResult{RequestID: record.RequestID}, http.StatusAccepted, nil
 }
 
 const legacyIssueBranchRenameFailure = "reserved issue branch cannot be renamed; explicit recovery is required"

@@ -2106,6 +2106,27 @@ func (b *Broker) recordRetainedIssueStop(requestID, prURL string) {
 	b.notifySubscribersLocked()
 }
 
+func (b *Broker) recordRetainedIssueCheckState(requestID, prURL, failure string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	task := b.tasks[requestID]
+	if task == nil {
+		return
+	}
+	now := b.now().UTC()
+	if failure != "" && !isCompletedTaskStatus(task.Status) {
+		task.Warning = ""
+		task.Stage, task.StageStatus = "checks", "error"
+		b.updateTaskFromLineLocked(task, "task status=error", map[string]string{"err": failure, "pr_url": prURL}, now)
+	} else if failure == "" && task.Status == "error" {
+		task.TerminalAt = time.Time{}
+		b.updateTaskFromLineLocked(task, "task status=queued ", map[string]string{"action": "wait_for_github_checks"}, now)
+	} else {
+		return
+	}
+	b.notifySubscribersLocked()
+}
+
 func (b *Broker) backfillReleaseMergeTime(requestID, prURL string, mergedAt time.Time) {
 	if b == nil || mergedAt.IsZero() {
 		return
