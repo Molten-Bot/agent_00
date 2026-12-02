@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -54,6 +55,33 @@ type inlineReviewFinding struct {
 type localReviewFinding struct {
 	Published inlineReviewFinding
 	Original  string
+}
+
+type reviewWriteIntent struct {
+	githubutil.ReviewReceipt
+	OriginalFindings []reviewFinding `json:"originalFindings,omitempty"`
+}
+
+func reviewWriteIntentPath(runDir, key string) string {
+	return filepath.Join(runDir, "review-"+key+".pending.json")
+}
+
+// The private intent survives submission so repairs can reuse the original
+// findings even when a rerun's verdict differs from the submitted receipt.
+func savedReviewRepairFindings(runDir string, receipt githubutil.ReviewReceipt, review *preparedReviewContext) ([]reviewFinding, error) {
+	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
+	data, err := os.ReadFile(reviewWriteIntentPath(runDir, key))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var intent reviewWriteIntent
+	if json.Unmarshal(data, &intent) != nil || intent.Marker != receipt.Marker || !bytes.Equal(intent.Result, receipt.Result) {
+		return nil, fmt.Errorf("invalid review write intent for submitted receipt")
+	}
+	return intent.OriginalFindings, nil
 }
 
 var reviewHunkHeader = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@`)
@@ -128,7 +156,7 @@ func (h Harness) publishSubmittedReview(
 	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
 	receipt.Policy.CheckAppID = appID
 	receipt.Marker = "<!-- agent00-review " + key + " -->"
-	journal := filepath.Join(runDir, "review-"+key+".pending.json")
+	journal := reviewWriteIntentPath(runDir, key)
 	final := filepath.Join(runDir, "review-"+key+".receipt.json")
 	gh := h.reviewGH(repo.Dir, review.GitHubTokenEnvSanitized)
 	if saved, err := os.ReadFile(final); err == nil {
@@ -142,7 +170,7 @@ func (h Harness) publishSubmittedReview(
 	file, err := os.OpenFile(journal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	created := err == nil
 	if created {
-		err = json.NewEncoder(file).Encode(receipt)
+		err = json.NewEncoder(file).Encode(reviewWriteIntent{ReviewReceipt: receipt, OriginalFindings: review.OriginalFindings})
 		if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
 			return receipt, fmt.Errorf("save review write intent: %w", err)
 		}

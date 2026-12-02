@@ -287,8 +287,12 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	add := func(expected string) {
 		literal := strings.TrimSuffix(strings.TrimSuffix(expected, "\n"), "\r")
 		quoted := strconv.Quote(expected)
+		prefixedUpper := fmt.Sprintf("%# X", expected)
+		compactPrefixedUpper := fmt.Sprintf("%#X", expected)
 		spellings = append(spellings, quoted, fmt.Sprintf("% x", expected),
-			fmt.Sprintf("% X", expected), fmt.Sprintf("%x", expected), fmt.Sprintf("%X", expected))
+			fmt.Sprintf("% X", expected), fmt.Sprintf("%x", expected), fmt.Sprintf("%X", expected),
+			fmt.Sprintf("%# x", expected), prefixedUpper, strings.ReplaceAll(prefixedUpper, "0X", "0x"),
+			fmt.Sprintf("%#x", expected), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
 		// Bare whitespace also appears in ordinary review prose.
 		if strings.TrimSpace(literal) != "" {
 			spellings = append(spellings, strconv.Quote(literal), quoted[1:len(quoted)-1], literal)

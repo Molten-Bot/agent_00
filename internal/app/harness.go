@@ -5229,7 +5229,11 @@ func (h Harness) runFinalReviewCycle(
 				inline[i].originalBody = originalInline[i].Body
 			}
 		}
-		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, filepath.Dir(repo.Dir), pass, h.FinalReviewPasses, publishedOutcome, commentBody, inline)
+		if exactFileRedactor != nil {
+			reviewContext.OriginalFindings = outcome.Findings
+		}
+		runDir := filepath.Dir(repo.Dir)
+		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, runDir, pass, h.FinalReviewPasses, publishedOutcome, commentBody, inline)
 		if err != nil {
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, fmt.Errorf("publish review pass %d: %w", pass, err))
 		}
@@ -5283,9 +5287,17 @@ func (h Harness) runFinalReviewCycle(
 			fixInstructions = reviewAgent.Instructions
 		}
 		fixFindings := submittedOutcome.Findings
-		// Only use the original text when it corresponds to the submitted findings.
-		if slices.Equal(submittedOutcome.Findings, publishedOutcome.Findings) {
-			fixFindings = outcome.Findings
+		if repo.PrivateReviewOutput {
+			original, err := savedReviewRepairFindings(runDir, receipt, reviewContext)
+			if err != nil {
+				return ExitPR, "review", fmt.Errorf("load original review findings: %w", err)
+			}
+			if original != nil {
+				fixFindings = original
+			} else if slices.Equal(submittedOutcome.Findings, publishedOutcome.Findings) {
+				// Older write intents did not store original findings.
+				fixFindings = outcome.Findings
+			}
 		}
 		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, fixFindings, exactFindings, pass, h.FinalReviewPasses)
 		fixInvocation := newAgentInvocationLogMetadata(runtime, "review_fix", pass, repo.RelDir, repo.RelDir, repo.RelDir)
@@ -5319,7 +5331,10 @@ func (h Harness) runFinalReviewCycle(
 		}
 		hasRealFixDiff := hasTrackedWorktreeChanges(fixStatus.Stdout)
 		if fixHeadAfter != fixHeadBefore {
-			fixDiff, diffErr := h.runCommand(ctx, "git", reviewFixDiffCommand(repo.Dir, fixHeadBefore))
+			cmd := reviewFixDiffCommand(repo.Dir, fixHeadBefore)
+			cmd.OmitOutputLogs = repo.PrivateReviewOutput
+			cmd.OmitFailureDetails = repo.PrivateReviewOutput
+			fixDiff, diffErr := h.runCommand(ctx, "git", cmd)
 			if diffErr != nil {
 				return ExitGit, "git", fmt.Errorf("verify review fix diff for pass %d: %w", pass, diffErr)
 			}
@@ -5603,6 +5618,7 @@ type preparedReviewContext struct {
 	Diff                    string
 	DraftPatch              *draftReviewPatch
 	Findings                map[string]githubutil.NativeReviewFinding
+	OriginalFindings        []reviewFinding
 	ExactFileScope          exactFileReviewScope
 	GitHubTokenEnvSanitized bool
 }
@@ -5695,7 +5711,10 @@ func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, 
 		return nil, fmt.Errorf("summarize pull request diff: %w", err)
 	}
 	if draftPatch == nil {
-		diffPatchRes, err := h.runCommand(ctx, "review", reviewDiffPatchCommand(repo.Dir, baseRef, headRef))
+		cmd := reviewDiffPatchCommand(repo.Dir, baseRef, headRef)
+		cmd.OmitOutputLogs = repo.PrivateReviewOutput
+		cmd.OmitFailureDetails = repo.PrivateReviewOutput
+		diffPatchRes, err := h.runCommand(ctx, "review", cmd)
 		if err != nil {
 			return nil, fmt.Errorf("load pull request diff: %w", err)
 		}

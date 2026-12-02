@@ -230,6 +230,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactLater             bool
 		exactReviewBlocked     bool
 		exactReviewerEcho      bool
+		resumeSubmittedReview  bool
 		recoverReviewEvidence  bool
 		missingReviewEvidence  bool
 		repairHeadLag          int
@@ -328,6 +329,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "preserve an unrelated number in local repair and thread verification findings", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactPrompt: "Write work.txt with exactly 42 and LF.",
 			exactFinalBytes: "42\n", exactReviewerEcho: true, delivery: true},
+		{name: "resume submitted private findings when reviewer output changes", answer: localSuccess, change: true,
+			repair: true, exactInitial: "wrong\n", exactPrompt: "Write work.txt with exactly 42 and LF.",
+			exactFinalBytes: "42\n", exactReviewerEcho: true, resumeSubmittedReview: true, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "repair exact bytes including CRLF from captured review policy", answer: localSuccess, change: true,
@@ -561,6 +565,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			resolvedThreads := map[string]bool{}
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
+			prefixedHex := fmt.Sprintf("%# x", repairedBytes)
 			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
 			privateLiteral := strings.TrimRight(repairedBytes, "\r\n")
 			verifierEcho := "draft verifier prompt echo " + verifiedPatchLine
@@ -640,7 +645,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
-					if tc.exactInitial != "" && strings.Contains(cmd.Stdin, expectedHex) {
+					if tc.exactInitial != "" && (strings.Contains(cmd.Stdin, expectedHex) || strings.Contains(cmd.Stdin, prefixedHex)) {
 						t.Fatal("local byte evidence leaked into GitHub review payload")
 					}
 					if tc.exactReviewerEcho {
@@ -925,11 +930,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if tc.exactReviewBlocked {
 									return execx.Result{Stdout: `{"status":"blocked","mergeReady":false,"summary":"Unable to complete inspection."}`}, nil
 								}
-								if tc.exactReviewerEcho {
+								if tc.exactReviewerEcho && (!tc.resumeSubmittedReview || reviewerRuns == 1) {
 									outcome := reviewOutcome{Status: "findings",
 										Summary: "Compare " + privateLiteral,
 										Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1,
-											Title: reviewerTarget + " Require " + strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + ")"}}}
+											Title: reviewerTarget + " Require " + strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + " or " + prefixedHex + ")"}}}
 									data, err := json.Marshal(outcome)
 									return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
 								}
@@ -1893,6 +1898,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantImplementations++
 			}
 			var result Result
+			if tc.resumeSubmittedReview {
+				api.lostResponse, api.hideReview = true, true
+				failed := run(t.Context())
+				if failed.ExitCode != ExitPR || failed.PRURL != prURL || api.posts != 1 || originalReview.Head != api.head ||
+					repairs != 0 || verifications != 0 || ready != 0 || merges != 0 || !draft {
+					t.Fatalf("unacknowledged submission must retain the original draft and block repair: %+v", failed)
+				}
+				api.lostResponse, api.hideReview = false, false
+				h.ResumeIssueWorkspace = true
+				h.IssueCheckoutComplete = true
+				h.IssuePublicationReady = accepted
+				h.IssuePRVerification = savedRequirement
+				cfg.GitHubIssue.Claim.Attempt++
+			}
 			if tc.fallbackCI == "" {
 				if tc.recoverBaseMetadata {
 					probe("running", "", "start", "")
@@ -2377,6 +2396,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.concurrentDelivery || tc.staleMergeableBase {
 				wantReviews = 3
 			}
+			wantReviewerRuns := wantReviews
+			if tc.resumeSubmittedReview {
+				wantReviewerRuns++
+			}
 			if tc.publishedBaseMoved {
 				wantVerifications++
 			}
@@ -2497,11 +2520,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if delivery != nil {
 				if tc.exactInitial != "" {
 					wantWatchReads := wantReviews
-					if tc.retry {
+					if tc.retry || tc.resumeSubmittedReview {
 						wantWatchReads++
 					}
 					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" ||
-						reviewerRuns != wantReviews || watchReads != wantWatchReads || workBytes(api.head) != repairedBytes ||
+						reviewerRuns != wantReviewerRuns || watchReads != wantWatchReads || workBytes(api.head) != repairedBytes ||
 						git(remote, "rev-parse", branch) != api.head {
 						t.Fatalf("exact requirement did not deliver the expected reviewed head: policy=%+v, reads=%d, reviews=%d, head=%s", policy, watchReads, reviewerRuns, api.head)
 					}
@@ -2512,7 +2535,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatal("correct bytes must pass without repair")
 					}
 				}
-				if tc.repair && (repairs != 1 || reviewerRuns != wantReviews || result.ReviewReceipt.Pass != 2 ||
+				if tc.repair && (repairs != 1 || reviewerRuns != wantReviewerRuns || result.ReviewReceipt.Pass != 2 ||
 					(tc.watchedWake && result.ReviewReceipt.Policy.FixPasses != 1)) {
 					t.Fatalf("repair continuation lost its fix budget: repairs=%d, reviews=%d, receipt=%+v", repairs, reviewerRuns, result.ReviewReceipt)
 				}
