@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 var ErrCodexAuthRequired = errors.New("Codex authentication required; sign in again in the harness runtime")
@@ -154,6 +156,24 @@ func SignedInSlots(primary string, workers int) int {
 	return min(workers, len(homes))
 }
 
+// A profile can retain auth.json after switching credential stores.
+func codexUsesFileCredentials(home string) (bool, error) {
+	config, err := os.ReadFile(filepath.Join(home, "config.toml"))
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read Codex credential store configuration: %w", err)
+	}
+	var settings struct {
+		CredentialStore string `toml:"cli_auth_credentials_store"`
+	}
+	if toml.Unmarshal(config, &settings) != nil {
+		return false, nil
+	}
+	return settings.CredentialStore == "" || settings.CredentialStore == "file", nil
+}
+
 func signedInHomes(primary string) ([]string, bool, error) {
 	// Keep independent profiles beside the primary home so granting access
 	// to a selected profile does not grant access to other profiles.
@@ -185,6 +205,13 @@ func signedInHomes(primary string) ([]string, bool, error) {
 	for _, home := range append(extras, primary) {
 		if home == primary && len(homes) == 0 {
 			return []string{primary}, false, CheckCodexAuthentication(primary)
+		}
+		fileBacked, err := codexUsesFileCredentials(home)
+		if err != nil {
+			return nil, true, err
+		}
+		if !fileBacked {
+			continue
 		}
 		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
 			continue

@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/pelletier/go-toml/v2"
 )
 
 const workerRejectedFile = ".agent00-worker-access-rejected"
@@ -51,17 +49,9 @@ func workerLogin(home string) (*workerLoginSnapshot, error) {
 			return nil, nil
 		}
 	}
-	// A profile that explicitly selects a credential backend may have an old
-	// file from a previous login. Let the CLI resolve that backend itself.
-	config, err := os.ReadFile(filepath.Join(home, "config.toml"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	fileBacked, err := codexUsesFileCredentials(home)
+	if err != nil || !fileBacked {
 		return nil, err
-	}
-	var settings struct {
-		CredentialStore string `toml:"cli_auth_credentials_store"`
-	}
-	if toml.Unmarshal(config, &settings) != nil || (settings.CredentialStore != "" && settings.CredentialStore != "file") {
-		return nil, nil
 	}
 	path := filepath.Join(home, "auth.json")
 	info, err := os.Lstat(path)

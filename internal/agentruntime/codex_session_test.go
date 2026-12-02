@@ -331,6 +331,9 @@ func TestSignedInHomesKeepsPrimaryUntilExtraLogin(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(primary, "config.toml"), []byte(`cli_auth_credentials_store = "keyring"`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(primary, "auth.json"), []byte(`{"tokens":{"refresh_token":"stale-primary"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	extra := filepath.Join(primary+"-profiles", "extra")
 	if err := os.MkdirAll(extra, 0700); err != nil {
 		t.Fatal(err)
@@ -352,6 +355,18 @@ func TestSignedInHomesKeepsPrimaryUntilExtraLogin(t *testing.T) {
 	writeAuth(`{}`)
 	expectHome(primary)
 	writeAuth(`{"tokens":{"refresh_token":"extra"}}`)
+	writeStore := func(store string) {
+		t.Helper()
+		config := fmt.Sprintf("cli_auth_credentials_store = %q", store)
+		if err := os.WriteFile(filepath.Join(extra, "config.toml"), []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStore("keyring")
+	expectHome(primary)
+	writeStore("auto")
+	expectHome(primary)
+	writeStore("file")
 	if err := MarkCodexAuthenticationRequired(extra); err != nil {
 		t.Fatal(err)
 	}
