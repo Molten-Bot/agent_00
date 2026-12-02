@@ -103,8 +103,8 @@ func TestConfirmedIssueMergeRetainsAudit(t *testing.T) {
 		t.Fatalf("offline handoff did not confirm an app merge: task=%q event=%q byApp=%t PR=%+v", id, run.ID, fixture.ByApp, pr)
 	}
 
-	claimID := fixture.WorkspaceID
-	workDir := filepath.Join(root, "issue-workspaces", claimID)
+	workspaceID := fixture.WorkspaceID
+	workDir := filepath.Join(root, "issue-workspaces", workspaceID)
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -168,15 +168,26 @@ func TestConfirmedIssueMergeRetainsAudit(t *testing.T) {
 		return spans
 	}
 	server, logger := start()
+	claimID := strings.Repeat("a", 32)
 	record := localruntime.IssueClaimRecord{
 		Version: 2, ID: claimID, RequestID: id, State: "fulfilled", Outcome: "completed",
 		Control: "stopped", StoppedAt: mergedAt.Add(-time.Second), ReviewRequired: true, ReviewHead: run.MergeHead,
 		PRURL: prURL, PRTitle: pr.Title, VerifiedAt: mergedAt.Add(-time.Second),
 		CompletedPRVerification: "Verify repaired fixture", WorkspaceDir: workDir,
 		Run: config.Config{
-			GitHubIssue: &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, Claim: &config.GitHubIssueClaim{ID: claimID, Attempt: 1}},
+			GitHubIssue: &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, Claim: &config.GitHubIssueClaim{ID: claimID, Attempt: 2}},
 			Workflow:    &config.WorkflowRunConfig{ID: run.Workflow.ID, EventID: run.ID},
 		},
+	}
+	previous := record
+	previous.ID, previous.State, previous.Outcome = workspaceID, "blocked", workflow.OutcomeReviewPending
+	previous.ReviewHead, previous.CompletedPRVerification, previous.VerifiedAt = "", "", time.Time{}
+	issue := *record.Run.GitHubIssue
+	issue.Claim = &config.GitHubIssueClaim{ID: workspaceID, Attempt: 1}
+	previous.Run.GitHubIssue = &issue
+	previous.Run.Workflow = &config.WorkflowRunConfig{ID: run.Workflow.ID, EventID: "previous-review-event"}
+	if err := server.IssueClaims.Save(previous); err != nil {
+		t.Fatal(err)
 	}
 	if err := server.IssueClaims.Save(record); err != nil {
 		t.Fatal(err)

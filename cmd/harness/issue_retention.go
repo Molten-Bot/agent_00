@@ -134,17 +134,23 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			canExpire := !last.VerifiedAt.IsZero() && last.Fulfilled() &&
 				last.Outcome != workflow.OutcomeReviewPending && (!last.ReviewRequired || last.ReviewHead != "")
 			superseded := supersededIssueOutcome(record, last)
+			// A verified retry settles pending review for the same PR and
+			// inherited workspace, even if the earlier outcome still says pending.
+			reviewSuperseded := canExpire && last.PRMerged() && record.Outcome == workflow.OutcomeReviewPending &&
+				record.Run.GitHubIssue.Claim.Attempt < last.Run.GitHubIssue.Claim.Attempt &&
+				record.PRURL != "" && strings.EqualFold(record.PRURL, last.PRURL) &&
+				record.WorkspaceDir != "" && filepath.Clean(record.WorkspaceDir) == filepath.Clean(last.WorkspaceDir)
 			mergedRetry := last.PRMerged() && last.ExecutionAgentAttempts == nil && superseded
 			pruneSuperseded := false
 			if !protectedIssues[key] && issueArtifactLifecycleClear(record, last) &&
-				((canExpire && (record.Fulfilled() || superseded)) || mergedRetry) {
+				((canExpire && (record.Fulfilled() || superseded || reviewSuperseded)) || mergedRetry) {
 				stopped, err := localruntime.IssueProcessesStopped(record)
 				if err == nil && stopped {
 					pending, err := issueReviewRetained(bases, record, last.ID == record.ID)
 					if err != nil {
 						return stats, err
 					}
-					if !pending && canExpire {
+					if (!pending || reviewSuperseded) && canExpire {
 						ref.expires = last.VerifiedAt.Add(issueEvidenceRetention)
 					} else if !pending && mergedRetry {
 						stopped, err := localruntime.IssueProcessesStopped(last)
