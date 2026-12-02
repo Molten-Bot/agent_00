@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -75,6 +76,74 @@ func TestIssueClaimSetupVisibleBeforeWorkerAdmission(t *testing.T) {
 		t.Fatal("fixture did not reach branch reservation, labeling, and submission")
 	}
 	assertTask("pending", "queued")
+}
+
+func TestIssueClaimSetupVisibleAfterRecoveryLookupFailure(t *testing.T) {
+	t.Parallel()
+	s, github := recoveryServer(t)
+	ctx := t.Context()
+	run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, github.issue, config.GitHubIssueLinkReference)
+	run.Workflow = &config.WorkflowRunConfig{ID: config.DefaultExecutionWorkflowID}
+	claim := &config.GitHubIssueClaim{ID: newIssueClaimID(), Branch: "agent00-issue-17", BaseBranch: "main",
+		ExclusionLabel: localruntime.DefaultGitHubIssueExclusionLabel, Attempt: 1}
+	run.GitHubIssue.Claim = claim
+	// Resume from the journal state left by a restart between ownership and branch reservation.
+	record := localruntime.IssueClaimRecord{Version: 2, ID: claim.ID, InstanceID: s.instanceID(),
+		Phase: "reserving", State: "reserving", Run: run, IssueNodeID: "I17", ReservationSHA: "base", RemoteRecorded: true}
+	if err := s.publishIssueAttempt(ctx, run.GitHubIssue, record.ReservationSHA, record.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	lookupErr := errors.New("temporary ownership lookup failure")
+	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		if strings.Contains(strings.Join(cmd.Args, " "), "/git/matching-refs/tags/") {
+			return execx.Result{}, lookupErr
+		}
+		return github.Run(ctx, cmd)
+	})
+	if err := s.ReconcileIssueWork(ctx); !errors.Is(err, lookupErr) {
+		t.Fatalf("recovery error = %v, want %v", err, lookupErr)
+	}
+	deferred := latestRecoveryRecord(t, s)
+	if deferred.State != "retry_wait" || deferred.Incident != "" || !deferred.NextAttemptAt.After(time.Now()) {
+		t.Fatalf("expected deferred reservation without an admission incident: %+v", deferred)
+	}
+
+	handler := s.Handler()
+	taskStatus := func() Task {
+		t.Helper()
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		var snapshot Snapshot
+		if err := json.Unmarshal(res.Body.Bytes(), &snapshot); res.Code != http.StatusOK || err != nil || len(snapshot.Tasks) != 1 {
+			t.Fatalf("status HTTP %d = %s, decode error = %v", res.Code, res.Body, err)
+		}
+		return snapshot.Tasks[0]
+	}
+	expireIssueRetry(t, s, record.ID)
+	waiting := taskStatus()
+	if waiting.Status != "queued" || waiting.IssueState != "retry_wait" || waiting.RetryAt == "" {
+		t.Fatalf("due retry before setup = %+v", waiting)
+	}
+	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		if strings.Contains(strings.Join(cmd.Args, " "), "createLinkedBranch") {
+			task := taskStatus()
+			if task.TaskID != waiting.TaskID || task.RequestID != waiting.RequestID || task.Status != "running" ||
+				task.ExecutionState != "running" || task.IssueState != "reserving" || task.Error != "" || task.RetryAt != "" ||
+				len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running" {
+				t.Errorf("active reservation retry = %+v", task)
+			}
+		}
+		return github.Run(ctx, cmd)
+	})
+	if err := s.ReconcileIssueWork(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !github.branch || len(github.submissions) != 1 || latestRecoveryRecord(t, s).ID != record.ID {
+		t.Fatal("expected the original claim to reserve its branch and submit once")
+	}
 }
 
 func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
