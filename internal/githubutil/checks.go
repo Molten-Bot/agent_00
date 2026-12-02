@@ -10,7 +10,11 @@ import (
 )
 
 type StatusCheck struct {
-	Conclusion, State, Name, Context string
+	Conclusion string `json:"conclusion,omitempty"`
+	State      string `json:"state,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Context    string `json:"context,omitempty"`
+	Status     string `json:"status,omitempty"`
 }
 
 // WatchedChecks identifies the check scope observed on a retained PR head.
@@ -58,15 +62,41 @@ func CommitCheckNames(ctx context.Context, gh ReviewCommand, repo, head string) 
 	return names, nil
 }
 
+func (check StatusCheck) checkName() string {
+	if check.Name != "" {
+		return check.Name
+	}
+	return check.Context
+}
+
+func (check StatusCheck) isReview() bool {
+	return check.Name == ReviewCheckName || check.Context == ReviewCheckName
+}
+
+// CICheckNames lists check contexts covered by the CI gate.
+func CICheckNames(checks []StatusCheck) []string {
+	var names []string
+	for _, check := range checks {
+		if !check.isReview() {
+			names = append(names, check.checkName())
+		}
+	}
+	return names
+}
+
 // CIStatus keeps CI independent of the review check, which has its own gate.
 func CIStatus(checks []StatusCheck) (passed, failed bool) {
 	count := 0
 	passed = true
 	for _, check := range checks {
-		if check.Name == ReviewCheckName || check.Context == ReviewCheckName {
+		if check.isReview() {
 			continue
 		}
 		count++
+		if check.Status != "" && check.Status != "COMPLETED" {
+			passed = false
+			continue
+		}
 		state := check.Conclusion
 		if state == "" {
 			state = check.State

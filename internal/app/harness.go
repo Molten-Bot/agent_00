@@ -1218,7 +1218,8 @@ verifyReviewedMergeability:
 		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
 			// start new required checks without changing the reviewed head.
-			_, err = h.waitForDraftVerificationEvidence(ctx, *repo)
+			repo.ReviewReceipt.DraftCheckNames = evidence.checkNames
+			evidence, err = h.waitForDraftVerificationEvidence(ctx, *repo)
 		}
 		if err == nil {
 			err = h.confirmDraftPatchCommits(reviewCtx, *repo)
@@ -1242,6 +1243,7 @@ verifyReviewedMergeability:
 			}
 			return ExitPR, "pr_verification", err
 		}
+		repo.ReviewReceipt.DraftCheckNames = evidence.checkNames
 		repo.ReviewReceipt.Base = repo.ReviewedPatch.commits.Base
 		repo.ReviewReceipt.BaseBranch = repo.BaseBranch
 		h.logf("stage=pr_verification status=ok")

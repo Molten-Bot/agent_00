@@ -56,6 +56,9 @@ func (g GitHub) commandAfterWriteSlot(ctx context.Context, check func(context.Co
 // ScanNeeds combines the GitHub data required by enabled triggers in one repository.
 type ScanNeeds struct {
 	labeledIssues                                               bool
+	verifyDeliveryChecks                                        bool
+	expectedCheckHead                                           string
+	observedChecks                                              []string
 	observedIssues                                              map[int]bool
 	Issues, PullRequests, Viewer, LinkedIssues, Reviews, Checks bool
 
@@ -371,7 +374,7 @@ func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer stri
 	return items, nil
 }
 func (g GitHub) Inspect(ctx context.Context, repo, selector string) (Item, error) {
-	return g.inspect(githubutil.WithCaller(ctx, "workflow_inspect"), repo, selector, ScanNeeds{LinkedIssues: true, Reviews: true, Checks: true})
+	return g.inspect(githubutil.WithCaller(ctx, "workflow_inspect"), repo, selector, ScanNeeds{LinkedIssues: true, Reviews: true, Checks: true, verifyDeliveryChecks: true})
 }
 
 func (g GitHub) InspectState(ctx context.Context, repo, selector string) (Item, error) {
@@ -417,6 +420,9 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 		fields += ",reviewDecision"
 	}
 	if needs.Checks {
+		if needs.verifyDeliveryChecks {
+			fields += ",id"
+		}
 		fields += ",statusCheckRollup,mergeStateStatus"
 	}
 	raw, err := g.command(ctx, "pr", "view", selector, "--repo", repo, "--json", fields)
@@ -424,6 +430,7 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 		return Item{}, err
 	}
 	var p struct {
+		ID                                                                            string
 		Number                                                                        int
 		Title, Body, URL, BaseRefName, HeadRefName, HeadRefOid, ReviewDecision, State string
 		MergeStateStatus                                                              string
@@ -476,13 +483,45 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 		}
 	}
 	i.ChecksPassed, i.ChecksFailed = githubutil.CIStatus(p.StatusCheckRollup)
-	if p.MergeStateStatus == "CLEAN" && !slices.ContainsFunc(p.StatusCheckRollup, func(check githubutil.StatusCheck) bool {
-		return check.Name != githubutil.ReviewCheckName && check.Context != githubutil.ReviewCheckName
-	}) {
-		i.ChecksPassed, err = g.confirmNoCI(ctx, repo, p.BaseRefName)
-		if err != nil {
-			return Item{}, err
+	observed := githubutil.CICheckNames(p.StatusCheckRollup)
+	empty := len(observed) == 0
+	missing := slices.ContainsFunc(needs.observedChecks, func(name string) bool { return !slices.Contains(observed, name) })
+	if needs.verifyDeliveryChecks && p.State == "OPEN" && !p.IsDraft &&
+		(needs.expectedCheckHead == "" || needs.expectedCheckHead == p.HeadRefOid) &&
+		(empty || (i.ChecksPassed && (missing || p.MergeStateStatus == "BLOCKED" || p.MergeStateStatus == "UNSTABLE" || len(p.StatusCheckRollup) >= 100))) {
+		pr := githubutil.CheckPullRequest{
+			ID: p.ID, Number: p.Number, HeadRefOID: p.HeadRefOid,
+			BaseRefName: p.BaseRefName, HeadRefName: p.HeadRefName,
 		}
+		i.ChecksPassed = false
+		readEvidence := func(ctx context.Context, args ...string) (string, error) {
+			if err := g.Cooldown.CheckDiscovery(); err != nil {
+				return "", err
+			}
+			return g.command(ctx, args...)
+		}
+		checks, reconcileErr := githubutil.ReconcilePRChecks(ctx, readEvidence, repo, pr, append(observed, needs.observedChecks...))
+		switch {
+		case errors.Is(reconcileErr, githubutil.ErrReviewInterrupted),
+			errors.Is(reconcileErr, githubutil.ErrReviewHeadChanged),
+			errors.Is(reconcileErr, githubutil.ErrReviewBaseChanged):
+			return Item{}, reconcileErr
+		case reconcileErr != nil:
+			var rate *githubutil.RateLimitError
+			if errors.As(reconcileErr, &rate) || ctx.Err() != nil {
+				return Item{}, reconcileErr
+			}
+		default:
+			i.ChecksPassed, i.ChecksFailed = githubutil.CIStatus(githubutil.CheckStatuses(checks))
+			if !i.ChecksPassed && empty && p.MergeStateStatus == "CLEAN" {
+				i.ChecksPassed, err = g.confirmNoCI(ctx, repo, p.BaseRefName)
+			}
+		}
+	} else if !needs.verifyDeliveryChecks && p.MergeStateStatus == "CLEAN" && empty {
+		i.ChecksPassed, err = g.confirmNoCI(ctx, repo, p.BaseRefName)
+	}
+	if err != nil {
+		return Item{}, err
 	}
 	if !needs.Reviews {
 		return i, nil
@@ -599,7 +638,11 @@ func (g GitHub) Merge(ctx context.Context, r Run) error {
 
 func (g GitHub) verifyMerge(ctx context.Context, r Run, receipt *githubutil.ReviewReceipt) error {
 	// Merge eligibility can change while another worker holds the write budget.
-	i, err := g.inspect(ctx, r.Item.Repository, r.PRURL, ScanNeeds{Checks: true, Reviews: receipt == nil})
+	needs := ScanNeeds{Checks: true, Reviews: receipt == nil, verifyDeliveryChecks: true, expectedCheckHead: r.MergeHead}
+	if receipt != nil {
+		needs.observedChecks = receipt.DraftCheckNames
+	}
+	i, err := g.inspect(ctx, r.Item.Repository, r.PRURL, needs)
 	switch {
 	case err != nil:
 		return err

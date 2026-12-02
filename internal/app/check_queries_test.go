@@ -523,6 +523,11 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 						return execx.Result{Stdout: `{"contexts":[]}`}, nil
 					}
 					return execx.Result{Stdout: `{"contexts":["build"]}`}, nil
+				case strings.Contains(args, "/commits/current/check-runs?"):
+					if strings.Contains(tc.rollup, `"name":"build"`) {
+						return execx.Result{Stdout: `{"total_count":1,"check_runs":[{"id":1,"name":"build","head_sha":"current","status":"completed","conclusion":"success","app":{"id":1},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`}, nil
+					}
+					return execx.Result{Stdout: `{"total_count":0,"check_runs":[]}`}, nil
 				case strings.Contains(args, "/rules/branches/"):
 					if tc.noRequired {
 						return execx.Result{Stdout: `[]`}, nil
