@@ -29,6 +29,10 @@ func (r Run) waitStage() tasktiming.Stage {
 			// The retry is active while its predecessor's outcome is still in the journal.
 			return ""
 		}
+		if r.TimingWait != nil && r.TimingWait.Stage == tasktiming.GitHub && r.TimingWait.Attempt == r.timingAttempt() {
+			// Older journals can already have a GitHub quota wait for this attempt.
+			return tasktiming.GitHub
+		}
 		// PR inspection can hit quota while the worker is resuming checks.
 		// Keep the CI wait open so acceptance can close it at the queue boundary.
 		return tasktiming.Checks
@@ -63,10 +67,12 @@ func (e *Engine) updateTimingWait(r *Run, waitEnd time.Time) (closed, opened *ta
 	}
 	if prior != nil {
 		end := r.UpdatedAt
-		if acceptedAt := r.timingWaitAcceptedAt(r.Outcome); !acceptedAt.IsZero() {
-			end = acceptedAt
-		} else if !waitEnd.IsZero() {
+		if !waitEnd.IsZero() {
 			end = waitEnd
+		}
+		if acceptedAt := r.timingWaitAcceptedAt(r.Outcome); !acceptedAt.IsZero() &&
+			(r.Status != "merged" || acceptedAt.Before(end)) {
+			end = acceptedAt
 		}
 		span := prior.End(end)
 		closed = &span
@@ -128,6 +134,10 @@ func (r Run) pendingChecksWait(observedAt time.Time) tasktiming.Span {
 
 func (r *Run) resumeTimingWait(logf tasktiming.Logf, attempt string, acceptedAt time.Time) bool {
 	if logf == nil || r.RequestID == "" || attempt == "" || acceptedAt.IsZero() {
+		return false
+	}
+	if r.ObservedMerge != nil && (r.ObservedMerge.MergedAt.IsZero() || !acceptedAt.Before(r.ObservedMerge.MergedAt)) {
+		// The coordinator owns the wait finish once it checkpoints an operator merge.
 		return false
 	}
 	checksPending := r.Outcome != nil && r.Outcome.Status == OutcomeChecksPending && r.timingAttempt() != attempt

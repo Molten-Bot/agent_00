@@ -1340,7 +1340,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				return errors.Join(err, finish())
 			}
 			if i.Merged {
-				mergedAt = i.MergedAt
+				mergedPR = i
 				r.Status, r.Reason = "merged", externalMergeReason
 				return finish()
 			}
