@@ -184,7 +184,6 @@ type CheckInventoryMode int
 const (
 	UsePaginatedRollup CheckInventoryMode = iota
 	CheckCommitInventory
-	RequireCommitInventory
 )
 
 // ReconcilePRChecks runs only when a rollup appears incomplete. Every positive
@@ -234,7 +233,7 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 		return nil, err
 	}
 	var runs []commitCheckRun
-	if inventory != RequireCommitInventory && len(visible) > 0 &&
+	if len(visible) > 0 &&
 		!slices.ContainsFunc(observed, func(name string) bool { return !visible[name] }) &&
 		!slices.ContainsFunc(required, func(check requiredCheckSource) bool {
 			check.AppID = max(0, check.AppID)

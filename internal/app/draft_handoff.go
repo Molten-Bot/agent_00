@@ -258,6 +258,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		return nil, fmt.Errorf("%w: missing or invalid check results for the current draft head", ErrReviewPending)
 	}
 	visibleChecks := make(map[string]bool)
+	statusContexts := make(map[string]string)
 	pendingChecks := make(map[string]bool)
 	for _, check := range checks {
 		if check.Name == githubutil.ReviewCheckName || check.Context == githubutil.ReviewCheckName {
@@ -268,6 +269,9 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 			return nil, fmt.Errorf("%w: unnamed check result for the current draft head", ErrReviewPending)
 		}
 		visibleChecks[name] = true
+		if check.Context != "" {
+			statusContexts[check.Context] = check.State
+		}
 		wait.observedChecks[name] = true
 		passed, failed := githubutil.CIStatus([]githubutil.StatusCheck{check})
 		if failed {
@@ -311,7 +315,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	// Discover unknown omissions before accepting a green rollup. A known
 	// omission goes straight to paginated PR reconciliation after the retry.
 	if state.IsDraft && len(pendingChecks) == 0 && len(wait.requiredChecks) == 0 {
-		commitRuns, commitStatuses, err := githubutil.CommitCheckNames(ctx, readGH, targetRepo, receipt.Head)
+		commitRuns, commitStatuses, err := githubutil.ReadCommitCheckInventory(ctx, readGH, targetRepo, receipt.Head)
 		if err != nil {
 			return nil, fmt.Errorf("load reviewed head check inventory: %w", err)
 		}
@@ -324,10 +328,20 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 				pendingChecks[name] = true
 			}
 			seenRuns[name] = true
+			wait.observedChecks[name] = true
 		}
-		for _, name := range append(commitRuns, commitStatuses...) {
-			if name != githubutil.ReviewCheckName {
-				wait.observedChecks[name] = true
+		for name, result := range commitStatuses {
+			if name == githubutil.ReviewCheckName {
+				continue
+			}
+			wait.observedChecks[name] = true
+			if !strings.EqualFold(result, "success") || !strings.EqualFold(result, statusContexts[name]) {
+				pendingChecks[name] = true
+			}
+		}
+		for name := range statusContexts {
+			if _, found := commitStatuses[name]; !found {
+				pendingChecks[name] = true
 			}
 		}
 		observed = slices.Sorted(maps.Keys(wait.observedChecks))

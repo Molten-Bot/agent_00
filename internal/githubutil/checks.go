@@ -23,20 +23,22 @@ type WatchedChecks struct {
 	Names []string `json:"names"`
 }
 
-// CommitCheckNames reads both kinds of checks independently of the PR rollup.
-func CommitCheckNames(ctx context.Context, gh ReviewCommand, repo, head string) (runs, statuses []string, err error) {
-	runs, err = commitCheckNames(ctx, gh, repo, head, "/check-runs", "check_runs")
+// ReadCommitCheckInventory discovers check run names and current legacy status results.
+func ReadCommitCheckInventory(ctx context.Context, gh ReviewCommand, repo, head string) ([]string, map[string]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, checkEvidenceTimeout)
+	defer cancel()
+	runs, err := commitCheckRunNames(ctx, gh, repo, head)
 	if err != nil {
 		return nil, nil, err
 	}
-	statuses, err = commitCheckNames(ctx, gh, repo, head, "/status", "statuses")
+	statuses, err := readCommitStatuses(ctx, gh, repo, head)
 	return runs, statuses, err
 }
 
-func commitCheckNames(ctx context.Context, gh ReviewCommand, repo, head, endpoint, field string) ([]string, error) {
-	raw, err := gh(ctx, "api", "--paginate", "repos/"+repo+"/commits/"+url.PathEscape(head)+endpoint+"?per_page=100")
+func commitCheckRunNames(ctx context.Context, gh ReviewCommand, repo, head string) ([]string, error) {
+	raw, err := gh(ctx, "api", "--paginate", "repos/"+repo+"/commits/"+url.PathEscape(head)+"/check-runs?per_page=100")
 	if err != nil {
-		return nil, fmt.Errorf("load commit %s: %w", field, err)
+		return nil, fmt.Errorf("load commit check runs: %w", err)
 	}
 	var names []string
 	dec := json.NewDecoder(strings.NewReader(raw))
@@ -45,16 +47,16 @@ func commitCheckNames(ctx context.Context, gh ReviewCommand, repo, head, endpoin
 		if err := dec.Decode(&page); err == io.EOF && pageNumber > 0 {
 			break
 		} else if err != nil {
-			return nil, fmt.Errorf("decode commit %s: %w", field, err)
+			return nil, fmt.Errorf("decode commit check runs: %w", err)
 		}
 		var entries []StatusCheck
-		if err := json.Unmarshal(page[field], &entries); err != nil || entries == nil {
-			return nil, fmt.Errorf("missing or invalid commit %s inventory", field)
+		if err := json.Unmarshal(page["check_runs"], &entries); err != nil || entries == nil {
+			return nil, fmt.Errorf("missing or invalid commit check run inventory")
 		}
 		for _, entry := range entries {
 			name := entry.checkName()
 			if name == "" {
-				return nil, fmt.Errorf("unnamed entry in commit %s inventory", field)
+				return nil, fmt.Errorf("unnamed entry in commit check run inventory")
 			}
 			names = append(names, name)
 		}
