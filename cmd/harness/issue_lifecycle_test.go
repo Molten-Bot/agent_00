@@ -111,6 +111,10 @@ func TestIssueOwnershipCheckPublishesOperatorStop(t *testing.T) {
 	broker.RecordTaskRunConfig(record.RequestID, []byte(`{"repo":"https://github.com/acme/repo","prompt":"fix issue"}`))
 
 	outcome := checkLocalIssueOwnership(ctx, record.Run, record.RequestID, handle, func(ctx context.Context, _ config.Config) error {
+		task, ok := broker.Task(record.RequestID)
+		if !ok || task.Status != "running" || task.ExecutionState != "running" {
+			t.Fatalf("task during ownership check = %+v, found = %t", task, ok)
+		}
 		if err := controller.Stop(record.RequestID); err != nil {
 			t.Fatal(err)
 		}

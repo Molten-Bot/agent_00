@@ -189,13 +189,50 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 			failReservation := true
 			failClaimLookup := false
 			sawMissingRef := false
+			var handler http.Handler
+			assertSetup := func() {
+				t.Helper()
+				res := httptest.NewRecorder()
+				handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+				var snapshot Snapshot
+				if err := json.Unmarshal(res.Body.Bytes(), &snapshot); err != nil || len(snapshot.Tasks) != 1 {
+					t.Errorf("setup snapshot = %s, decode error = %v", res.Body.String(), err)
+					return
+				}
+				task := snapshot.Tasks[0]
+				if task.Status != "running" || task.ExecutionState != "running" || task.IssueState != "reserving" ||
+					task.RetryAt != "" || task.Error != "" || len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running" {
+					t.Errorf("setup task status=%q execution=%q issue=%q retry=%q error=%q attempts=%+v, want active reservation",
+						task.Status, task.ExecutionState, task.IssueState, task.RetryAt, task.Error, task.IssueAttempts)
+				}
+			}
+			setupLookups, setupTagWrites, retryReservations := 0, 0, 0
 			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 				args := strings.Join(cmd.Args, " ")
 				if failClaimLookup && strings.Contains(args, "/git/matching-refs/tags/") {
 					return execx.Result{Stderr: "gh: Bad Gateway (HTTP 502)"}, errors.New("exit status 1")
 				}
+				if strings.Contains(args, "/git/matching-refs/tags/") {
+					records, err := s.IssueClaims.List()
+					if err != nil {
+						return execx.Result{}, err
+					}
+					if len(records) == 1 && !records[0].RemoteRecorded {
+						setupLookups++
+						assertSetup()
+					}
+				}
+				if strings.Contains(args, "--method POST repos/acme/repo/git/tags") ||
+					strings.Contains(args, "--method POST repos/acme/repo/git/refs") {
+					setupTagWrites++
+					assertSetup()
+				}
 				if failReservation && strings.Contains(args, "createLinkedBranch") {
 					return execx.Result{}, context.DeadlineExceeded
+				}
+				if strings.Contains(args, "createLinkedBranch") {
+					retryReservations++
+					assertSetup()
 				}
 				if failReservation && strings.Contains(args, "/git/ref/heads/agent00-issue-17") {
 					sawMissingRef = true
@@ -216,7 +253,8 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			server := httptest.NewServer(s.handler(ctx))
+			handler = s.handler(ctx)
+			server := httptest.NewServer(handler)
 			defer server.Close()
 			run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, f.issue, config.GitHubIssueLinkReference)
 			type receipt struct {
@@ -306,8 +344,12 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 			queued := checkTask(true)
 			failReservation = false
 			expireIssueRetry(t, s, record.ID)
+			checkTask(true)
 			if err := s.ReconcileIssueWork(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if setupLookups != 1 || setupTagWrites != 2 || retryReservations != 1 {
+				t.Fatalf("setup checks = %d ownership lookups, %d tag writes, %d retry reservations", setupLookups, setupTagWrites, retryReservations)
 			}
 			recovered := latestRecoveryRecord(t, s)
 			if recovered.ID != record.ID || recovered.RequestID != got.RequestID || recovered.Phase != "submitted" ||
