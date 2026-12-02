@@ -105,6 +105,71 @@ func TestPRCheckWatchRetainsPendingEvidenceWhenQueryTimesOut(t *testing.T) {
 	})
 }
 
+func TestPRCheckWatchHonorsPause(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const url = "https://github.com/example/repo/pull/42"
+		const pending = "CI\tpending\n"
+		var resume chan struct{}
+		reads, refreshes := 0, 0
+		h := New(issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+			reads++
+			if reads == 1 {
+				return execx.Result{Stdout: pending}, pendingCheckExit{}
+			}
+			// Pause while the passing result is in flight.
+			resume = make(chan struct{})
+			return execx.Result{Stdout: "CI\tpass\n"}, nil
+		}))
+		h.PRChecksWatchTimeout = time.Minute
+		h.ReleaseWorkspace = func() { resume = make(chan struct{}) }
+		h.WaitForGitHubPoll = func(ctx context.Context) error {
+			if resume == nil {
+				return nil
+			}
+			select {
+			case <-resume:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		poll := newCheckPoll("checks", url)
+		poll.refreshMergeability = func(context.Context) error {
+			refreshes++
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.runPRChecksWatch(t.Context(), prChecksCommand("/checkout", url), poll)
+			done <- err
+		}()
+		assertPaused := func(wantReads, wantRefreshes int) {
+			t.Helper()
+			synctest.Wait()
+			if reads != wantReads || refreshes != wantRefreshes {
+				t.Fatalf("paused watch made %d reads and %d mergeability refreshes, want %d and %d", reads, refreshes, wantReads, wantRefreshes)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("watch returned while paused: %v", err)
+			default:
+			}
+		}
+		time.Sleep(checkPollDelay(0, 0))
+		assertPaused(1, 1)
+		close(resume)
+		assertPaused(2, 2)
+		// A watch deadline must not start the fallback while paused.
+		time.Sleep(h.PRChecksWatchTimeout)
+		assertPaused(2, 2)
+		close(resume)
+		if err := <-done; !errors.Is(err, errPRChecksWatchTimeout) {
+			t.Fatalf("watch error = %v, want timeout after resume", err)
+		}
+	})
+}
+
 func TestPublishedChecksRecordMergeBeforeReview(t *testing.T) {
 	t.Parallel()
 	const url = "https://github.com/example/repo/pull/42"
@@ -163,6 +228,65 @@ func TestResumedChecksYieldForConflictBeforeWorkspaceAdmission(t *testing.T) {
 	}
 	if merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{}); merged || err != nil || waits != 1 || len(runner.exps) != 0 {
 		t.Fatalf("resumed check wait = (%t, %v), sleeps = %d, remaining commands = %d", merged, err, waits, len(runner.exps))
+	}
+}
+
+func TestResumedChecksHonorPauseBeforeWorkspaceAdmission(t *testing.T) {
+	t.Parallel()
+	for _, pauseDuration := range []time.Duration{30 * time.Second, 2 * time.Minute} {
+		t.Run(pauseDuration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reads := 0
+				paused := false
+				resume := make(chan struct{})
+				h := New(issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+					reads++
+					if reads == 1 {
+						paused = true
+						return execx.Result{Stdout: `{"state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current","statusCheckRollup":[{"name":"CI","status":"IN_PROGRESS"}]}`}, nil
+					}
+					return execx.Result{Stdout: `{"state":"MERGED"}`}, nil
+				}))
+				h.PRChecksWatchTimeout = time.Minute
+				h.TaskPaused = func() bool { return paused }
+				h.WaitForGitHubPoll = func(ctx context.Context) error {
+					if !paused {
+						return nil
+					}
+					select {
+					case <-resume:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				type result struct {
+					merged bool
+					err    error
+				}
+				done := make(chan result, 1)
+				go func() {
+					merged, err := h.waitForResumedChecks(t.Context(), "https://github.com/example/repo/pull/42", &reviewCheckTiming{})
+					done <- result{merged, err}
+				}()
+				time.Sleep(pauseDuration)
+				synctest.Wait()
+				if reads != 1 {
+					t.Fatalf("retained PR read while paused, reads = %d", reads)
+				}
+				select {
+				case got := <-done:
+					t.Fatalf("retained watch finished while paused: %+v", got)
+				default:
+				}
+				paused = false
+				close(resume)
+				got := <-done
+				if !got.merged || got.err != nil || reads != 2 {
+					t.Fatalf("resumed watch = %+v after %d reads, want observed merge", got, reads)
+				}
+			})
+		})
 	}
 }
 

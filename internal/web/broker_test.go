@@ -186,6 +186,18 @@ func TestBrokerShowsCheckWaitOnExistingTask(t *testing.T) {
 	b := NewBroker()
 	const id = "issue-checks"
 	b.IngestLog("task status=start request_id=" + id + " explicit_terminal=true")
+	for _, step := range []struct{ log, status string }{
+		{"task request_id=" + id + " task_state=polling_github", "running"},
+		{"task status=paused request_id=" + id, "paused"},
+		{"task request_id=" + id + " task_state=polling_github", "paused"},
+		{"task status=resumed request_id=" + id, "running"},
+	} {
+		b.IngestLog(step.log)
+		task, ok := b.Task(id)
+		if !ok || task.Status != step.status || task.ExecutionState != "polling_github" {
+			t.Fatalf("task after %q = %+v, want %s while polling GitHub", step.log, task, step.status)
+		}
+	}
 	b.IngestLog("task status=queued request_id=" + id + " action=wait_for_github_checks pr_url=https://github.com/acme/repo/pull/42")
 	task, ok := b.Task(id)
 	if !ok || task.Status != "pending" || task.Stage != "checks" || task.StageStatus != "waiting" ||

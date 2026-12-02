@@ -470,7 +470,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			return nil
 		}
 		switch record.State {
-		case "queued", "waiting_for_codex_session", "waiting_for_github":
+		case "queued", "waiting_for_codex_session", "waiting_for_github", "polling_github":
 		default:
 			return nil
 		}

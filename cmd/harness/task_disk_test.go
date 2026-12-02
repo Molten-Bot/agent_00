@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/app"
@@ -34,7 +35,7 @@ func TestWorkspaceAdmissionPausesDraftVerificationWatchdog(t *testing.T) {
 			}
 		},
 	}
-	pauseWatchdogDuringAdmission(&h, watchdog)
+	pauseWatchdogDuringTaskWaits(&h, watchdog)
 	watchdog.Advance("pr_verification")
 	if err := h.AcquireWorkspace(ctx); err != nil {
 		t.Fatalf("draft verification timed out in admission: %v", err)
@@ -48,6 +49,42 @@ func TestWorkspaceAdmissionPausesDraftVerificationWatchdog(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("draft verification watchdog did not resume")
 	}
+}
+
+func TestDraftPollWaitsForOperatorWithoutTimingOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		watchdog := localruntime.NewStepWatchdog(time.Second, cancel)
+		defer watchdog.Close()
+		handle := &localTaskHandle{running: true, cancel: cancel}
+		h := app.Harness{WaitForGitHubPoll: handle.WaitUntilRunnable}
+		pauseWatchdogDuringTaskWaits(&h, watchdog)
+		watchdog.Advance("pr_verification")
+		if err := handle.Pause(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- h.WaitForGitHubPoll(ctx) }()
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		select {
+		case err := <-done:
+			t.Fatalf("draft poll returned while paused: %v", err)
+		default:
+		}
+		if err := handle.Run(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		<-ctx.Done()
+		var timeoutErr *localruntime.StepTimeoutError
+		if !errors.As(context.Cause(ctx), &timeoutErr) || timeoutErr.Step != "pr_verification" {
+			t.Fatalf("draft verification watchdog did not resume: %v", context.Cause(ctx))
+		}
+	})
 }
 
 func TestTaskWorkspaceLeaseCreditsCheckoutGrowthOnReadmission(t *testing.T) {
@@ -147,6 +184,17 @@ func TestTaskWorkspaceLeaseReleasesAndReadmitsAfterRemoteWait(t *testing.T) {
 	}
 	lease.disk.Review = true
 	lease.reportState("running")
+	lease.pollGitHub()
+	assertState("polling_github", "running")
+	if controls := lease.handle.Controls(); controls != (web.TaskControls{Pause: true, Stop: true}) {
+		t.Fatalf("controls while polling GitHub = %+v", controls)
+	}
+	if err := lease.handle.ForceRun(); err == nil {
+		t.Fatal("force start accepted while polling GitHub")
+	}
+	if lease.release != nil {
+		t.Fatal("GitHub polling kept its workspace reservation")
+	}
 	lease.yield("waiting_for_codex_session")
 	assertState("waiting_for_codex_session", "pending")
 

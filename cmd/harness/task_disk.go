@@ -165,6 +165,13 @@ func (l *taskWorkspaceLease) yield(state string) {
 	l.suspend()
 }
 
+func (l *taskWorkspaceLease) pollGitHub() {
+	// The task still owns its polling loop after releasing the local slot.
+	l.handle.SetRunning(true)
+	l.reportState("polling_github")
+	l.suspend()
+}
+
 func (l *taskWorkspaceLease) reportState(state string) {
 	if l.onState != nil {
 		l.onState(state)
@@ -215,7 +222,14 @@ func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 	}
 }
 
-func pauseWatchdogDuringAdmission(h *app.Harness, watchdog *localruntime.StepWatchdog) {
+func pauseWatchdogDuringTaskWaits(h *app.Harness, watchdog *localruntime.StepWatchdog) {
+	if wait := h.WaitForGitHubPoll; wait != nil {
+		h.WaitForGitHubPoll = func(ctx context.Context) error {
+			resume := watchdog.Pause()
+			defer resume()
+			return wait(ctx)
+		}
+	}
 	if acquire := h.AcquireWorkspace; acquire != nil {
 		h.AcquireWorkspace = func(ctx context.Context) error {
 			resume := watchdog.Pause()

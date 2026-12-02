@@ -176,6 +176,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		agentErr               error
 		retry                  bool
 		metadataError          string
+		retryWithoutCheckout   bool
 		findings               bool
 		headMoved              bool
 		headMovedAfterEvidence bool
@@ -183,6 +184,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		pendingChecks          int
 		earlyReady             bool
 		readyOnPassingPoll     bool
+		pauseDraftPolling      bool
+		moveHeadDuringPause    bool
+		pauseDraftPatchPolling bool
 		readyDuringVerifier    bool
 		checkAfterVerification bool
 		keepDraft              bool
@@ -413,6 +417,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "restore early readiness while checks are pending", answer: localSuccess, change: true, earlyReady: true},
 		{name: "keep explicit draft after early readiness", answer: localSuccess, change: true, earlyReady: true, keepDraft: true},
 		{name: "restore readiness on the last check poll", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true},
+		{name: "pause before the next draft poll and draft restoration", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true, pauseDraftPolling: true},
+		{name: "head moves while draft restoration is paused", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true, pauseDraftPolling: true, moveHeadDuringPause: true, wantExit: ExitPR},
+		{name: "pause nested draft restoration and confirmation", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, pauseDraftPatchPolling: true},
 		{name: "restore readiness changed during verification", answer: localSuccess, change: true, readyDuringVerifier: true},
 		{name: "readiness starts another required check during verification", answer: localSuccess, change: true, readyDuringVerifier: true, checkAfterVerification: true, wantChecksPending: true, wantExit: ExitPR},
 		{name: "empty rollup cannot erase observed pending checks", answer: localSuccess, change: true, pendingChecks: 1, wantExit: ExitPR, wantChecksPending: true,
@@ -441,7 +448,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "failed checks block verification", answer: localSuccess, change: true, checksFail: true, wantExit: ExitPR},
 		{name: "retry verification on the same draft", answer: localSuccess, change: true, retry: true, wantExit: ExitPR},
 		{name: "retry rejected assignee on the same draft", answer: localSuccess, change: true, metadataError: "assignee", wantExit: ExitPR},
-		{name: "retry rejected label on the same draft", answer: localSuccess, change: true, metadataError: "label", wantExit: ExitPR},
+		{name: "restore the retained draft before cloning on metadata retry", answer: localSuccess, change: true, metadataError: "label", retryWithoutCheckout: true, delivery: true, wantExit: ExitPR},
 		{name: "findings keep the draft blocked", answer: localSuccess, change: true, findings: true, wantExit: ExitPR},
 		{name: "head changed before verification", answer: localSuccess, change: true, headMoved: true, wantExit: ExitPR},
 		{name: "head changed during offline verification", answer: localSuccess, change: true, headMovedAfterEvidence: true, wantExit: ExitPR},
@@ -670,7 +677,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.reviewContention {
 				reviewContention = newDraftReviewContention(t, root)
 			}
+			draftPollingPaused := false
+			draftPollingResumes := 0
 			runner := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				if draftPollingPaused && cmd.Name == "gh" {
+					t.Fatalf("GitHub command started while draft polling was paused: %v", cmd.Args)
+				}
+				if tc.retryWithoutCheckout && metadataRetry && cmd.Name == "gh" && cmd.Dir != "" {
+					if _, err := os.Stat(cmd.Dir); err != nil {
+						t.Fatalf("retry ran gh in a missing checkout: %v", err)
+					}
+				}
 				if len(cmd.Args) > 1 && cmd.Name == "gh" && cmd.Args[0] == "api" && cmd.Args[1] == "--include" {
 					cmd.Args = append([]string{"api"}, cmd.Args[2:]...)
 				}
@@ -1344,6 +1361,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.conflictBaseCurrent && liveBase != base && api.head == retainedHead {
 							metadataBase, mergeable = base, false
 						}
+						if tc.pauseDraftPatchPolling && evidenceReads == 1 && draftRestorations == 0 {
+							// The outer read saw a draft. Readiness changes and the
+							// operator pauses while the nested read is in flight.
+							draft, draftPollingPaused = false, true
+						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"base":%q,"head":%q,"baseRef":"main","headRef":%q,"state":"open","merged":%t,"draft":%t,"mergeable":%t}`,
 							metadataBase, api.head, branch, tc.mergedDuringEvidence && verifications > 0, draft, mergeable)}, nil
 					case args == fmt.Sprintf("api repos/acme/repo/pulls/42/reviews/%d", api.review.ID):
@@ -1429,6 +1451,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if !draft {
 								draftRestorations++
+								if tc.pauseDraftPatchPolling {
+									draftPollingPaused = true
+								}
 							}
 						}
 						draft = slices.Contains(cmd.Args, "--undo")
@@ -1675,6 +1700,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, errors.New("private draft file metadata requires authentication")
 							}
 							evidenceReads++
+							if tc.pauseDraftPolling && evidenceReads == 2 {
+								// Pause while the ready PR's metadata is in flight.
+								draftPollingPaused = true
+							}
 							if tc.mergedOnEvidencePoll && evidenceReads > tc.pendingChecks {
 								state = "MERGED"
 							}
@@ -1738,6 +1767,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if merged {
 							fileEvidence += fmt.Sprintf(`,"mergedAt":%q`, reportedMergeAt)
+						}
+						if tc.moveHeadDuringPause && draftPollingResumes == 2 {
+							head = "new-head"
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
 					case strings.Contains(args, "api repos/acme/repo/pulls?") && api.head != "":
@@ -1811,6 +1843,28 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			h.PRChecksWatchTimeout = 10 * time.Second
+			if tc.pauseDraftPolling || tc.pauseDraftPatchPolling || tc.fallbackCI == "empty" {
+				h.WaitForGitHubPoll = func(context.Context) error {
+					if draftPollingPaused {
+						draftPollingResumes++
+						if tc.fallbackCI == "empty" {
+							if workspaceHeld || watchReads != 1 || fallbackDispatches != 0 {
+								t.Fatal("no-checks retry advanced while paused")
+							}
+						} else if tc.pauseDraftPatchPolling {
+							if evidenceReads != 1 || draftRestorations != draftPollingResumes-1 || draft != (draftRestorations == 1) {
+								t.Fatalf("nested pause boundary %d: draft=%t restorations=%d outer reads=%d",
+									draftPollingResumes, draft, draftRestorations, evidenceReads)
+							}
+						} else if workspaceHeld || draft || draftRestorations != 0 || evidenceReads != draftPollingResumes {
+							t.Fatalf("pause boundary %d: workspace=%t draft=%t restorations=%d reads=%d",
+								draftPollingResumes, workspaceHeld, draft, draftRestorations, evidenceReads)
+						}
+						draftPollingPaused = false
+					}
+					return nil
+				}
+			}
 			if tc.earlyReady && !tc.readyOnPassingPoll {
 				h.PRChecksWatchTimeout = 20 * time.Second
 			}
@@ -1851,6 +1905,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				now = now.Add(delay)
 				waits++
+				if tc.pendingChecks > 0 && lastWait != "" && workspaceHeld {
+					t.Fatal("draft verification must poll the reviewed head with the workspace slot released")
+				}
 				if watchedTimeoutSleeping {
 					watchedTimeoutSleeping = false
 					if workspaceHeld {
@@ -1882,6 +1939,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if _, err := h.GitHubCooldown.Run(ctx, seedRunner, seed, false); err != nil {
 						t.Fatal(err)
 					}
+					draftPollingPaused = tc.fallbackCI == "empty"
 				}
 				if metadataWaitLogged {
 					baseWaits++
@@ -1919,6 +1977,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatalf("draft poll delay = %v, want about 15s from the learned CI estimate", delay)
 						}
 						draft = false
+						draftPollingPaused = tc.pauseDraftPolling
 					}
 				}
 				return nil
@@ -1968,9 +2027,6 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.recoverBaseMetadata {
 				cfg.GitHubIssue.Claim.ID = strings.Repeat("a", 32)
 			}
-			if tc.metadataError != "" {
-				cfg.Workflow = &config.WorkflowRunConfig{ID: "route", EventID: "route-event", PRAssignee: "maintainer", PRLabels: []string{"tracking", "priority, high"}}
-			}
 			if tc.largePatch {
 				h.FinalReviewPasses = 10
 				cfg.Workflow = &config.WorkflowRunConfig{ID: "delivery", EventID: "delivery-event", ReviewAgent: config.ReviewAgentConfig{Complexity: "easy"}}
@@ -1998,7 +2054,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair || tc.guideFinding || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry {
+				if tc.repair || tc.guideFinding || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry || tc.retryWithoutCheckout {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -2059,6 +2115,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						cfg.Workflow.OriginalInputPrompt = tc.exactPrompt
 					}
 				}
+			}
+			if tc.metadataError != "" {
+				if cfg.Workflow == nil {
+					cfg.Workflow = &config.WorkflowRunConfig{ID: "route", EventID: "route-event"}
+				}
+				cfg.Workflow.PRAssignee = "maintainer"
+				cfg.Workflow.PRLabels = []string{"tracking", "priority, high"}
 			}
 			const preflightAttempt = "preflight-retry"
 			timingAttempt := "attempt"
@@ -2209,6 +2272,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantDispatches := 0
 				if tc.fallbackCI == "empty" {
 					wantDispatches = 1
+					if draftPollingResumes != 1 {
+						t.Fatalf("no-checks retry resumed %d times, want 1", draftPollingResumes)
+					}
 				}
 				if fallbackRechecks != 1 || fallbackDispatches != wantDispatches || watchReads < 3 || fallbackHead == "" ||
 					api.head != fallbackHead || reviewerRuns != 1 || repairs != 0 {
@@ -2503,6 +2569,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("reconciled draft lost captured review policy: %+v", result)
 				}
 			}
+			if tc.moveHeadDuringPause {
+				if creates != 1 || result.PRURL != prURL || !errors.Is(result.Err, ErrReviewHeadChanged) ||
+					draftPollingResumes != 2 || api.posts != 1 || reviewerRuns != 1 || api.review.Head != api.head ||
+					draft || draftRestorations != 0 || verifications != 0 || ready != 0 || merges != 0 {
+					t.Fatalf("stale review advanced after Resume: reviews=%d, draft writes=%d, verifications=%d, ready=%d, merges=%d, result=%+v",
+						api.posts, draftRestorations, verifications, ready, merges, result)
+				}
+				return
+			}
 			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
 			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && tc.checkAuthOutage == "" && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
@@ -2713,6 +2788,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if repairRetry {
 					h.Workspace.NewGUID = func() string { return "retry-run" }
 				}
+				if tc.retryWithoutCheckout {
+					retainedHead = api.head
+					draft = false // The PR was marked ready between attempts.
+					h.IssueCheckoutComplete = false
+					h.Workspace.NewGUID = func() string { return "retry-run" }
+				}
 				if tc.resumeCheckConclusion != "" {
 					h.ReleaseWorkspace()
 				}
@@ -2763,6 +2844,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				verifications != wantVerifications || ready != wantReady || draft != (wantReady == 0) {
 				t.Fatalf("implementation/create/review/verify/ready = %d/%d/%d/%d/%d, draft=%t, result=%+v",
 					implementations, creates, api.posts, verifications, ready, draft, result)
+			}
+			if tc.retryWithoutCheckout && (draftRestorations != 1 || result.ReviewReceipt.Head != retainedHead ||
+				result.ReviewReceipt.Pass != 1 || result.ReviewReceipt.Policy.FixPasses != 1 || reviewerRuns != 1 || repairs != 0) {
+				t.Fatalf("draft retry changed the retained head or review budget: restorations=%d, head=%s, reviews=%d, repairs=%d, result=%+v",
+					draftRestorations, retainedHead, reviewerRuns, repairs, result)
 			}
 			if tc.concurrentDelivery || tc.publishedBaseMoved {
 				if !refreshLogged || baseWaits != 1 || retainedHead != api.head || reviewerRuns != wantReviews {
@@ -3222,6 +3308,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			if tc.earlyReady && verificationPolicyReads != 3 {
 				t.Fatalf("policy queried %d times, want initial read and two passing-rollup refreshes", verificationPolicyReads)
+			}
+			if (tc.pauseDraftPolling || tc.pauseDraftPatchPolling) && draftPollingResumes != 2 {
+				t.Fatalf("draft polling resumed %d times, want 2", draftPollingResumes)
 			}
 			if tc.largePatch {
 				if policy := result.ReviewReceipt.Policy; policy.FixPasses != 10 || policy.Complexity != "easy" {

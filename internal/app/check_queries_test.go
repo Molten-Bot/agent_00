@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
+	"github.com/Molten-Bot/agent_00/internal/localruntime"
 )
 
 func TestDispatchMissingChecksRechecksCurrentHead(t *testing.T) {
@@ -98,12 +102,12 @@ func TestDraftRestorationConfirmsAmbiguousWrite(t *testing.T) {
 			return execx.Result{}, errors.New("connection lost after write")
 		}
 		if len(cmd.Args) >= 2 && cmd.Args[0] == "pr" && cmd.Args[1] == "view" {
-			return execx.Result{Stdout: `{"isDraft":true,"state":"OPEN"}`}, nil
+			return execx.Result{Stdout: `{"isDraft":true,"state":"OPEN","headRefOid":"current"}`}, nil
 		}
 		return execx.Result{}, fmt.Errorf("unexpected command: %v", cmd.Args)
 	}))
 	repo := repoWorkspace{Dir: t.TempDir(), PRURL: "https://github.com/acme/repo/pull/42"}
-	if err := h.ensurePullRequestDraft(t.Context(), repo, "pr_verification"); err != nil || commands != 2 {
+	if err := h.ensurePullRequestDraft(t.Context(), repo, "pr_verification", "current"); err != nil || commands != 3 {
 		t.Fatalf("ambiguous draft restoration = %v after %d calls", err, commands)
 	}
 }
@@ -114,6 +118,262 @@ func TestDraftRestorationIsRetryableAfterDefiniteRateLimitRejection(t *testing.T
 	if !isIndependentGitHubWrite(cmd) {
 		t.Fatalf("draft restoration is not classified as a retryable write: %v", cmd.Args)
 	}
+}
+
+func TestGitHubWritesHonorPauseAfterAdmission(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		dispatch        bool
+		duringOwnership bool
+		headMoves       bool
+		wantErr         error
+	}{
+		{name: "restore same head"},
+		{name: "reject changed draft head", headMoves: true, wantErr: ErrReviewHeadChanged},
+		{name: "dispatch missing checks", dispatch: true},
+		{name: "reject changed dispatch head", dispatch: true, headMoves: true, wantErr: errCheckHeadMismatch},
+		{name: "pause during issue ownership lookup", duringOwnership: true},
+		{name: "reject head changed during issue ownership lookup", duringOwnership: true, headMoves: true, wantErr: ErrReviewHeadChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cooldown := &githubutil.Cooldown{Logf: t.Logf}
+				seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/example/repo/issues/1/labels"}}
+				seedRunner := issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+					return execx.Result{Stderr: "* Request to https://api.github.com/repos/example/repo/issues/1/labels\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+				})
+				if _, err := cooldown.Run(ctx, seedRunner, seed, false); err != nil {
+					t.Fatal(err)
+				}
+
+				repo := repoWorkspace{Dir: "/repo", PRURL: "https://github.com/example/repo/pull/42", BaseBranch: "main", Branch: "task"}
+				head := "current"
+				reads, writes := 0, 0
+				var paused atomic.Bool
+				h := New(issueBranchRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+					if paused.Load() {
+						t.Fatalf("GitHub command ran while paused: %v", cmd.Args)
+					}
+					switch {
+					case commandsEqual(cmd, prStateViewCommand(repo.Dir, repo.PRURL, "isDraft")),
+						commandsEqual(cmd, prStateViewCommand(repo.Dir, repo.PRURL, "id")):
+						reads++
+						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":%q}`, head)}, nil
+					case tc.dispatch && commandsEqual(cmd, fallbackCheckRollupCommand(repo.Dir)):
+						return execx.Result{Stdout: checkRollupPageJSON(repo.Branch, head, head, "[]", false, "")}, nil
+					case tc.dispatch && commandsEqual(cmd, workflowDispatchCommand(repo.Dir, repo.Branch)),
+						!tc.dispatch && commandsEqual(cmd, prDraftCommand(repo.Dir, repo.PRURL)):
+						writes++
+						return execx.Result{}, nil
+					default:
+						return execx.Result{}, fmt.Errorf("unexpected command: %v", cmd.Args)
+					}
+				}))
+				h.GitHubCooldown = cooldown
+				resume := make(chan struct{})
+				h.TaskPaused = paused.Load
+				if tc.duringOwnership {
+					checks := 0
+					h.Runner = localruntime.IssueRunner{Runner: h.Runner, Check: func(context.Context) error {
+						checks++
+						if checks == 1 {
+							paused.Store(true)
+						}
+						return nil
+					}}
+				}
+				h.WaitForGitHubPoll = func(ctx context.Context) error {
+					if !paused.Load() {
+						return nil
+					}
+					select {
+					case <-resume:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				done := make(chan error, 1)
+				go func() {
+					if tc.dispatch {
+						done <- h.dispatchMissingChecks(ctx, repo, "current")
+					} else {
+						done <- h.ensurePullRequestDraft(ctx, repo, "pr_verification", "current")
+					}
+				}()
+				synctest.Wait()
+				if reads != 0 || writes != 0 {
+					t.Fatal("write preflight bypassed pacing")
+				}
+				if !tc.duringOwnership {
+					paused.Store(true)
+				}
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				if reads != 0 || writes != 0 {
+					t.Fatal("write preflight advanced while paused")
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("restoration returned while paused: %v", err)
+				default:
+				}
+				otherCtx, cancelOther := context.WithTimeout(ctx, time.Second)
+				defer cancelOther()
+				if _, err := cooldown.Run(otherCtx, seedRunner, seed, false); err != nil {
+					t.Fatalf("paused task blocked another write: %v", err)
+				}
+				if tc.headMoves {
+					head = "new-head"
+				}
+				paused.Store(false)
+				close(resume)
+				wantWrites := 1
+				if tc.wantErr != nil {
+					wantWrites = 0
+				}
+				if err := <-done; !errors.Is(err, tc.wantErr) || reads != 1 || writes != wantWrites {
+					t.Fatalf("resumed operation = %v after %d reads and %d writes, want %v and %d writes", err, reads, writes, tc.wantErr, wantWrites)
+				}
+			})
+		})
+	}
+}
+
+func TestGitHubReadsHonorPauseAfterAdmission(t *testing.T) {
+	t.Parallel()
+	for _, retained := range []bool{false, true} {
+		name := "CI checks"
+		if retained {
+			name = "retained draft"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				cooldown := &githubutil.Cooldown{Logf: t.Logf}
+				other := ghCommand("", "api", "repos/example/other")
+				otherStarted, releaseOther, otherDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+				go func() {
+					_, err := cooldown.Run(ctx, issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+						close(otherStarted)
+						<-releaseOther
+						return execx.Result{}, nil
+					}), other, false)
+					otherDone <- err
+				}()
+				<-otherStarted
+
+				const url = "https://github.com/example/repo/pull/42"
+				reads := 0
+				var paused atomic.Bool
+				h := New(issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+					if paused.Load() {
+						t.Error("GitHub read started while paused")
+					}
+					reads++
+					return execx.Result{Stdout: `{"url":"https://github.com/example/repo/pull/42","state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current","isDraft":true}`}, nil
+				}))
+				h.GitHubCooldown = cooldown
+				h.IssuePRVerification = "verify draft"
+				h.TaskPaused = paused.Load
+				resume := make(chan struct{})
+				h.WaitForGitHubPoll = func(ctx context.Context) error {
+					if !paused.Load() {
+						return nil
+					}
+					select {
+					case <-resume:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				done := make(chan error, 1)
+				go func() {
+					if retained {
+						_, err := h.loadWorkflowPRToResume(ctx, config.Config{}, url)
+						done <- err
+					} else {
+						_, err := h.runCheckQuery(ctx, "checks", prChecksCommand("/repo", url), checkQueryTimeout)
+						done <- err
+					}
+				}()
+				synctest.Wait()
+				paused.Store(true)
+				close(releaseOther)
+				if err := <-otherDone; err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if reads != 0 {
+					t.Fatalf("read started before Resume: %d calls", reads)
+				}
+				otherCtx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				if _, err := cooldown.Run(otherCtx, issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+					return execx.Result{}, nil
+				}), other, false); err != nil {
+					t.Errorf("paused read blocked a different request: %v", err)
+				}
+				paused.Store(false)
+				close(resume)
+				if err := <-done; err != nil || reads != 1 {
+					t.Fatalf("resumed read = %v after %d calls", err, reads)
+				}
+			})
+		})
+	}
+}
+
+func TestCheckQueryWaitsForResumeAfterTransientBackoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		reads := 0
+		h := New(issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+			reads++
+			if reads == 1 {
+				return execx.Result{Stderr: "HTTP 503"}, errors.New("exit status 1")
+			}
+			return execx.Result{Stdout: "CI\tpass\n"}, nil
+		}))
+		backoff, resume := make(chan struct{}), make(chan struct{})
+		h.Sleep = func(ctx context.Context, delay time.Duration) error {
+			close(backoff)
+			return sleepWithContext(ctx, delay)
+		}
+		var paused atomic.Bool
+		h.WaitForGitHubPoll = func(ctx context.Context) error {
+			if !paused.Load() {
+				return nil
+			}
+			select {
+			case <-resume:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.runCheckQuery(t.Context(), "checks", prChecksCommand("/repo", "42"), checkQueryTimeout)
+			done <- err
+		}()
+		<-backoff
+		synctest.Wait()
+		paused.Store(true)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if reads != 1 {
+			t.Fatalf("check query retried during Pause, reads = %d", reads)
+		}
+		close(resume)
+		if err := <-done; err != nil || reads != 2 {
+			t.Fatalf("query after Resume = %v, reads = %d", err, reads)
+		}
+	})
 }
 
 func TestCheckQueryKeepsConfirmedFailureDistinctFromUnavailable(t *testing.T) {

@@ -50,6 +50,37 @@ func TestMergeabilityVerification(t *testing.T) {
 	}
 }
 
+func TestMergeabilityProbeHonorsPauseBetweenAttempts(t *testing.T) {
+	t.Parallel()
+	repo := repoWorkspace{Dir: "/repo", PRURL: "https://github.com/example/repo/pull/42"}
+	reads, waits := 0, 0
+	paused := false
+	h := New(issueBranchRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		if paused || !commandsEqual(cmd, prMergeabilityCommand(repo.Dir, repo.PRURL)) {
+			t.Fatalf("unexpected command with paused=%t: %v", paused, cmd.Args)
+		}
+		reads++
+		if reads < 3 {
+			return execx.Result{Stdout: `{"state":"OPEN","mergeable":"UNKNOWN"}`}, nil
+		}
+		return execx.Result{Stdout: `{"state":"OPEN","mergeable":"MERGEABLE"}`}, nil
+	}))
+	h.Sleep = func(context.Context, time.Duration) error {
+		paused = true
+		return nil
+	}
+	h.WaitForGitHubPoll = func(context.Context) error {
+		if paused {
+			waits++
+			paused = false
+		}
+		return nil
+	}
+	if err := h.checkForPRConflict(t.Context(), repo, ""); err != nil || reads != 3 || waits != 2 {
+		t.Fatalf("conflict check = %v after %d reads and %d pauses", err, reads, waits)
+	}
+}
+
 func TestMergeabilityRepairsExistingBranchBeforeReviewAndAtCompletion(t *testing.T) {
 	for _, phase := range []string{"before review", "after review", "reviews disabled", "repair fails", "verification fails"} {
 		t.Run(phase, func(t *testing.T) {
