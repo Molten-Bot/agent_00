@@ -228,6 +228,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repeatGuideFinding     bool
 		policyRepair           bool
 		exactInitial           string
+		exactRefresh           string
 		exactFinalBytes        string
 		exactPrompt            string
 		exactWorkflow          bool
@@ -397,6 +398,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "refresh repaired draft while GitHub recomputes mergeability", answer: localSuccess, change: true, repair: true, delivery: true, concurrentDelivery: true, unknownMergeability: true},
 		{name: "refresh when the base moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "waiting"},
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
+		{name: "reject restored implementation literal on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
+			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "contradiction"},
+		{name: "keep unrelated same-file defect on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
+			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "mixed"},
 		{name: "refresh a legacy receipt without base fields", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "legacy"},
 		{name: "refresh when GitHub rejects a merge on the moved base", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "rejected merge"},
 		{name: "refresh when the base moves during merge write pacing", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "paced merge"},
@@ -597,6 +602,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				verifiedPatchLine = "+" + strings.TrimRight(repairedBytes, "\r\n")
 			}
+			if tc.exactRefresh == "contradiction" {
+				wantPostsAtResolution = 3
+			}
 			resolvedThreads := map[string]bool{}
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
 			colonHex := strings.ReplaceAll(expectedHex, " ", ":")
@@ -612,7 +620,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			conflictEcho := "conflict resolution output " + privateLiteral
 			const remediationEcho = "CI remediation prompt echo"
 			const reviewerTarget = "Preserve timeout 142."
-			if tc.exactReviewerEcho {
+			const unrelatedFinding = "Remove the executable bit from this text fixture"
+			if tc.exactReviewerEcho || tc.exactRefresh != "" {
 				threadIDs = append(threadIDs, "reviewer-thread")
 			}
 			if tc.exactFindingCollision {
@@ -690,6 +699,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
+					if tc.exactRefresh != "" && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
+						strings.Contains(cmd.Stdin, encodedBytes) || strings.Contains(cmd.Stdin, "restore the pending marker")) {
+						t.Fatal("exact-file bytes or discarded finding reached GitHub review writeback")
+					}
 					if reportedGuide != "" && strings.Contains(cmd.Stdin, "Remove temporary guide") {
 						t.Error("temporary guide finding leaked into GitHub review payload")
 					}
@@ -1101,6 +1114,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
 							if workBytes(api.head) != repairedBytes {
+								if tc.exactRefresh != "" {
+									return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Replace PENDING with VERIFIED"}]}`}, nil
+								}
 								if tc.exactReviewBlocked {
 									return execx.Result{Stdout: `{"status":"blocked","mergeReady":false,"summary":"Unable to complete inspection."}`}, nil
 								}
@@ -1134,6 +1150,26 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 								data, err := json.Marshal(outcome)
 								return execx.Result{Stdout: string(data)}, err
+							}
+						}
+						if tc.exactRefresh != "" && refreshedDelivery {
+							if retainedHead != api.head || base == initialBase || api.posts != 2 || repairs != 1 || ready != 0 || !draft ||
+								!strings.Contains(cmd.Stdin, "Harness exact-file verification for commit "+retainedHead) ||
+								!strings.Contains(cmd.Stdin, "- \"work.txt\"") || workBytes(api.head) != "VERIFIED\n" {
+								t.Fatal("refreshed review must use verified bytes on the same repaired draft before readiness")
+							}
+							if reviewerRuns == 3 {
+								outcome := reviewOutcome{Status: "findings", Summary: "restore the pending marker " + encodedBytes,
+									Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1, Title: "Restore the pending marker"}}}
+								if tc.exactRefresh == "mixed" {
+									outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "medium", Path: "work.txt", Line: 1,
+										Title: unrelatedFinding + " (" + encodedBytes + ")"})
+								}
+								data, err := json.Marshal(outcome)
+								return execx.Result{Stdout: string(data)}, err
+							}
+							if reviewerRuns != 4 || !strings.Contains(cmd.Stdin, "return a fresh structured verdict") {
+								t.Fatal("filtered verdict must require a fresh confirmation")
 							}
 						}
 						if tc.findings || tc.repairStillHasFindings || (tc.repair && tc.exactInitial == "" && reviewerRuns == 1) {
@@ -1215,6 +1251,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if err := os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(content), 0o600); err != nil {
 								return execx.Result{}, err
+							}
+							if tc.exactRefresh == "mixed" {
+								if err := os.Chmod(filepath.Join(cmd.Dir, "work.txt"), 0o700); err != nil {
+									return execx.Result{}, err
+								}
 							}
 							if tc.concurrentDelivery {
 								if err := os.WriteFile(filepath.Join(cmd.Dir, "generated.txt"), []byte("generated\n"), 0o600); err != nil {
@@ -1531,7 +1572,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{Stderr: "HTTP 401: Bad credentials"}, errors.New("exit status 1")
 							}
 						}
-						if tc.staleConflict != "" {
+						if tc.staleConflict != "" || tc.exactRefresh != "" {
 							watchedHeads = append(watchedHeads, api.head)
 						}
 						if resumeCheckReads > 0 && !resumedCheckPending {
@@ -2768,6 +2809,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if tc.repair && (originalReview.Head == api.head || workBytes(originalReview.Head) != tc.exactInitial) {
 						t.Fatal("repair must publish a new head after finding the mismatch on the original head")
 					}
+					if tc.exactRefresh != "" && !slices.Equal(watchedHeads, []string{originalReview.Head, api.head}) {
+						t.Fatalf("checks ran on %v, want original and repaired heads", watchedHeads)
+					}
 					if !tc.repair && repairs != 0 {
 						t.Fatal("correct bytes must pass without repair")
 					}
@@ -3012,11 +3056,29 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					cfg.GitHubIssue.Claim.Attempt++
 					cfg.Workflow.ResumePRURL = prURL
 					recovered := run(t.Context())
-					if recovered.Err != nil || !recovered.PRVerificationPassed || recovered.PRURL != prURL || recovered.ReviewReceipt == nil ||
+					if tc.exactRefresh == "mixed" {
+						if !errors.Is(recovered.Err, errFinalReviewFindingsRemain) || recovered.PRURL != prURL || recovered.ReviewReceipt != nil ||
+							!draft || ready != 0 || merges != 0 || mergeReceipts != 0 || repairs != 1 || implementations != 1 || creates != 1 ||
+							api.head != retainedHead || reviewerRuns != 3 || api.posts != 3 || verifications != 1 ||
+							len(api.comments) != 1 || !strings.Contains(api.comments[0].Body, unrelatedFinding) ||
+							!strings.HasPrefix(git(remote, "ls-tree", api.head, "work.txt"), "100755 blob ") {
+							t.Fatalf("unrelated defect must remain actionable on the retained draft: reviews=%d, posts=%d, comments=%v, result=%+v",
+								reviewerRuns, api.posts, api.comments, recovered)
+						}
+						return
+					}
+					wantRefreshedReviewerRuns := wantReviews + 1
+					if tc.exactRefresh != "" {
+						wantRefreshedReviewerRuns++
+						if api.posts != 3 || len(api.comments) != 0 {
+							t.Fatal("only a fresh clean confirmation can be published after discarding the contradiction")
+						}
+					}
+					if recovered.Err != nil || !recovered.PRVerificationPassed || recovered.PRURL != prURL || recovered.ReviewReceipt == nil || !recovered.ReviewReceipt.Clean() ||
 						recovered.ReviewReceipt.Base != base || recovered.ReviewReceipt.Head != retainedHead ||
 						recovered.ReviewReceipt.ReviewID == result.ReviewReceipt.ReviewID ||
 						recovered.ReviewReceipt.Pass != result.ReviewReceipt.Pass || recovered.ReviewReceipt.Policy != result.ReviewReceipt.Policy ||
-						implementations != 1 || creates != 1 || reviewerRuns != wantReviews+1 || verifications != 2 ||
+						implementations != 1 || creates != 1 || reviewerRuns != wantRefreshedReviewerRuns || verifications != 2 ||
 						(tc.repair && repairs != 1) {
 						t.Fatalf("base refresh lost task, review or repair budget: result=%+v, reviews=%d, verifications=%d, ready=%d, repairs=%d",
 							recovered, reviewerRuns, verifications, ready, repairs)

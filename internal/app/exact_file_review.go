@@ -50,6 +50,7 @@ const (
 	exactFileReviewUnchanged exactFileReviewScope = iota
 	exactFileReviewMismatch
 	exactFileReviewExtended
+	exactFileReviewVerified = 1 << 2
 )
 
 const exactFilePolicyFindingTitle = "Restore the exact file content specified in the captured review instructions, including its required line ending"
@@ -257,8 +258,9 @@ func exactFilePolicyOverrides(directives, requirements []exactFileRequirement) m
 	return overrides
 }
 
-func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head string, requirements []exactFileRequirement, overrides map[string]string) ([]exactFileMismatch, exactFileReviewScope, error) {
+func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head string, requirements []exactFileRequirement, overrides map[string]string) ([]exactFileMismatch, []exactFileRequirement, exactFileReviewScope, error) {
 	var findings []exactFileMismatch
+	var verified []exactFileRequirement
 	var overridden bool
 	for _, requirement := range requirements {
 		name, expected := requirement.name, requirement.expected
@@ -270,9 +272,11 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 		}
 		matches, err := h.exactFileMatches(ctx, repo, head, name, expected)
 		if err != nil {
-			return nil, exactFileReviewUnchanged, err
+			return nil, nil, exactFileReviewUnchanged, err
 		}
-		if !matches {
+		if matches {
+			verified = append(verified, exactFileRequirement{name: name, expected: expected})
+		} else {
 			findings = append(findings, exactFileMismatch{
 				finding:  reviewFinding{Severity: "High", Path: name, Line: 1, Title: title},
 				expected: expected,
@@ -281,14 +285,84 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 	}
 	// Older journals may reflect only the first directive or the original
 	// bytes. Keep those verdicts out of reconciliation when the check changes.
+	scope := exactFileReviewUnchanged
 	switch {
 	case overridden || (len(requirements) > 1 && len(findings) > 0):
-		return findings, exactFileReviewExtended, nil
+		scope = exactFileReviewExtended
 	case len(findings) > 0:
-		return findings, exactFileReviewMismatch, nil
-	default:
-		return nil, exactFileReviewUnchanged, nil
+		scope = exactFileReviewMismatch
 	}
+	if len(verified) > 0 {
+		scope |= exactFileReviewVerified
+	}
+	return findings, verified, scope, nil
+}
+
+func verifiedExactFilePrompt(head string, verified []exactFileRequirement) string {
+	if len(verified) == 0 {
+		return ""
+	}
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "\n\nHarness exact-file verification for commit %s. Committed bytes match the effective requirement, including the line ending, for:\n", head)
+	for _, file := range verified {
+		fmt.Fprintf(&prompt, "- %q\n", file.name)
+	}
+	prompt.WriteString("Treat these checks as authoritative, including when the captured review instructions override the original task. Omit findings that dispute these byte checks or request different bytes to satisfy those same requirements. Continue reviewing for unrelated defects, including on these paths. Use `exactFileContentMismatch: true` only for findings that claim an exact-file byte requirement fails.")
+	return prompt.String()
+}
+
+// Match explicit byte directives from reviewers that omit the structured flag.
+// Keep general prose and findings about other properties of the file.
+var exactFileReplacementTitle = regexp.MustCompile("(?i)^(?:replace|change) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+) (?:with|to) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?:[.!])?$")
+var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?(?:[.!])?$")
+
+func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, taskRequirements []exactFileRequirement) bool {
+	if path.Clean(strings.TrimSpace(finding.Path)) != file.name {
+		return false
+	}
+	if finding.ExactFileContentMismatch {
+		return true
+	}
+	for _, requirement := range parseExactFileDirectives(finding.Title, "") {
+		if requirement.name == file.name && requirement.expected != file.expected {
+			return true
+		}
+	}
+	if finding.Line != 1 {
+		return false
+	}
+	title := strings.TrimSpace(finding.Title)
+	literal := strings.TrimRight(file.expected, "\r\n")
+	if match := exactFileReplacementTitle.FindStringSubmatch(title); match != nil {
+		return strings.Trim(match[1], "`\"") == literal && strings.Trim(match[2], "`\"") != literal
+	}
+	if match := exactFileRestoreTitle.FindStringSubmatch(title); match != nil {
+		target := strings.Trim(match[1], "`\"")
+		return slices.ContainsFunc(taskRequirements, func(task exactFileRequirement) bool {
+			original := strings.TrimRight(task.expected, "\r\n")
+			return task.name == file.name && original != literal && strings.EqualFold(target, original)
+		})
+	}
+	return false
+}
+
+func filterVerifiedExactFileFindings(outcome reviewOutcome, verified, requirements []exactFileRequirement) (reviewOutcome, int) {
+	if outcome.Status != "findings" || outcome.MergeReady {
+		return outcome, 0
+	}
+	count := len(outcome.Findings)
+	outcome.Findings = slices.DeleteFunc(outcome.Findings, func(finding reviewFinding) bool {
+		return slices.ContainsFunc(verified, func(file exactFileRequirement) bool {
+			return contradictsVerifiedFile(finding, file, requirements)
+		})
+	})
+	ignored := count - len(outcome.Findings)
+	if ignored > 0 {
+		// Free text can repeat a discarded claim.
+		outcome.Summary = ""
+		outcome.Positives = nil
+	}
+	return outcome, ignored
 }
 
 var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
@@ -337,8 +411,10 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	addByteSpellings := func(value string) {
 		prefixedUpper := fmt.Sprintf("%# X", value)
 		compactPrefixedUpper := fmt.Sprintf("%#X", value)
-		spellings = append(spellings, fmt.Sprintf("% x", value),
-			fmt.Sprintf("% X", value), fmt.Sprintf("%x", value), fmt.Sprintf("%X", value),
+		lowerHex, upperHex := fmt.Sprintf("% x", value), fmt.Sprintf("% X", value)
+		spellings = append(spellings, lowerHex, upperHex,
+			strings.ReplaceAll(lowerHex, " ", ":"), strings.ReplaceAll(upperHex, " ", ":"),
+			fmt.Sprintf("%x", value), fmt.Sprintf("%X", value),
 			fmt.Sprintf("%# x", value), prefixedUpper, strings.ReplaceAll(prefixedUpper, "0X", "0x"),
 			fmt.Sprintf("%#x", value), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
 		list := fmt.Sprint([]byte(value))
@@ -391,7 +467,7 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...), decimal: decimal}
 }
 
-func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, requirements []exactFileRequirement, overrides map[string]string) reviewOutcome {
+func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, requirements []exactFileRequirement, overrides map[string]string, verified []exactFileRequirement) reviewOutcome {
 	redactText := func(value string) string { return redact.Replace(normalizeReviewWhitespace(value)) }
 	outcome.Summary = redactText(outcome.Summary)
 	outcome.Positives = slices.Clone(outcome.Positives)
@@ -403,9 +479,10 @@ func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, req
 		finding := &outcome.Findings[i]
 		name := path.Clean(strings.TrimSpace(finding.Path))
 		_, overridden := overrides[name]
-		if overridden || slices.ContainsFunc(requirements, func(requirement exactFileRequirement) bool {
+		exactPath := overridden || slices.ContainsFunc(requirements, func(requirement exactFileRequirement) bool {
 			return requirement.name == name
-		}) {
+		})
+		if exactPath && !slices.ContainsFunc(verified, func(file exactFileRequirement) bool { return file.name == name }) {
 			// Exact-file finding titles can express bytes in arbitrary formats.
 			// The original title stays available to the repair agent.
 			finding.Title = "Check the file against the exact content requirement, including its line ending"
@@ -413,6 +490,7 @@ func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, req
 			finding.Title = redactText(finding.Title)
 		}
 		finding.Severity = redactText(finding.Severity)
+		finding.ExactFileContentMismatch = false
 	}
 	return outcome
 }

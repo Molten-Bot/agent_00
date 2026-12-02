@@ -76,3 +76,36 @@ func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterVerifiedExactFileFindings(t *testing.T) {
+	t.Parallel()
+	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VERIFIED\n"}}
+	requirements := []exactFileRequirement{{name: "docs/work.txt", expected: "PENDING\n"}}
+	for _, tc := range []struct {
+		name, path, title string
+		line              int
+		mismatch, discard bool
+	}{
+		{"structured mismatch", "./docs/work.txt", "Exact content differs", 1, true, true},
+		{"explicit replacement", "docs/work.txt", "Replace `VERIFIED` with `PENDING`", 1, false, true},
+		{"restore original", "docs/work.txt", "Restore the pending marker", 1, false, true},
+		{"wrong line ending", "docs/work.txt", "Write docs/work.txt with exactly VERIFIED and CRLF.", 1, false, true},
+		{"other file", "docs/other.txt", "Replace VERIFIED with PENDING", 1, true, false},
+		{"other property", "docs/work.txt", "Remove the executable bit", 1, false, false},
+		{"literal mentioned in unrelated finding", "docs/work.txt", "Exclude VERIFIED from the generated index", 1, false, false},
+		{"different line", "docs/work.txt", "Restore PENDING", 2, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finding := reviewFinding{Path: tc.path, Line: tc.line, Title: tc.title, ExactFileContentMismatch: tc.mismatch}
+			outcome := reviewOutcome{Status: "findings", Summary: tc.title, Positives: []string{tc.title}, Findings: []reviewFinding{finding}}
+			got, ignored := filterVerifiedExactFileFindings(outcome, verified, requirements)
+			if tc.discard {
+				if ignored != 1 || len(got.Findings) != 0 || got.Summary != "" || len(got.Positives) != 0 || got.Status != "findings" || got.MergeReady {
+					t.Fatalf("contradiction survived filtering or became a clean verdict: %+v, ignored=%d", got, ignored)
+				}
+			} else if ignored != 0 || !slices.Equal(got.Findings, []reviewFinding{finding}) {
+				t.Fatalf("unrelated finding changed: %+v, ignored=%d", got, ignored)
+			}
+		})
+	}
+}
