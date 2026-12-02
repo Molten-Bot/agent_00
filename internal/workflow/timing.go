@@ -24,6 +24,10 @@ func (r Run) waitStage() tasktiming.Stage {
 	if r.Status != "waiting" && r.Status != awaitingReview && r.Status != OutcomeChecksPending {
 		return ""
 	}
+	if r.Status == OutcomeChecksPending && r.TimingChecksResumed {
+		// The retry is active while its predecessor's outcome is still in the journal.
+		return ""
+	}
 	if !r.GitHubRetryAt.IsZero() {
 		return tasktiming.GitHub
 	}
@@ -67,7 +71,12 @@ func (e *Engine) updateTimingWait(r *Run, waitEnd time.Time) (closed, opened *ta
 		r.TimingWait = nil
 	}
 	if stage != "" {
-		span := tasktiming.Start(r.timingAttempt(), "wait-"+rand.Text(), stage, r.UpdatedAt)
+		var span tasktiming.Span
+		if stage == tasktiming.Checks && prior == nil && r.Status == OutcomeChecksPending && r.Outcome != nil {
+			span = r.pendingChecksWait()
+		} else {
+			span = tasktiming.Start(r.timingAttempt(), "wait-"+rand.Text(), stage, r.UpdatedAt)
+		}
 		r.TimingWait, opened = &span, &span
 	}
 	return closed, opened
@@ -96,12 +105,37 @@ func (e *Engine) AcceptTimingAttempt(id, requestID, attempt string, acceptedAt t
 			waiting = s.run(r.RetryOf)
 		}
 		if waiting == nil || waiting.Workflow.ID != r.Workflow.ID || waiting.RequestID != requestID ||
-			waiting.TimingWait == nil || waiting.TimingWait.Attempt == attempt {
+			!waiting.resumeTimingWait(e.TimingLog, attempt, acceptedAt) {
 			return errJournalUnchanged
 		}
-		waiting.closeTimingWait(e.TimingLog, acceptedAt)
 		return nil
 	})
+}
+
+func (r Run) pendingChecksWait() tasktiming.Span {
+	handoff := r.Outcome.CompletedAt
+	// Replay after a failed journal write must close the same span.
+	return tasktiming.Start(r.timingAttempt(), "checks-wait-"+handoff.UTC().Format(time.RFC3339Nano), tasktiming.Checks, handoff)
+}
+
+func (r *Run) resumeTimingWait(logf tasktiming.Logf, attempt string, acceptedAt time.Time) bool {
+	if logf == nil || r.RequestID == "" || attempt == "" || acceptedAt.IsZero() {
+		return false
+	}
+	checksPending := r.Outcome != nil && r.Outcome.Status == OutcomeChecksPending && r.timingAttempt() != attempt
+	if r.TimingWait == nil && checksPending && !r.TimingChecksResumed {
+		// Acceptance can beat the first coordinator tick for this outcome.
+		wait := r.pendingChecksWait()
+		r.TimingWait = &wait
+	}
+	if r.TimingWait == nil || r.TimingWait.Attempt == attempt {
+		return false
+	}
+	r.closeTimingWait(logf, acceptedAt)
+	if checksPending {
+		r.TimingChecksResumed = true
+	}
+	return true
 }
 
 func (r *Run) closeTimingWait(logf tasktiming.Logf, end time.Time) {

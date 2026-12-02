@@ -829,7 +829,7 @@ func runServer(args []string) int {
 				if outcome.State == localruntime.IssueChecksPending || checksInterrupted {
 					reviewOutcome = workflow.Outcome{
 						Status: workflow.OutcomeChecksPending, PRURL: stringsx.FirstNonEmpty(outcome.Result.PRURL, issueWork.record.PRURL),
-						Reason: "Waiting for GitHub check verification",
+						Reason: "Waiting for GitHub check verification", CompletedAt: reviewOutcome.CompletedAt,
 					}
 				}
 

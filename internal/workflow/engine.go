@@ -190,9 +190,10 @@ type Run struct {
 	GitHubRetryAt time.Time        `json:"githubRetryAt,omitzero"`
 	Input         *config.Config   `json:"input,omitempty"`
 
-	TimingWait     *tasktiming.Span `json:"timingWait,omitempty"`
-	MergeRequested bool             `json:"mergeRequested,omitempty"`
-	mergeAllowed   func() bool
+	TimingWait          *tasktiming.Span `json:"timingWait,omitempty"`
+	TimingChecksResumed bool             `json:"timingChecksResumed,omitempty"`
+	MergeRequested      bool             `json:"mergeRequested,omitempty"`
+	mergeAllowed        func() bool
 }
 
 const mergeWritePaced = "Waiting for the shared GitHub write budget"
@@ -944,7 +945,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		return e.transaction(func(s *State) error {
 			current := s.run(r.ID)
 			if current == nil || !sameOutcome(current.Outcome, expected.Outcome) || current.Status != expected.Status ||
-				current.RequestID != expected.RequestID || !reflect.DeepEqual(current.TimingWait, expected.TimingWait) {
+				current.RequestID != expected.RequestID || !reflect.DeepEqual(current.TimingWait, expected.TimingWait) ||
+				current.TimingChecksResumed != expected.TimingChecksResumed {
 				stale = true
 				return errJournalUnchanged
 			}
@@ -1887,12 +1889,11 @@ func (e *Engine) Complete(id string, outcome Outcome) error {
 		} else if r.Status == OutcomeChecksPending || ((r.Status == awaitingReview || r.Status == "failed") && r.hasPendingReview()) {
 			r.Status = "running"
 		}
-		if terminal(outcome.Status) && outcome.CompletedAt.IsZero() {
+		if (terminal(outcome.Status) || outcome.Status == OutcomeChecksPending) && outcome.CompletedAt.IsZero() {
 			outcome.CompletedAt = e.now()
 		}
-		if end := r.timingWaitAcceptedAt(&outcome); !end.IsZero() {
-			r.closeTimingWait(e.TimingLog, end)
-		}
+		r.resumeTimingWait(e.TimingLog, outcome.TimingAttempt, outcome.TimingAcceptedAt)
+		r.TimingChecksResumed = false
 		r.Outcome = &outcome
 		return nil
 	})
