@@ -1954,8 +1954,7 @@ select.prompt-control {
 
 .prompt-hint,
 .submit-status,
-.placeholder,
-.task-result-detail {
+.placeholder {
   color: var(--muted);
 }
 
@@ -5084,17 +5083,6 @@ html.pink .task-progress-step.current .task-progress-step-icon.is-agent-logo {
 .task-result.invalid {
   color: var(--surface-danger);
   background: rgba(239, 68, 68, 0.1);
-}
-
-.task-result-title {
-  font-size: 0.7rem;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-
-.task-result.completed .task-result-detail {
-  color: var(--surface-success);
 }
 
 .task-result-link {

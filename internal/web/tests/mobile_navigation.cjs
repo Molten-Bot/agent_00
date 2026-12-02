@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
+const { expect } = require('playwright/test');
 const baseURL = process.env.HARNESS_TEST_URL || 'http://127.0.0.1:7777';
 let browser;
 before(async () => { browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] }); });
@@ -348,7 +349,12 @@ test('task card distinguishes the titled pull request from the merged pull reque
   await task.locator('.task-output-toggle').click();
   const result = page.locator('#task-fullscreen-result');
   await result.locator('.task-result-link').waitFor();
-  assert.equal(await result.locator('.task-result-title').textContent(), 'PR Merged');
+  const status = result.getByRole('button', { name: /PR Merged/ });
+  await status.locator('svg.lucide-git-merge').waitFor();
+  const details = result.locator('.task-progress-details');
+  assert.equal(await details.isVisible(), false);
+  await status.click();
+  await details.getByText(/Pull request merged/).waitFor();
   assert.equal(await result.locator('.task-result-link').getAttribute('href'), trackedURL);
 });
 
@@ -516,7 +522,7 @@ test('issue console status details support keyboard, touch and live updates', as
   });
   const memory = result.getByRole('button', { name: /Waiting for available memory/ });
   await details.getByText(/Waiting for available memory/).waitFor();
-  assert.equal(await memory.evaluate(node => node === document.activeElement), true);
+  await expect(memory).toBeFocused();
   await page.keyboard.press('Escape');
   await details.waitFor({ state: 'hidden' });
   await page.locator('#task-fullscreen').waitFor();
@@ -581,17 +587,34 @@ test('open task output updates when review gate and receipt arrive after complet
   await page.locator('#task-history-toggle').click();
   await page.locator('#task-list .task-output-toggle').click();
   const result = page.locator('#task-fullscreen-result');
-  await result.getByText('Task Success').waitFor();
+  const success = result.getByRole('button', { name: /Task Success/ });
+  await success.locator('svg.lucide-circle-check').waitFor();
+  const details = result.locator('.task-progress-details');
+  assert.equal(await details.isVisible(), false);
+  assert.equal(await result.getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'), task.pr_url);
+  await success.focus();
+  await page.keyboard.press('Enter');
+  await details.getByText(/Pull request ready/).waitFor();
 
   const update = fields => page.evaluate(task => {
     queueStreamSnapshot(JSON.stringify({ ...state.snapshot, tasks: [task] }));
   }, { ...task, ...fields });
   const reviewGate = 'Waiting for a submitted clean review on the current pull request head.';
   await update({ review_gate: reviewGate });
-  await result.getByText(reviewGate).waitFor();
+  const gate = result.getByRole('button', { name: /Merge Gate/ });
+  await gate.locator('svg.lucide-triangle-alert').waitFor();
+  await details.getByText(reviewGate, { exact: false }).waitFor();
+  await expect(gate).toBeFocused();
   const reviewURL = task.pr_url + '#pullrequestreview-42';
   await update({ review_gate: reviewGate, review_url: reviewURL });
   assert.equal(await result.getByRole('link', { name: 'Submitted review' }).getAttribute('href'), reviewURL);
+
+  const error = 'Could not publish the pull request.';
+  await update({ status: 'error', error });
+  await result.getByRole('button', { name: /Task Failed/ }).locator('svg.lucide-circle-alert').waitFor();
+  await details.getByText(error, { exact: false }).waitFor();
+  await page.keyboard.press('Escape');
+  await details.waitFor({ state: 'hidden' });
 });
 
 test('workflow-triggered tasks start with the Workflow icon and keep their task steps', async t => {
@@ -1307,7 +1330,7 @@ test('Studio shows pending draft verification on the same issue task', async t =
     stream: 'meta', time: refreshed,
     text: `task request_id=issue-run stage=pr_verification status=waiting action=wait_for_reviewed_head_evidence reviewed_head="${head}" pending_checks="Web and browser tests" last_github_refresh="${refreshed}"`,
   });
-  const { page } = await openPage(t, 'current-work', { width: 320, height: 844 }, true, [
+  const { page } = await openPage(t, 'current-work', { width: 1280, height: 844 }, true, [
     { ...first, status: 'pending', logs: [waitLog('2026-11-26T16:00:00Z')] },
   ]);
   const cards = page.locator('#task-list .task');
@@ -1316,12 +1339,15 @@ test('Studio shows pending draft verification on the same issue task', async t =
   const current = progress.getByRole('button', { name: /Waiting for GitHub checks: Web and browser tests/ });
   const details = progress.locator('.task-progress-details');
   await current.waitFor();
-  assert.equal(await current.evaluate(marker => {
-    const strip = marker.closest('.task-progress');
+  assert.equal(await progress.evaluate(strip => strip.scrollLeft), 0);
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.waitForFunction(() => {
+    const strip = document.querySelector('#task-list .task[data-task-id="issue-verification"] .task-progress');
+    const marker = strip.querySelector('.current');
     const bounds = strip.getBoundingClientRect();
     const step = marker.getBoundingClientRect();
     return strip.scrollWidth > strip.clientWidth && step.left >= bounds.left && step.right <= bounds.right;
-  }), true, 'the pending current step starts within the scroll strip');
+  });
   assert.equal(await details.isVisible(), false);
   await progress.locator('.current img[src="/static/logos/github.svg"]').waitFor();
   await current.tap();

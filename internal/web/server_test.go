@@ -593,7 +593,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		t.Fatalf("expected index html to render no-change completions with the completed status icon instead of warning")
 	}
 	if !strings.Contains(markup, `function taskDisplayStatus(task) {`) ||
-		!strings.Contains(markup, `title.textContent = "Review Warning";`) {
+		!strings.Contains(markup, `title = "Review Warning";`) {
 		t.Fatalf("expected completed tasks with review-cycle warnings to use warning presentation")
 	}
 	if strings.Contains(markup, `status === "error" || status === "invalid" || status === "duplicate" || status === "stopped"`) || !strings.Contains(markup, `status === "error" || status === "invalid" || status === "duplicate"`) {
@@ -1306,7 +1306,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		!strings.Contains(markup, "openExternalTaskLink(event, githubHref") {
 		t.Fatalf("expected task GitHub links to open on the first primary click")
 	}
-	if !strings.Contains(markup, `detail.textContent = prURL ? "Pull request ready." : "Completed.";`) ||
+	if !strings.Contains(markup, `detail = prURL ? "Pull request ready." : "Completed.";`) ||
 		!strings.Contains(markup, `link.className = "task-result-link task-result-github-link";`) ||
 		!strings.Contains(markup, `label.textContent = "Open PR";`) {
 		t.Fatalf("expected completed task result banners to include pull request links")

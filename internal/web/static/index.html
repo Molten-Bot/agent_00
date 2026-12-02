@@ -1027,6 +1027,7 @@
     });
     const TASK_STATUS_ICON_NAMES = Object.freeze({
       completed: "circle-check",
+      merged: "git-merge",
       warning: "triangle-alert",
       stopped: "circle-stop",
       error: "circle-alert",
@@ -1240,7 +1241,7 @@
         return "completed";
       }
       if (status === "merged") {
-        return "stopped";
+        return "merged";
       }
       if (status === "stopped") {
         return "stopped";
@@ -12411,6 +12412,28 @@
       }
     }
 
+    function revealTaskProgressStep(progress, marker) {
+      const left = marker.offsetLeft;
+      const right = left + marker.offsetWidth + 8;
+      if (left < progress.scrollLeft) {
+        progress.scrollLeft = left;
+      } else if (right > progress.scrollLeft + progress.clientWidth) {
+        progress.scrollLeft = right - progress.clientWidth;
+      }
+    }
+
+    const taskProgressWidths = new WeakMap();
+    const taskProgressResizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver((entries) => {
+      for (const { target: progress } of entries) {
+        const width = progress.clientWidth;
+        const previousWidth = taskProgressWidths.get(progress);
+        taskProgressWidths.set(progress, width);
+        if (width && (width < previousWidth || !previousWidth)) {
+          revealTaskProgressStep(progress, progress.querySelector(".task-progress-step.current"));
+        }
+      }
+    }) : null;
+
     function renderTaskProgress(task) {
       if (!TASK_PROGRESS_VISIBLE || !task) {
         return null;
@@ -12531,41 +12554,45 @@
       const status = normalizedTaskStatus(task.status);
       const displayStatus = taskDisplayStatus(task);
       node.className = `task-result show ${statusClass(displayStatus)}`;
-
-      const title = document.createElement("span");
-      title.className = "task-result-title";
-      node.appendChild(title);
-
-      const detail = document.createElement("span");
-      detail.className = "task-result-detail";
       const prURL = taskPullRequestURL(task);
+      let title;
+      let detail;
+      let iconStatus = displayStatus;
 
       if (displayStatus === "warning") {
-        title.textContent = "Review Warning";
-        detail.textContent = String(task.warning || "").trim() || "Pull request needs human review.";
+        title = "Review Warning";
+        detail = String(task.warning || "").trim() || "Pull request needs human review.";
       } else if (task.review_gate) {
-        title.textContent = "Merge Gate";
-        detail.textContent = task.review_gate;
+        title = "Merge Gate";
+        detail = task.review_gate;
+        iconStatus = "warning";
       } else if (status === "completed") {
-        title.textContent = "Task Success";
-        detail.textContent = prURL ? "Pull request ready." : "Completed.";
+        title = "Task Success";
+        detail = prURL ? "Pull request ready." : "Completed.";
       } else if (status === "no_changes") {
-        title.textContent = "Task Complete";
-        detail.textContent = "No code changes were detected.";
+        title = "Task Complete";
+        detail = "No code changes were detected.";
       } else if (status === "merged") {
-        title.textContent = "PR Merged";
-        detail.textContent = prURL ? "Pull request merged." : "Done.";
+        title = "PR Merged";
+        detail = prURL ? "Pull request merged." : "Done.";
       } else if (status === "stopped") {
-        title.textContent = "Task Stopped";
-        detail.textContent = task.error ? task.error : "Task was stopped by operator.";
+        title = "Task Stopped";
+        detail = task.error || "Task was stopped by operator.";
       } else if (status === "duplicate") {
-        title.textContent = "Duplicate Ignored";
-        detail.textContent = task.error ? task.error : "An equivalent prompt/repo/branch submission was ignored.";
+        title = "Duplicate Ignored";
+        detail = task.error || "An equivalent prompt/repo/branch submission was ignored.";
       } else {
-        title.textContent = "Task Failed";
-        detail.textContent = task.error ? task.error : "See logs for failure details.";
+        title = "Task Failed";
+        detail = task.error || "See logs for failure details.";
       }
-      node.appendChild(detail);
+
+      const badge = document.createElement("button");
+      badge.className = `badge badge-icon ${statusClass(iconStatus)}`;
+      badge.title = `${title} · ${detail}`;
+      badge.setAttribute("aria-label", badge.title);
+      badge.appendChild(createTaskStatusIcon(iconStatus));
+      node.appendChild(renderTaskStatusDisclosure(badge));
+      replaceLucideIcons(node);
 
       const reviewURL = String(task.review_url || "");
       if (/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+#pullrequestreview-\d+$/.test(reviewURL)) {
@@ -13152,9 +13179,11 @@
         ? activeElement.closest(".task-progress")
         : null;
       for (const progress of listNode.querySelectorAll(".task[data-request-id] .task-progress")) {
+        taskProgressResizeObserver?.unobserve(progress);
         previousProgressByTask.set(progress.closest(".task").dataset.requestId, {
           stepID: progress.dataset.currentStepId,
           scrollLeft: progress.scrollLeft,
+          width: taskProgressWidths.get(progress),
           focused: focusedProgress === progress,
           focusedLink: focusedProgress === progress && activeElement.matches("a"),
           detailsOpen: Boolean(progress.querySelector(openStatusSelector)),
@@ -13689,17 +13718,22 @@
       for (const progress of listNode.querySelectorAll(".task-progress")) {
         const previous = previousProgressByTask.get(progress.closest(".task").dataset.requestId);
         const marker = progress.querySelector(".task-progress-step.current");
+        const width = progress.clientWidth;
+        const sameStep = previous?.stepID === progress.dataset.currentStepId;
         let focusTarget = marker;
-        if (previous?.stepID === progress.dataset.currentStepId) {
+        if (sameStep) {
           progress.scrollLeft = previous.scrollLeft;
           if (previous.detailsOpen) {
             const details = progress.querySelector(".task-progress-details");
             showTaskStatusDetails(marker, details);
             if (previous.focusedLink) focusTarget = details.querySelector("a") || marker;
           }
-        } else if (marker) {
-          progress.scrollLeft = Math.max(0, marker.offsetLeft + marker.offsetWidth + 8 - progress.clientWidth);
         }
+        if (marker && (!sameStep || width < previous.width)) {
+          revealTaskProgressStep(progress, marker);
+        }
+        taskProgressWidths.set(progress, width);
+        taskProgressResizeObserver?.observe(progress);
         if (previous?.focused) focusTarget?.focus({ preventScroll: true });
       }
       if (focusedBadgeID || openBadgeIDs.size) {
