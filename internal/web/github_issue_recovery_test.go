@@ -917,7 +917,7 @@ func TestIssueRecoveryRetriesUnlockAndAdmissionAfterRestart(t *testing.T) {
 
 func TestLabeledIssueDraftVerificationRetryKeepsWorkflowPolicy(t *testing.T) {
 	t.Parallel()
-	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata", "worker ambiguous conflict"} {
+	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata", "worker ambiguous conflict", "stale base without saved prompt"} {
 		t.Run(outcome, func(t *testing.T) {
 			testLabeledIssueDraftVerificationRetry(t, outcome)
 		})
@@ -1310,6 +1310,12 @@ func TestWatchedIssueRecoveryReschedulesClaimsSkippedByScanLimit(t *testing.T) {
 		const slowPoll = 40 * time.Second
 		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 			args := strings.Join(cmd.Args, " ")
+			if strings.HasPrefix(args, "issue view 18 ") {
+				fresh := f.issue
+				fresh.Number = 18
+				body, err := json.Marshal(fresh)
+				return execx.Result{Stdout: string(body)}, err
+			}
 			if strings.HasPrefix(args, "pr view") {
 				if cmd.Args[2] == "43" {
 					if secondAt.IsZero() {
@@ -2069,7 +2075,8 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	if err := engine.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	refresh := outcome == "stale base" || outcome == "legacy receipt"
+	missingPrompt := outcome == "stale base without saved prompt"
+	refresh := outcome == "stale base" || outcome == "legacy receipt" || missingPrompt
 	workerRefresh := outcome == "worker stale base" || outcome == "worker stale PR metadata" || outcome == "worker ambiguous conflict"
 	workerOutcome := outcome
 	if refresh {
@@ -2078,6 +2085,9 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		workerOutcome = workflow.OutcomeReviewPending
 	}
 	previous := completeRecoveryRecord(t, s, workerOutcome, 1)
+	if missingPrompt {
+		previous.Run.Prompt = " \t"
+	}
 	previous.PublicationReady, previous.CheckoutComplete = true, true
 	previous.PRVerification = "Verify CI and the submitted review on the published head."
 	const prURL = "https://github.com/acme/repo/pull/42"
@@ -2108,7 +2118,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	wantVerification := previous.PRVerification
 	if refresh {
 		previous.PRURL = prURL
-		if outcome == "stale base" {
+		if outcome != "legacy receipt" {
 			previous.CompletedPRVerification = previous.PRVerification
 		} else {
 			wantVerification = "Re-evaluate the issue's acceptance criteria"
@@ -2128,7 +2138,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		execution := runs[0].ReviewPolicy()
 		taskOutcome.ReviewReceipt.Policy.FixPasses = execution.ReviewCycles
 		taskOutcome.ReviewReceipt.Policy.Complexity = execution.ReviewAgent.Complexity
-		if outcome == "stale base" {
+		if outcome != "legacy receipt" {
 			taskOutcome.ReviewReceipt.Base, taskOutcome.ReviewReceipt.BaseBranch = "old-base", "main"
 			engine.CheckReviewBase = func(context.Context, githubutil.ReviewReceipt) error {
 				return githubutil.ErrReviewBaseChanged
@@ -2161,6 +2171,31 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	}
 	if err := s.ReconcileIssueWork(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if missingPrompt {
+		if err := engine.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		current := latestRecoveryRecord(t, s)
+		if current.ID != previous.ID || current.RequestID != previous.RequestID || current.PRURL != prURL ||
+			current.State != "blocked" || current.Error != errIssueRetryMissingPrompt.Error() ||
+			!current.NextAttemptAt.IsZero() || len(f.submissions) != 1 || merges != 0 {
+			t.Fatalf("invalid draft refresh resumed: state=%q error=%q submissions=%d merges=%d", current.State, current.Error, len(f.submissions), merges)
+		}
+		runs, err := engine.Runs()
+		if err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].Reason != current.Error ||
+			runs[0].LinkedPRURL() != prURL || runs[0].Outcome == nil || runs[0].Outcome.Status == workflow.OutcomeReviewPending {
+			t.Fatalf("invalid draft refresh remains active in the journal: %+v, %v", runs, err)
+		}
+		f.prs = recoveryPR("closed", `"2026-06-01T15:00:00Z"`, previous.Run.GitHubIssue.Claim.Branch, "main")
+		if err := s.ReconcileIssueWork(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		runs, err = engine.Runs()
+		if err != nil || len(runs) != 0 || !latestRecoveryRecord(t, s).PRMerged() {
+			t.Fatalf("observed merge did not supersede failed review retry: %+v, %v", runs, err)
+		}
+		return
 	}
 	if !refresh {
 		if current := latestRecoveryRecord(t, s); current.State != "retry_wait" {
@@ -3603,7 +3638,7 @@ func TestIssueRecoveryDoesNotBlockOnDiskErrorQuotedInAgentReport(t *testing.T) {
 
 func TestPreparedIssueRecoveryRechecksEligibility(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"new exclusion", "closed", "own label"} {
+	for _, scenario := range []string{"new exclusion", "closed", "unknown state", "own label"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f := recoveryServer(t)
 			ctx := context.Background()
@@ -3621,6 +3656,8 @@ func TestPreparedIssueRecoveryRechecksEligibility(t *testing.T) {
 				f.issue.Labels = append(f.issue.Labels, GitHubIssueLabel{Name: localruntime.DefaultGitHubIssueExclusionLabel})
 			case "closed":
 				f.issue.State = "closed"
+			case "unknown state":
+				f.issue.State = ""
 			case "own label":
 				record.LabelAdded = true
 				f.issue.Labels = append(f.issue.Labels, GitHubIssueLabel{Name: record.Run.GitHubIssue.Claim.ExclusionLabel})
@@ -3630,12 +3667,424 @@ func TestPreparedIssueRecoveryRechecksEligibility(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := s.ReconcileIssueWork(ctx)
-			if scenario == "own label" {
+			switch scenario {
+			case "own label":
 				if err != nil || len(f.submissions) != 1 {
 					t.Fatalf("owned label blocked recovery: %v submissions=%d", err, len(f.submissions))
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "issue is ineligible") || len(f.submissions) != 0 {
-				t.Fatalf("ineligible issue resumed: %v submissions=%d", err, len(f.submissions))
+			case "closed":
+				got := latestRecoveryRecord(t, s)
+				if err != nil || got.State != "blocked" || got.Error != errIssueRetryClosed.Error() || !got.NextAttemptAt.IsZero() || len(f.submissions) != 0 {
+					t.Fatalf("closed admission not blocked: err=%v state=%q detail=%q retry=%v submissions=%d",
+						err, got.State, got.Error, got.NextAttemptAt, len(f.submissions))
+				}
+			case "unknown state":
+				got := latestRecoveryRecord(t, s)
+				if err == nil || got.State != "retry_wait" || got.NextAttemptAt.IsZero() || len(f.submissions) != 0 {
+					t.Fatalf("unknown state should back off: err=%v state=%q retry=%v submissions=%d",
+						err, got.State, got.NextAttemptAt, len(f.submissions))
+				}
+			default:
+				if err == nil || !strings.Contains(err.Error(), "issue is ineligible") || len(f.submissions) != 0 {
+					t.Fatalf("ineligible issue resumed: %v submissions=%d", err, len(f.submissions))
+				}
+			}
+		})
+	}
+}
+
+func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, state string
+		blankPrompt bool
+		checks      bool
+		noPR        bool
+		ordinaryPR  bool
+		prTimeout   bool
+		want        error
+	}{
+		{name: "missing saved prompt", state: "open", blankPrompt: true, want: errIssueRetryMissingPrompt},
+		{name: "closed issue", state: "closed", want: errIssueRetryClosed},
+		{name: "closed issue awaiting checks", state: "closed", checks: true, want: errIssueRetryClosed},
+		{name: "closed issue awaiting checks before PR publication", state: "closed", checks: true, noPR: true, want: errIssueRetryClosed},
+		{name: "missing prompt while awaiting checks", state: "open", blankPrompt: true, checks: true, want: errIssueRetryMissingPrompt},
+		{name: "missing prompt while awaiting ordinary PR checks", state: "open", blankPrompt: true, checks: true, ordinaryPR: true, want: errIssueRetryMissingPrompt},
+		{name: "missing prompt before PR publication", state: "open", blankPrompt: true, checks: true, noPR: true, want: errIssueRetryMissingPrompt},
+		{name: "missing prompt when linked PR lookup times out", state: "open", blankPrompt: true, checks: true, prTimeout: true, want: errIssueRetryMissingPrompt},
+		{name: "missing prompt when retry wait PR lookup times out", state: "open", blankPrompt: true, prTimeout: true, want: errIssueRetryMissingPrompt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			ctx := t.Context()
+			var record localruntime.IssueClaimRecord
+			if tc.checks {
+				record = savedWatchedIssue(t, s, f)
+				if tc.noPR {
+					record.PRURL, record.PRVerification, record.WatchedChecks = "", "", nil
+					f.prs = "[]"
+				}
+				if tc.ordinaryPR {
+					record.PRVerification, record.WatchedChecks = "", nil
+				}
+				policy := record.Run.Workflow
+				if err := s.prepareWorkflowIssueRecovery(record.Run, ""); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Workflows.Complete(policy.EventID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: record.PRURL}); err != nil {
+					t.Fatal(err)
+				}
+				s.Workflows.Fetch = func(context.Context, string, workflow.ScanNeeds) ([]workflow.Item, error) { return nil, nil }
+				s.Workflows.Reconcile = s.ReconcileWorkflowIssue
+				if err := s.Workflows.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				reconcileOrAdmitTestIssue(ctx, s)
+				record = completeRecoveryRecord(t, s, "error", 1)
+				if tc.prTimeout {
+					if err := s.ReconcileIssueWork(ctx); err != nil {
+						t.Fatal(err)
+					}
+					record = latestRecoveryRecord(t, s)
+					if record.State != "retry_wait" || record.UnlockPending || record.LabelAdded {
+						t.Fatal("expected retry wait after label cleanup")
+					}
+					record.PRURL = "https://github.com/acme/repo/pull/42"
+				}
+				record.State = "retry_wait"
+			}
+			f.issue.State = tc.state
+			record.NextAttemptAt = time.Now().Add(-time.Second)
+			if tc.blankPrompt {
+				record.Run.Prompt = " \n\t "
+				record.NextAttemptAt = time.Now().Add(time.Hour)
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			before := len(f.submissions)
+			// Reconstruct the server with a fresh broker to exercise persisted state.
+			restarted := NewServer("", NewBroker())
+			restarted.IssueClaims, restarted.IssueRecovery, restarted.Workflows = s.IssueClaims, s.IssueRecovery, s.Workflows
+			restarted.GitHubIssueRunner, restarted.SubmitLocalPrompt = f, f.submit
+			restarted.ReviewSettingsStatus = s.ReviewSettingsStatus
+			if tc.prTimeout {
+				restarted.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					if slices.Contains(cmd.Args, "repos/acme/repo/pulls/42") {
+						return execx.Result{}, context.DeadlineExceeded
+					}
+					return f.Run(ctx, cmd)
+				})
+				if err := restarted.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				got := latestRecoveryRecord(t, restarted)
+				if got.State != "blocked" || got.Error != tc.want.Error() || !got.NextAttemptAt.IsZero() {
+					t.Fatalf("PR timeout left invalid retry active: state=%q detail=%q retry=%v", got.State, got.Error, got.NextAttemptAt)
+				}
+				restarted.GitHubIssueRunner = f
+			}
+			for range 3 {
+				if err := restarted.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := latestRecoveryRecord(t, restarted)
+			if got.ID != record.ID || got.State != "blocked" || got.Error != tc.want.Error() ||
+				!got.NextAttemptAt.IsZero() || got.UnlockPending || got.LabelAdded || len(f.submissions) != before {
+				t.Fatalf("retained retry not stopped: id=%q state=%q detail=%q retry=%v cleanup=%t label=%t submissions=%d",
+					got.ID, got.State, got.Error, got.NextAttemptAt, got.UnlockPending, got.LabelAdded, len(f.submissions))
+			}
+			response := httptest.NewRecorder()
+			restarted.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+			var snapshot Snapshot
+			err := json.Unmarshal(response.Body.Bytes(), &snapshot)
+			if response.Code != http.StatusOK || err != nil || len(snapshot.Tasks) != 1 {
+				t.Fatalf("status API returned %d, tasks=%d, err=%v", response.Code, len(snapshot.Tasks), err)
+			}
+			task := snapshot.Tasks[0]
+			if task.Status != "error" || task.Error != tc.want.Error() || task.RetryAt != "" ||
+				strings.TrimSpace(task.Prompt) != strings.TrimSpace(record.Run.Prompt) {
+				t.Fatalf("status API: status=%q detail=%q retry=%q prompt match=%t",
+					task.Status, task.Error, task.RetryAt, strings.TrimSpace(task.Prompt) == strings.TrimSpace(record.Run.Prompt))
+			}
+			if tc.checks {
+				runs, err := s.Workflows.Runs()
+				if err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].Reason != tc.want.Error() {
+					t.Fatalf("workflow check wait still active: runs=%+v err=%v", runs, err)
+				}
+				if !tc.blankPrompt {
+					if tc.noPR {
+						response := retryIssue(t, restarted, record.ID, true)
+						if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), errIssueRetryClosed.Error()) {
+							t.Fatalf("retry accepted a closed issue before PR publication: %d %s", response.Code, response.Body)
+						}
+					}
+					f.issue.State = "open"
+					response := retryIssue(t, restarted, record.ID, true)
+					got := latestRecoveryRecord(t, restarted)
+					if response.Code != http.StatusAccepted || got.ID != record.ID || got.RequestID != record.RequestID ||
+						got.State != localruntime.IssueChecksPending || got.PRURL != record.PRURL ||
+						len(f.submissions) != before {
+						t.Fatalf("reopened issue did not rearm the original check wait: response=%d %s state=%q submissions=%d",
+							response.Code, response.Body, got.State, len(f.submissions))
+					}
+					if tc.noPR {
+						if err := restarted.ReconcileIssueWork(ctx); err != nil {
+							t.Fatal(err)
+						}
+						if len(f.submissions) != before+1 {
+							t.Fatalf("rearmed check wait did not submit a continuation: submissions=%d", len(f.submissions))
+						}
+						run := f.submissions[before]
+						if *run.GitHubIssue.Claim != *record.Run.GitHubIssue.Claim || run.Workflow.EventID != record.Run.Workflow.EventID {
+							t.Fatalf("continuation changed claim or activation: %+v", run)
+						}
+					}
+				}
+			}
+			if tc.blankPrompt {
+				f.comments = `[{"body":"Latest acceptance criteria"}]`
+				if tc.checks {
+					f.closingPRURL = record.PRURL
+					f.issue.State = "closed"
+					response := retryIssue(t, restarted, record.ID, true)
+					if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), errIssueRetryClosed.Error()) || len(f.submissions) != before {
+						t.Fatalf("explicit recovery accepted closed issue: status=%d submissions=%d response=%s",
+							response.Code, len(f.submissions), response.Body)
+					}
+					f.issue.State = "open"
+				}
+				if tc.checks && !tc.ordinaryPR && !tc.noPR {
+					restarted.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+						got := latestRecoveryRecord(t, restarted)
+						if got.RequestID != record.RequestID || got.PRURL != record.PRURL || got.PRVerification != record.PRVerification {
+							t.Fatalf("explicit recovery lost retained draft: request=%q PR=%q verification=%q",
+								got.RequestID, got.PRURL, got.PRVerification)
+						}
+						_, err := f.submit(ctx, body)
+						return got.RequestID, err
+					}
+				}
+				if tc.noPR {
+					// The initial REST read sees an open issue. The GraphQL lookup
+					// after the comments read sees that it has closed.
+					loadedComments := false
+					restarted.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+						result, err := f.Run(ctx, cmd)
+						args := strings.Join(cmd.Args, " ")
+						loadedComments = loadedComments || strings.Contains(args, "/issues/17/comments")
+						if loadedComments && strings.Contains(args, "defaultBranchRef") {
+							result.Stdout = strings.Replace(result.Stdout, `"issue":{"id":"I17"`, `"issue":{"id":"I17","closed":true`, 1)
+						}
+						return result, err
+					})
+					response := retryIssue(t, restarted, record.ID, true)
+					if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), errIssueRetryClosed.Error()) ||
+						!loadedComments || len(f.submissions) != before || latestRecoveryRecord(t, restarted).ID != record.ID {
+						t.Fatalf("retry accepted issue closed during refresh: status=%d submissions=%d response=%s",
+							response.Code, len(f.submissions), response.Body)
+					}
+					restarted.GitHubIssueRunner = f
+				}
+				response := retryIssue(t, restarted, record.ID, true)
+				if tc.ordinaryPR {
+					got := latestRecoveryRecord(t, restarted)
+					runs, err := s.Workflows.Runs()
+					if response.Code != http.StatusAccepted || got.ID != record.ID || got.RequestID != record.RequestID ||
+						got.PRURL != record.PRURL || got.PRVerification != "" || got.State != localruntime.IssueChecksPending ||
+						!strings.Contains(got.Run.Prompt, f.issue.Body) || len(f.submissions) != before ||
+						err != nil || len(runs) != 1 || runs[0].ID != record.Run.Workflow.EventID || runs[0].Status != workflow.OutcomeChecksPending {
+						t.Fatalf("ordinary check wait was not rearmed: response=%d %s state=%q runs=%+v err=%v",
+							response.Code, response.Body, got.State, runs, err)
+					}
+					if err := restarted.ReconcileIssueWork(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if response.Code != http.StatusAccepted || len(f.submissions) != before+1 ||
+					!strings.Contains(f.submissions[before].Prompt, f.issue.Body) ||
+					!strings.Contains(f.submissions[before].Prompt, "Latest acceptance criteria") {
+					t.Fatalf("explicit recovery did not rebuild the prompt: status=%d submissions=%d response=%s",
+						response.Code, len(f.submissions), response.Body)
+				}
+				if tc.ordinaryPR && (*f.submissions[before].GitHubIssue.Claim != *record.Run.GitHubIssue.Claim ||
+					f.submissions[before].Workflow.EventID != record.Run.Workflow.EventID) {
+					t.Fatal("ordinary check continuation changed claim or activation")
+				}
+				if tc.noPR {
+					successor := latestRecoveryRecord(t, restarted)
+					if successor.ID == record.ID || successor.RequestID == record.RequestID {
+						t.Fatal("pre-PR retry did not create a successor")
+					}
+					eventID := successor.Run.Workflow.EventID
+					if err := s.Workflows.ObserveIssueMerge(eventID, successor.RequestID, "https://github.com/acme/repo/pull/42", time.Now()); err != nil {
+						t.Fatal(err)
+					}
+					if runs, err := s.Workflows.Runs(); err != nil || len(runs) != 0 {
+						t.Fatalf("merge left workflow failures behind: runs=%+v err=%v", runs, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestBlankPromptIssueRetryDiscoversMergeWithoutSavedPR(t *testing.T) {
+	t.Parallel()
+	for _, timing := range []string{"before block", "after block"} {
+		t.Run(timing, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			ctx := t.Context()
+			reconcileOrAdmitTestIssue(ctx, s)
+			record := completeRecoveryRecord(t, s, "error", 1)
+			record.Run.Prompt = " \t"
+			record.State = "retry_wait"
+			record.NextAttemptAt = time.Now().Add(time.Hour)
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			s.Broker.now = func() time.Time { return now }
+			if timing == "after block" {
+				f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+				if err := s.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				got := latestRecoveryRecord(t, s)
+				if got.State != "blocked" || got.Error != errIssueRetryMissingPrompt.Error() || got.PRURL != "" {
+					t.Fatalf("open branch PR changed invalid retry: state=%q error=%q PR=%q", got.State, got.Error, got.PRURL)
+				}
+				now = now.Add(retainedIssuePRPollInterval)
+			}
+			f.prs = recoveryPR("closed", `"2026-06-01T15:00:00Z"`, record.Run.GitHubIssue.Claim.Branch, "main")
+			if err := s.ReconcileIssueWork(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := latestRecoveryRecord(t, s)
+			if got.ID != record.ID || !got.PRMerged() || got.PRMergedByApp ||
+				got.PRURL != "https://github.com/acme/repo/pull/42" || !got.NextAttemptAt.IsZero() ||
+				got.LabelAdded || got.UnlockPending || len(f.submissions) != 1 {
+				t.Fatalf("unrecorded merge not recovered: state=%q PR=%q cleanup=%t submissions=%d",
+					got.State, got.PRURL, got.UnlockPending, len(f.submissions))
+			}
+		})
+	}
+}
+
+func TestInvalidIssueRetryStaysBlockedThroughCleanup(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		workerUncertain bool
+		legacyWaiting   bool
+		closedIssue     bool
+		firstCleanup    bool
+	}{
+		{name: "overdue retry with label deletion failure"},
+		{name: "closed issue with label deletion failure", closedIssue: true},
+		{name: "first cleanup of failed worker", closedIssue: true, firstCleanup: true},
+		{name: "blocked retry with uncertain worker", workerUncertain: true},
+		{name: "persisted worker wait after invalid retry", legacyWaiting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			ctx := t.Context()
+			reconcileOrAdmitTestIssue(ctx, s)
+			record := completeRecoveryRecord(t, s, "error", 1)
+			record.Run.Prompt = " \t"
+			record.State = "retry_wait"
+			record.NextAttemptAt = time.Now().Add(-time.Second)
+			want := errIssueRetryMissingPrompt
+			if tc.closedIssue {
+				record.Run.Prompt = "Saved task prompt"
+				f.issue.State = "closed"
+				want = errIssueRetryClosed
+			}
+			if tc.firstCleanup {
+				record.State = "verifying"
+				record.NextAttemptAt = time.Time{}
+			}
+			if tc.workerUncertain {
+				record.State = "blocked"
+				record.Incident = invalidIssueRetryIncident
+				record.Error = want.Error()
+				record.NextAttemptAt = time.Time{}
+				record.ProcessUncertain = true
+			}
+			if tc.legacyWaiting {
+				record.Run.Prompt = "Saved task prompt"
+				record.State = "waiting_for_worker"
+				record.Incident = invalidIssueRetryIncident
+				record.Error = "worker descendants may still be running; issue remains locked"
+				record.NextAttemptAt = time.Time{}
+				want = errIssueRetryClosed
+				f.issue.State = "closed"
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			checkBlocked := func(pending bool) {
+				t.Helper()
+				got := latestRecoveryRecord(t, s)
+				if got.ID != record.ID || got.State != "blocked" || got.Incident != invalidIssueRetryIncident ||
+					got.Error != want.Error() || !got.NextAttemptAt.IsZero() ||
+					got.LabelAdded != pending || got.UnlockPending != pending || len(f.submissions) != 1 {
+					t.Fatalf("invalid retry state=%q incident=%q error=%q retry=%v label=%t cleanup=%t submissions=%d",
+						got.State, got.Incident, got.Error, got.NextAttemptAt, got.LabelAdded, got.UnlockPending, len(f.submissions))
+				}
+			}
+
+			f.deleteError = true
+			if err := s.ReconcileIssueWork(ctx); err != nil && f.deletes == 0 {
+				t.Fatal(err)
+			}
+			checkBlocked(true)
+			if tc.workerUncertain {
+				if f.deletes != 0 {
+					t.Fatal("label cleanup ran while worker termination was uncertain")
+				}
+				if err := s.IssueClaims.Update(record.ID, func(r *localruntime.IssueClaimRecord) error {
+					r.ProcessUncertain = false
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if f.deletes == 0 {
+				if err := s.ReconcileIssueWork(ctx); err == nil {
+					t.Fatal("label deletion failure was hidden")
+				}
+			}
+			checkBlocked(true)
+			got := latestRecoveryRecord(t, s)
+			if f.deletes != 1 || got.NextUnlockAt.IsZero() || got.UnlockError == "" {
+				t.Fatalf("label cleanup did not back off: deletes=%d deadline=%v error=%q", f.deletes, got.NextUnlockAt, got.UnlockError)
+			}
+			if tc.closedIssue {
+				response := httptest.NewRecorder()
+				s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+				var snapshot Snapshot
+				if err := json.Unmarshal(response.Body.Bytes(), &snapshot); response.Code != http.StatusOK || err != nil ||
+					len(snapshot.Tasks) != 1 || snapshot.Tasks[0].Status != "error" ||
+					snapshot.Tasks[0].Error != want.Error() || snapshot.Tasks[0].RetryAt != "" {
+					t.Fatalf("closed retry still appears active during cleanup: status=%d tasks=%+v err=%v", response.Code, snapshot.Tasks, err)
+				}
+			}
+
+			f.deleteError = false
+			if err := s.IssueClaims.Update(record.ID, func(r *localruntime.IssueClaimRecord) error {
+				r.NextUnlockAt = time.Time{}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := s.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked(false)
 			}
 		})
 	}

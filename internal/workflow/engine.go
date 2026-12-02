@@ -259,6 +259,7 @@ type observation struct {
 	Generation  uint64 `json:"generation"`
 }
 type State struct {
+	RetryParents map[string]string         `json:"retryParents,omitempty"`
 	Schedules    map[string]ScheduleCursor `json:"schedules,omitempty"`
 	RetryStarts  map[string]time.Time      `json:"retryStarts,omitempty"`
 	Version      int                       `json:"version"`
@@ -287,6 +288,7 @@ const OutcomeReviewPending = "review_pending"
 const OutcomeChecksPending = "check_verification_pending"
 
 const outcomeCheckObservationFailed = "check_observation_failed"
+const outcomeReviewRetryFailed = "review_retry_failed"
 
 // OutcomeAlreadyMerged records that GitHub confirmed the PR was already merged.
 const OutcomeAlreadyMerged = "already_merged"
@@ -437,7 +439,8 @@ func (e *Engine) StopIssueTask(persist func() error) error {
 func (e *Engine) save(s State) error {
 	active := make([]Run, 0, len(s.Runs))
 	for _, run := range s.Runs {
-		if run.needsReconciliation() || (run.Status == "failed" && run.Outcome != nil && run.Outcome.Status == outcomeCheckObservationFailed) {
+		if run.needsReconciliation() || (run.Status == "failed" && run.Outcome != nil &&
+			(run.Outcome.Status == outcomeCheckObservationFailed || run.Outcome.Status == outcomeReviewRetryFailed)) {
 			active = append(active, run)
 		} else if run.Status != "merged" && run.RequestID != "" && run.StartedAt != nil && !run.StartedAt.IsZero() {
 			// Keep the start for explicit retries after the activation is retired.
@@ -445,6 +448,12 @@ func (e *Engine) save(s State) error {
 				s.RetryStarts = make(map[string]time.Time)
 			}
 			s.RetryStarts[run.ID] = *run.StartedAt
+			if run.Item.Kind == "issue" && run.RetryOf != "" {
+				if s.RetryParents == nil {
+					s.RetryParents = make(map[string]string)
+				}
+				s.RetryParents[run.ID] = run.RetryOf
+			}
 		}
 	}
 	s.Runs = active
@@ -1031,6 +1040,9 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				}
 			}
 			*current = r
+			if r.Status == "merged" {
+				s.retireIssueRetryFailures(r)
+			}
 			expected = r
 			return nil
 		})
@@ -1804,6 +1816,38 @@ func (e *Engine) recordIssueMerge(r Run, prURL string, pr Item, mergedByApp bool
 	return e.RecordIssueMerge(r, pr, mergedByApp)
 }
 
+func (s *State) retireIssueRetryFailures(merged Run) {
+	if merged.Item.Kind != "issue" || merged.RequestID == "" || merged.PRURL == "" {
+		return
+	}
+	retryAncestors := map[string]bool{}
+	for id := merged.RetryOf; id != "" && !retryAncestors[id]; {
+		retryAncestors[id] = true
+		if prior := s.run(id); prior != nil {
+			id = prior.RetryOf
+		} else {
+			id = s.RetryParents[id]
+		}
+	}
+	// Issue recovery can use a new event while retaining the task and PR.
+	for i := range s.Runs {
+		run := &s.Runs[i]
+		if run.Status != "failed" || run.Outcome == nil ||
+			(run.Outcome.Status != outcomeReviewRetryFailed && run.Outcome.Status != outcomeCheckObservationFailed) ||
+			run.Item.Kind != "issue" || run.Workflow.ID != merged.Workflow.ID || run.Item.Number != merged.Item.Number ||
+			!strings.EqualFold(run.Item.Repository, merged.Item.Repository) {
+			continue
+		}
+		prURL := run.LinkedPRURL()
+		sameTaskPR := run.RequestID == merged.RequestID && strings.EqualFold(prURL, merged.PRURL)
+		// A retry before PR publication can have a different task ID.
+		supersededBeforePR := retryAncestors[run.ID] && prURL == "" && run.Outcome.Status == outcomeCheckObservationFailed
+		if sameTaskPR || supersededBeforePR {
+			run.Status, run.Reason, run.UpdatedAt = "merged", merged.Reason, merged.UpdatedAt
+		}
+	}
+}
+
 // ObserveIssueMerge releases the activation after the issue claim records the merge.
 func (e *Engine) ObserveIssueMerge(id, requestID, prURL string, mergedAt time.Time) error {
 	if id == "" || prURL == "" {
@@ -1837,6 +1881,7 @@ func (e *Engine) ObserveIssueMerge(id, requestID, prURL string, mergedAt time.Ti
 		}
 		r.Status, r.Reason, r.PRURL = "merged", reason, prURL
 		r.RequestID, r.UpdatedAt, r.GitHubRetryAt = requestID, e.now(), time.Time{}
+		s.retireIssueRetryFailures(*r)
 		finishedAt = mergedAt
 		if finishedAt.IsZero() {
 			finishedAt = r.UpdatedAt
@@ -1982,6 +2027,23 @@ func (e *Engine) SetIssueCheckFailure(id, requestID, reason string, retry bool) 
 		}
 		r.Outcome.Reason = r.Reason
 		r.UpdatedAt, r.GitHubRetryAt = now, time.Time{}
+		return nil
+	})
+}
+
+// FailIssueReviewRetry releases an issue activation whose retained review cannot resume.
+func (e *Engine) FailIssueReviewRetry(id, requestID, reason string) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(id)
+		if r == nil || r.Item.Kind != "issue" || r.RequestID != requestID || r.PRMergeConfirmed() ||
+			!r.hasPendingReview() || (r.Status != awaitingReview && r.Status != "running" && r.Status != "failed") {
+			return errJournalUnchanged
+		}
+		now := e.now()
+		r.Status, r.Reason = "failed", reason
+		r.Outcome.Status, r.Outcome.Reason, r.Outcome.CompletedAt = outcomeReviewRetryFailed, reason, now
+		r.MergeHead, r.UpdatedAt, r.GitHubRetryAt = "", now, time.Time{}
+		r.closeTimingWait(e.TimingLog, now)
 		return nil
 	})
 }

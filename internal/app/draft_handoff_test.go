@@ -256,6 +256,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairStillHasFindings bool
 		delivery               bool
 		implementationRetry    bool
+		prePRCheckFailure      bool
 		separatePRWorkflow     bool
 		recoverReadyPR         bool
 		pacedDelivery          bool
@@ -300,6 +301,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "green resumed checks earn review admission", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "SUCCESS"},
 		{name: "merge after an implementation retry and restart", answer: localSuccess, change: true, delivery: true, implementationRetry: true},
+		{name: "merge after replacing a promptless pre-PR check failure", answer: localSuccess, change: true, delivery: true, implementationRetry: true, prePRCheckFailure: true},
 		{name: "failed resumed checks enter at ordinary priority", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "FAILURE"},
 		{name: "draft evidence resumes with a fresh review on the new head", answer: localSuccess, change: true, evidenceOutage: true, wantExit: ExitPR},
@@ -2337,8 +2339,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					failed.WorkspaceDir == "" || git(remote, "rev-parse", branch) != base {
 					t.Fatalf("first implementation must fail before publication: %+v", failed)
 				}
-				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: "failed", Reason: failed.Err.Error()}); err != nil {
+				outcome := workflow.Outcome{Status: "failed", Reason: failed.Err.Error()}
+				if tc.prePRCheckFailure {
+					outcome.Status = workflow.OutcomeChecksPending
+				}
+				if err := delivery.Complete(activation.ID, outcome); err != nil {
 					t.Fatal(err)
+				}
+				if tc.prePRCheckFailure {
+					if err := delivery.SetIssueCheckFailure(activation.ID, taskID, "saved issue task has no prompt", false); err != nil {
+						t.Fatal(err)
+					}
 				}
 				// Restart after the failure is durable but before the next tick retires it.
 				original := activation
@@ -2358,6 +2369,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal(err)
 				}
 				runs, err := delivery.Runs()
+				if tc.prePRCheckFailure {
+					if err != nil || len(runs) != 2 || runs[0].ID != original.ID || runs[0].Status != "failed" ||
+						runs[0].RequestID != taskID || runs[0].LinkedPRURL() != "" {
+						t.Fatalf("recovery did not preserve the pre-PR failure until merge: %+v, %v", runs, err)
+					}
+					runs = runs[1:]
+					taskID = "replacement-task"
+				}
 				if err != nil || len(runs) != 1 || runs[0].ID != successor || runs[0].RetryOf != original.ID ||
 					runs[0].StartedAt == nil || !runs[0].StartedAt.Equal(*original.StartedAt) {
 					t.Fatalf("successor did not retain one activation and its original start: %+v, %v", runs, err)
@@ -2660,6 +2679,28 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					partialWatchedRollup = false
 					greenWatchedHead = repairedHead
+					const successor = "check-recovery"
+					prior := activation.ID
+					if err := delivery.SetIssueCheckFailure(prior, taskID, "saved issue task has no prompt", false); err != nil {
+						t.Fatal(err)
+					}
+					if err := delivery.PrepareIssueRecovery(cfg.Workflow.ID, cfg.Workflow.PolicyHash, successor, prior, activation.Item, workflow.CapturedExecution(cfg.Workflow)); err != nil {
+						t.Fatal(err)
+					}
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 2 || runs[0].ID != prior || runs[0].Status != "failed" ||
+						runs[0].RequestID != taskID || runs[0].LinkedPRURL() != prURL ||
+						runs[1].ID != successor || runs[1].RetryOf != prior {
+						t.Fatalf("recovery did not preserve the prior check failure while pending: %+v, %v", runs, err)
+					}
+					activation = runs[1]
+					delivery.Reconcile = func(id string) (string, error) {
+						if id == successor {
+							return taskID, nil
+						}
+						return "", nil
+					}
+					cfg.Workflow.EventID = successor
 					result = run(t.Context())
 				}
 				wantObservations := 3
@@ -3312,6 +3353,29 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						runs[0].Outcome.PendingReviewGate != nil || runs[0].MergeHead != "" || merges != 0 || mergeReceipts != 0 {
 						t.Fatalf("stale base passed the gate or lost its task: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
 					}
+					if tc.deliveryRefresh == "readiness" {
+						const successor = "review-recovery"
+						prior := activation.ID
+						if err := delivery.FailIssueReviewRetry(prior, taskID, "saved issue task has no prompt"); err != nil {
+							t.Fatal(err)
+						}
+						if err := delivery.PrepareIssueRecovery(cfg.Workflow.ID, cfg.Workflow.PolicyHash, successor, prior, activation.Item, workflow.CapturedExecution(cfg.Workflow)); err != nil {
+							t.Fatal(err)
+						}
+						runs, err := delivery.Runs()
+						if err != nil || len(runs) != 2 || runs[0].ID != prior || runs[0].Status != "failed" ||
+							runs[1].ID != successor || runs[1].RetryOf != prior {
+							t.Fatalf("recovery did not preserve the prior failure while pending: %+v, %v", runs, err)
+						}
+						activation = runs[1]
+						delivery.Reconcile = func(id string) (string, error) {
+							if id == successor {
+								return taskID, nil
+							}
+							return "", nil
+						}
+						cfg.Workflow.EventID = successor
+					}
 
 					refreshedDelivery = true
 					h.IssueCheckoutComplete, h.IssuePublicationReady = true, accepted
@@ -3375,6 +3439,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.deliveryRefresh == "readiness" || (tc.watchedWake && tc.repair) {
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 0 || !confirmedMerge.ByApp || confirmedMerge.Run.MergeHead != api.head ||
+						draft || ready == 0 || len(resolvedThreads) != len(threadIDs) {
+						t.Fatalf("recovery did not retire the failure and deliver the repaired head: runs=%+v, merge=%+v, ready=%d, threads=%v, err=%v",
+							runs, confirmedMerge, ready, resolvedThreads, err)
+					}
 				}
 				if tc.missingRollup {
 					if initialEmptyWatches != 2 || missingRollupDispatches != 0 {
@@ -3477,11 +3549,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					(terminalDelivery.Reason == "Pull request merged") == tc.operatorMerge) {
 					t.Fatalf("wrong merge source for the PR workflow: %+v", terminalDelivery)
 				}
-				if tc.implementationRetry && (terminalDelivery.ID != activation.ID || terminalDelivery.Status != "merged" ||
+				if tc.implementationRetry && (terminalDelivery.ID != activation.ID || terminalDelivery.RequestID != taskID || terminalDelivery.Status != "merged" ||
 					terminalDelivery.Reason != "Pull request merged" || result.WorkspaceDir != h.IssueWorkspaceDir ||
 					git(remote, "rev-parse", branch) != api.head || watchReads == 0 || !result.ReviewReceipt.Clean() ||
 					result.ReviewReceipt.Pass != 1 || result.ReviewReceipt.Policy.FixPasses != 1 || result.ReviewReceipt.Policy.Complexity != "easy") {
 					t.Fatalf("recovered implementation did not deliver the verified head: run=%+v, result=%+v", terminalDelivery, result)
+				}
+				if tc.prePRCheckFailure {
+					if runs, err := delivery.Runs(); err != nil || len(runs) != 0 {
+						t.Fatalf("merge left the superseded check failure behind: %+v, %v", runs, err)
+					}
 				}
 			}
 			if tc.readyDuringVerifier && (draftRestorations != 1 || reviewerRuns != 1) {

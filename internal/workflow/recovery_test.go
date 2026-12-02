@@ -1018,3 +1018,31 @@ func TestStoppedIssueReleasesWaitingWorkflow(t *testing.T) {
 		})
 	}
 }
+
+func TestMergedRetryRetiresFailureThroughPrunedReplacement(t *testing.T) {
+	t.Parallel()
+	w := definition("retry-lineage")
+	e, _, _ := testEngine(t, w)
+	item := Item{Kind: "issue", Number: 17, Repository: w.Repository}
+	start := time.Now().UTC()
+	s, err := e.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Runs = []Run{
+		{ID: "original", Workflow: w, Item: item, Status: "failed", Outcome: &Outcome{Status: outcomeCheckObservationFailed}},
+		{ID: "replacement", RetryOf: "original", Workflow: w, Item: item, Status: "failed", RequestID: "second", StartedAt: &start},
+		{ID: "unrelated", Workflow: w, Item: item, Status: "failed", Outcome: &Outcome{Status: outcomeCheckObservationFailed}},
+	}
+	if err := e.save(s); err != nil {
+		t.Fatal(err)
+	}
+	s, err = e.load()
+	if err != nil || s.run("replacement") != nil {
+		t.Fatalf("expected replacement to be retired: %v", err)
+	}
+	s.retireIssueRetryFailures(Run{ID: "merged", RetryOf: "replacement", Workflow: w, Item: item, RequestID: "third", PRURL: "https://github.com/acme/repo/pull/1"})
+	if s.run("original").Status != "merged" || s.run("unrelated").Status != "failed" {
+		t.Fatalf("unexpected retry outcomes: %+v", s.Runs)
+	}
+}

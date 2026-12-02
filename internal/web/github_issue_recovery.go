@@ -28,6 +28,28 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
+const invalidIssueRetryIncident = "invalid_issue_retry"
+
+var (
+	errIssueRetryMissingPrompt = errors.New("saved issue task has no prompt")
+	errIssueRetryClosed        = errors.New("closed issues cannot be retried")
+)
+
+func (s Server) fetchOpenIssueForRetry(ctx context.Context, repository string, number int) (GitHubIssue, error) {
+	issue, err := s.fetchGitHubIssueMetadata(ctx, repository, number)
+	if err != nil {
+		return GitHubIssue{}, err
+	}
+	switch strings.ToLower(issue.State) {
+	case "open":
+		return issue, nil
+	case "closed":
+		return GitHubIssue{}, errIssueRetryClosed
+	default:
+		return GitHubIssue{}, errors.New("GitHub did not return a valid issue state")
+	}
+}
+
 func issueExplicitRetryError(incident string) string {
 	switch incident {
 	case localruntime.IssueIncidentWorkspaceStorage:
@@ -516,6 +538,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	workerRecorded := record.Phase == "submitted" || record.Outcome != "" || !record.StartedAt.IsZero()
 	cleanupPending := record.UnlockPending ||
 		(record.LabelAdded && workerRecorded && record.Outcome != localruntime.IssueChecksPending)
+	invalidRetry := record.Incident == invalidIssueRetryIncident
 	checkLinkedPR := true
 	if (record.Fulfilled() || record.State == "blocked") && s.issueTaskHistoryHidden(record, record.RequestID) {
 		_, checkLinkedPR = s.Broker.Task(record.RequestID)
@@ -559,8 +582,46 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			s.deferLinkedIssuePRPoll(record.ID, knownPR)
 		}
 	}
-	if record.Incident == issueCheckObservationIncident && record.State == "blocked" {
+	missingRetryPrompt := record.Control == "" && strings.TrimSpace(record.Run.Prompt) == "" &&
+		(record.State == localruntime.IssueChecksPending || record.State == "retry_wait")
+	// A worker may have published before saving its PR URL. Keep looking for
+	// a merge on the owned branch even when the claim cannot retry.
+	if allowed && checkLinkedPR && knownPR == "" && linkedPRErr == nil && record.BranchReserved &&
+		(missingRetryPrompt || invalidRetry) {
+		issue := record.Run.GitHubIssue
+		pollKey := "branch:" + issue.Claim.Branch
+		if !s.linkedIssuePRDeferred(record.ID, pollKey) {
+			s.deferLinkedIssuePRPoll(record.ID, pollKey)
+			remote, err := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
+			if err == nil && remote.Claim.ID == record.ID && remote.InstanceID == record.InstanceID {
+				pr, lookupErr := s.findIssuePR(ctx, issue)
+				if lookupErr == nil && pr.Merged {
+					return s.recordMergedIssuePR(ctx, record, pr)
+				}
+				err = lookupErr
+			}
+			linkedPRErr = err
+		}
+	}
+	if record.State == "blocked" && (record.Incident == issueCheckObservationIncident ||
+		(invalidRetry && record.Outcome == localruntime.IssueChecksPending && !cleanupPending)) {
 		return errors.Join(linkedPRErr, s.publishIssueCheckFailure(record))
+	}
+	if missingRetryPrompt {
+		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
+	}
+	if invalidRetry && record.State == "blocked" && record.Outcome == workflow.OutcomeReviewPending {
+		if err := s.publishIssueReviewRetryFailure(record); err != nil {
+			return err
+		}
+	}
+	// Older reconciliation could overwrite an invalid retry block during cleanup.
+	if invalidRetry && record.State == "waiting_for_worker" {
+		cause := errIssueRetryClosed
+		if strings.TrimSpace(record.Run.Prompt) == "" {
+			cause = errIssueRetryMissingPrompt
+		}
+		return s.deferIssueRecord(record, cause)
 	}
 	if linkedPRErr != nil && !cleanupPending {
 		if knownPR != "" {
@@ -577,7 +638,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		s.publishVerifiedIssuePR(record)
 		return nil
 	}
-	requiresExplicitRecovery := record.Incident == workflowIssueRecoveryIncident ||
+	requiresExplicitRecovery := record.Incident == workflowIssueRecoveryIncident || invalidRetry ||
 		(record.State == "blocked" && record.Incident == localruntime.IssueIncidentBranchRecovery)
 	if !cleanupPending && (linkedPRDeferred || requiresExplicitRecovery) {
 		return nil
@@ -594,7 +655,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		blockStaleIssueClaim(&record)
 		return s.IssueClaims.Save(record)
 	}
-	if record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
+	if !invalidRetry && record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
 		strings.HasSuffix(record.FailureDetail(), legacyIssueBranchRenameFailure) {
 		record.RunError = record.FailureDetail()
 		record.Incident = localruntime.IssueIncidentBranchRecovery
@@ -606,7 +667,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	// Reclassify stored rollout incidents because older classifiers accepted
 	// ambiguous provisioning reports. Preserve the evidence before recovery
 	// checks can replace the last error.
-	if record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
+	if !invalidRetry && record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
 		(issueExplicitRetryError(record.Incident) == "" || record.Incident == localruntime.IssueIncidentExternalRollout) {
 		failure := record.FailureDetail()
 		reason := failurefollowup.NonRemediableFailureReason(errors.New(failure))
@@ -666,6 +727,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if staleOwner || record.Outcome == "merged" {
 			return err
 		}
+		if invalidRetry {
+			return nil
+		}
 		record.State = "waiting_for_worker"
 		record.Error = "worker descendants may still be running; issue remains locked"
 		if err != nil {
@@ -706,7 +770,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	if cooling && (record.Outcome != "" || !record.UnlockPending) && !(linkedPRErr != nil && cleanupPending) {
 		return nil
 	}
-	if record.Outcome == localruntime.IssueChecksPending && linkedPRErr == nil && !linkedPRDeferred {
+	if record.Outcome == localruntime.IssueChecksPending && linkedPRErr == nil && !linkedPRDeferred && !invalidRetry {
 		if staleOwner || record.Control != "" || record.State == "blocked" || record.PRRecoveryBlocker != "" {
 			return nil
 		}
@@ -764,9 +828,11 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if record.StoppedAt.IsZero() {
 			record.StoppedAt = time.Now().UTC()
 			record.Outcome = "interrupted"
-			record.Incident = "interrupted"
-			if !staleOwner {
-				record.Error = "worker exited before recording its outcome"
+			if !invalidRetry {
+				record.Incident = "interrupted"
+				if !staleOwner {
+					record.Error = "worker exited before recording its outcome"
+				}
 			}
 		}
 		record.UnlockPending = record.LabelAdded
@@ -786,6 +852,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	if record.UnlockPending && remote.Claim.ID == record.ID {
 		if err := s.unlockIssue(ctx, &record); err != nil {
 			return s.deferIssueUnlock(record.ID, err)
+		}
+		if record.Incident == invalidIssueRetryIncident {
+			return linkedPRErr
 		}
 	}
 	if linkedPRErr != nil {
@@ -889,6 +958,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		record.NextAttemptAt = time.Time{}
 		return s.IssueClaims.Save(record)
 	}
+	if strings.TrimSpace(record.Run.Prompt) == "" {
+		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
+	}
 	if record.Outcome != "" && record.NextAttemptAt.IsZero() {
 		record.State = "retry_wait"
 		record.NextAttemptAt = time.Now().Add(policy.RetryDelay(record.ID, issueRetryFailures(record)))
@@ -917,7 +989,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			}
 		}
 		var fresh GitHubIssue
-		fresh, err = s.fetchGitHubIssue(ctx, issue.Repository, issue.Number)
+		fresh, err = s.fetchOpenIssueForRetry(ctx, issue.Repository, issue.Number)
 		if err != nil {
 			return s.deferIssueRecord(record, err)
 		}
@@ -1046,7 +1118,15 @@ func (s Server) validateIssueCheckContinuation(ctx context.Context, record local
 			return fmt.Errorf("check verification paused until the originating workflow is enabled with its original policy")
 		}
 	}
-	return s.ValidateIssueOwnership(ctx, record.Run)
+	if err := s.ValidateIssueOwnership(ctx, record.Run); err != nil {
+		return err
+	}
+	if strings.TrimSpace(record.Run.Prompt) == "" {
+		return errIssueRetryMissingPrompt
+	}
+	issue := record.Run.GitHubIssue
+	_, err := s.fetchOpenIssueForRetry(ctx, issue.Repository, issue.Number)
+	return err
 }
 
 func (s Server) issueCheckTimingAttempt(ctx context.Context, requestID string) string {
@@ -1526,11 +1606,24 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 	// Merge, because submission may have launched a worker before returning an
 	// ambiguous receipt. Never overwrite a running or completed worker here.
 	var blocked localruntime.IssueClaimRecord
+	invalidRetry := errors.Is(cause, errIssueRetryMissingPrompt) || errors.Is(cause, errIssueRetryClosed)
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if current.PRMerged() {
 			return nil
 		}
 		if current.StartedAt.After(record.StartedAt) || current.StoppedAt.After(record.StoppedAt) {
+			return nil
+		}
+		if invalidRetry {
+			if current.Outcome != "" && current.RunError == "" {
+				current.RunError = current.Error
+			}
+			current.State = "blocked"
+			current.Incident = invalidIssueRetryIncident
+			current.Error = cause.Error()
+			current.NextAttemptAt = time.Time{}
+			current.UnlockPending = current.LabelAdded
+			blocked = *current
 			return nil
 		}
 		if errors.Is(cause, localruntime.ErrIssueOwnershipChanged) {
@@ -1599,7 +1692,15 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 		return nil
 	})
 	if err == nil && blocked.ID != "" {
-		err = s.publishIssueCheckFailure(blocked)
+		switch blocked.Outcome {
+		case localruntime.IssueChecksPending:
+			err = s.publishIssueCheckFailure(blocked)
+		case workflow.OutcomeReviewPending:
+			err = s.publishIssueReviewRetryFailure(blocked)
+		}
+	}
+	if invalidRetry {
+		return err
 	}
 	return errors.Join(cause, err)
 }
@@ -1608,6 +1709,13 @@ func (s Server) publishIssueCheckFailure(record localruntime.IssueClaimRecord) e
 	s.Broker.recordRetainedIssueCheckState(record.RequestID, record.PRURL, record.Error)
 	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
 		return s.Workflows.SetIssueCheckFailure(policy.EventID, record.RequestID, record.Error, false)
+	}
+	return nil
+}
+
+func (s Server) publishIssueReviewRetryFailure(record localruntime.IssueClaimRecord) error {
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		return s.Workflows.FailIssueReviewRetry(policy.EventID, record.RequestID, record.Error)
 	}
 	return nil
 }
@@ -1621,18 +1729,21 @@ func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime
 		return issueRetryResult{}, http.StatusConflict, fmt.Errorf("stop the active worker and its subprocesses before retrying")
 	}
 	defer lock.Close()
-	if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
-		return issueRetryResult{}, http.StatusConflict, err
-	}
 	prURL, err := s.resolveIssuePR(record)
 	if err != nil {
 		return issueRetryResult{}, http.StatusServiceUnavailable, err
 	}
-	pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, prURL)
+	issue := record.Run.GitHubIssue
+	var pr issuePullRequest
+	if prURL == "" {
+		pr, err = s.findIssuePR(ctx, issue)
+	} else {
+		pr, err = s.linkedIssuePR(ctx, issue.Repository, prURL)
+	}
 	if err != nil {
 		return issueRetryResult{}, http.StatusBadGateway, err
 	}
-	if !strings.EqualFold(pr.URL, prURL) {
+	if prURL != "" && !strings.EqualFold(pr.URL, prURL) {
 		return issueRetryResult{}, http.StatusBadGateway, fmt.Errorf("GitHub did not return the retained pull request")
 	}
 	if pr.Merged {
@@ -1641,7 +1752,34 @@ func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime
 		}
 		return issueRetryResult{}, http.StatusConflict, errors.New("issue task pull request is already merged")
 	}
-	if err := pr.recoveryBlocker(record.Run.GitHubIssue); err != nil {
+	if err := pr.recoveryBlocker(issue); err != nil {
+		return issueRetryResult{}, http.StatusConflict, err
+	}
+	if pr.URL == "" && record.WatchedChecks != nil {
+		return issueRetryResult{}, http.StatusConflict, fmt.Errorf("could not find the pull request for the retained checks")
+	}
+	rebuildPrompt := strings.TrimSpace(record.Run.Prompt) == ""
+	if rebuildPrompt {
+		if pr.URL == "" {
+			return issueRetryResult{}, http.StatusConflict, errIssueRetryMissingPrompt
+		}
+		fresh, err := s.fetchOpenIssueForRetry(ctx, issue.Repository, issue.Number)
+		if errors.Is(err, errIssueRetryClosed) {
+			return issueRetryResult{}, http.StatusConflict, err
+		}
+		if err != nil {
+			return issueRetryResult{}, http.StatusBadGateway, err
+		}
+		fresh, err = s.loadGitHubIssueComments(ctx, issue.Repository, fresh)
+		if err != nil {
+			return issueRetryResult{}, http.StatusBadGateway, err
+		}
+		setGitHubIssuePrompt(&record.Run, fresh)
+		if err := githubassets.Validate(record.Run.Assets); err != nil {
+			return issueRetryResult{}, http.StatusBadRequest, err
+		}
+	}
+	if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
 		return issueRetryResult{}, http.StatusConflict, err
 	}
 	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
@@ -1653,9 +1791,13 @@ func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime
 		if current.PRMerged() {
 			return localruntime.ErrIssuePRMerged
 		}
+		if rebuildPrompt {
+			current.Run = record.Run
+		}
 		current.State, current.Error, current.Incident = localruntime.IssueChecksPending, "", ""
 		current.PRURL, current.PRRecoveryBlocker = pr.URL, ""
 		current.CheckAccessRetryUsed = false
+		current.UnlockPending, current.NextUnlockAt = false, time.Time{}
 		return nil
 	}); err != nil {
 		if errors.Is(err, localruntime.ErrIssuePRMerged) {
@@ -1723,6 +1865,18 @@ func (s Server) unlockIssue(ctx context.Context, record *localruntime.IssueClaim
 	fresh, err := s.fetchGitHubIssueMetadata(ctx, issue.Repository, issue.Number)
 	if err != nil {
 		return err
+	}
+	failedWorker := record.State == "verifying" && record.Outcome != "" && !record.Fulfilled() && !record.PRMerged()
+	if (record.State == "retry_wait" || failedWorker) && record.Control == "" && strings.EqualFold(fresh.State, "closed") {
+		// Persist the dispatch block before attempting label cleanup, which has
+		// its own retry deadline and can fail independently.
+		if err := s.deferIssueRecord(*record, errIssueRetryClosed); err != nil {
+			return err
+		}
+		*record, err = s.IssueClaims.Load(record.ID)
+		if err != nil {
+			return err
+		}
 	}
 	if githubIssueHasAnyLabel(fresh, []string{issue.Claim.ExclusionLabel}) {
 		_, err = s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "--method", "DELETE", fmt.Sprintf("repos/%s/issues/%d/labels/%s", issue.Repository, issue.Number, url.PathEscape(issue.Claim.ExclusionLabel))}})
