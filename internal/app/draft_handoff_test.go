@@ -624,6 +624,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const unrelatedFinding = "Remove the executable bit from this text fixture"
 			const mixedPercentBytes = "%56ERIFIED%0A"
 			const unicodeBytes = `\u0056ERIFIE\u0044\u000a`
+			const mixedHexBytes = `\x56ERIFIED\n`
 			if tc.exactReviewerEcho || tc.exactRefresh != "" {
 				threadIDs = append(threadIDs, "reviewer-thread")
 			}
@@ -704,7 +705,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if res, ok, err := api.handle(cmd); ok {
 					if tc.exactRefresh != "" && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
 						strings.Contains(cmd.Stdin, encodedBytes) || strings.Contains(cmd.Stdin, percentBytes) ||
-						strings.Contains(cmd.Stdin, mixedPercentBytes) || strings.Contains(cmd.Stdin, `\u0056ERIFIE`) ||
+						strings.Contains(cmd.Stdin, mixedPercentBytes) || strings.Contains(cmd.Stdin, `\u0056ERIFIE`) || strings.Contains(cmd.Stdin, `\x56ERIFIE`) ||
 						strings.Contains(cmd.Stdin, "Remove the trailing newline") || strings.Contains(cmd.Stdin, "Delete work.txt.")) {
 						t.Fatal("exact-file bytes or discarded finding reached GitHub review writeback")
 					}
@@ -1164,7 +1165,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("refreshed review must use verified bytes on the same repaired draft before readiness")
 							}
 							if reviewerRuns == 3 {
-								const contradiction = "Line 1 must remain PENDING per the original task."
+								const contradiction = "Line 1 must contain PENDING per the original task."
 								outcome := reviewOutcome{Status: "findings", Summary: contradiction + " " + encodedBytes,
 									Findings: []reviewFinding{
 										{Severity: "high", Path: "work.txt", Line: 1, Title: contradiction},
@@ -1174,7 +1175,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									}}
 								if tc.exactRefresh == "mixed" {
 									outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "medium", Path: "work.txt", Line: 1,
-										Title: unrelatedFinding + " (" + strings.Join([]string{encodedBytes, percentBytes, mixedPercentBytes, unicodeBytes}, ", ") + ")"})
+										Title: unrelatedFinding + " (" + strings.Join([]string{encodedBytes, percentBytes, mixedPercentBytes, unicodeBytes, mixedHexBytes}, ", ") + ")"})
 								}
 								data, err := json.Marshal(outcome)
 								return execx.Result{Stdout: string(data)}, err

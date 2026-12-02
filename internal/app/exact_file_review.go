@@ -320,7 +320,7 @@ const exactFileTitleEnd = `(?: (?:per|according to|as required by) the original 
 var exactFileReplacementTitle = regexp.MustCompile("(?i)^(?:replace|change) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+) (?:with|to) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)" + exactFileTitleEnd)
 var exactFileSetLineTitle = regexp.MustCompile("(?i)^(?:set|change) (?:line 1|the first line) to (?:`([^`]*)`|\"([^\"]*)\"|([a-z0-9_-]+))" + exactFileTitleEnd)
 var exactFileDeleteTitle = regexp.MustCompile("(?i)^(?:delete|remove) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+?)" + exactFileTitleEnd)
-var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
+var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain|contain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
 var exactFileRemoveEndingTitle = regexp.MustCompile(`(?i)^(?:remove|strip|drop|omit) (?:the |a )?(?:final |trailing )?newline(?: from the file| at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 
 func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, taskRequirements []exactFileRequirement) bool {
@@ -394,7 +394,7 @@ type exactFileRedactor struct {
 	values    map[string]bool
 }
 
-func decodeExactFileJSONEscape(text string) (string, int) {
+func decodeExactFileEscape(text string) (string, int) {
 	if len(text) < 2 {
 		return "", 0
 	}
@@ -404,6 +404,12 @@ func decodeExactFileJSONEscape(text string) (string, int) {
 	case '"', '\\', 'b', 'f', 'n', 'r', 't':
 		decoded, _ := strconv.Unquote(`"` + text[:2] + `"`)
 		return decoded, 2
+	case 'x':
+		if len(text) >= 4 {
+			if value, err := strconv.ParseUint(text[2:4], 16, 8); err == nil {
+				return string([]byte{byte(value)}), 4
+			}
+		}
 	case 'u':
 		if len(text) < 6 {
 			return "", 0
@@ -428,8 +434,8 @@ func decodeExactFileJSONEscape(text string) (string, int) {
 }
 
 func (r *exactFileRedactor) redactEncodedEscapes(text string) string {
-	hasUnicode := strings.Contains(text, "\\u")
-	if !hasUnicode && !strings.Contains(text, "%") {
+	hasStringEscapes := strings.Contains(text, "\\u") || strings.Contains(text, "\\x")
+	if !hasStringEscapes && !strings.Contains(text, "%") {
 		return text
 	}
 	// Track the source offset of each decoded byte so matches can be replaced
@@ -437,8 +443,8 @@ func (r *exactFileRedactor) redactEncodedEscapes(text string) string {
 	decoded := make([]byte, 0, len(text))
 	offsets := make([]int, 0, len(text)+1)
 	for i := 0; i < len(text); {
-		if hasUnicode && text[i] == '\\' {
-			if unescaped, n := decodeExactFileJSONEscape(text[i:]); n > 0 {
+		if hasStringEscapes && text[i] == '\\' {
+			if unescaped, n := decodeExactFileEscape(text[i:]); n > 0 {
 				for range len(unescaped) {
 					offsets = append(offsets, i)
 				}

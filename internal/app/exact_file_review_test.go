@@ -90,6 +90,9 @@ func TestFilterVerifiedExactFileFindings(t *testing.T) {
 		{"explicit replacement", "docs/work.txt", "Replace `VERIFIED` with `PENDING`", 1, false, true},
 		{"restore original", "docs/work.txt", "Restore the pending marker", 1, false, true},
 		{"original task attribution", "docs/work.txt", "Line 1 must remain PENDING per the original task.", 1, false, true},
+		{"original task content", "docs/work.txt", "Line 1 must contain PENDING per the original task.", 1, false, true},
+		{"verified content", "docs/work.txt", "The first line must contain VERIFIED.", 1, false, false},
+		{"content in generated index", "docs/work.txt", "Line 1 must contain PENDING in the generated index", 1, false, false},
 		{"set first line", "docs/work.txt", "Set line 1 to PENDING", 1, false, true},
 		{"clear first line", "docs/work.txt", "Set line 1 to \"\".", 1, false, true},
 		{"set first line to checked value", "docs/work.txt", "Set the first line to VERIFIED.", 1, false, false},
@@ -161,6 +164,24 @@ func TestRedactJSONUnicodeEscapedExactFileReview(t *testing.T) {
 		}
 		got := redactExactFileReview(outcome, redact, verified, nil, verified)
 		if got.Summary != "Checked [exact-file value]"+unrelated || got.Findings[0].Title != finding+" ([exact-file value])" {
+			t.Errorf("encoded %q: summary = %q, title = %q", encoded, got.Summary, got.Findings[0].Title)
+		}
+	}
+}
+
+func TestRedactMixedHexEscapedExactFileReview(t *testing.T) {
+	t.Parallel()
+	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VERIFIED\n"}}
+	redact := exactFileReviewRedactor(verified, nil, nil)
+	const finding = "Remove the executable bit"
+	const unrelated = ` (keep \x5a and \xZZ)`
+	for _, encoded := range []string{`\x56ERIFIED\n`, `VER\x49FIED`, `\x56ERIFI\x45D\x0a`} {
+		outcome := reviewOutcome{
+			Status: "findings", Summary: `Checked "` + encoded + `"` + unrelated,
+			Findings: []reviewFinding{{Path: "docs/work.txt", Line: 1, Title: finding + " (`" + encoded + "`)"}},
+		}
+		got := redactExactFileReview(outcome, redact, verified, nil, verified)
+		if got.Summary != `Checked "[exact-file value]"`+unrelated || got.Findings[0].Title != finding+" (`[exact-file value]`)" {
 			t.Errorf("encoded %q: summary = %q, title = %q", encoded, got.Summary, got.Findings[0].Title)
 		}
 	}
