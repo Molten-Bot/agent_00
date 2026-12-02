@@ -322,6 +322,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactInitial: exactContent, delivery: true, missingReviewEvidence: true, wantExit: ExitCodex},
 		{name: "repair original bytes that conflict with composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, exactReviewerEcho: true, delivery: true},
+		{name: "redact a private literal split across reviewer lines", answer: localSuccess, change: true,
+			repair: true, exactInitial: "wrong\n", exactPrompt: "Write work.txt with exactly `private fixture` and LF.",
+			exactFinalBytes: "private fixture\n", exactReviewerEcho: true, delivery: true},
+		{name: "preserve an unrelated number in local repair findings", answer: localSuccess, change: true,
+			repair: true, exactInitial: "wrong\n", exactPrompt: "Write work.txt with exactly 42 and LF.",
+			exactFinalBytes: "42\n", exactReviewerEcho: true, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "repair exact bytes including CRLF from captured review policy", answer: localSuccess, change: true,
@@ -557,6 +563,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
 			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
 			privateLiteral := strings.TrimRight(repairedBytes, "\r\n")
+			const reviewerTarget = "Preserve timeout 142."
 			if tc.exactReviewerEcho {
 				threadIDs = append(threadIDs, "reviewer-thread")
 			}
@@ -632,9 +639,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
-					if tc.exactInitial != "" && (strings.Contains(cmd.Stdin, expectedHex) ||
-						(tc.exactReviewerEcho && strings.Contains(cmd.Stdin, privateLiteral))) {
+					if tc.exactInitial != "" && strings.Contains(cmd.Stdin, expectedHex) {
 						t.Fatal("local byte evidence leaked into GitHub review payload")
+					}
+					if tc.exactReviewerEcho {
+						// The first line is the receipt marker, whose hash can contain the literal 42.
+						_, body, _ := strings.Cut(api.review.Body, "\n")
+						if strings.Contains(body, privateLiteral) || slices.ContainsFunc(api.comments, func(comment inlineReviewFinding) bool {
+							return strings.Contains(comment.Body, privateLiteral)
+						}) {
+							t.Error("local literal leaked into GitHub review text")
+						}
 					}
 					if verifyThread && api.posts == 1 && originalReview.ID == 0 {
 						if len(api.comments) != len(threadIDs) {
@@ -795,6 +810,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if !strings.Contains(cmd.Stdin, byteEvidence+"\n") {
 								return execx.Result{}, errors.New("repair prompt missing expected bytes for work.txt")
 							}
+							if tc.exactReviewerEcho && !strings.Contains(cmd.Stdin, reviewerTarget) {
+								t.Error("repair prompt lost the original reviewer finding")
+							}
 							return execx.Result{Stderr: expectedHex + "\n"}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 						}
 						if tc.policyRepair || tc.concurrentDelivery {
@@ -901,7 +919,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									outcome := reviewOutcome{Status: "findings",
 										Summary: "Compare " + privateLiteral,
 										Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1,
-											Title: "Require " + privateLiteral + " (" + expectedHex + ")"}}}
+											Title: reviewerTarget + " Require " + strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + ")"}}}
 									data, err := json.Marshal(outcome)
 									return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
 								}
@@ -1527,7 +1545,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if strings.Contains(line, expectedHex) || strings.Contains(string(decoded), expectedHex) {
 						t.Error("local byte evidence leaked into activity logs")
 					}
-					if tc.exactReviewerEcho && strings.Contains(string(decoded), tc.exactPolicy) {
+					if tc.exactReviewerEcho && tc.exactPolicy != "" && strings.Contains(string(decoded), tc.exactPolicy) {
 						t.Error("captured review override leaked into activity logs")
 					}
 				}

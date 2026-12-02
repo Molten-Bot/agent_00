@@ -5171,10 +5171,6 @@ func (h Harness) runFinalReviewCycle(
 		if !ok {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d returned no valid structured outcome", pass)
 		}
-		if exactFileRedactor != nil {
-			redactExactFileReview(&outcome, exactFileRedactor)
-		}
-		outcome.Positives = normalizeReviewCommentPoints(outcome.Positives, 3)
 		outcome, ignoredHistoryFindings := normalizeFinalReviewOutcome(outcome)
 		if ignoredHistoryFindings > 0 {
 			h.logf(
@@ -5187,8 +5183,11 @@ func (h Harness) runFinalReviewCycle(
 				repo.PRURL,
 			)
 		}
-		if err := validateReviewOutcome(outcome, len(exactFindings) > 0); err != nil {
-			// A pending verdict uses the summary, which was already redacted above.
+		validationOutcome := outcome
+		if exactFileRedactor != nil {
+			validationOutcome.Summary = exactFileRedactor.Replace(normalizeReviewWhitespace(outcome.Summary))
+		}
+		if err := validateReviewOutcome(validationOutcome, len(exactFindings) > 0); err != nil {
 			if exactFileRedactor != nil && !errors.Is(err, ErrReviewPending) {
 				return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %s", pass, exactFileRedactor.Replace(err.Error()))
 			}
@@ -5212,15 +5211,25 @@ func (h Harness) runFinalReviewCycle(
 				return ExitPR, "review", err
 			}
 		}
-		commentBody := finalReviewCommentBody(outcome, pass, passLabelTotal)
-		inline := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
-		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, filepath.Dir(repo.Dir), pass, h.FinalReviewPasses, outcome, commentBody, inline)
+		publishedOutcome := outcome
+		if exactFileRedactor != nil {
+			publishedOutcome = redactExactFileReview(outcome, exactFileRedactor)
+		}
+		publishedOutcome.Positives = normalizeReviewCommentPoints(publishedOutcome.Positives, 3)
+		commentBody := finalReviewCommentBody(publishedOutcome, pass, passLabelTotal, exactFileRedactor)
+		inline := inlineReviewFindings(reviewContext.Diff, publishedOutcome.Findings)
+		if exactFileRedactor != nil {
+			for i := range inline {
+				inline[i].Body = exactFileRedactor.Replace(inline[i].Body)
+			}
+		}
+		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, filepath.Dir(repo.Dir), pass, h.FinalReviewPasses, publishedOutcome, commentBody, inline)
 		if err != nil {
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, fmt.Errorf("publish review pass %d: %w", pass, err))
 		}
 		// On reconciliation, the already-submitted verdict drives the cycle.
-		outcome = reviewOutcome{}
-		if err := json.Unmarshal(receipt.Result, &outcome); err != nil {
+		var submittedOutcome reviewOutcome
+		if err := json.Unmarshal(receipt.Result, &submittedOutcome); err != nil {
 			return ExitPR, "review", fmt.Errorf("decode saved review result: %w", err)
 		}
 		if receipt.Clean() {
@@ -5234,12 +5243,12 @@ func (h Harness) runFinalReviewCycle(
 			reviewMode,
 			pass,
 			passLabelTotal,
-			len(outcome.Findings),
+			len(submittedOutcome.Findings),
 			repo.URL,
 			repo.RelDir,
 			repo.PRURL,
 		)
-		if len(outcome.Findings) == 0 {
+		if len(submittedOutcome.Findings) == 0 {
 			return ExitSuccess, "", nil
 		}
 		if pass > h.FinalReviewPasses {
@@ -5267,7 +5276,12 @@ func (h Harness) runFinalReviewCycle(
 		}) {
 			fixInstructions = reviewAgent.Instructions
 		}
-		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, outcome.Findings, exactFindings, pass, h.FinalReviewPasses)
+		fixFindings := submittedOutcome.Findings
+		// Only use the original text when it corresponds to the submitted findings.
+		if slices.Equal(submittedOutcome.Findings, publishedOutcome.Findings) {
+			fixFindings = outcome.Findings
+		}
+		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, fixFindings, exactFindings, pass, h.FinalReviewPasses)
 		fixInvocation := newAgentInvocationLogMetadata(runtime, "review_fix", pass, repo.RelDir, repo.RelDir, repo.RelDir)
 		fixInvocation.privateOutput = exactFileRedactor != nil
 		if _, err := h.runCodexCapture(
@@ -5483,9 +5497,13 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 	))
 }
 
-func finalReviewCommentBody(outcome reviewOutcome, pass, total int) string {
+func finalReviewCommentBody(outcome reviewOutcome, pass, total int, redact *strings.Replacer) string {
 	marker := fmt.Sprintf("<!-- agent00-review-cycle pass=%d total=%d -->", pass, total)
-	return truncateReviewCommentBody(marker + "\n" + conciseReviewCommentBody(outcome))
+	body := conciseReviewCommentBody(outcome)
+	if redact != nil {
+		body = redact.Replace(body)
+	}
+	return truncateReviewCommentBody(marker + "\n" + body)
 }
 
 func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWorkspace, findings []reviewFinding, exactFindings []exactFileMismatch, pass, total int) string {
@@ -6245,12 +6263,16 @@ func reviewFindingPoint(finding reviewFinding) string {
 func cleanReviewCommentPoint(point string) string {
 	point = strings.TrimSpace(point)
 	point = strings.TrimLeft(point, "-* \t")
-	point = strings.Join(strings.Fields(point), " ")
+	point = normalizeReviewWhitespace(point)
 	const maxPointChars = 220
 	if len(point) <= maxPointChars {
 		return point
 	}
 	return strings.TrimSpace(point[:maxPointChars-3]) + "..."
+}
+
+func normalizeReviewWhitespace(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }
 
 const maxReviewCommentBodyChars = 60000

@@ -308,6 +308,12 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	if len(spellings) == 0 {
 		return nil
 	}
+	// Review formatting can collapse whitespace within a literal or hex dump.
+	for _, spelling := range spellings {
+		if normalized := normalizeReviewWhitespace(spelling); normalized != "" && normalized != spelling {
+			spellings = append(spellings, normalized)
+		}
+	}
 	// Match full byte representations before any shorter literal they contain.
 	slices.SortStableFunc(spellings, func(a, b string) int { return len(b) - len(a) })
 	var replacements []string
@@ -317,16 +323,20 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	return strings.NewReplacer(replacements...)
 }
 
-func redactExactFileReview(outcome *reviewOutcome, redact *strings.Replacer) {
-	outcome.Summary = redact.Replace(outcome.Summary)
+func redactExactFileReview(outcome reviewOutcome, redact *strings.Replacer) reviewOutcome {
+	redactText := func(value string) string { return redact.Replace(normalizeReviewWhitespace(value)) }
+	outcome.Summary = redactText(outcome.Summary)
+	outcome.Positives = slices.Clone(outcome.Positives)
 	for i, positive := range outcome.Positives {
-		outcome.Positives[i] = redact.Replace(positive)
+		outcome.Positives[i] = redactText(positive)
 	}
+	outcome.Findings = slices.Clone(outcome.Findings)
 	for i := range outcome.Findings {
 		finding := &outcome.Findings[i]
-		finding.Title = redact.Replace(finding.Title)
-		finding.Severity = redact.Replace(finding.Severity)
+		finding.Title = redactText(finding.Title)
+		finding.Severity = redactText(finding.Severity)
 	}
+	return outcome
 }
 
 func (h Harness) exactFileMatches(ctx context.Context, repo repoWorkspace, head, name, expected string) (bool, error) {
