@@ -127,6 +127,14 @@ type IssueRunner struct {
 	Check    func(context.Context) error
 	Store    *IssueClaimStore
 	RecordID string
+
+	preflight func(context.Context) error
+}
+
+// WithCommandPreflight adds a command guard that runs after ownership verification.
+func (r IssueRunner) WithCommandPreflight(preflight func(context.Context) error) execx.Runner {
+	r.preflight = preflight
+	return r
 }
 
 func (r IssueRunner) Run(ctx context.Context, cmd execx.Command) (execx.Result, error) {
@@ -227,13 +235,18 @@ func IssueProcessesStopped(record IssueClaimRecord) (bool, error) {
 }
 
 func (r IssueRunner) check(ctx context.Context, cmd execx.Command) error {
-	if r.Check == nil {
-		return nil
-	}
-	for _, arg := range cmd.Args {
-		if arg == "push" || arg == "create" || arg == "merge" || arg == "edit" || arg == "ready" {
-			return r.Check(ctx)
+	if r.Check != nil {
+		for _, arg := range cmd.Args {
+			if arg == "push" || arg == "create" || arg == "merge" || arg == "edit" || arg == "ready" {
+				if err := r.Check(ctx); err != nil {
+					return err
+				}
+				break
+			}
 		}
+	}
+	if r.preflight != nil {
+		return r.preflight(ctx)
 	}
 	return nil
 }

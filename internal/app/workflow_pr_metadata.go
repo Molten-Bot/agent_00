@@ -113,7 +113,10 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 		repo.PRVerification = h.IssuePRVerification
 		repo.ReviewRequired = repo.PRVerification != ""
 		if repo.ReviewRequired && h.IssueChecksPRURL == "" && !state.IsDraft {
-			if err := h.ensurePullRequestDraft(ctx, *repo, "pr_verification", state.HeadRefOID); err != nil {
+			// The checkout may not exist yet. Both gh commands can use the PR URL.
+			target := *repo
+			target.Dir = ""
+			if err := h.ensurePullRequestDraft(ctx, target, "pr_verification", state.HeadRefOID); err != nil {
 				if errors.Is(err, githubutil.ErrReviewInterrupted) {
 					h.recordObservedMerge(repo)
 					continue
@@ -150,16 +153,14 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 
 func (h Harness) loadWorkflowPRToResume(ctx context.Context, cfg config.Config, target string) (prStateView, error) {
 	repository := githubutil.PullRequestRepository(target)
-	var state prStateView
-	var err error
-	switch {
-	case h.IssueChecksPRURL != "":
-		state, err = h.loadCheckPRState(ctx, "", target)
-	case h.IssuePRVerification != "":
-		state, err = h.loadPullRequestState(ctx, "", target, "isDraft")
-	default:
-		state, err = h.loadPullRequestState(ctx, "", target)
+	phase := "pr"
+	var fields []string
+	if h.IssueChecksPRURL != "" {
+		phase = "checks"
+	} else if h.IssuePRVerification != "" {
+		fields = append(fields, "isDraft")
 	}
+	state, err := h.readPRStateForPolling(ctx, phase, prStateViewCommand("", target, fields...))
 	if err != nil {
 		return prStateView{}, err
 	}

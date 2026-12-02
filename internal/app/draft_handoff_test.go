@@ -176,6 +176,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		agentErr               error
 		retry                  bool
 		metadataError          string
+		retryWithoutCheckout   bool
 		findings               bool
 		headMoved              bool
 		headMovedAfterEvidence bool
@@ -442,7 +443,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "failed checks block verification", answer: localSuccess, change: true, checksFail: true, wantExit: ExitPR},
 		{name: "retry verification on the same draft", answer: localSuccess, change: true, retry: true, wantExit: ExitPR},
 		{name: "retry rejected assignee on the same draft", answer: localSuccess, change: true, metadataError: "assignee", wantExit: ExitPR},
-		{name: "retry rejected label on the same draft", answer: localSuccess, change: true, metadataError: "label", wantExit: ExitPR},
+		{name: "restore the retained draft before cloning on metadata retry", answer: localSuccess, change: true, metadataError: "label", retryWithoutCheckout: true, delivery: true, wantExit: ExitPR},
 		{name: "findings keep the draft blocked", answer: localSuccess, change: true, findings: true, wantExit: ExitPR},
 		{name: "head changed before verification", answer: localSuccess, change: true, headMoved: true, wantExit: ExitPR},
 		{name: "head changed during offline verification", answer: localSuccess, change: true, headMovedAfterEvidence: true, wantExit: ExitPR},
@@ -665,6 +666,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			runner := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 				if draftPollingPaused && cmd.Name == "gh" {
 					t.Fatalf("GitHub command started while draft polling was paused: %v", cmd.Args)
+				}
+				if tc.retryWithoutCheckout && metadataRetry && cmd.Name == "gh" && cmd.Dir != "" {
+					if _, err := os.Stat(cmd.Dir); err != nil {
+						t.Fatalf("retry ran gh in a missing checkout: %v", err)
+					}
 				}
 				if len(cmd.Args) > 1 && cmd.Name == "gh" && cmd.Args[0] == "api" && cmd.Args[1] == "--include" {
 					cmd.Args = append([]string{"api"}, cmd.Args[2:]...)
@@ -1961,9 +1967,6 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.recoverBaseMetadata {
 				cfg.GitHubIssue.Claim.ID = strings.Repeat("a", 32)
 			}
-			if tc.metadataError != "" {
-				cfg.Workflow = &config.WorkflowRunConfig{ID: "route", EventID: "route-event", PRAssignee: "maintainer", PRLabels: []string{"tracking", "priority, high"}}
-			}
 			if tc.largePatch {
 				h.FinalReviewPasses = 10
 				cfg.Workflow = &config.WorkflowRunConfig{ID: "delivery", EventID: "delivery-event", ReviewAgent: config.ReviewAgentConfig{Complexity: "easy"}}
@@ -1991,7 +1994,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair || tc.guideFinding || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry {
+				if tc.repair || tc.guideFinding || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry || tc.retryWithoutCheckout {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -2052,6 +2055,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						cfg.Workflow.OriginalInputPrompt = tc.exactPrompt
 					}
 				}
+			}
+			if tc.metadataError != "" {
+				if cfg.Workflow == nil {
+					cfg.Workflow = &config.WorkflowRunConfig{ID: "route", EventID: "route-event"}
+				}
+				cfg.Workflow.PRAssignee = "maintainer"
+				cfg.Workflow.PRLabels = []string{"tracking", "priority, high"}
 			}
 			const preflightAttempt = "preflight-retry"
 			timingAttempt := "attempt"
@@ -2718,6 +2728,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if repairRetry {
 					h.Workspace.NewGUID = func() string { return "retry-run" }
 				}
+				if tc.retryWithoutCheckout {
+					retainedHead = api.head
+					draft = false // The PR was marked ready between attempts.
+					h.IssueCheckoutComplete = false
+					h.Workspace.NewGUID = func() string { return "retry-run" }
+				}
 				if tc.resumeCheckConclusion != "" {
 					h.ReleaseWorkspace()
 				}
@@ -2768,6 +2784,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				verifications != wantVerifications || ready != wantReady || draft != (wantReady == 0) {
 				t.Fatalf("implementation/create/review/verify/ready = %d/%d/%d/%d/%d, draft=%t, result=%+v",
 					implementations, creates, api.posts, verifications, ready, draft, result)
+			}
+			if tc.retryWithoutCheckout && (draftRestorations != 1 || result.ReviewReceipt.Head != retainedHead ||
+				result.ReviewReceipt.Pass != 1 || result.ReviewReceipt.Policy.FixPasses != 1 || reviewerRuns != 1 || repairs != 0) {
+				t.Fatalf("draft retry changed the retained head or review budget: restorations=%d, head=%s, reviews=%d, repairs=%d, result=%+v",
+					draftRestorations, retainedHead, reviewerRuns, repairs, result)
 			}
 			if tc.concurrentDelivery || tc.publishedBaseMoved {
 				if !refreshLogged || baseWaits != 1 || retainedHead != api.head || reviewerRuns != wantReviews {

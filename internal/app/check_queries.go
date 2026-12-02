@@ -35,11 +35,17 @@ func IsTerminalCheckAuthError(err error) bool {
 const checkQueryTimeout = 30 * time.Second
 
 type checkQueryRunner struct {
-	h     Harness
-	phase string
+	h              Harness
+	phase          string
+	afterAdmission func(context.Context) error
 }
 
 func (r checkQueryRunner) Run(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+	if r.afterAdmission != nil {
+		if err := r.afterAdmission(ctx); err != nil {
+			return execx.Result{}, err
+		}
+	}
 	return r.h.runCommandUnchecked(ctx, r.phase, cmd)
 }
 
@@ -51,7 +57,7 @@ func (h Harness) runGitHubCommandAfterWriteSlot(ctx context.Context, cooldown *g
 	for {
 		var res execx.Result
 		var err error
-		runner := checkQueryRunner{h, phase}
+		runner := checkQueryRunner{h: h, phase: phase}
 		if check == nil {
 			res, err = cooldown.Run(ctx, runner, cmd, false)
 		} else {
@@ -73,11 +79,11 @@ var errWorkflowDispatchNotNeeded = errors.New("checks already reported on the cu
 
 var errGitHubTaskPaused = errors.New("task paused during GitHub work")
 
-func (h Harness) checkGitHubPollPause(context.Context) error {
+func (h Harness) checkGitHubPollPause(ctx context.Context) error {
 	if h.TaskPaused != nil && h.TaskPaused() {
 		return errGitHubTaskPaused
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (h Harness) runPausableGitHubWrite(ctx context.Context, phase string, cmd execx.Command, check func(context.Context, Harness) error) (execx.Result, error) {
@@ -85,19 +91,29 @@ func (h Harness) runPausableGitHubWrite(ctx context.Context, phase string, cmd e
 	admitted := h
 	admitted.WaitForGitHub = false
 	admitted.WaitForGitHubPoll = h.checkGitHubPollPause
+	finalCheck := func(ctx context.Context) error {
+		if err := admitted.waitForGitHubPoll(ctx); err != nil {
+			return err
+		}
+		if err := check(ctx, admitted); err != nil {
+			return err
+		}
+		return admitted.waitForGitHubPoll(ctx)
+	}
+	writer := h
+	checkAfterAdmission := finalCheck
+	if runner, ok := h.Runner.(interface {
+		WithCommandPreflight(func(context.Context) error) execx.Runner
+	}); ok {
+		// A claimed issue verifies ownership remotely before executing the write.
+		writer.Runner = runner.WithCommandPreflight(finalCheck)
+		checkAfterAdmission = admitted.waitForGitHubPoll
+	}
 	for {
 		if err := h.waitForGitHubPoll(ctx); err != nil {
 			return execx.Result{}, err
 		}
-		res, err := h.runGitHubCommandAfterWriteSlot(ctx, h.GitHubCooldown, phase, cmd, func(ctx context.Context) error {
-			if err := admitted.waitForGitHubPoll(ctx); err != nil {
-				return err
-			}
-			if err := check(ctx, admitted); err != nil {
-				return err
-			}
-			return admitted.waitForGitHubPoll(ctx)
-		})
+		res, err := writer.runGitHubCommandAfterWriteSlot(ctx, h.GitHubCooldown, phase, cmd, checkAfterAdmission)
 		if !errors.Is(err, errGitHubTaskPaused) {
 			return res, err
 		}
@@ -160,12 +176,9 @@ func isIndependentGitHubWrite(cmd execx.Command) bool {
 	return false
 }
 
-func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Command, timeout time.Duration) (execx.Result, error) {
-	sleep := h.Sleep
-	if sleep == nil {
-		sleep = sleepWithContext
-	}
-	for attempt := 0; ; attempt++ {
+func (h Harness) runPausableGitHubRead(ctx context.Context, phase string, cmd execx.Command, timeout time.Duration, include bool) (execx.Result, error) {
+	runner := checkQueryRunner{h: h, phase: phase, afterAdmission: h.checkGitHubPollPause}
+	for {
 		if err := h.waitForGitHubPoll(ctx); err != nil {
 			return execx.Result{}, err
 		}
@@ -174,8 +187,23 @@ func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Comm
 		if timeout > 0 {
 			queryCtx, cancel = context.WithTimeout(ctx, timeout)
 		}
-		res, err := h.GitHubCooldown.Run(githubutil.WithCaller(queryCtx, "worker_checks"), checkQueryRunner{h, phase}, cmd, h.ResumeIssueWorkspace)
+		res, err := h.GitHubCooldown.Run(queryCtx, runner, cmd, include)
 		cancel()
+		if !errors.Is(err, errGitHubTaskPaused) {
+			return res, err
+		}
+		// Admission has released the shared permit. Resume can wait outside it.
+	}
+}
+
+func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Command, timeout time.Duration) (execx.Result, error) {
+	sleep := h.Sleep
+	if sleep == nil {
+		sleep = sleepWithContext
+	}
+	queryCtx := githubutil.WithCaller(ctx, "worker_checks")
+	for attempt := 0; ; attempt++ {
+		res, err := h.runPausableGitHubRead(queryCtx, phase, cmd, timeout, h.ResumeIssueWorkspace)
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
@@ -224,17 +252,15 @@ func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Comm
 }
 
 func (h Harness) confirmCheckQueryAuthentication(ctx context.Context, phase string, cmd execx.Command, queryErr error) error {
-	if err := h.waitForGitHubPoll(ctx); err != nil {
-		return err
-	}
 	// Use the check's credential environment and bypass the identity cache.
 	probe := ghCommand(cmd.Dir, "api", "user", "--jq", ".login // empty")
 	probe.Env = cmd.Env
-	probeCtx, cancel := context.WithTimeout(ctx, checkQueryTimeout)
-	defer cancel()
-	res, err := h.GitHubCooldown.Run(githubutil.WithCaller(probeCtx, "worker_checks"), checkQueryRunner{h, phase}, probe, false)
+	res, err := h.runPausableGitHubRead(githubutil.WithCaller(ctx, "worker_checks"), phase, probe, checkQueryTimeout, false)
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if errors.Is(err, errGitHubTaskPaused) {
+		return err
 	}
 	if err == nil && strings.TrimSpace(res.Stdout) != "" {
 		if h.CheckAccessRetryUsed {
@@ -260,7 +286,11 @@ func (h Harness) loadCheckPRState(ctx context.Context, repoDir, prURL string) (p
 }
 
 func (h Harness) readCheckPRState(ctx context.Context, cmd execx.Command) (prStateView, error) {
-	res, err := h.runCheckQuery(ctx, "checks", cmd, checkQueryTimeout)
+	return h.readPRStateForPolling(ctx, "checks", cmd)
+}
+
+func (h Harness) readPRStateForPolling(ctx context.Context, phase string, cmd execx.Command) (prStateView, error) {
+	res, err := h.runCheckQuery(ctx, phase, cmd, checkQueryTimeout)
 	if err != nil {
 		return prStateView{}, fmt.Errorf("read pull request head for checks: %w", err)
 	}

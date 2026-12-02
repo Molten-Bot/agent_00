@@ -6181,7 +6181,7 @@ func (h Harness) ensurePullRequestDraft(ctx context.Context, repo repoWorkspace,
 			view = commandWithoutGitHubTokenEnv(view)
 		}
 		readState := func(ctx context.Context, queries Harness) (prStateView, error) {
-			state, err := queries.readCheckPRState(ctx, view)
+			state, err := queries.readPRStateForPolling(ctx, stage, view)
 			if err != nil {
 				return state, err
 			}
