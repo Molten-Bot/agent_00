@@ -83,13 +83,13 @@ test('issue task cards and console omit attempt provenance', async t => {
       assert.equal(await region.getByText(text, { exact: false }).count(), 0, text);
     }
   };
-  await card.getByText('Merged', { exact: true }).waitFor();
+  await card.getByRole('img', { name: 'Status: Merged.' }).waitFor();
   await assertNoProvenance(card);
   assert.equal(await card.getByRole('button', { name: 'Retry task' }).count(), 0);
 
   await card.locator('.task-output-toggle').click();
   const result = page.locator('#task-fullscreen-result');
-  await result.getByText('Merged', { exact: true }).waitFor();
+  await result.getByRole('img', { name: 'Status: Merged.' }).waitFor();
   await assertNoProvenance(result);
   assert.equal(await result.getByRole('link', { name: 'Open pull request on GitHub.' }).count(), 0);
   const prLink = page.locator('#task-fullscreen-output-panel .task-head')

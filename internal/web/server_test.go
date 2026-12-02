@@ -560,7 +560,8 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	}
 	if !strings.Contains(markup, "function renderTaskCurrentStateBadge(") ||
 		!strings.Contains(markup, "function taskCurrentStateSignature(") ||
-		!strings.Contains(markup, "appendTaskStepIcon(marker, step, task);") {
+		!strings.Contains(markup, "appendTaskStepIcon(badge,") ||
+		!strings.Contains(markup, "appendTaskStepIcon(marker,") {
 		t.Fatalf("expected index html to reuse progress step icons for compact task state badges")
 	}
 	if !strings.Contains(markup, "currentState: taskCurrentStateSignature(task),") {
@@ -592,7 +593,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		t.Fatalf("expected index html to render no-change completions with the completed status icon instead of warning")
 	}
 	if !strings.Contains(markup, `function taskDisplayStatus(task) {`) ||
-		!strings.Contains(markup, `title.textContent = "Review Warning";`) {
+		!strings.Contains(markup, `title = "Review Warning";`) {
 		t.Fatalf("expected completed tasks with review-cycle warnings to use warning presentation")
 	}
 	if strings.Contains(markup, `status === "error" || status === "invalid" || status === "duplicate" || status === "stopped"`) || !strings.Contains(markup, `status === "error" || status === "invalid" || status === "duplicate"`) {
@@ -1305,15 +1306,16 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		!strings.Contains(markup, "openExternalTaskLink(event, githubHref") {
 		t.Fatalf("expected task GitHub links to open on the first primary click")
 	}
-	if !strings.Contains(markup, `detail.textContent = prURL ? "Pull request ready." : "Completed.";`) ||
+	if !strings.Contains(markup, `detail = prURL ? "Pull request ready." : "Completed.";`) ||
 		!strings.Contains(markup, `link.className = "task-result-link task-result-github-link";`) ||
 		!strings.Contains(markup, `label.textContent = "Open PR";`) {
 		t.Fatalf("expected completed task result banners to include pull request links")
 	}
 	if !strings.Contains(markup, `const isGitHubStep = String(step?.icon || "").trim().toLowerCase() === "github";`) ||
 		!strings.Contains(markup, `const githubHref = isIssueStep ? taskIssueURL(task) : isGitHubStep ? taskGitHubLinkURL(task) : "";`) ||
-		!strings.Contains(markup, `const marker = document.createElement(githubHref ? "a" : "span");`) ||
-		!strings.Contains(markup, `marker.href = githubHref;`) {
+		!strings.Contains(markup, `const link = isCurrent ? document.createElement("a") : marker;`) ||
+		!strings.Contains(markup, `link.href = githubHref;`) ||
+		!strings.Contains(markup, `details.appendChild(link);`) {
 		t.Fatalf("expected index html to link the final GitHub progress step to the repo before PR creation and the PR once available")
 	}
 	if strings.Contains(markup, "function createTaskGitHubLink(") ||
@@ -3290,10 +3292,10 @@ func TestHandlerServesStaticCSS(t *testing.T) {
 		t.Fatalf("expected stylesheet to include task progress step icon styles")
 	}
 	if !strings.Contains(css, "filter: brightness(0) saturate(100%);") ||
-		!strings.Contains(css, ".task-progress-track {\n  position: relative;\n  width: max-content;\n  min-width: 100%;\n  height: 42px;\n}") ||
-		!strings.Contains(css, ".task-progress-line {\n  position: absolute;\n  left: 26px;\n  right: 26px;\n  top: 50%;") ||
+		!strings.Contains(css, ".task-progress-track {\n  --task-progress-step-size: 24px;\n  position: relative;\n  width: max-content;\n  min-width: 100%;\n  height: 42px;\n}") ||
+		!strings.Contains(css, ".task-progress-line {\n  position: absolute;\n  inset-inline: calc(var(--task-progress-step-size) / 2);\n  top: 50%;") ||
 		!strings.Contains(css, ".task-progress-steps {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  min-height: 42px;\n}") ||
-		!strings.Contains(css, ".task-progress-step {\n  width: 24px;\n  height: 24px;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  overflow: visible;") ||
+		!strings.Contains(css, ".task-progress-step {\n  width: var(--task-progress-step-size);\n  height: var(--task-progress-step-size);\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  overflow: visible;") ||
 		!strings.Contains(css, ".task-progress-step.has-icon {\n  background: color-mix(in srgb, var(--surface-progress-step) 92%, var(--surface-task-button-bg));\n  border: 1px solid rgba(113, 136, 177, 0.32);\n}") ||
 		!strings.Contains(css, ".task-progress-step-icon {\n  width: 21.33px;\n  height: 21.33px;") ||
 		!strings.Contains(css, ".task-progress-step-glyph {\n  width: 21.33px;\n  height: 21.33px;") ||
