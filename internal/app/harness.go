@@ -5108,8 +5108,9 @@ func (h Harness) runFinalReviewCycle(
 			}
 		}
 		var exactFindings []exactFileMismatch
+		var verifiedExactFiles []exactFileRequirement
 		if !multiRepo {
-			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactRequirements, exactOverrides)
+			exactFindings, verifiedExactFiles, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactRequirements, exactOverrides)
 			if err != nil {
 				return ExitGit, "review", err
 			}
@@ -5135,6 +5136,7 @@ func (h Harness) runFinalReviewCycle(
 		threadFindings := reviewContext.Findings
 		if exactFileRedactor != nil {
 			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates."
+			reviewPrompt += verifiedExactFilePrompt(headBefore, verifiedExactFiles)
 			threadFindings = localReviewFindings(filepath.Dir(repo.Dir), threadFindings)
 		}
 		reviewPrompt = withFindingVerification(reviewPrompt, threadFindings)
@@ -5169,7 +5171,8 @@ func (h Harness) runFinalReviewCycle(
 		}
 		replacesGuideReview := len(stagedGuides) > 0
 		retriedGuideReview := false
-	retryReviewGuide:
+		retriedExactFileReview := false
+	retryReviewVerdict:
 		var stagedGuide string
 		reviewRes, err := reviewHarness.runCodexCaptureWithGuide(
 			reviewCtx,
@@ -5223,9 +5226,22 @@ func (h Harness) runFinalReviewCycle(
 				retriedGuideReview = true
 				h.logf("stage=review status=retry action=ignore_staged_guide_findings pass=%d head=%s", pass, headBefore)
 				reviewPrompt += "\n\nThe previous verdict reported only temporary harness guidance. Reassess the committed change and return a fresh structured verdict."
-				goto retryReviewGuide
+				goto retryReviewVerdict
 			}
 			outcome = reviewOutcome{Status: "blocked", Summary: "Reviewer reported only temporary guidance."}
+		}
+		outcome, ignoredExactFindings := filterVerifiedExactFileFindings(outcome, verifiedExactFiles, exactRequirements)
+		if ignoredExactFindings > 0 && len(outcome.Findings) == 0 {
+			if len(exactFindings) == 0 && !retriedExactFileReview {
+				if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
+					return ExitPR, "review", err
+				}
+				retriedExactFileReview = true
+				h.logf("stage=review status=retry action=ignore_verified_exact_file_findings pass=%d head=%s", pass, headBefore)
+				reviewPrompt += "\n\nThe previous verdict reported only findings that contradict committed bytes verified by the harness. Reassess the committed change and return a fresh structured verdict."
+				goto retryReviewVerdict
+			}
+			outcome = reviewOutcome{Status: "blocked", Summary: "Reviewer reported only findings that contradict verified committed bytes."}
 		}
 		outcome, ignoredHistoryFindings := normalizeFinalReviewOutcome(outcome)
 		if ignoredHistoryFindings > 0 {
@@ -5262,14 +5278,14 @@ func (h Harness) runFinalReviewCycle(
 			outcome.Findings = append(findings, outcome.Findings...)
 		}
 
-		if pass > 1 || retriedGuideReview {
+		if pass > 1 || retriedGuideReview || retriedExactFileReview {
 			if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
 				return ExitPR, "review", err
 			}
 		}
 		publishedOutcome := outcome
 		if exactFileRedactor != nil {
-			publishedOutcome = redactExactFileReview(outcome, exactFileRedactor, exactRequirements, exactOverrides)
+			publishedOutcome = redactExactFileReview(outcome, exactFileRedactor, exactRequirements, exactOverrides, verifiedExactFiles)
 		}
 		publishedOutcome.Positives = normalizeReviewCommentPoints(publishedOutcome.Positives, 3)
 		commentBody := finalReviewCommentBody(publishedOutcome, pass, passLabelTotal, exactFileRedactor)
@@ -5891,6 +5907,7 @@ type reviewFinding struct {
 	Line                        int    `json:"line"`
 	Title                       string `json:"title"`
 	RequiresBranchHistoryChange bool   `json:"requiresBranchHistoryChange,omitempty"`
+	ExactFileContentMismatch    bool   `json:"exactFileContentMismatch,omitempty"`
 }
 
 type reviewOutcome struct {

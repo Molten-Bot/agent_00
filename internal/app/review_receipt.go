@@ -390,7 +390,8 @@ func (h Harness) publishSubmittedReview(
 
 func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch, exactFileScope exactFileReviewScope) string {
 	// A proven mismatch must never reconcile to a clean review journaled
-	// before the byte check existed. Keep the key independent of the verdict.
+	// before the byte check existed. Likewise, reviews of verified files must
+	// not reconcile to journals written before contradictions were filtered.
 	identity := struct {
 		PR, Head, Run           string
 		Pass                    int
@@ -399,10 +400,12 @@ func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch,
 		PatchSHA256             string `json:",omitempty"`
 		ExactFileMismatch       bool   `json:",omitempty"`
 		ExtendedExactFileReview bool   `json:",omitempty"`
+		VerifiedExactFiles      bool   `json:",omitempty"`
 	}{
 		PR: receipt.PRURL, Head: receipt.Head, Run: receipt.Run, Pass: receipt.Pass, Policy: receipt.Policy,
-		ExactFileMismatch:       exactFileScope != exactFileReviewUnchanged,
-		ExtendedExactFileReview: exactFileScope == exactFileReviewExtended,
+		ExactFileMismatch:       exactFileScope&^exactFileReviewVerified != exactFileReviewUnchanged,
+		ExtendedExactFileReview: exactFileScope&^exactFileReviewVerified == exactFileReviewExtended,
+		VerifiedExactFiles:      exactFileScope&exactFileReviewVerified != 0,
 	}
 	if patch != nil {
 		// A draft retry can reuse the submitted review only for the same patch.
