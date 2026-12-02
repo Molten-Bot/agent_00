@@ -235,10 +235,6 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		return nil, fmt.Errorf("draft head changed after review; collect a clean review and check results on the current head: %w", ErrReviewHeadChanged)
 	}
 	if !state.IsDraft {
-		// Pause can arrive while the metadata read is in flight.
-		if err := h.waitForGitHubPoll(ctx); err != nil {
-			return nil, err
-		}
 		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {
 			return nil, err
 		}

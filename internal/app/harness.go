@@ -301,6 +301,8 @@ type Harness struct {
 	AcquireWorkspace func(context.Context) error
 	// WaitForGitHubPoll honors operator pauses during GitHub polling and draft restoration.
 	WaitForGitHubPoll func(context.Context) error
+	// TaskPaused checks for a pause without holding up shared GitHub admission.
+	TaskPaused func() bool
 	// Codex model discovery and execution share the same admission boundary.
 	OnCodexSessionWait func() func()
 	OnTaskState        func(string)
@@ -6173,7 +6175,23 @@ func (h Harness) ensurePullRequestDraft(ctx context.Context, repo repoWorkspace,
 	}
 	var err error
 	if stage == "pr_verification" {
-		_, err = h.runGitHubCommand(githubutil.WithDefaultCaller(ctx, "worker_pr_verification"), h.GitHubCooldown, stage, cmd)
+		ctx = githubutil.WithDefaultCaller(ctx, "worker_pr_verification")
+		paused := errors.New("task paused during draft write admission")
+		for {
+			if err := h.waitForGitHubPoll(ctx); err != nil {
+				return err
+			}
+			_, err = h.runGitHubCommandAfterWriteSlot(ctx, h.GitHubCooldown, stage, cmd, func(context.Context) error {
+				if h.TaskPaused != nil && h.TaskPaused() {
+					// Release the shared permit before waiting for Resume.
+					return paused
+				}
+				return nil
+			})
+			if !errors.Is(err, paused) {
+				break
+			}
+		}
 	} else {
 		_, err = h.runCommand(ctx, stage, cmd)
 	}

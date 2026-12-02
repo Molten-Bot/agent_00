@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/execx"
@@ -114,6 +116,74 @@ func TestDraftRestorationIsRetryableAfterDefiniteRateLimitRejection(t *testing.T
 	if !isIndependentGitHubWrite(cmd) {
 		t.Fatalf("draft restoration is not classified as a retryable write: %v", cmd.Args)
 	}
+}
+
+func TestDraftRestorationHonorsPauseAfterWriteAdmission(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cooldown := &githubutil.Cooldown{Logf: t.Logf}
+		seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/example/repo/issues/1/labels"}}
+		seedRunner := issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+			return execx.Result{Stderr: "* Request to https://api.github.com/repos/example/repo/issues/1/labels\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+		})
+		if _, err := cooldown.Run(ctx, seedRunner, seed, false); err != nil {
+			t.Fatal(err)
+		}
+
+		repo := repoWorkspace{Dir: "/repo", PRURL: "https://github.com/example/repo/pull/42"}
+		writes := 0
+		h := New(issueBranchRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			if !commandsEqual(cmd, prDraftCommand(repo.Dir, repo.PRURL)) {
+				return execx.Result{}, fmt.Errorf("unexpected command: %v", cmd.Args)
+			}
+			writes++
+			return execx.Result{}, nil
+		}))
+		h.GitHubCooldown = cooldown
+		resume := make(chan struct{})
+		var paused atomic.Bool
+		h.TaskPaused = paused.Load
+		h.WaitForGitHubPoll = func(ctx context.Context) error {
+			if !paused.Load() {
+				return nil
+			}
+			select {
+			case <-resume:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		done := make(chan error, 1)
+		go func() { done <- h.ensurePullRequestDraft(ctx, repo, "pr_verification") }()
+		synctest.Wait()
+		if writes != 0 {
+			t.Fatal("draft write bypassed pacing")
+		}
+		paused.Store(true)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if writes != 0 {
+			t.Fatal("PR converted to draft while paused")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("restoration returned while paused: %v", err)
+		default:
+		}
+		otherCtx, cancelOther := context.WithTimeout(ctx, time.Second)
+		defer cancelOther()
+		if _, err := cooldown.Run(otherCtx, seedRunner, seed, false); err != nil {
+			t.Fatalf("paused restoration blocked another write: %v", err)
+		}
+		paused.Store(false)
+		close(resume)
+		if err := <-done; err != nil || writes != 1 {
+			t.Fatalf("resumed restoration = %v after %d writes", err, writes)
+		}
+	})
 }
 
 func TestCheckQueryKeepsConfirmedFailureDistinctFromUnavailable(t *testing.T) {

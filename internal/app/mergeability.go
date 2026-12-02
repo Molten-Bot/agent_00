@@ -50,6 +50,9 @@ func (h Harness) probePullRequestMergeability(ctx context.Context, repo repoWork
 				return state, err
 			}
 		}
+		if err := h.waitForGitHubPoll(ctx); err != nil {
+			return state, err
+		}
 		res, err := h.runCheckQuery(ctx, "git", cmd, checkQueryTimeout)
 		if err != nil {
 			return state, fmt.Errorf("check pull request mergeability: %w", err)

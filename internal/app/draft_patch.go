@@ -298,10 +298,6 @@ func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspac
 		if *state.Draft {
 			return nil
 		}
-		// The PR metadata can arrive after the operator pauses the task.
-		if err := h.waitForGitHubPoll(ctx); err != nil {
-			return err
-		}
 		refreshedAt := time.Now()
 		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {
 			return err

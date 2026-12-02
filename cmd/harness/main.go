@@ -1587,6 +1587,7 @@ func runLocalTask(
 	h.Workspace = taskWorkspace
 	if taskHandle != nil {
 		h.WaitForGitHubPoll = taskHandle.WaitUntilRunnable
+		h.TaskPaused = taskHandle.IsPaused
 	}
 	lease, _ := ctx.Value(taskWorkspaceLeaseKey{}).(*taskWorkspaceLease)
 	if lease != nil {

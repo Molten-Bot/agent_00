@@ -1772,11 +1772,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			h.PRChecksWatchTimeout = 10 * time.Second
-			if tc.pauseDraftPolling || tc.pauseDraftPatchPolling {
+			if tc.pauseDraftPolling || tc.pauseDraftPatchPolling || tc.fallbackCI == "empty" {
 				h.WaitForGitHubPoll = func(context.Context) error {
 					if draftPollingPaused {
 						draftPollingResumes++
-						if tc.pauseDraftPatchPolling {
+						if tc.fallbackCI == "empty" {
+							if workspaceHeld || watchReads != 1 || fallbackDispatches != 0 {
+								t.Fatal("no-checks retry advanced while paused")
+							}
+						} else if tc.pauseDraftPatchPolling {
 							if evidenceReads != 1 || draftRestorations != draftPollingResumes-1 || draft != (draftRestorations == 1) {
 								t.Fatalf("nested pause boundary %d: draft=%t restorations=%d outer reads=%d",
 									draftPollingResumes, draft, draftRestorations, evidenceReads)
@@ -1864,6 +1868,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if _, err := h.GitHubCooldown.Run(ctx, seedRunner, seed, false); err != nil {
 						t.Fatal(err)
 					}
+					draftPollingPaused = tc.fallbackCI == "empty"
 				}
 				if metadataWaitLogged {
 					baseWaits++
@@ -2192,6 +2197,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantDispatches := 0
 				if tc.fallbackCI == "empty" {
 					wantDispatches = 1
+					if draftPollingResumes != 1 {
+						t.Fatalf("no-checks retry resumed %d times, want 1", draftPollingResumes)
+					}
 				}
 				if fallbackRechecks != 1 || fallbackDispatches != wantDispatches || watchReads < 3 || fallbackHead == "" ||
 					api.head != fallbackHead || reviewerRuns != 1 || repairs != 0 {
