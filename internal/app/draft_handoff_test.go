@@ -1360,11 +1360,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: `[{"number":18,"title":"Unrelated issue","status":{"name":"Todo"}}]`}, nil
 					case tc.issueOmittedFromREST && strings.Contains(args, "issues(states:OPEN"):
 						if merged {
-							return execx.Result{Stdout: `[{"number":18}]`}, nil
+							return execx.Result{Stdout: `[{"issues":{"nodes":[{"number":18}]}}]`}, nil
 						}
-						return execx.Result{Stdout: `[{"number":17},{"number":18}]`}, nil
-					case tc.issueOmittedFromREST && args == "api repos/acme/repo/issues/17 -H X-GitHub-Api-Version: 2026-03-10":
-						return execx.Result{Stdout: `{"number":17,"state":"open","title":"Issue","html_url":"https://github.com/acme/repo/issues/17","labels":[{"name":"ready"}],"status":{"name":"Todo"}}`}, nil
+						return execx.Result{Stdout: `[{"planningStatuses":{"totalCount":5},"issues":{"nodes":[
+							{"number":17,"state":"OPEN","title":"Issue","html_url":"https://github.com/acme/repo/issues/17",
+							"labelConnection":{"totalCount":1,"nodes":[{"name":"ready"}]},"assigneeConnection":{"totalCount":0},"status":{"name":"Todo"}},
+							{"number":18}
+						]}}]`}, nil
 					case tc.delivery && strings.HasPrefix(args, "api --paginate repos/acme/repo/issues?"):
 						if merged {
 							return execx.Result{Stdout: "[]"}, nil

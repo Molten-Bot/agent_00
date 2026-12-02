@@ -234,7 +234,7 @@ func TestMixedWorkflowsShareCollectionListings(t *testing.T) {
 			return execx.Result{Stdout: `[{"number":1,"labels":[{"name":"ready"}]},{"number":2,"pull_request":{}}]`}, nil
 		case strings.Contains(args, openIssueQuery):
 			calls = append(calls, "graphql")
-			return execx.Result{Stdout: `[{"number":1}]`}, nil
+			return execx.Result{Stdout: openIssuePage(`{"number":1}`)}, nil
 		case strings.Contains(args, "/pulls?"):
 			calls = append(calls, "pulls")
 			return execx.Result{Stdout: `[{"number":2,"head":{"ref":"topic","sha":"abc"}}]`}, nil
@@ -262,7 +262,7 @@ func TestWorkflowDiscoveryDoesNotConsumeEventDuringQuotaPause(t *testing.T) {
 		calls := 0
 		runner := fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
 			if strings.Contains(strings.Join(cmd.Args, " "), openIssueQuery) {
-				return execx.Result{Stdout: `[{"number":1}]`}, nil
+				return execx.Result{Stdout: openIssuePage(`{"number":1}`)}, nil
 			}
 			calls++
 			remaining, deadline := 100, reset
@@ -302,6 +302,65 @@ func TestWorkflowDiscoveryDoesNotConsumeEventDuringQuotaPause(t *testing.T) {
 	})
 }
 
+func TestIssueSnapshotStaysUsableDuringGraphQLFailure(t *testing.T) {
+	t.Parallel()
+	for _, graphErr := range []error{
+		errors.New("GraphQL unavailable"),
+		&githubutil.RateLimitError{RetryAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(graphErr.Error(), func(t *testing.T) {
+			t.Parallel()
+			labeled := definition("labeled")
+			assigned := definition("assigned")
+			assigned.Trigger = Trigger{Event: "issue.assigned", Value: "operator"}
+			pr := definition("pr")
+			pr.Trigger = Trigger{Event: "pr.ready"}
+			pr.Task.Kind = "review"
+			e, _, _ := testEngine(t, labeled, assigned, pr)
+			outage := false
+			recovered := openIssuePage(graphqlIssue(1, "OPEN", "ready", `{"name":"Todo"}`))
+			rest := `[{"number":4,"pull_request":{}}]`
+			pulls := `[]`
+			var submitted []int
+			e.Submit = func(_ context.Context, r Run) (string, error) {
+				submitted = append(submitted, r.Item.Number)
+				return r.Workflow.ID, nil
+			}
+			e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+				switch args := strings.Join(cmd.Args, " "); {
+				case strings.Contains(args, "/issues?"):
+					return execx.Result{Stdout: rest}, nil
+				case strings.Contains(args, openIssueQuery):
+					if outage {
+						return execx.Result{}, graphErr
+					}
+					return execx.Result{Stdout: recovered}, nil
+				case strings.Contains(args, "/pulls?"):
+					return execx.Result{Stdout: pulls}, nil
+				default:
+					t.Fatalf("unexpected command: %s", args)
+					return execx.Result{}, nil
+				}
+			})}).Fetch
+			tick(t, e) // Issue #1 is existing backlog.
+			outage = true
+			rest = `[{"number":2,"labels":[{"name":"ready"}]},{"number":3,"assignees":[{"login":"operator"}]},{"number":4,"pull_request":{}}]`
+			pulls = `[{"number":4,"head":{"ref":"topic","sha":"abc"}}]`
+			if err := e.Tick(t.Context()); !errors.Is(err, graphErr) {
+				t.Fatalf("tick error = %v, want %v", err, graphErr)
+			}
+			if decisions, err := e.Preview(t.Context(), labeled); err != nil || len(decisions) != 2 || !decisions[0].Matches {
+				t.Fatalf("confirmed REST preview = %+v, err = %v", decisions, err)
+			}
+			outage = false
+			tick(t, e)
+			if fmt.Sprint(submitted) != "[2 3 4]" {
+				t.Fatalf("outage blocked REST rows or reactivated backlog: submissions = %v", submitted)
+			}
+		})
+	}
+}
+
 func TestIssuePlanningStatusGatesWorkflowMatch(t *testing.T) {
 	t.Parallel()
 	w := definition("issues")
@@ -325,6 +384,16 @@ func TestIssuePlanningStatusGatesWorkflowMatch(t *testing.T) {
 	}
 }
 
+// openIssuePage models gh's --jq '[.data.repository]' output for each page.
+func openIssuePage(nodes ...string) string {
+	return `[{"planningStatuses":{"totalCount":5},"issues":{"nodes":[` + strings.Join(nodes, ",") + `]}}]`
+}
+
+func graphqlIssue(number int, state, label, status string) string {
+	return fmt.Sprintf(`{"number":%d,"state":%q,"status":%s,"labelConnection":{"totalCount":1,"nodes":[{"name":%q}]},"assigneeConnection":{"totalCount":0,"nodes":[]}}`,
+		number, state, status, label)
+}
+
 func TestLabeledIssueRecoveredFromIncompleteCollection(t *testing.T) {
 	t.Parallel()
 	w := definition("issues")
@@ -333,23 +402,20 @@ func TestLabeledIssueRecoveredFromIncompleteCollection(t *testing.T) {
 	const unrelated = `{"number":1,"state":"open"}`
 	const eligible = `{"number":42,"state":"open","labels":[{"name":"ready"}],"status":{"name":"Todo"}}`
 	listing := "[" + unrelated + "]"
+	first := graphqlIssue(1, "OPEN", "other", "null")
+	match := graphqlIssue(42, "OPEN", "ready", `{"name":"Todo"}`)
 	e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
 		switch {
 		case strings.Contains(strings.Join(cmd.Args, " "), "/issues?"):
 			return execx.Result{Stdout: listing}, nil
 		case cmd.Args[1] == "graphql":
-			return execx.Result{Stdout: `[{"number":1},{"number":42}]
-				[{"number":42},{"number":43},{"number":44},{"number":45}]`}, nil
-		case cmd.Args[1] == "repos/acme/repo/issues/1" && listing == "[]":
-			return execx.Result{Stdout: unrelated}, nil
-		case strings.Join(cmd.Args, " ") == "api repos/acme/repo/issues/42 -H X-GitHub-Api-Version: 2026-03-10":
-			return execx.Result{Stdout: eligible}, nil
-		case cmd.Args[1] == "repos/acme/repo/issues/43":
-			return execx.Result{Stdout: `{"number":43,"state":"open","labels":[{"name":"ready"}],"status":{"name":"Backlog"}}`}, nil
-		case cmd.Args[1] == "repos/acme/repo/issues/44":
-			return execx.Result{Stdout: `{"number":44,"state":"open","labels":[{"name":"other"}],"status":{"name":"Todo"}}`}, nil
-		case cmd.Args[1] == "repos/acme/repo/issues/45":
-			return execx.Result{Stdout: `{"number":45,"state":"closed","labels":[{"name":"ready"}],"status":{"name":"Todo"}}`}, nil
+			return execx.Result{Stdout: openIssuePage(first, match) + "\n" + openIssuePage(
+				match, "null",
+				graphqlIssue(43, "OPEN", "ready", `{"name":"Backlog"}`),
+				graphqlIssue(44, "OPEN", "other", `{"name":"Todo"}`),
+				graphqlIssue(45, "CLOSED", "ready", `{"name":"Todo"}`),
+				graphqlIssue(46, "OPEN", "ready", "null"),
+			)}, nil
 		default:
 			t.Fatalf("unexpected GitHub call %v", cmd.Args)
 			return execx.Result{}, nil
@@ -357,7 +423,7 @@ func TestLabeledIssueRecoveredFromIncompleteCollection(t *testing.T) {
 	})}).Fetch
 
 	decisions, err := e.Preview(t.Context(), w)
-	if err != nil || len(decisions) != 4 {
+	if err != nil || len(decisions) != 5 {
 		t.Fatalf("preview = %+v, err = %v", decisions, err)
 	}
 	for _, decision := range decisions {
@@ -376,5 +442,43 @@ func TestLabeledIssueRecoveredFromIncompleteCollection(t *testing.T) {
 	runs, err := e.Runs()
 	if err != nil || *submitted != 1 || len(runs) != 1 || runs[0].Item.Number != 42 || runs[0].Item.IssueStatus != "Todo" {
 		t.Fatalf("submissions = %d, runs = %+v, err = %v", *submitted, runs, err)
+	}
+}
+
+func TestIssueRecoveryBatchesOmissionsAndSkipsMissingDetail(t *testing.T) {
+	t.Parallel()
+	w := definition("issues")
+	e, _, _ := testEngine(t, w)
+	var nodes []string
+	deleted := strings.Replace(graphqlIssue(1, "OPEN", "ready", `{"name":"Todo"}`), `"totalCount":1`, `"totalCount":101`, 1)
+	nodes = append(nodes, deleted)
+	for n := 2; n <= 100; n++ {
+		nodes = append(nodes, graphqlIssue(n, "OPEN", "ready", `{"name":"Todo"}`))
+	}
+	var commands []string
+	e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		switch {
+		case strings.Contains(strings.Join(cmd.Args, " "), "/issues?"):
+			commands = append(commands, "REST")
+			return execx.Result{Stdout: "[]"}, nil
+		case cmd.Args[1] == "graphql":
+			commands = append(commands, "GraphQL")
+			return execx.Result{Stdout: openIssuePage(nodes...)}, nil
+		case cmd.Args[1] == "repos/acme/repo/issues/1":
+			commands = append(commands, "detail")
+			return execx.Result{Stderr: "gh: Not Found (HTTP 404)"}, errors.New("exit status 1")
+		default:
+			t.Fatalf("unexpected detail request for issue %s", cmd.Args[1])
+			return execx.Result{}, nil
+		}
+	})}).Fetch
+	decisions, err := e.Preview(t.Context(), w)
+	if err != nil || len(decisions) != 99 || strings.Join(commands, ",") != "REST,GraphQL,detail" {
+		t.Fatalf("preview count=%d, commands=%v, err=%v", len(decisions), commands, err)
+	}
+	for n, decision := range decisions {
+		if !decision.Matches || decision.Item.Number != n+2 {
+			t.Fatalf("unexpected decision for issue %d: %+v", n+2, decision)
+		}
 	}
 }

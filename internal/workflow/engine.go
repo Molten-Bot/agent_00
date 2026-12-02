@@ -587,8 +587,12 @@ func (e *Engine) Preview(ctx context.Context, w Definition) ([]Decision, error) 
 }
 
 func usableSnapshot(kind string, err error) bool {
-	var partial *pullRequestSnapshotError
-	return err == nil || (kind == "issue" && errors.As(err, &partial))
+	var issue *issueSnapshotError
+	var pr *pullRequestSnapshotError
+	if errors.As(err, &pr) {
+		return kind == "issue"
+	}
+	return err == nil || errors.As(err, &issue)
 }
 
 func (e *Engine) wakeChannel() chan struct{} {
@@ -708,11 +712,11 @@ func (e *Engine) Tick(ctx context.Context) error {
 			cache[source] = fetched
 		}
 		kind := strings.Split(w.Trigger.Event, ".")[0]
+		if fetched.err != nil && !reportedErrors[source] {
+			errs = append(errs, fetched.err)
+			reportedErrors[source] = true
+		}
 		if !usableSnapshot(kind, fetched.err) {
-			if !reportedErrors[source] {
-				errs = append(errs, fetched.err)
-				reportedErrors[source] = true
-			}
 			continue
 		}
 		if !e.StillEnabled(w) {
@@ -811,7 +815,8 @@ func (e *Engine) Tick(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 		}
-		if !action {
+		var partial *issueSnapshotError
+		if !action && !(kind == "issue" && errors.As(fetched.err, &partial)) {
 			// The issue/PR snapshot contains every open item. Record closed
 			// items as non-matches so reopening can activate again.
 			for obsKey, old := range s.Observations {
