@@ -24,6 +24,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
@@ -1025,7 +1026,21 @@ func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
 		var observed []time.Time
 		var submitted, admissions int
 		preflight := map[string]int{}
-		s.Logf = func(format string, args ...any) { s.Broker.IngestLog(fmt.Sprintf(format, args...)) }
+		var timingLog strings.Builder
+		s.Logf = func(format string, args ...any) {
+			line := fmt.Sprintf(format, args...)
+			s.Broker.IngestLog(line)
+			if strings.HasPrefix(line, "task_timing ") {
+				fmt.Fprintln(&timingLog, line)
+			}
+		}
+		// Seed the prior worker's timing on disk only, as after a restart.
+		tasktiming.Start("original", "queue", tasktiming.Queue, time.Now()).End(time.Now()).Write(func(format string, args ...any) {
+			fmt.Fprintln(&timingLog, fmt.Sprintf(format, args...))
+		}, record.RequestID)
+		s.LoadTaskTiming = func(ctx context.Context, requestID string) ([]tasktiming.Span, error) {
+			return tasktiming.Read(ctx, strings.NewReader(timingLog.String()), requestID)
+		}
 		s.Broker.IngestLog("task status=queued request_id=" + record.RequestID + " action=wait_for_github_checks")
 		runner := watchedIssueRunner(f, branch, func() string { return record.WatchedChecks.Head }, func() string {
 			mu.Lock()
@@ -1133,6 +1148,18 @@ func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
 		}
 		if !ok || progress != 3 {
 			t.Fatalf("pending observations in task progress = %d, want 3", progress)
+		}
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/tasks/"+record.RequestID+"/timing", nil))
+		var spans []tasktiming.Span
+		if err := json.Unmarshal(response.Body.Bytes(), &spans); response.Code != http.StatusOK || err != nil || len(spans) != 5 {
+			t.Fatalf("timing API: status=%d spans=%+v err=%v", response.Code, spans, err)
+		}
+		for i, span := range spans[1:] {
+			if span.Stage != tasktiming.Checks || span.Attempt != "original" || span.StartedAt == nil || !span.StartedAt.Equal(observed[i]) ||
+				span.EndedAt == nil || span.WallMS == nil || span.AgentMS != nil {
+				t.Fatalf("observation %d timing = %+v", i+1, span)
+			}
 		}
 		records, err := s.IssueClaims.List()
 		if err != nil || len(records) != 1 || records[0].RequestID != record.RequestID || records[0].PRURL != record.PRURL ||
@@ -1249,6 +1276,84 @@ func TestWatchedIssueRecoveryHonorsGitHubRetryDeadline(t *testing.T) {
 			t.Fatalf("second probe at %v, want %v", got, reset)
 		}
 	})
+}
+
+func TestWatchedIssueRecoveryBlocksOnRepeatedCheckAuthenticationFailure(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		record := savedWatchedIssue(t, s, f)
+		probes := 0
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			args := strings.Join(cmd.Args, " ")
+			switch {
+			case strings.HasPrefix(args, "pr view"):
+				probes++
+				if probes%2 == 1 {
+					return execx.Result{Stderr: "HTTP 503"}, errors.New("exit status 1")
+				}
+				return execx.Result{Stderr: "HTTP 401"}, errors.New("exit status 1")
+			case strings.Contains(args, "user --jq"):
+				return execx.Result{Stdout: "operator"}, nil
+			default:
+				return f.Run(ctx, cmd)
+			}
+		})
+		expireIssueRetry(t, s, record.ID)
+		if err := s.ReconcileIssueWork(t.Context()); !errors.Is(err, app.ErrCheckAccessRetry) {
+			t.Fatalf("first outage with valid login = %v", err)
+		}
+		waiting := latestRecoveryRecord(t, s)
+		if !waiting.CheckAccessRetryUsed || waiting.State != localruntime.IssueChecksPending || !waiting.NextAttemptAt.After(time.Now()) {
+			t.Fatalf("first outage did not get its deferred retry: %+v", waiting)
+		}
+		expireIssueRetry(t, s, record.ID)
+		if err := s.ReconcileIssueWork(t.Context()); !app.IsTerminalCheckAuthError(err) {
+			t.Fatalf("repeated authentication failure = %v", err)
+		}
+		if err := s.ReconcileIssueWork(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		blocked := latestRecoveryRecord(t, s)
+		if blocked.State != "blocked" || !blocked.NextAttemptAt.IsZero() || !strings.Contains(blocked.Error, "Verify GitHub credentials and use Recover / retry") ||
+			blocked.Failures != waiting.Failures || blocked.AgentAttempts != record.AgentAttempts || blocked.RequestID != record.RequestID ||
+			probes != 4 || len(f.submissions) != 1 || f.deletes != 0 {
+			t.Fatalf("auth failure did not hold the retained claim: %+v, probes=%d submissions=%d deletes=%d", blocked, probes, len(f.submissions), f.deletes)
+		}
+		tasks := s.withIssueTasks(Snapshot{Tasks: s.Broker.TaskList()}).Tasks
+		if len(tasks) != 1 || tasks[0].Status != "error" || tasks[0].Error != blocked.Error || tasks[0].RetryAt != "" {
+			t.Fatalf("auth failure not actionable in task state: %+v", tasks)
+		}
+	})
+}
+
+func TestWatchedIssueRecoveryDetectsMergeDuringCheckBackoff(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	record.NextAttemptAt = time.Now().Add(30 * time.Minute)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		if len(cmd.Args) > 0 && cmd.Args[0] == "pr" {
+			t.Errorf("observed checks before the retry deadline: %v", cmd.Args)
+		}
+		return f.Run(ctx, cmd)
+	})
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mergedAt := time.Now().UTC().Truncate(time.Second)
+	f.prs = recoveryPR("closed", fmt.Sprintf("%q", mergedAt.Format(time.RFC3339)), record.Run.GitHubIssue.Claim.Branch, "main")
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	merged := latestRecoveryRecord(t, s)
+	if !merged.PRMerged() || !merged.PRMergedAt.Equal(mergedAt) || merged.PRMergedByApp || !merged.NextAttemptAt.IsZero() ||
+		merged.RequestID != record.RequestID || merged.LabelAdded || merged.UnlockPending || len(f.submissions) != 1 || f.deletes != 1 {
+		t.Fatalf("merge during check backoff left recovery work: %+v, submissions=%d deletes=%d", merged, len(f.submissions), f.deletes)
+	}
 }
 
 func TestWatchedIssueRecoveryFencesChangedOwnership(t *testing.T) {

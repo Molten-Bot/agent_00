@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/stringsx"
+	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
@@ -432,9 +434,6 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 	workerRecorded := record.Phase == "submitted" || record.Outcome != "" || !record.StartedAt.IsZero()
 	cleanupPending := record.UnlockPending ||
 		(record.LabelAdded && workerRecorded && record.Outcome != localruntime.IssueChecksPending)
-	if hasScheduledWatchedChecks(record) && time.Now().Before(record.NextAttemptAt) {
-		return nil
-	}
 	checkLinkedPR := true
 	if (record.Fulfilled() || record.State == "blocked") && s.issueTaskHistoryHidden(record, record.RequestID) {
 		_, checkLinkedPR = s.Broker.Task(record.RequestID)
@@ -955,6 +954,22 @@ func (s Server) validateIssueCheckContinuation(ctx context.Context, record local
 	return s.ValidateIssueOwnership(ctx, record.Run)
 }
 
+func (s Server) issueCheckTimingAttempt(ctx context.Context, requestID string) string {
+	if task, ok := s.Broker.Task(requestID); ok && task.TimingAttempt != "" {
+		return task.TimingAttempt
+	}
+	// The worker's timing history survives a daemon restart.
+	if s.LoadTaskTiming != nil {
+		spans, _ := s.LoadTaskTiming(ctx, requestID)
+		for i := len(spans) - 1; i >= 0; i-- {
+			if spans[i].Stage == tasktiming.Queue {
+				return spans[i].Attempt
+			}
+		}
+	}
+	return "retained-checks"
+}
+
 func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.IssueClaimRecord, pr issuePullRequest) (bool, error) {
 	if pr.URL == "" || pr.HeadSHA == "" {
 		return false, s.deferIssueRecord(*record, fmt.Errorf("%w: linked pull request head was missing", app.ErrChecksUnavailable))
@@ -968,9 +983,13 @@ func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.Iss
 	h.GitHubCooldown = s.GitHubCooldown
 	h.ResumeIssueWorkspace = true
 	h.CheckAccessRetryUsed = record.CheckAccessRetryUsed
+	attempt := s.issueCheckTimingAttempt(ctx, record.RequestID)
 	observationCtx, cancel := context.WithTimeout(ctx, githubIssueCommandTimeout)
 	defer cancel()
+	span := tasktiming.Start(attempt, rand.Text(), tasktiming.Checks, time.Now())
 	scope, merged, err := h.ObserveIssueChecks(observationCtx, pr.URL, scope)
+	now := time.Now().UTC()
+	span.End(now).Write(s.logf, record.RequestID)
 	if merged {
 		// Read the merge receipt before settling the claim.
 		pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, pr.URL)
@@ -982,7 +1001,6 @@ func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.Iss
 		}
 		return false, s.recordMergedIssuePR(ctx, *record, pr)
 	}
-	now := time.Now().UTC()
 	var wait *app.WatchedChecksWait
 	if errors.As(err, &wait) && wait.Cause == nil && wait.Missing == "" {
 		record.WatchedChecks = &wait.Scope
@@ -1381,7 +1399,14 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			return nil
 		}
 		if current.Outcome == localruntime.IssueChecksPending {
-			if current.UpdatedAt.After(record.UpdatedAt) {
+			if current.State == "blocked" || current.UpdatedAt.After(record.UpdatedAt) {
+				return nil
+			}
+			var rate *githubutil.RateLimitError
+			if !errors.As(cause, &rate) && app.IsTerminalCheckAuthError(cause) {
+				current.State = "blocked"
+				current.Error = fmt.Sprintf("Verify GitHub credentials and use Recover / retry: %v", cause)
+				current.NextAttemptAt = time.Time{}
 				return nil
 			}
 			current.State = localruntime.IssueChecksPending
@@ -1389,8 +1414,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			if errors.Is(cause, app.ErrCheckAccessRetry) {
 				current.CheckAccessRetryUsed = true
 			}
-			var rate *githubutil.RateLimitError
-			if errors.As(cause, &rate) {
+			if rate != nil {
 				current.NextAttemptAt = rate.RetryAt
 			} else {
 				current.Failures++
