@@ -161,7 +161,7 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 	groups := make(map[string][]localruntime.IssueClaimRecord)
 	claimed := make(map[string]bool)
 	for _, record := range records {
-		if record.RequestID == "" && !record.RemoteRecorded {
+		if record.RequestID == "" && !record.RemoteRecorded && record.ID != settingUpClaim {
 			continue
 		}
 		id := issueTaskID(record.Run.GitHubIssue, record.Run.Workflow)

@@ -201,8 +201,7 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
 		return "", s.blockIssueClaim(record, err)
 	}
-	if s.issueAutomation != nil {
-		s.setIssueClaimSetup(record.ID)
+	if s.issueAutomation != nil && s.setIssueClaimSetup(record.ID) {
 		defer s.setIssueClaimSetup("")
 	}
 	issue := record.Run.GitHubIssue
@@ -579,6 +578,12 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 		lock.Close()
 		lock = nil
 		return s.resumeIssueChecks(ctx, record)
+	}
+	// Recovery starts admission work with the ownership lookup, before
+	// resumeIssueAdmission takes over the reservation.
+	if !cooling && !workerRecorded && record.State == "retry_wait" &&
+		record.Control == "" && record.ExecutionAgentAttempts == nil && s.setIssueClaimSetup(record.ID) {
+		defer s.setIssueClaimSetup("")
 	}
 	issue := record.Run.GitHubIssue
 	remote, err := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)

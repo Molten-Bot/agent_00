@@ -48,7 +48,8 @@ func TestIssueClaimSetupVisibleBeforeWorkerAdmission(t *testing.T) {
 	checks := 0
 	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 		args := strings.Join(cmd.Args, " ")
-		if strings.Contains(args, "createLinkedBranch") || strings.Contains(args, "--method POST repos/acme/repo/issues/17/labels") {
+		if strings.Contains(args, "/git/matching-refs/tags/") || strings.Contains(args, "createLinkedBranch") ||
+			strings.Contains(args, "--method POST repos/acme/repo/issues/17/labels") {
 			if checks == 0 {
 				select {
 				case <-updates:
@@ -72,8 +73,8 @@ func TestIssueClaimSetupVisibleBeforeWorkerAdmission(t *testing.T) {
 		return record.RequestID, nil
 	}
 	reconcileOrAdmitTestIssue(t.Context(), s)
-	if checks != 2 || latestRecoveryRecord(t, s).Phase != "submitted" {
-		t.Fatal("fixture did not reach branch reservation, labeling, and submission")
+	if checks != 3 || latestRecoveryRecord(t, s).Phase != "submitted" {
+		t.Fatal("fixture did not reach ownership lookup, branch reservation, labeling, and submission")
 	}
 	assertTask("pending", "queued")
 }
@@ -128,7 +129,8 @@ func TestIssueClaimSetupVisibleAfterRecoveryLookupFailure(t *testing.T) {
 		t.Fatalf("due retry before setup = %+v", waiting)
 	}
 	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
-		if strings.Contains(strings.Join(cmd.Args, " "), "createLinkedBranch") {
+		args := strings.Join(cmd.Args, " ")
+		if strings.Contains(args, "/git/matching-refs/tags/") || strings.Contains(args, "createLinkedBranch") {
 			task := taskStatus()
 			if task.TaskID != waiting.TaskID || task.RequestID != waiting.RequestID || task.Status != "running" ||
 				task.ExecutionState != "running" || task.IssueState != "reserving" || task.Error != "" || task.RetryAt != "" ||
