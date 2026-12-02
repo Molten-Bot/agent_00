@@ -67,6 +67,14 @@ func exactFileTaskPrompt(cfg config.Config) string {
 	return cfg.Prompt
 }
 
+func exactFileReviewDirectives(cfg config.Config) (requirements, policy []exactFileRequirement) {
+	requirements = parseExactFileDirectives(exactFileTaskPrompt(cfg), cfg.TargetSubdir)
+	if cfg.Workflow != nil {
+		policy = parseExactFileRequirements(cfg.Workflow.ReviewAgent.Instructions, cfg.TargetSubdir, true)
+	}
+	return requirements, policy
+}
+
 func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequirement {
 	var requirements []exactFileRequirement
 	byPath := make(map[string]int)
@@ -283,6 +291,7 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 }
 
 var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
+var escapedHexBytes = regexp.MustCompile(`(?i)(?:\\x[0-9a-f]{2})+`)
 var decimalByteList = regexp.MustCompile(
 	`\[\]byte\{[[:space:]]*[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*,?[[:space:]]*\}|` +
 		`\b[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)+\b|\[[0-9]+(?:[[:space:]]+[0-9]+)*\]`,
@@ -294,6 +303,13 @@ type exactFileRedactor struct {
 }
 
 func (r *exactFileRedactor) Replace(text string) string {
+	text = escapedHexBytes.ReplaceAllStringFunc(text, func(escaped string) string {
+		hex := strings.ReplaceAll(strings.ToLower(escaped), `\x`, "")
+		if r.spellings.Replace(hex) != hex {
+			return "[exact-file value]"
+		}
+		return escaped
+	})
 	text = commaSeparatedHexBytes.ReplaceAllStringFunc(text, func(list string) string {
 		// Normalize byte lists to the same form as the space-separated hex dump.
 		normalized := strings.ToLower(normalizeReviewWhitespace(strings.ReplaceAll(list, ",", " ")))

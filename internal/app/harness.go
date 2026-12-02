@@ -1588,6 +1588,11 @@ checkHeadAttempt:
 					if err != nil {
 						return ExitPR, "checks", err
 					}
+					if repo.ReviewRepairPass > 0 {
+						// Resumed checks may invoke remediation before the review cycle restores privacy.
+						requirements, directives := exactFileReviewDirectives(cfg)
+						repo.PrivateReviewOutput = exactFileReviewRedactor(requirements, directives, nil) != nil
+					}
 				} else if err := h.savePublishedReviewRepair(*repo, checkHead, policy); err != nil {
 					return ExitPR, "checks", err
 				}
@@ -2039,6 +2044,7 @@ checkHeadAttempt:
 			preserveIssueTitle,
 		)
 		remediationInvocation := newAgentInvocationLogMetadata(runtime, "remediation", attempt+1, repo.RelDir, repo.RelDir, codexTargetLabel)
+		remediationInvocation.privateOutput = repo.PrivateReviewOutput
 		h.logf(
 			"stage=%s status=start target=%s mode=remediation attempt=%d repo=%s repo_dir=%s%s",
 			agentStage,
@@ -4994,8 +5000,7 @@ func (h Harness) runFinalReviewCycle(
 	if cfg.Workflow != nil {
 		reviewAgent = cfg.Workflow.ReviewAgent
 	}
-	exactRequirements := parseExactFileDirectives(exactFileTaskPrompt(cfg), cfg.TargetSubdir)
-	exactPolicy := parseExactFileRequirements(reviewAgent.Instructions, cfg.TargetSubdir, true)
+	exactRequirements, exactPolicy := exactFileReviewDirectives(cfg)
 	exactOverrides := exactFilePolicyOverrides(exactPolicy, exactRequirements)
 	exactFileRedactor := exactFileReviewRedactor(exactRequirements, exactPolicy, exactOverrides)
 	repo.PrivateReviewOutput = exactFileRedactor != nil

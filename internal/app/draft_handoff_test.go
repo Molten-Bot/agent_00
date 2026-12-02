@@ -231,6 +231,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactReviewBlocked     bool
 		exactReviewerEcho      bool
 		exactRepairConflict    bool
+		exactCIRemediation     bool
 		exactFindingCollision  bool
 		resumeSubmittedReview  bool
 		recoverReviewEvidence  bool
@@ -308,6 +309,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "repair bare JSON literal with local byte evidence before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: "{}\n", exactPrompt: "Create work.txt containing exactly JSON and a newline. The final byte must be ASCII 10. Make no other changes.",
 			exactWorkflow: true, exactReviewerEcho: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "protect CI remediation output after exact file repair", answer: localSuccess, change: true, repair: true,
+			exactInitial: "{}\n", exactPrompt: exactTask, exactCIRemediation: true, delivery: true},
+		{name: "protect CI remediation output after resuming exact file repair", answer: localSuccess, change: true, repair: true,
+			exactInitial: "{}\n", exactPrompt: exactTask, exactCIRemediation: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR},
 		{name: "repair exact task content with a second requirement before merge", answer: localSuccess, change: true,
 			repair: true, exactInitial: `{"status":"ok"}` + "\n", exactPrompt: exactTask + " Leave other files untouched.", delivery: true},
 		{name: "repair exact task content in a Markdown list before merge", answer: localSuccess, change: true,
@@ -574,12 +579,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
 			prefixedHex := fmt.Sprintf("%# x", repairedBytes)
 			commaHex := strings.ReplaceAll(prefixedHex, " ", ", ")
+			escapedHex := `\x` + strings.ReplaceAll(expectedHex, " ", `\x`)
 			decimalBytes := strings.Join(strings.Fields(strings.Trim(fmt.Sprint([]byte(repairedBytes)), "[]")), ", ")
 			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
 			privateLiteral := strings.TrimRight(repairedBytes, "\r\n")
 			literalHexEcho := fmt.Sprintf("% x followed by LF", privateLiteral)
 			verifierEcho := "draft verifier prompt echo " + verifiedPatchLine
 			conflictEcho := "conflict resolution output " + privateLiteral
+			const remediationEcho = "CI remediation prompt echo"
 			const reviewerTarget = "Preserve timeout 142."
 			if tc.exactReviewerEcho {
 				threadIDs = append(threadIDs, "reviewer-thread")
@@ -675,6 +682,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return strings.Contains(comment.Body, privateLiteral)
 						}) {
 							t.Error("local literal leaked into GitHub review text")
+						}
+						if strings.Contains(body, escapedHex) || slices.ContainsFunc(api.comments, func(comment inlineReviewFinding) bool {
+							return strings.Contains(comment.Body, escapedHex)
+						}) {
+							t.Error("escaped bytes leaked into GitHub review text")
 						}
 					}
 					if verifyThread && api.posts == 1 && originalReview.ID == 0 {
@@ -837,6 +849,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}, nil
 						}
 						return execx.Result{Stdout: `{"status":"passed","evidence":"The live inventory lists work.txt, its patch shows the change, and CI and the clean review match the draft head."}`}, nil
+					case tc.exactCIRemediation && strings.Contains(cmd.Stdin, "Remediation round"):
+						ciRemediations++
+						if repairs != 1 || reviewerRuns != 1 || !draft || !strings.Contains(cmd.Stdin, tc.exactPrompt) ||
+							!strings.Contains(cmd.Stdin, "CI\tfail") || workBytes(api.head) != repairedBytes {
+							t.Fatal("expected CI remediation on the exact-file repair with the original task prompt")
+						}
+						return execx.Result{Stderr: remediationEcho + "\n" + cmd.Stdin}, os.Chmod(filepath.Join(cmd.Dir, "work.txt"), 0o700)
 					case tc.timeoutSnapshot != "" && strings.Contains(cmd.Stdin, "Remediation round"):
 						ciRemediations++
 						if !strings.Contains(cmd.Stdin, "Browser\tfail") || !strings.Contains(cmd.Stdin, prURL) {
@@ -865,6 +884,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if tc.exactReviewerEcho && !tc.exactFindingCollision && !strings.Contains(cmd.Stdin, "[]byte{"+decimalBytes+"}") {
 								t.Error("repair prompt lost the original reviewer's decimal byte evidence")
+							}
+							if tc.exactReviewerEcho && tc.exactWorkflow && !strings.Contains(cmd.Stdin, escapedHex) {
+								t.Error("repair prompt lost the original reviewer's escaped byte evidence")
 							}
 							if tc.exactRepairConflict {
 								advanceBase()
@@ -973,6 +995,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 								if tc.exactReviewerEcho && (!tc.resumeSubmittedReview || reviewerRuns == 1) {
 									required := strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + " or " + prefixedHex + ")"
+									if tc.exactWorkflow {
+										required = escapedHex + " or " + required
+									}
 									if !tc.exactFindingCollision {
 										required = "[]byte{" + decimalBytes + "} or []byte{" + commaHex + "} or " + required
 									}
@@ -1382,6 +1407,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
 						}
 						watchReads++
+						if tc.exactCIRemediation && repairs == 1 && ciRemediations == 0 {
+							return execx.Result{Stdout: "CI\tfail\n"}, errors.New("exit status 1")
+						}
 						if tc.checkAuthOutage != "" {
 							switch watchReads {
 							case 2:
@@ -1631,6 +1659,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if tc.exactRepairConflict && (strings.Contains(line, conflictEcho) || strings.Contains(string(decoded), conflictEcho)) {
 						t.Error("conflict resolution output leaked into activity logs")
+					}
+					if tc.exactCIRemediation && (strings.Contains(line, remediationEcho) || strings.Contains(string(decoded), remediationEcho)) {
+						t.Error("CI remediation output leaked into activity logs")
 					}
 				}
 				if strings.Contains(line, "action=record_review_latency") {
@@ -2585,6 +2616,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					wantWatchReads := wantReviews
 					if tc.retry || tc.resumeSubmittedReview {
 						wantWatchReads++
+					}
+					if tc.exactCIRemediation {
+						wantWatchReads++
+						if ciRemediations != 1 {
+							t.Fatalf("CI remediations = %d, want 1", ciRemediations)
+						}
 					}
 					if policy := result.ReviewReceipt.Policy; policy.FixPasses != 1 || policy.Complexity != "easy" ||
 						reviewerRuns != wantReviewerRuns || watchReads != wantWatchReads || workBytes(api.head) != repairedBytes ||
