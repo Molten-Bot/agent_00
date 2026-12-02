@@ -4869,6 +4869,22 @@ a.task-progress-step {
   pointer-events: none;
 }
 
+.task-progress-step-pass {
+  position: absolute;
+  top: -5px;
+  right: -3px;
+  min-width: 11px;
+  padding: 0 2px;
+  border-radius: 999px;
+  background: var(--surface-progress-step);
+  color: var(--text);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 11px;
+  text-align: center;
+  pointer-events: none;
+}
+
 .task-progress-step.done {
   border-color: rgba(113, 136, 177, 0.6);
   color: color-mix(in srgb, var(--text) 54%, var(--muted));

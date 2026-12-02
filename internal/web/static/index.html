@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=23">
+  <link rel="stylesheet" href="/static/style.css?v=24">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -11908,7 +11908,7 @@
         const { stage, pass, repoDir } = reviewStart;
         const id = `${stage}:${pass}:${repoDir}`;
         const step = TASK_PROGRESS_STEP_DEFS[stage];
-        signals.reviewSteps.set(id, { ...step, id, repoDir, label: `${step.label} (pass ${pass})` });
+        signals.reviewSteps.set(id, { ...step, id, repoDir, pass, label: `${step.label} (pass ${pass})` });
         signals.activeReviewStepID = id;
       }
       const reviewTotal = Number.parseInt(String(parseTaskProgressField(line, "review_total") || ""), 10);
@@ -12400,6 +12400,13 @@
           appendTaskStepIcon(marker, { ...step, icon: "github", label: "GitHub checks" }, task);
         } else {
           appendTaskStepIcon(marker, step, task);
+        }
+        if (step.pass) {
+          const pass = document.createElement("span");
+          pass.className = "task-progress-step-pass";
+          pass.setAttribute("aria-hidden", "true");
+          pass.textContent = String(step.pass);
+          marker.appendChild(pass);
         }
 
         marker.title = `${step.label}: ${stateText}. ${step.detail}`;

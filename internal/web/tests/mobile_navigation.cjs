@@ -496,6 +496,8 @@ test('issue task adds review and fix markers as each pass starts', async t => {
 
   await card.locator('.task-progress-step[title^="Review: upcoming"]').waitFor();
   assert.equal(await reviewMarkers.count(), 1);
+  const passNumbers = card.locator('.task-progress-step-pass');
+  assert.deepEqual(await passNumbers.allTextContents(), []);
   await stage('merge_conflict', 'status=start action=detect head=original repo_dir=.', 'Resolve Merge Conflicts');
   await stage('claude', 'status=start mode=base_sync_conflict attempt=1 repo_dir=.', 'Resolve Merge Conflicts');
   assert.equal(await current.locator('img').getAttribute('src'), '/static/logos/claude-code.svg');
@@ -505,7 +507,9 @@ test('issue task adds review and fix markers as each pass starts', async t => {
 
   await stage('review', 'status=start action=pass pass=1 repo_dir=.', 'Review (pass 1)');
   await current.locator('svg.lucide-clipboard-check').waitFor();
+  await current.locator('.task-progress-step-pass').waitFor();
   assert.equal(await reviewMarkers.count(), 1);
+  assert.deepEqual(await passNumbers.allTextContents(), ['1']);
 
   await stage('review_fix', 'status=start action=agent pass=1 repo_dir=.', 'Fix Findings (pass 1)');
   assert.equal(await current.locator('img').getAttribute('src'), '/static/logos/claude-code.svg');
@@ -543,6 +547,7 @@ test('issue task adds review and fix markers as each pass starts', async t => {
     'Review (pass 1)', 'Fix Findings (pass 1)', 'Review Checks (pass 1)',
     'Review (pass 2)', 'Fix Findings (pass 2)', 'Review Checks (pass 2)', 'Review (pass 3)',
   ]);
+  assert.deepEqual(await passNumbers.allTextContents(), ['1', '1', '1', '2', '2', '2', '3']);
   await current.locator('svg.lucide-clipboard-check').waitFor();
   assert.equal(await current.evaluate(node => {
     const marker = node.getBoundingClientRect();
@@ -575,12 +580,14 @@ test('issue task adds review and fix markers as each pass starts', async t => {
     return {
       active: steps[index].id,
       reviews: steps.filter(step => step.label.includes('(pass ')).length,
+      passNumbers: [...progress.querySelectorAll('.task-progress-step-pass')].map(node => node.textContent),
       conflictLogo: progress.querySelector('.task-progress-step.done[title^="Resolve Merge Conflicts:"] img')?.getAttribute('src'),
       remediations: progress.querySelectorAll('.task-progress-step.done[title^="Fix Failed Checks"]').length,
     };
   }, task.request_id);
   assert.deepEqual(restored, {
-    active: 'finalize', reviews: 7, conflictLogo: '/static/logos/claude-code.svg', remediations: 3,
+    active: 'finalize', reviews: 7, passNumbers: ['1', '1', '1', '2', '2', '2', '3'],
+    conflictLogo: '/static/logos/claude-code.svg', remediations: 3,
   });
 });
 
