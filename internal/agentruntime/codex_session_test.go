@@ -253,7 +253,15 @@ func TestCodexAuthenticationFailureClassification(t *testing.T) {
 }
 
 func TestIndependentSignedInSlots(t *testing.T) {
-	primary, second, third := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Parallel()
+	primary := filepath.Join(t.TempDir(), "codex")
+	second := filepath.Join(primary+"-profiles", "second")
+	third := filepath.Join(primary+"-profiles", "third")
+	for _, home := range []string{primary, second, third, filepath.Join(primary+"-profiles", "unsigned")} {
+		if err := os.MkdirAll(home, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	login := func(home, token string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"tokens":{"refresh_token":"`+token+`"}}`), 0600); err != nil {
@@ -263,7 +271,6 @@ func TestIndependentSignedInSlots(t *testing.T) {
 	login(primary, "first")
 	login(second, "second")
 	login(third, "third")
-	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", second+string(os.PathListSeparator)+third)
 	for _, want := range []string{primary, second, third} {
 		session, err := AcquireSignedInSession(t.Context(), primary, nil, nil)
 		if err != nil {
@@ -283,6 +290,35 @@ func TestIndependentSignedInSlots(t *testing.T) {
 	login(second, "first")
 	if _, err := SignedInHomes(primary); err == nil {
 		t.Fatal("accepted a copied login")
+	}
+}
+
+func TestSignedInHomesStaysWithinProfileDirectory(t *testing.T) {
+	t.Parallel()
+	primary := filepath.Join(t.TempDir(), "codex")
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "auth.json"), []byte(`{"tokens":{"refresh_token":"outside"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	profiles := primary + "-profiles"
+	if err := os.Symlink(outside, profiles); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := SignedInHomes(primary); err == nil {
+		t.Fatal("accepted a symlink as the profile directory")
+	}
+	if err := os.Remove(profiles); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(profiles, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(profiles, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	homes, err := SignedInHomes(primary)
+	if err != nil || len(homes) != 1 || homes[0] != primary {
+		t.Fatalf("SignedInHomes = %v, %v, want only the primary home", homes, err)
 	}
 }
 

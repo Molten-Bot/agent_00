@@ -837,25 +837,33 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() bool) {
 	t.Fatal("condition not met before timeout")
 }
 
-func TestCodexCapacityBeforeSubmission(t *testing.T) {
-	homes := []string{t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()}
-	t.Setenv("CODEX_HOME", homes[0])
+func TestCodexSlotsFromPersistentProfiles(t *testing.T) {
+	primary := filepath.Join(t.TempDir(), "codex")
+	t.Setenv("CODEX_HOME", primary)
 	t.Setenv("HARNESS_CODEX_AUTH_MODE", "")
-	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", "")
-	if got := codexCapacityMessage(4, true); !strings.Contains(got, "slots: 1.") || !strings.Contains(got, "HARNESS_CODEX_EXTRA_HOMES") {
-		t.Fatal(got)
+	if got := codexSlots(4); got != 1 {
+		t.Fatalf("codexSlots(4) = %d, want 1", got)
 	}
-	if got := codexCapacityMessage(4, false); !strings.Contains(got, "slots: 0.") {
-		t.Fatal(got)
-	}
+	homes := []string{primary, filepath.Join(primary+"-profiles", "second")}
 	for _, home := range homes {
-		auth := []byte(`{"tokens":{"refresh_token":"` + filepath.Base(filepath.Dir(home)) + filepath.Base(home) + `"}}`)
+		if err := os.MkdirAll(home, 0700); err != nil {
+			t.Fatal(err)
+		}
+		auth := []byte(`{"tokens":{"refresh_token":"` + filepath.Base(home) + `"}}`)
 		if err := os.WriteFile(filepath.Join(home, "auth.json"), auth, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", strings.Join(homes[1:], string(os.PathListSeparator)))
-	if got := codexCapacityMessage(4, true); got != "Codex execution slots: 4. Configured workers: 4." {
+	if got := codexSlots(4); got != 2 {
+		t.Fatalf("codexSlots(4) = %d, want 2", got)
+	}
+	if got := codexSlots(1); got != 1 {
+		t.Fatalf("codexSlots(1) = %d, want 1", got)
+	}
+	if got := codexCapacityMessage(4, true); got != "Codex execution slots: 2. Configured workers: 4." {
+		t.Fatal(got)
+	}
+	if got := codexCapacityMessage(4, false); got != "Codex execution slots: 0. Configured workers: 4." {
 		t.Fatal(got)
 	}
 }

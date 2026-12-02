@@ -57,6 +57,32 @@ func TestEntrypointDoesNotOverwriteExistingRailsmithCodexSkill(t *testing.T) {
 	}
 }
 
+func TestEntrypointWorkspaceStorageUsesConfigMount(t *testing.T) {
+	env := newEntrypointTestEnv(t)
+	for _, name := range []string{"npm", "git", "gh"} {
+		writeEntrypointStub(t, env, name, "#!/bin/sh\nexit 0\n")
+	}
+	writeEntrypointStub(t, env, "show-workspace-bases", "#!/bin/sh\nprintf '%s\\n' \"$HARNESS_WORKSPACE_RAM_BASE\" \"$HARNESS_WORKSPACE_DISK_BASE\"\n")
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+		want  string
+	}{
+		{name: "defaults", want: env.configDir + "\n" + env.configDir},
+		{name: "overrides", extra: map[string]string{
+			"HARNESS_WORKSPACE_RAM_BASE":  "/custom/fast",
+			"HARNESS_WORKSPACE_DISK_BASE": "/custom/disk",
+		}, want: "/custom/fast\n/custom/disk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output, err := runEntrypointScript(t, env, tc.extra, "show-workspace-bases")
+			if err != nil || !strings.HasSuffix(strings.TrimSpace(output), tc.want) {
+				t.Fatalf("entrypoint output = %q, %v, want workspace bases %q", output, err, tc.want)
+			}
+		})
+	}
+}
+
 type entrypointTestEnv struct {
 	root      string
 	binDir    string

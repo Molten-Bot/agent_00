@@ -8015,11 +8015,12 @@ func (h Harness) runCodexWithHeartbeat(
 		}
 		defer release.Release()
 		session = release
-		home = release.Home()
-		if err := agentruntime.CheckCodexAuthentication(home); err != nil {
+		sessionHome := release.Home()
+		if err := agentruntime.CheckCodexAuthentication(sessionHome); err != nil {
 			return execx.Result{}, err
 		}
-		if session.Isolated() || os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != "" {
+		if sessionHome != home {
+			// Build review filesystem permissions for the selected profile.
 			opts.Env = session.Environment(opts.Env)
 		}
 	}

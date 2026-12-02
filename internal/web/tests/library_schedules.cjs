@@ -34,7 +34,7 @@ test('Library scheduling creates a workflow draft with its prompt and repository
  if(url.pathname==='/api/library')return route.fulfill({json:{ok:true,tasks:[task]}});
  if(url.pathname==='/api/library/schedules'){legacyCalls++;return route.fulfill({status:410,json:{error:'Scheduling moved to Workflow'}})}
  if(url.pathname==='/api/github/repos')return route.fulfill({json:{ok:true,repos:[{full_name:'acme/repo',html_url:'https://github.com/acme/repo'}]}});
- if(url.pathname==='/api/agent-auth')return route.fulfill({json:{ok:true,auth:{required:false,ready:true,state:'ready'}}});
+ if(url.pathname==='/api/agent-auth')return route.fulfill({json:{ok:true,auth:{harness:'codex',required:true,ready:true,state:'ready',capacity:'Codex execution slots: 1. Configured workers: 24.'}}});
  if(url.pathname==='/api/review-settings'){
    await settingsReady;
    return route.fulfill({json:{ok:true,settings:{workflow_enabled:true,default_library_enabled:true}}});
@@ -42,6 +42,8 @@ test('Library scheduling creates a workflow draft with its prompt and repository
  if(url.pathname==='/api/status')return route.fulfill({json:{tasks:[],events:[],repositories:[],stats:{},resources:{}}});
  if(url.pathname.startsWith('/api/'))return route.fulfill({json:{ok:true}});return route.continue()});
  await page.goto(baseURL+'/#studio-library');
+ await page.waitForFunction(()=>state.agentAuth.required && state.agentAuth.ready);
+ assert.equal(await page.getByText('Codex execution slots:',{exact:false}).count(),0);
  const repoURL='https://github.com/acme/repo';
  const repositories=page.locator('#library-repo-select');
  await repositories.locator('option', {hasText:'acme/repo'}).waitFor({state:'attached'});

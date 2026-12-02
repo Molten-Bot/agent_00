@@ -710,14 +710,7 @@ func codexSlots(workers int) int {
 	if err != nil {
 		return 0
 	}
-	homes, err := agentruntime.SignedInHomes(home)
-	if err != nil {
-		return 0
-	}
-	if len(homes) == 1 && os.Getenv("HARNESS_CODEX_EXTRA_HOMES") == "" && agentruntime.CodexWorkerLoginAvailable(home) {
-		return workers
-	}
-	return min(workers, len(homes))
+	return agentruntime.SignedInSlots(home, workers)
 }
 
 func codexCapacityMessage(workers int, ready bool) string {
@@ -725,9 +718,5 @@ func codexCapacityMessage(workers int, ready bool) string {
 	if ready {
 		slots = codexSlots(workers)
 	}
-	message := fmt.Sprintf("Codex execution slots: %d. Configured workers: %d.", slots, workers)
-	if slots < workers && !agentruntime.CodexAPIKeyMode() {
-		message += " Parallel workers can share a current file-backed ChatGPT login on Unix. Near expiry, Codex holds one slot for native renewal. For independent logins, set HARNESS_CODEX_EXTRA_HOMES to the additional file-backed homes and restart the service."
-	}
-	return message
+	return fmt.Sprintf("Codex execution slots: %d. Configured workers: %d.", slots, workers)
 }

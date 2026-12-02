@@ -119,7 +119,6 @@ func TestSignedInWorkerRenewalAndAdmission(t *testing.T) {
 
 func newWorkerTestProfile(t *testing.T) (string, func(time.Duration)) {
 	t.Helper()
-	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", "")
 	for _, key := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"} {
 		t.Setenv(key, "")
 	}

@@ -48,6 +48,7 @@ type CodexSession struct {
 	release        sync.Once
 	invocationHome string
 	generation     string
+	pooled         bool
 }
 
 func (s *CodexSession) Isolated() bool { return s.invocationHome != "" }
@@ -65,13 +66,13 @@ func (s *CodexSession) Environment(env []string) []string {
 	if len(env) == 0 {
 		env = os.Environ()
 	}
-	pooled := s.Isolated() || os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != ""
+	pooled := s.Isolated() || s.pooled
 	env = slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
 		case "CODEX_HOME":
 			return true
-		case "HARNESS_CODEX_EXTRA_HOMES", "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN":
+		case "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN":
 			return pooled
 		}
 		return false
@@ -137,31 +138,56 @@ func trySessionLock(home string, shared bool) (*CodexSession, error) {
 // SignedInHomes lists eligible independent logins. Pool mode requires file-backed
 // credentials so each slot can be associated with a distinct refresh token.
 func SignedInHomes(primary string) ([]string, error) {
-	extra := os.Getenv("HARNESS_CODEX_EXTRA_HOMES")
-	if extra == "" {
-		return []string{primary}, CheckCodexAuthentication(primary)
+	homes, _, err := signedInHomes(primary)
+	return homes, err
+}
+
+// SignedInSlots reports eligible signed-in leases up to the worker limit.
+func SignedInSlots(primary string, workers int) int {
+	homes, pooled, err := signedInHomes(primary)
+	if err != nil {
+		return 0
+	}
+	if !pooled && CodexWorkerLoginAvailable(primary) {
+		return workers
+	}
+	return min(workers, len(homes))
+}
+
+func signedInHomes(primary string) ([]string, bool, error) {
+	// Keep independent profiles beside the primary home so granting access
+	// to a selected profile does not grant access to other profiles.
+	profiles := filepath.Clean(primary) + "-profiles"
+	info, err := os.Lstat(profiles)
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{primary}, false, CheckCodexAuthentication(primary)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.IsDir() {
+		return nil, false, errors.New("Codex profiles directory must be a real directory")
+	}
+	entries, err := os.ReadDir(profiles)
+	if err != nil {
+		return nil, false, err
+	}
+	candidates := []string{primary}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			candidates = append(candidates, filepath.Join(profiles, entry.Name()))
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates, false, CheckCodexAuthentication(primary)
 	}
 	var homes []string
-	seen := map[string]bool{}
 	generations := map[[sha256.Size]byte]bool{}
-	for _, home := range append([]string{primary}, filepath.SplitList(extra)...) {
-		if !filepath.IsAbs(home) {
-			return nil, errors.New("HARNESS_CODEX_EXTRA_HOMES requires absolute paths")
-		}
-		canonical, err := filepath.EvalSymlinks(home)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return nil, err
-		}
-		if seen[canonical] {
-			continue
-		}
-		seen[canonical] = true
+	for _, home := range candidates {
 		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
 			continue
 		} else if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		authPath := filepath.Join(home, "auth.json")
 		info, err := os.Lstat(authPath)
@@ -169,14 +195,17 @@ func SignedInHomes(primary string) ([]string, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		if !info.Mode().IsRegular() {
-			return nil, errors.New("pooled Codex homes require regular auth.json files")
+			return nil, true, errors.New("pooled Codex homes require regular auth.json files")
 		}
 		data, err := os.ReadFile(authPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		var auth struct {
 			Tokens struct {
@@ -188,26 +217,40 @@ func SignedInHomes(primary string) ([]string, error) {
 		}
 		generation := sha256.Sum256([]byte(auth.Tokens.RefreshToken))
 		if generations[generation] {
-			return nil, errors.New("pooled Codex homes share a refresh token; sign in independently in each home")
+			return nil, true, errors.New("pooled Codex homes share a refresh token; sign in independently in each home")
 		}
 		generations[generation] = true
 		homes = append(homes, home)
 	}
 	if len(homes) == 0 {
-		return nil, ErrCodexAuthRequired
+		return nil, true, ErrCodexAuthRequired
 	}
-	return homes, nil
+	return homes, true, nil
 }
 
 // AcquireSignedInSession checks every eligible login before yielding admission.
 func AcquireSignedInSession(ctx context.Context, primary string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	try := trySession
-	if runtime.GOOS != "windows" && ctx != nil && os.Getenv("HARNESS_CODEX_EXTRA_HOMES") == "" {
-		if workers, _ := ctx.Value(codexWorkersKey{}).(int); workers > 1 {
-			try = func(home string) (*CodexSession, error) { return tryWorkerSession(home, workers) }
-		}
+	var workers int
+	if runtime.GOOS != "windows" && ctx != nil {
+		workers, _ = ctx.Value(codexWorkersKey{}).(int)
 	}
-	return acquireAvailableSession(ctx, primary, try, func() ([]string, error) { return SignedInHomes(primary) }, yield, admit)
+	var pooled bool
+	try := func(home string) (*CodexSession, error) {
+		if !pooled && workers > 1 {
+			return tryWorkerSession(home, workers)
+		}
+		session, err := trySession(home)
+		if session != nil {
+			session.pooled = pooled
+		}
+		return session, err
+	}
+	eligible := func() ([]string, error) {
+		homes, independent, err := signedInHomes(primary)
+		pooled = independent
+		return homes, err
+	}
+	return acquireAvailableSession(ctx, primary, try, eligible, yield, admit)
 }
 
 // Serialize slot selection in arrival order within each service pool. The

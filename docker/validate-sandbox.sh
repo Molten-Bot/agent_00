@@ -23,7 +23,7 @@ docker run --rm --cap-drop=ALL \
     --security-opt apparmor=unconfined \
     --mount "type=bind,src=$validation_dir/source.tar,dst=/opt/source.tar,readonly" \
     --entrypoint /bin/sh "$image" -ec '
-        task=/workspace/agent_00/tasks/validation
+        task=/workspace/config/agent_00/tasks/validation
         mkdir -p "$task/repo" "$task/io/home" "$task/io/tmp" "$task/io/codex"
         tar -xf /opt/source.tar -C "$task/repo"
         cd "$task/repo"

@@ -3,6 +3,8 @@ set -eu
 umask 077
 
 config_dir="${HARNESS_CONFIG_DIR:-/workspace/config}"
+export HARNESS_WORKSPACE_RAM_BASE="${HARNESS_WORKSPACE_RAM_BASE:-${config_dir}}"
+export HARNESS_WORKSPACE_DISK_BASE="${HARNESS_WORKSPACE_DISK_BASE:-${config_dir}}"
 if [ "${HOME:-}" = "" ]; then
     export HOME="${config_dir}/home"
 fi
