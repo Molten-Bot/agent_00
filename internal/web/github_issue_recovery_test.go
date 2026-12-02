@@ -3670,12 +3670,14 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 		name, state string
 		blankPrompt bool
 		checks      bool
+		prTimeout   bool
 		want        error
 	}{
 		{name: "missing saved prompt", state: "open", blankPrompt: true, want: errIssueRetryMissingPrompt},
 		{name: "closed issue", state: "closed", want: errIssueRetryClosed},
 		{name: "closed issue awaiting checks", state: "closed", checks: true, want: errIssueRetryClosed},
 		{name: "missing prompt while awaiting checks", state: "open", blankPrompt: true, checks: true, want: errIssueRetryMissingPrompt},
+		{name: "missing prompt when linked PR lookup times out", state: "open", blankPrompt: true, checks: true, prTimeout: true, want: errIssueRetryMissingPrompt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := recoveryServer(t)
@@ -3715,6 +3717,22 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 			restarted.IssueClaims, restarted.IssueRecovery, restarted.Workflows = s.IssueClaims, s.IssueRecovery, s.Workflows
 			restarted.GitHubIssueRunner, restarted.SubmitLocalPrompt = f, f.submit
 			restarted.ReviewSettingsStatus = s.ReviewSettingsStatus
+			if tc.prTimeout {
+				restarted.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					if slices.Contains(cmd.Args, "repos/acme/repo/pulls/42") {
+						return execx.Result{}, context.DeadlineExceeded
+					}
+					return f.Run(ctx, cmd)
+				})
+				if err := restarted.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				got := latestRecoveryRecord(t, restarted)
+				if got.State != "blocked" || got.Error != tc.want.Error() || !got.NextAttemptAt.IsZero() {
+					t.Fatalf("PR timeout left invalid retry active: state=%q detail=%q retry=%v", got.State, got.Error, got.NextAttemptAt)
+				}
+				restarted.GitHubIssueRunner = f
+			}
 			for range 3 {
 				if err := restarted.ReconcileIssueWork(ctx); err != nil {
 					t.Fatal(err)
@@ -3739,14 +3757,6 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 				t.Fatalf("status API: status=%q detail=%q retry=%q prompt match=%t",
 					task.Status, task.Error, task.RetryAt, strings.TrimSpace(task.Prompt) == strings.TrimSpace(record.Run.Prompt))
 			}
-			if tc.blankPrompt && !tc.checks {
-				response := retryIssue(t, restarted, record.ID, true)
-				if response.Code != http.StatusAccepted || len(f.submissions) != before+1 ||
-					!strings.Contains(f.submissions[before].Prompt, f.issue.Body) {
-					t.Fatalf("explicit recovery did not rebuild the prompt: status=%d submissions=%d response=%s",
-						response.Code, len(f.submissions), response.Body)
-				}
-			}
 			if tc.checks {
 				runs, err := s.Workflows.Runs()
 				if err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].Reason != tc.want.Error() {
@@ -3761,6 +3771,33 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 						t.Fatalf("reopened issue did not rearm the original check wait: response=%d %s state=%q submissions=%d",
 							response.Code, response.Body, got.State, len(f.submissions))
 					}
+				}
+			}
+			if tc.blankPrompt {
+				if tc.checks {
+					f.closingPRURL = record.PRURL
+					f.issue.State = "closed"
+					response := retryIssue(t, restarted, record.ID, true)
+					if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), errIssueRetryClosed.Error()) || len(f.submissions) != before {
+						t.Fatalf("explicit recovery accepted closed issue: status=%d submissions=%d response=%s",
+							response.Code, len(f.submissions), response.Body)
+					}
+					f.issue.State = "open"
+					restarted.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+						got := latestRecoveryRecord(t, restarted)
+						if got.RequestID != record.RequestID || got.PRURL != record.PRURL || got.PRVerification != record.PRVerification {
+							t.Fatalf("explicit recovery lost retained draft: request=%q PR=%q verification=%q",
+								got.RequestID, got.PRURL, got.PRVerification)
+						}
+						_, err := f.submit(ctx, body)
+						return got.RequestID, err
+					}
+				}
+				response := retryIssue(t, restarted, record.ID, true)
+				if response.Code != http.StatusAccepted || len(f.submissions) != before+1 ||
+					!strings.Contains(f.submissions[before].Prompt, f.issue.Body) {
+					t.Fatalf("explicit recovery did not rebuild the prompt: status=%d submissions=%d response=%s",
+						response.Code, len(f.submissions), response.Body)
 				}
 			}
 		})

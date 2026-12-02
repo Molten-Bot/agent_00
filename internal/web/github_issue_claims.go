@@ -997,10 +997,13 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		if requestedRun != nil {
 			return issueRetryResult{}, http.StatusConflict, errIssueRecoveryRequired
 		}
-		if previous.Run.Workflow == nil && !settings.GitHubIssuesEnabled {
-			return issueRetryResult{}, http.StatusConflict, fmt.Errorf("GitHub Issues is disabled")
+		// A missing prompt needs full recovery to rebuild it from the open issue.
+		if strings.TrimSpace(previous.Run.Prompt) != "" {
+			if previous.Run.Workflow == nil && !settings.GitHubIssuesEnabled {
+				return issueRetryResult{}, http.StatusConflict, fmt.Errorf("GitHub Issues is disabled")
+			}
+			return s.retryBlockedIssueChecks(ctx, previous)
 		}
-		return s.retryBlockedIssueChecks(ctx, previous)
 	}
 	if requestedRun != nil && latest.Version == 2 && latest.InstanceID == s.instanceID() &&
 		((latest.ID == remote.Claim.ID && latest.InstanceID == remote.InstanceID) ||

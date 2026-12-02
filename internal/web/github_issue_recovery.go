@@ -586,6 +586,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		(invalidRetry && record.Outcome == localruntime.IssueChecksPending && !cleanupPending)) {
 		return errors.Join(linkedPRErr, s.publishIssueCheckFailure(record))
 	}
+	if record.State == localruntime.IssueChecksPending && record.Control == "" && strings.TrimSpace(record.Run.Prompt) == "" {
+		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
+	}
 	if linkedPRErr != nil && !cleanupPending {
 		if knownPR != "" {
 			if time.Now().Before(record.NextAttemptAt) {
@@ -726,7 +729,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 
 	cooling := now.Before(record.NextAttemptAt)
-	if cooling && record.Control == "" && (record.State == "retry_wait" || record.State == localruntime.IssueChecksPending) &&
+	if cooling && record.Control == "" && record.State == "retry_wait" &&
 		strings.TrimSpace(record.Run.Prompt) == "" {
 		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
 	}
