@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
@@ -33,6 +35,8 @@ type issueArtifactClaim struct {
 	expires        time.Time
 	pruneWorkspace bool // Allow reclaiming workspace data while keeping audit files.
 	publishedHead  string
+	mergeRequestID string
+	mergePRURL     string
 }
 
 // A store with no unlock function means the other runtime is active.
@@ -150,6 +154,11 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			}
 			workspaceRef := ref
 			workspaceRef.pruneWorkspace = pruneSuperseded
+			if !ref.expires.IsZero() && record.PRMerged() && record.Fulfilled() &&
+				!record.VerifiedAt.IsZero() && record.PRURL != "" {
+				workspaceRef.mergeRequestID = record.RequestID
+				workspaceRef.mergePRURL = record.PRURL
+			}
 			if last.PRURL != "" {
 				workspaceRef.publishedHead = last.ReviewHead
 			}
@@ -180,6 +189,8 @@ func retainIssueEvidence(ctx context.Context, claims *localruntime.IssueClaimSto
 			if record.RequestID != "" {
 				name := filepath.Base(workflow.ReviewOutcomePath(".", record.RequestID))
 				reviewClaims[name] = append(reviewClaims[name], ref)
+				history := filepath.Base(workflow.ReviewHistoryPath(".", record.RequestID))
+				reviewClaims[history] = append(reviewClaims[history], ref)
 			}
 		}
 	}
@@ -267,7 +278,8 @@ func newerIssueArtifactClaim(record, old localruntime.IssueClaimRecord) bool {
 }
 
 func issueArtifactLifecycleClear(record, last localruntime.IssueClaimRecord) bool {
-	return last.Control == "" && !last.UnlockPending && !last.LabelAdded &&
+	// A confirmed merge settles a task even if an operator had stopped it.
+	return (last.Control == "" || last.PRMerged()) && !last.UnlockPending && !last.LabelAdded &&
 		record.PRVerification == "" && !record.UnlockPending && !record.LabelAdded && record.ExecutionAgentAttempts == nil
 }
 
@@ -378,6 +390,22 @@ func retainIssueWorkspaces(ctx context.Context, base string, claims map[string][
 			if !expires.IsZero() && !now.Before(expires) {
 				return reclaimIssueArtifact(root, name, stats)
 			}
+			// An expiring workspace has no live or recovery-only references.
+			// Archive submitted reviews before removing any recovery journals.
+			if !expires.IsZero() {
+				var merge issueArtifactClaim
+				for _, ref := range refs {
+					if ref.mergeRequestID != "" && ref.expires.After(merge.expires) {
+						merge = ref
+					}
+				}
+				if merge.mergeRequestID != "" {
+					if err := archiveIssueWorkspaceReviews(root, name, merge); err != nil {
+						return err
+					}
+					return reclaimIssueArtifact(root, name, stats)
+				}
+			}
 			contents, err := fs.ReadDir(root.FS(), name)
 			if err != nil {
 				return err
@@ -409,6 +437,56 @@ func retainIssueWorkspaces(ctx context.Context, base string, claims map[string][
 		}
 	}
 	return errors.Join(problems...)
+}
+
+func archiveIssueWorkspaceReviews(root *os.Root, name string, merge issueArtifactClaim) error {
+	entries, err := fs.ReadDir(root.FS(), name)
+	if err != nil {
+		return err
+	}
+	var receipts []githubutil.ReviewReceipt
+	for _, entry := range entries {
+		key, ok := strings.CutPrefix(entry.Name(), "review-")
+		if !ok {
+			continue
+		}
+		key, ok = strings.CutSuffix(key, ".receipt.json")
+		if !ok {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("expected a regular review receipt at %s", entry.Name())
+		}
+		data, err := root.ReadFile(filepath.Join(name, entry.Name()))
+		if err != nil {
+			return err
+		}
+		var receipt githubutil.ReviewReceipt
+		if err := json.Unmarshal(data, &receipt); err != nil {
+			return fmt.Errorf("decode review receipt %s: %w", entry.Name(), err)
+		}
+		if receipt.ReviewID <= 0 || receipt.Head == "" || receipt.Pass < 1 || receipt.URL == "" || len(receipt.Result) == 0 ||
+			receipt.Run != name || receipt.Marker != "<!-- agent00-review "+key+" -->" ||
+			!strings.EqualFold(receipt.PRURL, merge.mergePRURL) {
+			return fmt.Errorf("invalid submitted review receipt %s", entry.Name())
+		}
+		receipts = append(receipts, receipt)
+	}
+	if len(receipts) == 0 {
+		return nil
+	}
+	auditRoot := filepath.Dir(merge.store.Root)
+	dir, err := openIssueArtifactRoot(filepath.Dir(workflow.ReviewHistoryPath(auditRoot, merge.mergeRequestID)))
+	if err != nil {
+		return err
+	}
+	if dir != nil {
+		dir.Close()
+	}
+	if err := workflow.ArchiveReviewHistory(auditRoot, merge.mergeRequestID, receipts); err != nil {
+		return fmt.Errorf("archive submitted reviews: %w", err)
+	}
+	return nil
 }
 
 // A terminal PR settles delivery. A checkout can still hold independent local

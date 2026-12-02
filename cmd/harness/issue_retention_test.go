@@ -227,6 +227,7 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 	}
 
 	merged := mergedIssueWithIncompleteEvidence(claim("a", 1, "fulfilled", "completed", ""), now)
+	merged.State, merged.PRVerification, merged.VerifiedAt = localruntime.IssueStateMerged, "", now
 	failed := claim("b", 2, "blocked", "error", "")
 	stopped := claim("c", 3, "blocked", "stopped", "stopped")
 	retrying := claim("d", 4, "retry_wait", "error", "")
@@ -250,6 +251,7 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 		}
 	}
 	for _, root := range roots {
+		write(filepath.Join(root, merged.ID, "review-repair.json"))
 		for _, id := range []string{merged.ID, failed.ID, stopped.ID, retrying.ID, review.ID, verifying.ID, active.ID, unresolvedStop.ID, unknown} {
 			write(cache(root, id))
 		}
@@ -288,6 +290,9 @@ func TestIssueRetentionBothLayouts(t *testing.T) {
 	check(log, true)
 	check(archive, true)
 	sweep(now.Add(issueEvidenceRetention))
+	for _, root := range roots {
+		check(filepath.Join(root, merged.ID, "review-repair.json"), true)
+	}
 	check(receipt, false)
 	check(log, false)
 	check(archive, false)
