@@ -2,6 +2,19 @@
 
 `docker-compose.yml` mounts `${AGENT_00_CONFIG_DIR:-./.agent00}` to `/workspace/config`. The image uses `/workspace/config/home` for persistent Codex and Claude authentication. When upgrading an existing installation, set `AGENT_00_CONFIG_DIR` to its current configuration directory before recreating the container, or stop all harness and agent processes sharing that directory and move the whole directory to `.agent00`. Stop older processes before upgrading: session lock filenames have changed, so mixed versions must not share a Codex login concurrently.
 
+Older images stored ordinary task workspaces under `/workspace/agent_00/tasks`.
+New images default to `/workspace/config/agent_00/tasks`. Before replacing the
+old container, close retained tasks there so the harness can clean up
+their checkouts.
+
+To carry retained tasks through the upgrade, preserve the old tasks directory
+before removing the old container. Mount it at `/workspace/agent_00/tasks` and
+set `HARNESS_WORKSPACE_RAM_BASE=/workspace` in the new container (under
+`services.agent_00.environment` in a Compose override). Keep the saved absolute
+paths and directory layout so closing those tasks can clean up their checkouts.
+Pause new tasks while draining the old root. Once it is empty, remove the temporary
+mount and override to use the configuration mount for both workspace bases.
+
 With no config file, the container starts `harness serve` on port 7777. Complete agent and GitHub authorization in the dashboard, or supply `GITHUB_TOKEN` / `GH_TOKEN` and optional `OPENAI_API_KEY` through the environment.
 
 - A `config.json` containing task fields (`repo`, `repos`, `repoUrl`, `prompt`, or `libraryTaskName`) runs once with `harness run --config`.

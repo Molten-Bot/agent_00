@@ -254,6 +254,9 @@ workspace root is pinned. Keep review storage outside `/dev`. Native read-only
 sandboxes replace that mount, hiding checkouts under `/dev/shm`. Reviews retain
 their read-only filesystem restrictions.
 
+For retained tasks under the previous Docker workspace root, follow the
+[Docker upgrade instructions](docker/config/README.md#docker-runtime-config-mount).
+
 Retained task checkouts need disk capacity. For long-running Docker installations,
 mount a persistent volume at the configured workspace base. Do not point both
 `HARNESS_WORKSPACE_RAM_BASE` and `HARNESS_WORKSPACE_DISK_BASE` at the same small
@@ -567,7 +570,7 @@ file-backed credential storage. Use the same execution rules in each home.
 Existing independent homes can be moved into this directory while the service
 is stopped. Copying a login into a second home can invalidate its refresh token.
 
-When this directory contains profile subdirectories, the harness leases one
+Once an extra profile has an eligible file-backed login, the harness leases one
 file-backed login per command. When all eligible homes are busy, the task waits
 for a session. The startup event `codex_capacity` reports the worker limit and
 effective signed-in slots. To renew an extra login, drain the service and sign

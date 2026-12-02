@@ -322,6 +322,46 @@ func TestSignedInHomesStaysWithinProfileDirectory(t *testing.T) {
 	}
 }
 
+func TestSignedInHomesKeepsPrimaryUntilExtraLogin(t *testing.T) {
+	t.Parallel()
+	primary := filepath.Join(t.TempDir(), "codex")
+	if err := os.Mkdir(primary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(primary, "config.toml"), []byte(`cli_auth_credentials_store = "keyring"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	extra := filepath.Join(primary+"-profiles", "extra")
+	if err := os.MkdirAll(extra, 0700); err != nil {
+		t.Fatal(err)
+	}
+	expectHome := func(want string) {
+		t.Helper()
+		homes, err := SignedInHomes(primary)
+		if err != nil || len(homes) != 1 || homes[0] != want {
+			t.Fatalf("SignedInHomes = %v, %v, want only %s", homes, err, want)
+		}
+	}
+	writeAuth := func(auth string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(extra, "auth.json"), []byte(auth), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectHome(primary)
+	writeAuth(`{}`)
+	expectHome(primary)
+	writeAuth(`{"tokens":{"refresh_token":"extra"}}`)
+	if err := MarkCodexAuthenticationRequired(extra); err != nil {
+		t.Fatal(err)
+	}
+	expectHome(primary)
+	if err := ClearCodexAuthenticationRequired(extra); err != nil {
+		t.Fatal(err)
+	}
+	expectHome(extra)
+}
+
 func TestSessionWaitersRetainOrderAcrossReadmission(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()

@@ -172,18 +172,20 @@ func signedInHomes(primary string) ([]string, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	candidates := []string{primary}
+	var extras []string
 	for _, entry := range entries {
 		if entry.IsDir() {
-			candidates = append(candidates, filepath.Join(profiles, entry.Name()))
+			extras = append(extras, filepath.Join(profiles, entry.Name()))
 		}
-	}
-	if len(candidates) == 1 {
-		return candidates, false, CheckCodexAuthentication(primary)
 	}
 	var homes []string
 	generations := map[[sha256.Size]byte]bool{}
-	for _, home := range candidates {
+	// Check the extras first so a profile awaiting login leaves the primary
+	// on its usual worker or native authentication path.
+	for _, home := range append(extras, primary) {
+		if home == primary && len(homes) == 0 {
+			return []string{primary}, false, CheckCodexAuthentication(primary)
+		}
 		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
 			continue
 		} else if err != nil {
@@ -220,10 +222,11 @@ func signedInHomes(primary string) ([]string, bool, error) {
 			return nil, true, errors.New("pooled Codex homes share a refresh token; sign in independently in each home")
 		}
 		generations[generation] = true
-		homes = append(homes, home)
-	}
-	if len(homes) == 0 {
-		return nil, true, ErrCodexAuthRequired
+		if home == primary {
+			homes = slices.Insert(homes, 0, home)
+		} else {
+			homes = append(homes, home)
+		}
 	}
 	return homes, true, nil
 }

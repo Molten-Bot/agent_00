@@ -20,6 +20,9 @@ func TestSignedInWorkerRenewalAndAdmission(t *testing.T) {
 		t.Skip("worker lock inheritance requires Unix")
 	}
 	home, save := newWorkerTestProfile(t)
+	if err := os.MkdirAll(filepath.Join(home+"-profiles", "pending"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	setStore := func(store string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(fmt.Sprintf("cli_auth_credentials_store = %q", store)), 0600); err != nil {
@@ -31,6 +34,9 @@ func TestSignedInWorkerRenewalAndAdmission(t *testing.T) {
 		t.Fatal("keyring profile with stale auth.json must remain exclusive")
 	}
 	setStore("file")
+	if got := SignedInSlots(home, 4); got != 4 {
+		t.Fatalf("SignedInSlots with an unsigned extra profile = %d, want 4", got)
+	}
 	ctx := WithCodexWorkers(t.Context(), 4)
 	acquire := func() *CodexSession {
 		t.Helper()
