@@ -223,6 +223,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repair                 bool
 		guideFinding           bool
 		savedGuideReceipt      bool
+		legacyGuideIntent      bool
 		missingGuideLookalike  bool
 		repeatGuideFinding     bool
 		policyRepair           bool
@@ -302,8 +303,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "replace saved guide-only review repeated after restart", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, savedGuideReceipt: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "replace pre-upgrade guide-only review repeated after restart", answer: localSuccess, change: true, delivery: true,
+			guideFinding: true, savedGuideReceipt: true, legacyGuideIntent: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "preserve saved finding for a missing guide lookalike", answer: localSuccess, change: true, delivery: true,
-			guideFinding: true, savedGuideReceipt: true, missingGuideLookalike: true, wantExit: ExitCodex},
+			guideFinding: true, savedGuideReceipt: true, legacyGuideIntent: true, missingGuideLookalike: true, wantExit: ExitCodex},
 		{name: "repeated temporary guide finding keeps draft gated", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, repeatGuideFinding: true, wantExit: ExitCodex},
 		{name: "deliver implementation worktree deletion", answer: "Draft handoff: " + draftHandoffStandard, change: true, deleteFile: true, delivery: true},
@@ -1041,11 +1044,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									if err := saveReviewJournal(filepath.Join(runDir, "review-"+key+".receipt.json"), legacy); err != nil {
 										t.Fatal(err)
 									}
-									if !tc.missingGuideLookalike {
-										intent := reviewWriteIntent{ReviewReceipt: legacy, StagedGuides: []string{reportedGuide}}
-										if err := saveReviewJournal(reviewWriteIntentPath(runDir, key), intent); err != nil {
-											t.Fatal(err)
-										}
+									intent := reviewWriteIntent{ReviewReceipt: legacy}
+									if !tc.legacyGuideIntent {
+										intent.StagedGuides = []string{reportedGuide}
+									}
+									if err := saveReviewJournal(reviewWriteIntentPath(runDir, key), intent); err != nil {
+										t.Fatal(err)
 									}
 									legacyGuidePosts, api.posts = 1, 1
 									api.review = githubutil.SubmittedReview{ID: legacy.ReviewID, Head: legacy.Head, URL: legacy.URL,

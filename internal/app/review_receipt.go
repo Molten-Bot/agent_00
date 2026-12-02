@@ -88,8 +88,11 @@ func savedReviewRepairFindings(runDir string, receipt githubutil.ReviewReceipt, 
 
 var temporaryReviewGuideName = regexp.MustCompile(`^\.agent00-agents-[0-9]+\.md$`)
 
-// Only a private write intent can establish which guides the harness injected.
-// Also check the reviewed diff and head tree for committed paths with the same name.
+var legacyTemporaryGuideRemoval = regexp.MustCompile(`(?i)^(?:remove|delete|drop|exclude|omit)\b.*\b(?:temporary|untracked|staged|injected|harness[- ](?:created|generated))\b.*\b(?:guide|guidance|instructions?|agents)\b`)
+
+// Legacy write intents lack the injected paths. Require explicit removal of
+// temporary guidance in those verdicts, since a missing path alone can be a
+// legitimate finding. Check both the reviewed diff and head tree in either case.
 func (h Harness) savedGuideReview(ctx context.Context, repo repoWorkspace, review *preparedReviewContext, identity githubutil.ReviewReceipt, runDir string) (reviewWriteIntent, []string, error) {
 	var intent reviewWriteIntent
 	patch := review.DraftPatch
@@ -108,17 +111,24 @@ func (h Harness) savedGuideReview(ctx context.Context, repo repoWorkspace, revie
 		return intent, nil, err
 	}
 	var saved reviewOutcome
-	if intent.Marker != "<!-- agent00-review "+key+" -->" || len(intent.StagedGuides) == 0 ||
+	if intent.Marker != "<!-- agent00-review "+key+" -->" ||
 		json.Unmarshal(intent.Result, &saved) != nil || saved.Status != "findings" || saved.MergeReady || len(saved.Findings) == 0 {
 		return intent, nil, nil
 	}
+	guides := intent.StagedGuides
 	for _, finding := range saved.Findings {
-		if !slices.Contains(intent.StagedGuides, reviewFindingPath(repo.Dir, finding.Path)) {
+		path := reviewFindingPath(repo.Dir, finding.Path)
+		if len(intent.StagedGuides) == 0 {
+			if !legacyTemporaryGuideRemoval.MatchString(strings.TrimSpace(finding.Title)) {
+				return intent, nil, nil
+			}
+			guides = append(guides, path)
+		} else if !slices.Contains(intent.StagedGuides, path) {
 			return intent, nil, nil
 		}
 	}
-	paths := make([]string, 0, len(intent.StagedGuides))
-	for _, guide := range intent.StagedGuides {
+	paths := make([]string, 0, len(guides))
+	for _, guide := range guides {
 		path, err := filepath.Rel(repo.Dir, guide)
 		if err != nil || !temporaryReviewGuideName.MatchString(path) {
 			return intent, nil, nil
@@ -136,7 +146,7 @@ func (h Harness) savedGuideReview(ctx context.Context, repo repoWorkspace, revie
 			return intent, nil, err
 		}
 	}
-	return intent, intent.StagedGuides, nil
+	return intent, guides, nil
 }
 
 func reviewReceiptForPass(cfg config.Config, repo repoWorkspace, review *preparedReviewContext, runDir string, pass, passes int) githubutil.ReviewReceipt {
