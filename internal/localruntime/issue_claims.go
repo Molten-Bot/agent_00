@@ -75,6 +75,9 @@ type IssueClaimRecord struct {
 	NoChangeEvidence bool          `json:"noChangeEvidence,omitempty"`
 	Control          string        `json:"control,omitempty"`
 
+	MergeCompletedAt  time.Time `json:"prMergeCompletedAt,omitzero"`
+	WorkflowStartedAt time.Time `json:"workflowStartedAt,omitzero"`
+
 	// CompletedPRVerification retains the accepted instructions for a base refresh.
 	CompletedPRVerification string `json:"completedPrVerification,omitempty"`
 
@@ -119,9 +122,16 @@ func (r IssueClaimRecord) MergeHistoryTime() time.Time {
 	return r.MergeObservedAt
 }
 
-func (r *IssueClaimRecord) setMergeObservationTime(observedAt time.Time) {
-	if r.MergeObservedAt.IsZero() && (r.PRMerged() || r.PRAlreadyMerged) {
+func (r *IssueClaimRecord) setMergeTimes(observedAt time.Time) {
+	if !r.PRMerged() && !r.PRAlreadyMerged {
+		return
+	}
+	if r.MergeObservedAt.IsZero() {
 		r.MergeObservedAt = observedAt
+	}
+	// Keep the first completion time when GitHub's timestamp is backfilled.
+	if r.PRAlreadyMerged && r.MergeCompletedAt.IsZero() {
+		r.MergeCompletedAt = r.MergeHistoryTime()
 	}
 }
 
@@ -181,13 +191,19 @@ func (s *IssueClaimStore) Save(record IssueClaimRecord) error {
 		if !current.MergeObservedAt.IsZero() {
 			record.MergeObservedAt = current.MergeObservedAt
 		}
+		if !current.MergeCompletedAt.IsZero() {
+			record.MergeCompletedAt = current.MergeCompletedAt
+		}
+		if !current.WorkflowStartedAt.IsZero() {
+			record.WorkflowStartedAt = current.WorkflowStartedAt
+		}
 	}
 	return s.save(record)
 }
 
 func (s *IssueClaimStore) save(record IssueClaimRecord) error {
 	record.UpdatedAt = time.Now().UTC()
-	record.setMergeObservationTime(record.UpdatedAt)
+	record.setMergeTimes(record.UpdatedAt)
 	if err := writeIssueJSON(s.Root, record.ID+".json", record); err != nil {
 		return err
 	}
@@ -346,7 +362,7 @@ func readIssueRecord(path string) (IssueClaimRecord, error) {
 		return record, fmt.Errorf("invalid persisted issue claim")
 	}
 	// Seed older receipts from the saved timestamp before cleanup can change it.
-	record.setMergeObservationTime(record.UpdatedAt)
+	record.setMergeTimes(record.UpdatedAt)
 	if record.ExecutionAgentAttempts != nil && !record.PRMerged() && (record.Outcome == "" || record.Outcome == IssueChecksPending) {
 		_, err := os.Stat(issueStorageReserve(filepath.Dir(path), record.ID))
 		if errors.Is(err, os.ErrNotExist) {

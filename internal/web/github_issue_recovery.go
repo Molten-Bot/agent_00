@@ -1177,22 +1177,37 @@ func (s Server) recordMergedIssuePR(ctx context.Context, record localruntime.Iss
 	if err != nil {
 		return err
 	}
-	s.recordIssueMergeTiming(record)
+	if err := s.recordIssueMergeTiming(record); err != nil {
+		return err
+	}
 	return s.finishMergedIssue(ctx, record)
 }
 
-func (s Server) recordIssueMergeTiming(record localruntime.IssueClaimRecord) {
-	if s.Broker == nil || record.RequestID == "" || record.PRMergedAt.IsZero() {
-		return
+func (s Server) recordIssueMergeTiming(record localruntime.IssueClaimRecord) error {
+	if s.Broker == nil || record.RequestID == "" {
+		return nil
 	}
-	var startedAt time.Time
-	if policy := record.Run.Workflow; policy != nil && !policy.IsDefaultExecution() && s.Workflows != nil {
+	startedAt := record.WorkflowStartedAt
+	if policy := record.Run.Workflow; startedAt.IsZero() && policy != nil && !policy.IsDefaultExecution() && s.Workflows != nil {
 		startedAt, _ = s.Workflows.ActivationStartedAt(policy.EventID)
+		if !startedAt.IsZero() {
+			if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+				current.WorkflowStartedAt = startedAt
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	if startedAt.IsZero() {
 		startedAt = record.StartedAt
 	}
-	s.Broker.recordRecoveredIssueMerge(record.RequestID, startedAt, record.PRMergedAt)
+	completedAt := record.MergeCompletedAt
+	if completedAt.IsZero() {
+		completedAt = record.MergeHistoryTime()
+	}
+	s.Broker.recordRecoveredIssueMerge(record.RequestID, startedAt, completedAt)
+	return nil
 }
 
 func (s Server) knownIssuePR(record localruntime.IssueClaimRecord) string {
@@ -1265,7 +1280,7 @@ func (s Server) resolveIssuePR(record localruntime.IssueClaimRecord) (string, er
 }
 
 func (s Server) saveMergedIssuePR(record localruntime.IssueClaimRecord, pr issuePullRequest, reviewDetail string, mergedByApp bool) error {
-	return s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if known := s.knownIssuePR(*current); known != "" && !strings.EqualFold(known, pr.URL) {
 			return fmt.Errorf("merged pull request does not match the issue task's linked pull request")
 		}
@@ -1275,6 +1290,12 @@ func (s Server) saveMergedIssuePR(record localruntime.IssueClaimRecord, pr issue
 		}
 		if !pr.MergedAt.IsZero() {
 			current.PRMergedAt = pr.MergedAt
+		}
+		if current.MergeCompletedAt.IsZero() {
+			current.MergeCompletedAt = pr.CompletedAt
+		}
+		if current.WorkflowStartedAt.IsZero() {
+			current.WorkflowStartedAt = pr.WorkflowStartedAt
 		}
 		current.PRMergedByApp = current.PRMergedByApp || mergedByApp
 		current.PRAlreadyMerged = true
@@ -1299,6 +1320,10 @@ func (s Server) saveMergedIssuePR(record localruntime.IssueClaimRecord, pr issue
 		current.NextAttemptAt = time.Time{}
 		return nil
 	})
+	if err == nil {
+		s.Broker.notifyIssueTaskUpdate()
+	}
+	return err
 }
 
 func (s Server) finishMergedIssue(ctx context.Context, record localruntime.IssueClaimRecord) (err error) {
@@ -1382,8 +1407,7 @@ func (s Server) backfillIssueReleaseMergeTime(ctx context.Context, record localr
 		}
 	}
 	s.Broker.backfillReleaseMergeTime(record.RequestID, record.PRURL, record.PRMergedAt)
-	s.recordIssueMergeTiming(record)
-	return nil
+	return s.recordIssueMergeTiming(record)
 }
 
 func (s Server) cancelMergedIssueWorker(requestID string) {
@@ -1691,13 +1715,15 @@ func (s Server) unlockIssue(ctx context.Context, record *localruntime.IssueClaim
 }
 
 type issuePullRequest struct {
-	URL        string
-	Title      string
-	HeadSHA    string
-	BaseBranch string
-	Closed     bool
-	Merged     bool
-	MergedAt   time.Time
+	URL               string
+	Title             string
+	HeadSHA           string
+	BaseBranch        string
+	Closed            bool
+	Merged            bool
+	MergedAt          time.Time
+	CompletedAt       time.Time
+	WorkflowStartedAt time.Time
 }
 
 type githubIssuePullRequest struct {

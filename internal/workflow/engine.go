@@ -193,6 +193,7 @@ type Run struct {
 	TimingWait          *tasktiming.Span `json:"timingWait,omitempty"`
 	TimingChecksResumed bool             `json:"timingChecksResumed,omitempty"`
 	MergeRequested      bool             `json:"mergeRequested,omitempty"`
+	MergeCompletedAt    time.Time        `json:"mergeCompletedAt,omitzero"`
 	mergeAllowed        func() bool
 }
 
@@ -219,6 +220,31 @@ func (r Run) LinkedPRURL() string {
 func (r Run) PRMergeConfirmed() bool {
 	return r.Status == "merged" || r.ObservedMerge != nil ||
 		(r.AppMerge != nil && !r.AppMerge.PendingVerification)
+}
+
+// MergeCompletionTime returns the first persisted completion time, with
+// receipt timestamps as a fallback for older journals.
+func (r Run) MergeCompletionTime() time.Time {
+	switch {
+	case !r.MergeCompletedAt.IsZero():
+		return r.MergeCompletedAt
+	case !r.PRMergedAt().IsZero():
+		return r.PRMergedAt()
+	case r.PRMergeConfirmed():
+		return r.UpdatedAt
+	default:
+		return time.Time{}
+	}
+}
+
+func (r Run) PRMergedAt() time.Time {
+	if r.AppMerge != nil && !r.AppMerge.PendingVerification && !r.AppMerge.MergedAt.IsZero() {
+		return r.AppMerge.MergedAt
+	}
+	if r.ObservedMerge != nil {
+		return r.ObservedMerge.MergedAt
+	}
+	return time.Time{}
 }
 
 func (r Run) ReviewPolicy() ExecutionPolicy {
@@ -361,6 +387,26 @@ func (e *Engine) Runs() ([]Run, error) {
 	defer e.mu.Unlock()
 	s, err := e.load()
 	return s.Runs, err
+}
+
+// RunsAndActivationStarts reads the workflow journal once for a status snapshot.
+func (e *Engine) RunsAndActivationStarts() ([]Run, map[string]time.Time, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s, err := e.load()
+	if err != nil {
+		return nil, nil, err
+	}
+	starts := s.RetryStarts
+	if starts == nil {
+		starts = make(map[string]time.Time)
+	}
+	for _, run := range s.Runs {
+		if run.StartedAt != nil && !run.StartedAt.IsZero() {
+			starts[run.ID] = *run.StartedAt
+		}
+	}
+	return s.Runs, starts, nil
 }
 
 // ActivationStartedAt includes the saved retry start of a retired activation.
@@ -934,6 +980,16 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			if r.Outcome != nil && r.Outcome.ReviewInterrupted && sameOutcome(current.Outcome, expected.Outcome) {
 				current.Outcome = r.Outcome
 				expected.Outcome = r.Outcome
+			}
+			if !receipt.PendingVerification {
+				completedAt := current.MergeCompletionTime()
+				if completedAt.IsZero() {
+					completedAt = receipt.MergedAt
+				}
+				if completedAt.IsZero() {
+					completedAt = e.now()
+				}
+				current.MergeCompletedAt, r.MergeCompletedAt = completedAt, completedAt
 			}
 			if byApp {
 				current.AppMerge = receipt

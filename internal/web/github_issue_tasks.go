@@ -51,7 +51,6 @@ func (s Server) RecordMonitoredIssueMerge(ctx context.Context, task Task, title 
 	if err := s.saveMergedIssuePR(latest, pr, "", false); err != nil {
 		return true, err
 	}
-	s.Broker.notifyIssueTaskUpdate()
 	return true, s.reconcileIssueRecord(ctx, latest)
 }
 
@@ -88,7 +87,11 @@ func (s *Server) RecordIssueMerge(run workflow.Run, pr workflow.Item, mergedByAp
 		(pr.MergedAt.IsZero() || latest.PRMergedAt.Equal(pr.MergedAt)) && (!mergedByApp || latest.PRMergedByApp) {
 		return nil
 	}
-	return s.saveMergedIssuePR(latest, issuePullRequest{URL: pr.URL, Title: pr.Title, MergedAt: pr.MergedAt}, run.Reason, mergedByApp)
+	receipt := issuePullRequest{URL: pr.URL, Title: pr.Title, MergedAt: pr.MergedAt, CompletedAt: run.MergeCompletionTime()}
+	if run.StartedAt != nil {
+		receipt.WorkflowStartedAt = *run.StartedAt
+	}
+	return s.saveMergedIssuePR(latest, receipt, run.Reason, mergedByApp)
 }
 
 func (s *Server) recordLinkedIssueAppMerge(repository string, pr workflow.Item) error {
@@ -135,18 +138,26 @@ func issueTaskID(issue *config.GitHubIssueConfig, policy *config.WorkflowRunConf
 // The claim journal retains predecessor attempts after their workers and logs
 // expire. Request IDs still address worker controls and assets.
 func (s Server) withIssueTasks(snapshot Snapshot) Snapshot {
-	if s.IssueClaims == nil {
-		return snapshot
-	}
-	records, _ := s.IssueClaims.List()
-	return s.withIssueTaskRecords(snapshot, records)
+	return s.withIssueTaskRecords(snapshot, nil)
 }
 
 func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.IssueClaimRecord) Snapshot {
-	if len(records) == 0 {
+	project := s.issueTaskProjector(records)
+	if project == nil {
 		return snapshot
 	}
+	s.Broker.mu.Lock()
+	defer s.Broker.mu.Unlock()
+	snapshot, _ = project(snapshot, s.Broker.now())
+	return snapshot
+}
 
+// Read both journals before locking the broker. Read workflows first so a
+// checkpoint retired during the read is still visible through its claim.
+func (s Server) issueTaskProjector(records []localruntime.IssueClaimRecord) issueTaskProjector {
+	if records == nil && s.IssueClaims == nil {
+		return nil
+	}
 	var settingUpClaim string
 	if s.issueAutomation != nil {
 		s.issueAutomation.mu.Lock()
@@ -154,6 +165,35 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		s.issueAutomation.mu.Unlock()
 	}
 
+	delivery := map[string]workflow.Run{}
+	var activationStarts map[string]time.Time
+	if s.Workflows != nil {
+		runs, starts, _ := s.Workflows.RunsAndActivationStarts()
+		activationStarts = starts
+		for _, run := range runs {
+			delivery[run.ID] = run
+		}
+	}
+	if records == nil {
+		records, _ = s.IssueClaims.List()
+	}
+	if len(records) == 0 {
+		return nil
+	}
+	return func(snapshot Snapshot, now time.Time) (Snapshot, []mergedIssueTask) {
+		return s.projectIssueTasksLocked(snapshot, records, delivery, activationStarts, settingUpClaim, now)
+	}
+}
+
+type issueTaskProjector func(Snapshot, time.Time) (Snapshot, []mergedIssueTask)
+
+type mergedIssueTask struct {
+	task        Task
+	completedAt time.Time
+	savedStart  time.Time
+}
+
+func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntime.IssueClaimRecord, delivery map[string]workflow.Run, activationStarts map[string]time.Time, settingUpClaim string, now time.Time) (Snapshot, []mergedIssueTask) {
 	byRequest := make(map[string]Task, len(snapshot.Tasks))
 	for _, task := range snapshot.Tasks {
 		byRequest[task.RequestID] = task
@@ -169,27 +209,26 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		claimed[record.RequestID] = true
 	}
 
-	delivery := map[string]workflow.Run{}
-	if s.Workflows != nil && len(groups) > 0 {
-		runs, _ := s.Workflows.Runs()
-		for _, run := range runs {
-			delivery[run.ID] = run
-		}
-	}
 	tasks := slices.DeleteFunc(snapshot.Tasks, func(task Task) bool {
 		return claimed[task.RequestID]
 	})
+	var merges []mergedIssueTask
 	for id, attempts := range groups {
 		slices.SortFunc(attempts, compareIssueTaskAttempts)
 		latest := attempts[len(attempts)-1]
 		requestID := stringsx.FirstNonEmpty(latest.RequestID, "issue-"+latest.ID)
 		task, live := byRequest[requestID]
 		workerError := task.Error
+		var workerMergedAt time.Time
+		if task.Status == "merged" {
+			workerMergedAt = parseTimeOrZero(task.UpdatedAt)
+		}
 		queuedSuccessor := len(attempts) > 1 && attempts[len(attempts)-2].RequestID == requestID &&
 			(latest.State == "reserving" || latest.State == "queued")
 		attemptErrorPending := live && task.Status == "error" && latest.ExecutionAgentAttempts != nil && !queuedSuccessor
 		task.CanRerun = task.CanRerun && isCompletedTaskStatus(task.Status)
-		if !live && (latest.Version != 2 || s.Broker.issueTaskClosed(requestID, latest.ID)) {
+		hidden := !live && s.Broker.issueTaskClosedLocked(requestID, latest.ID, now)
+		if !live && (latest.Version != 2 || (hidden && s.Broker.attemptRoots[requestID] == "")) {
 			continue
 		}
 		issue := latest.Run.GitHubIssue
@@ -216,8 +255,11 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		}
 		task.PRURL = stringsx.FirstNonEmpty(latest.PRURL, task.PRURL)
 		merged := latest.PRMerged() || latest.PRAlreadyMerged || latest.PlanningStatus == issueDone || task.Status == "merged"
-		mergedAt := latest.PRMergedAt
-		mergeObservedAt := latest.MergeObservedAt
+		mergeCompletedAt := latest.MergeCompletedAt
+		mergeHistoryAt := latest.MergeHistoryTime()
+		if mergeCompletedAt.IsZero() {
+			mergeCompletedAt = mergeHistoryAt
+		}
 		if latest.Run.Workflow != nil && !latest.Run.Workflow.IsDefaultExecution() {
 			task.WorkflowID, task.WorkflowName = latest.Run.Workflow.ID, latest.Run.Workflow.Name
 			task.WorkflowTriggered = true
@@ -227,14 +269,11 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 				if prURL := run.LinkedPRURL(); run.PRMergeConfirmed() && prURL != "" &&
 					(knownPR == "" || strings.EqualFold(knownPR, prURL)) {
 					merged = true
-					if mergedAt.IsZero() && run.AppMerge != nil && !run.AppMerge.PendingVerification {
-						mergedAt = run.AppMerge.MergedAt
+					if mergeCompletedAt.IsZero() {
+						mergeCompletedAt = run.MergeCompletionTime()
 					}
-					if mergedAt.IsZero() && run.ObservedMerge != nil {
-						mergedAt = run.ObservedMerge.MergedAt
-					}
-					if mergeObservedAt.IsZero() {
-						mergeObservedAt = run.UpdatedAt
+					if mergeHistoryAt.IsZero() {
+						mergeHistoryAt = run.PRMergedAt()
 					}
 					if run.UpdatedAt.After(latest.UpdatedAt) {
 						latest.UpdatedAt = run.UpdatedAt
@@ -322,24 +361,40 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		}
 		// Check the projected lifecycle, including a workflow merge receipt,
 		// before retaining the task. Worker outcomes can outlive the worker.
-		completedAt := parseTimeOrZero(task.UpdatedAt)
-		if merged && (!mergedAt.IsZero() || !mergeObservedAt.IsZero()) {
+		historyAt := parseTimeOrZero(task.UpdatedAt)
+		if merged {
 			switch {
-			case !mergedAt.IsZero():
-				completedAt = mergedAt
-			case !mergeObservedAt.IsZero():
-				completedAt = mergeObservedAt
+			case !mergeCompletedAt.IsZero():
+				// The claim or workflow supplied a durable completion time.
+				startedAt := latest.StartedAt
+				if startedAt.IsZero() {
+					startedAt = latest.WorkflowStartedAt
+				}
+				if policy := latest.Run.Workflow; startedAt.IsZero() && policy != nil {
+					startedAt = activationStarts[policy.EventID]
+				}
+				task.StartedAt = formatTimeOrEmpty(startedAt)
+			case !workerMergedAt.IsZero():
+				mergeCompletedAt = workerMergedAt
+			default:
+				mergeCompletedAt = latest.UpdatedAt
 			}
-			task.HistoryCompletedAt = formatTimeOrEmpty(completedAt)
+			if mergeHistoryAt.IsZero() {
+				mergeHistoryAt = mergeCompletedAt
+			}
+			historyAt = mergeHistoryAt
+			task.HistoryCompletedAt = formatTimeOrEmpty(historyAt)
+			task.DurationSeconds = taskDuration(parseTimeOrZero(task.StartedAt), mergeCompletedAt, now, task.Status).Seconds()
 		}
-		if isCompletedTaskStatus(task.Status) && (merged || task.IssueState != "blocked") &&
-			s.Broker.now().Sub(completedAt) >= defaultClosedTaskRetention {
+		expired := isCompletedTaskStatus(task.Status) && (merged || task.IssueState != "blocked") &&
+			now.Sub(historyAt) >= defaultClosedTaskRetention
+		if (expired || hidden) && !merged {
 			continue
 		}
 		task.Controls.Stop = s.canStopRetainedIssueTask(latest, task)
 		// Claim setup performs GitHub work before the scheduler takes over.
 		// Once execution is recorded, honor the worker's queue state.
-		retryingAdmission := task.IssueState == "retry_wait" && !s.Broker.now().Before(latest.NextAttemptAt)
+		retryingAdmission := task.IssueState == "retry_wait" && !now.Before(latest.NextAttemptAt)
 		inClaimSetup := latest.ID == settingUpClaim && latest.Phase != "submitted" &&
 			latest.ExecutionAgentAttempts == nil && latest.Outcome == "" && latest.Control == "" &&
 			(task.IssueState == "reserving" || task.IssueState == "queued" || retryingAdmission) && isPendingTaskStatus(task.Status)
@@ -386,8 +441,8 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 				task.PRTitle, task.PRTitleURL, task.PRTitleUpdatedAt = "", "", ""
 			}
 		}
-		if !live && isCompletedTaskStatus(task.Status) {
-			task.DeleteScope = s.Broker.completedAttemptGenerations(requestID)
+		if !live && !expired && !hidden && isCompletedTaskStatus(task.Status) {
+			task.DeleteScope = s.Broker.completedAttemptGenerationsLocked(stringsx.FirstNonEmpty(s.Broker.attemptRoots[requestID], requestID))
 			if task.DeleteScope[requestID] == "" {
 				// The claim ID is also the broker generation assigned at dispatch.
 				task.DeleteScope[requestID] = issue.Claim.ID
@@ -396,7 +451,24 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		for i := len(attempts) - 1; task.PRURL == "" && i >= 0; i-- {
 			task.PRURL = stringsx.FirstNonEmpty(attempts[i].PRURL, byRequest[attempts[i].RequestID].PRURL)
 		}
-		tasks = append(tasks, task)
+		if merged && (!expired || issueAttemptsInBroker(s.Broker, attempts)) {
+			savedStart := parseTimeOrZero(task.StartedAt)
+			for _, attempt := range attempts {
+				start := attempt.StartedAt
+				if !attempt.WorkflowStartedAt.IsZero() {
+					start = attempt.WorkflowStartedAt
+				} else if policy := attempt.Run.Workflow; policy != nil && !activationStarts[policy.EventID].IsZero() {
+					start = activationStarts[policy.EventID]
+				}
+				if !start.IsZero() && (savedStart.IsZero() || start.Before(savedStart)) {
+					savedStart = start
+				}
+			}
+			merges = append(merges, mergedIssueTask{task: task, completedAt: mergeCompletedAt, savedStart: savedStart})
+		}
+		if !expired && !hidden {
+			tasks = append(tasks, task)
+		}
 	}
 	slices.SortFunc(tasks, func(a, b Task) int {
 		if cmp := strings.Compare(b.UpdatedAt, a.UpdatedAt); cmp != 0 {
@@ -405,7 +477,15 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		return strings.Compare(b.RequestID, a.RequestID)
 	})
 	snapshot.Tasks = tasks
-	return snapshot
+	return snapshot, merges
+}
+
+// Keep expired cards out of a fresh session's totals, while still replacing
+// attempts that the broker keeps in its session history.
+func issueAttemptsInBroker(b *Broker, attempts []localruntime.IssueClaimRecord) bool {
+	return slices.ContainsFunc(attempts, func(attempt localruntime.IssueClaimRecord) bool {
+		return b.tasks[attempt.RequestID] != nil || b.attemptRoots[attempt.RequestID] != ""
+	})
 }
 
 func (s Server) canStopRetainedIssueTask(record localruntime.IssueClaimRecord, task Task) bool {
@@ -556,7 +636,10 @@ func (b *Broker) forgetRestoredIssueTask(task Task, generations map[string]strin
 func (b *Broker) issueTaskClosed(requestID, generation string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	now := b.now()
+	return b.issueTaskClosedLocked(requestID, generation, b.now())
+}
+
+func (b *Broker) issueTaskClosedLocked(requestID, generation string, now time.Time) bool {
 	closedAt := b.closedIssueTasks[taskResult{requestID, generation}]
 	return (!closedAt.IsZero() && now.Sub(closedAt) < defaultClosedTaskRetention) ||
 		b.isClosedTaskLocked(requestID, now)
