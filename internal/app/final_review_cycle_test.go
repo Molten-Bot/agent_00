@@ -21,6 +21,34 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
+func TestFilterStagedReviewGuideFindings(t *testing.T) {
+	t.Parallel()
+	repoDir := t.TempDir()
+	guide := ".agent00-agents-123.md"
+	staged := filepath.Join(repoDir, guide)
+	legitimate := []reviewFinding{
+		{Path: "docs/" + guide, Line: 1, Title: "Fix committed documentation"},
+		{Path: ".agent00-agents-456.md", Line: 1, Title: "Fix committed guide"},
+		{Path: "missing.txt", Line: 1, Title: "Restore required file"},
+	}
+	outcome := reviewOutcome{
+		Status:    "findings",
+		Summary:   "Remove " + guide,
+		Positives: []string{"Remove " + guide},
+		Findings: append([]reviewFinding{
+			{Path: "./" + guide, Line: 1, Title: "Remove temporary guide"},
+			{Path: staged, Line: 1, Title: "Remove temporary guide"},
+		}, legitimate...),
+	}
+	filtered, count := filterStagedReviewGuideFindings(outcome, repoDir, []string{staged})
+	if count != 2 || !slices.Equal(filtered.Findings, legitimate) || filtered.Summary != "" || len(filtered.Positives) != 0 {
+		t.Fatalf("filtered %d findings, got %+v", count, filtered)
+	}
+	if err := validateReviewOutcome(filtered, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type cleanReviewCycleRunner struct {
 	t                *testing.T
 	mu               sync.Mutex

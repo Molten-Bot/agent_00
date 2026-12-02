@@ -5156,7 +5156,11 @@ func (h Harness) runFinalReviewCycle(
 		}
 		invocation := newAgentInvocationLogMetadata(runtime, "review", pass, repo.RelDir, repo.RelDir, repo.RelDir)
 		invocation.privateOutput = exactFileRedactor != nil
-		reviewRes, err := reviewHarness.runCodexCapture(
+		var stagedGuides []string
+		retriedGuideReview := false
+	retryReviewGuide:
+		var stagedGuide string
+		reviewRes, err := reviewHarness.runCodexCaptureWithGuide(
 			reviewCtx,
 			runtime,
 			repo.Dir,
@@ -5165,6 +5169,7 @@ func (h Harness) runFinalReviewCycle(
 			agentsPath,
 			config.DisabledResponseMode,
 			invocation,
+			&stagedGuide,
 		)
 		if err != nil {
 			return ExitCodex, agentStage, err
@@ -5191,6 +5196,22 @@ func (h Harness) runFinalReviewCycle(
 		outcome, ok := parseReviewOutcome(reviewRes.Stdout)
 		if !ok {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d returned no valid structured outcome", pass)
+		}
+		if stagedGuide != "" {
+			stagedGuides = append(stagedGuides, stagedGuide)
+		}
+		outcome, ignoredGuideFindings := filterStagedReviewGuideFindings(outcome, repo.Dir, stagedGuides)
+		if ignoredGuideFindings > 0 && len(outcome.Findings) == 0 {
+			if !retriedGuideReview {
+				if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
+					return ExitPR, "review", err
+				}
+				retriedGuideReview = true
+				h.logf("stage=review status=retry action=ignore_staged_guide_findings pass=%d head=%s", pass, headBefore)
+				reviewPrompt += "\n\nThe previous verdict reported only temporary harness guidance. Reassess the committed change and return a fresh structured verdict."
+				goto retryReviewGuide
+			}
+			outcome = reviewOutcome{Status: "blocked", Summary: "Reviewer reported only temporary guidance after retry."}
 		}
 		outcome, ignoredHistoryFindings := normalizeFinalReviewOutcome(outcome)
 		if ignoredHistoryFindings > 0 {
@@ -5227,7 +5248,7 @@ func (h Harness) runFinalReviewCycle(
 			outcome.Findings = append(findings, outcome.Findings...)
 		}
 
-		if pass > 1 {
+		if pass > 1 || retriedGuideReview {
 			if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
 				return ExitPR, "review", err
 			}
@@ -5885,6 +5906,30 @@ func validateReviewOutcome(outcome reviewOutcome, hasIndependentFindings bool) e
 		return fmt.Errorf("review agent returned unsupported status %q", outcome.Status)
 	}
 	return nil
+}
+
+// Filter only paths that the harness staged for this review pass. Findings on
+// other paths may still be valid summary findings even outside the diff hunks.
+func filterStagedReviewGuideFindings(outcome reviewOutcome, repoDir string, stagedGuides []string) (reviewOutcome, int) {
+	if len(stagedGuides) == 0 || outcome.Status != "findings" || outcome.MergeReady {
+		return outcome, 0
+	}
+	count := len(outcome.Findings)
+	outcome.Findings = slices.DeleteFunc(outcome.Findings, func(finding reviewFinding) bool {
+		path := filepath.Clean(strings.TrimSpace(finding.Path))
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(repoDir, path)
+		}
+		return slices.Contains(stagedGuides, path)
+	})
+	ignored := count - len(outcome.Findings)
+	if ignored > 0 {
+		// Free text can repeat the discarded finding. The writeback can use
+		// the remaining structured findings without this text.
+		outcome.Summary = ""
+		outcome.Positives = nil
+	}
+	return outcome, ignored
 }
 
 // normalizeFinalReviewOutcome keeps automated repair passes within their
@@ -7249,6 +7294,20 @@ func (h Harness) runCodexCapture(
 	responseMode string,
 	invocation agentInvocationLogMetadata,
 ) (execx.Result, error) {
+	return h.runCodexCaptureWithGuide(ctx, runtime, targetDir, prompt, opts, agentsPath, responseMode, invocation, nil)
+}
+
+func (h Harness) runCodexCaptureWithGuide(
+	ctx context.Context,
+	runtime agentruntime.Runtime,
+	targetDir string,
+	prompt string,
+	opts codexRunOptions,
+	agentsPath string,
+	responseMode string,
+	invocation agentInvocationLogMetadata,
+	reviewGuide *string,
+) (execx.Result, error) {
 	if h.SaveIssuePublicationReady != nil {
 		if err := h.SaveIssuePublicationReady(false, ""); err != nil {
 			return execx.Result{}, fmt.Errorf("clear issue publication readiness: %w", err)
@@ -7289,6 +7348,10 @@ func (h Harness) runCodexCapture(
 		}
 
 		finalPrompt = withAgentsPrompt(finalPrompt, standardAgentsPath, repositoryAgentsPath)
+		if reviewGuide != nil && stagedAgentsPath != trimmedAgentsPath {
+			*reviewGuide = filepath.Clean(stagedAgentsPath)
+			finalPrompt += fmt.Sprintf("\n\nThe harness-created guide at %q is temporary guidance outside the reviewed change. Omit findings about this file.", standardAgentsPath)
+		}
 		cleanup = combineCleanupFns(stagedCleanup, targetAgentsCleanup)
 	}
 	if promptWithResponseMode, err := withResponseModePrompt(finalPrompt, responseMode); err != nil {
