@@ -138,7 +138,7 @@ func TestRuntimeDockerfileInstallsPlaywrightTest(t *testing.T) {
 
 	content := string(data)
 	for _, want := range []string{
-		"ARG PLAYWRIGHT_VERSION=1.65.1",
+		"ARG PLAYWRIGHT_VERSION=1.65.2",
 		"\"playwright@${PLAYWRIGHT_VERSION}\"",
 		"\"@playwright/test@${PLAYWRIGHT_VERSION}\"",
 		"NODE_PATH=/usr/local/lib/node_modules",
