@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=24">
+  <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -1501,7 +1501,7 @@
         return renderTaskStatusBadge(task);
       }
 
-      const current = taskProgressStatus(task);
+      const current = taskProgressStatus(task, step);
       const badge = document.createElement("button");
       badge.className = `task-current-state badge-icon ${statusClass(status)}`;
       badge.classList.toggle("is-running", status === "running" || status === "active");
@@ -12327,7 +12327,7 @@
       return value;
     }
 
-    function taskProgressStatus(task) {
+    function taskProgressStatus(task, step) {
       const status = normalizedTaskStatus(task.status);
       const executionLabel = taskExecutionStateLabel(task);
       if (status === "paused") {
@@ -12364,6 +12364,9 @@
           task.warning,
         ].filter(Boolean).join(" · ");
         return { icon: verifyingDraft ? "wait" : "github", label };
+      }
+      if (step?.id.startsWith("entry_") && !executionLabel && (status === "pending" || status === "queued")) {
+        return { icon: "wait", label: "Queued", queued: true };
       }
       return { label: task.issue_attempts?.length ? issueTaskStatusLabel(task) : executionLabel || taskStatusLabel(taskDisplayStatus(task)) };
     }
@@ -12446,7 +12449,7 @@
       progress.dataset.currentStepId = stepsModel[index]?.id || "";
       const taskStatus = normalizedTaskStatus(task.status);
       progress.classList.toggle("is-running", taskStatus === "running" || taskStatus === "active");
-      const current = taskProgressStatus(task);
+      const current = taskProgressStatus(task, stepsModel[index]);
 
       const track = document.createElement("div");
       track.className = "task-progress-track";
@@ -12499,6 +12502,7 @@
         let stateText = "upcoming";
         if (isCurrent) {
           marker.classList.add("current");
+          marker.classList.toggle("is-queued", Boolean(current.queued));
           stateText = "current";
         } else if (i < index || step.done) {
           marker.classList.add("done");

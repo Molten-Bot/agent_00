@@ -84,7 +84,8 @@ for (const mobile of [false, true]) {
     const stepDetails = task.locator('.task-progress-details');
     const issueStepLink = stepDetails.getByRole('link', { name: 'Open issue on GitHub.' });
     await expect(issueAction.locator('svg.lucide-square-kanban')).toBeVisible();
-    await expect(issueStep.locator('svg.lucide-square-kanban')).toBeVisible();
+    await expect(issueStep.locator('svg.lucide-clock-3')).toBeVisible();
+    await expect(issueStep).toHaveAccessibleName(/^GitHub issue: .* · Queued$/);
     for (const link of [issueAction, issueStepLink]) {
       if (link === issueStepLink) await issueStep.click();
       await expect(link).toHaveAttribute('href', issueURL);
@@ -95,7 +96,9 @@ for (const mobile of [false, true]) {
     }
     await page.keyboard.press('Escape');
     const ordinaryTask = page.locator('#task-list .task[data-request-id="req-no-assets"]');
-    await expect(ordinaryTask.locator('.task-progress-step').first().locator('svg.lucide-pencil')).toBeVisible();
+    const ordinaryStep = ordinaryTask.locator('.task-progress-step').first();
+    await expect(ordinaryStep.locator('svg.lucide-clock-3')).toBeVisible();
+    await expect(ordinaryStep).toHaveAccessibleName(/^Prompt: .* · Queued$/);
     await expect(ordinaryTask.getByRole('link', { name: 'Open issue on GitHub.' })).toHaveCount(0);
     const assets = task.locator('.task-assets-toggle');
     await expect(assets).toHaveAccessibleName('View 2 task assets');

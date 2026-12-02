@@ -4937,6 +4937,10 @@ html.pink .task-progress-step.current.has-icon {
   box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.24);
 }
 
+.task-progress-step.current.is-queued {
+  border-style: dashed;
+}
+
 .task-progress-step.current .task-progress-step-icon {
   width: 26.56px;
   height: 26.56px;

@@ -452,9 +452,28 @@ test('initializing issue tasks show status in the aligned first workflow step', 
     started_at: now, updated_at: now,
   };
   const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, [issue]);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   const card = page.locator('#task-list .task[data-task-id="issue-42"]');
   const progress = card.locator('.task-progress');
   const first = progress.locator('.task-progress-step').first();
+  for (const status of ['pending', 'queued']) {
+    await page.evaluate(task => render({ ...state.snapshot, tasks: [task] }, true), {
+      ...issue, status, issue_state: 'queued', stage_status: 'queued', execution_state: 'queued',
+    });
+    await expect(first.locator('svg.lucide-clock-3')).toBeVisible();
+    await expect(first).toHaveAttribute('aria-current', 'step');
+    await expect(first).toHaveAccessibleName(/Workflow: current\..*Queued/);
+    await expect(first).toHaveCSS('border-top-style', 'dashed');
+    await expect(progress.locator('.task-progress-details')).toBeHidden();
+    await expect(card.getByText('Queued', { exact: true })).toHaveCount(0);
+  }
+  await first.click();
+  await expect(progress.locator('.task-progress-details').getByText(/Queued/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(progress.locator('.task-progress-details')).toBeHidden();
+
+  await page.evaluate(task => render({ ...state.snapshot, tasks: [task] }, true), issue);
+  await expect(first).toHaveCSS('border-top-style', 'solid');
   for (const width of [1280, 320]) {
     await page.setViewportSize({ width, height: 900 });
     await first.locator('svg.lucide-diagram-flow-vertical').waitFor();
