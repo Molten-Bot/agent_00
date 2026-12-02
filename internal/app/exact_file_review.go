@@ -2,12 +2,14 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
@@ -36,6 +38,12 @@ type exactFileRequirement struct {
 	deleted        bool
 }
 
+// exactFileMismatch keeps the expected bytes out of the published finding and receipt.
+type exactFileMismatch struct {
+	finding  reviewFinding
+	expected string
+}
+
 type exactFileReviewScope uint8
 
 const (
@@ -58,6 +66,14 @@ func exactFileTaskPrompt(cfg config.Config) string {
 		}
 	}
 	return cfg.Prompt
+}
+
+func exactFileReviewDirectives(cfg config.Config) (requirements, policy []exactFileRequirement) {
+	requirements = parseExactFileDirectives(exactFileTaskPrompt(cfg), cfg.TargetSubdir)
+	if cfg.Workflow != nil {
+		policy = parseExactFileRequirements(cfg.Workflow.ReviewAgent.Instructions, cfg.TargetSubdir, true)
+	}
+	return requirements, policy
 }
 
 func parseExactFileDirectives(prompt, targetSubdir string) []exactFileRequirement {
@@ -144,8 +160,8 @@ func exactFileProse(prompt string) string {
 func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair bool) []exactFileRequirement {
 	prompt = exactFileProse(prompt)
 	type event struct {
-		start int
-		match []int
+		start  int
+		match  []int
 		delete bool
 	}
 	var events []event
@@ -210,10 +226,10 @@ func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair
 	return requirements
 }
 
-func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactFileRequirement) map[string]string {
+func exactFilePolicyOverrides(directives, requirements []exactFileRequirement) map[string]string {
 	overrides := make(map[string]string)
 	// Workflow instructions follow the defaults in a composed policy.
-	for _, directive := range parseExactFileRequirements(policy, targetSubdir, true) {
+	for _, directive := range directives {
 		if directive.deleted {
 			continue
 		}
@@ -241,13 +257,8 @@ func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactF
 	return overrides
 }
 
-func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head, prompt, policy, targetSubdir string) ([]reviewFinding, exactFileReviewScope, error) {
-	requirements := parseExactFileDirectives(prompt, targetSubdir)
-	if len(requirements) == 0 {
-		return nil, exactFileReviewUnchanged, nil
-	}
-	overrides := exactFilePolicyOverrides(policy, targetSubdir, requirements)
-	var findings []reviewFinding
+func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head string, requirements []exactFileRequirement, overrides map[string]string) ([]exactFileMismatch, exactFileReviewScope, error) {
+	var findings []exactFileMismatch
 	var overridden bool
 	for _, requirement := range requirements {
 		name, expected := requirement.name, requirement.expected
@@ -262,7 +273,10 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 			return nil, exactFileReviewUnchanged, err
 		}
 		if !matches {
-			findings = append(findings, reviewFinding{Severity: "High", Path: name, Line: 1, Title: title})
+			findings = append(findings, exactFileMismatch{
+				finding:  reviewFinding{Severity: "High", Path: name, Line: 1, Title: title},
+				expected: expected,
+			})
 		}
 	}
 	// Older journals may reflect only the first directive or the original
@@ -275,6 +289,132 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 	default:
 		return nil, exactFileReviewUnchanged, nil
 	}
+}
+
+var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
+var escapedHexBytes = regexp.MustCompile(`(?i)(?:\\x[0-9a-f]{2})+`)
+var decimalByteList = regexp.MustCompile(
+	`\[\]byte\{[[:space:]]*[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*,?[[:space:]]*\}|` +
+		`\b[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)+\b|\[[0-9]+(?:[[:space:]]+[0-9]+)*\]`,
+)
+
+type exactFileRedactor struct {
+	spellings *strings.Replacer
+	decimal   map[string]bool
+}
+
+func (r *exactFileRedactor) Replace(text string) string {
+	text = escapedHexBytes.ReplaceAllStringFunc(text, func(escaped string) string {
+		hex := strings.ReplaceAll(strings.ToLower(escaped), `\x`, "")
+		if r.spellings.Replace(hex) != hex {
+			return "[exact-file value]"
+		}
+		return escaped
+	})
+	text = commaSeparatedHexBytes.ReplaceAllStringFunc(text, func(list string) string {
+		// Normalize byte lists to the same form as the space-separated hex dump.
+		normalized := strings.ToLower(normalizeReviewWhitespace(strings.ReplaceAll(list, ",", " ")))
+		if r.spellings.Replace(normalized) != normalized {
+			return normalized
+		}
+		return list
+	})
+	// Compare full decimal lists so ordinary line numbers remain readable.
+	text = decimalByteList.ReplaceAllStringFunc(text, func(list string) string {
+		listValues := strings.Trim(strings.TrimPrefix(list, "[]byte"), "[]{}")
+		normalized := normalizeReviewWhitespace(strings.ReplaceAll(listValues, ",", " "))
+		if r.decimal[normalized] {
+			return "[exact-file value]"
+		}
+		return list
+	})
+	return r.spellings.Replace(text)
+}
+
+func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overrides map[string]string) *exactFileRedactor {
+	var spellings []string
+	decimal := make(map[string]bool)
+	addByteSpellings := func(value string) {
+		prefixedUpper := fmt.Sprintf("%# X", value)
+		compactPrefixedUpper := fmt.Sprintf("%#X", value)
+		spellings = append(spellings, fmt.Sprintf("% x", value),
+			fmt.Sprintf("% X", value), fmt.Sprintf("%x", value), fmt.Sprintf("%X", value),
+			fmt.Sprintf("%# x", value), prefixedUpper, strings.ReplaceAll(prefixedUpper, "0X", "0x"),
+			fmt.Sprintf("%#x", value), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
+		list := fmt.Sprint([]byte(value))
+		decimal[list[1:len(list)-1]] = true
+		if value != "" {
+			for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+				spellings = append(spellings, encoding.EncodeToString([]byte(value)))
+			}
+		}
+	}
+	add := func(expected string) {
+		literal := strings.TrimSuffix(strings.TrimSuffix(expected, "\n"), "\r")
+		quoted := strconv.Quote(expected)
+		spellings = append(spellings, quoted)
+		addByteSpellings(expected)
+		if literal != "" && literal != expected {
+			addByteSpellings(literal)
+		}
+		// Bare whitespace also appears in ordinary review prose.
+		if strings.TrimSpace(literal) != "" {
+			spellings = append(spellings, strconv.Quote(literal), quoted[1:len(quoted)-1], literal)
+		}
+	}
+	for _, requirement := range requirements {
+		add(requirement.expected)
+	}
+	for _, directive := range policy {
+		if !directive.deleted {
+			add(directive.expected)
+		}
+	}
+	for _, override := range overrides {
+		add(override)
+	}
+	if len(spellings) == 0 {
+		return nil
+	}
+	// Review formatting can collapse whitespace within a literal or hex dump.
+	for _, spelling := range spellings {
+		if normalized := normalizeReviewWhitespace(spelling); normalized != "" && normalized != spelling {
+			spellings = append(spellings, normalized)
+		}
+	}
+	// Match full byte representations before any shorter literal they contain.
+	slices.SortStableFunc(spellings, func(a, b string) int { return len(b) - len(a) })
+	var replacements []string
+	for _, spelling := range spellings {
+		replacements = append(replacements, spelling, "[exact-file value]")
+	}
+	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...), decimal: decimal}
+}
+
+func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, requirements []exactFileRequirement, overrides map[string]string) reviewOutcome {
+	redactText := func(value string) string { return redact.Replace(normalizeReviewWhitespace(value)) }
+	outcome.Summary = redactText(outcome.Summary)
+	outcome.Positives = slices.Clone(outcome.Positives)
+	for i, positive := range outcome.Positives {
+		outcome.Positives[i] = redactText(positive)
+	}
+	outcome.Findings = slices.Clone(outcome.Findings)
+	for i := range outcome.Findings {
+		finding := &outcome.Findings[i]
+		name := path.Clean(strings.TrimSpace(finding.Path))
+		_, overridden := overrides[name]
+		if overridden || slices.ContainsFunc(requirements, func(requirement exactFileRequirement) bool {
+			return requirement.name == name
+		}) {
+			// Exact-file finding titles can express bytes in arbitrary formats.
+			// The original title stays available to the repair agent.
+			finding.Title = "Check the file against the exact content requirement, including its line ending"
+		} else {
+			finding.Title = redactText(finding.Title)
+		}
+		finding.Severity = redactText(finding.Severity)
+	}
+	return outcome
 }
 
 func (h Harness) exactFileMatches(ctx context.Context, repo repoWorkspace, head, name, expected string) (bool, error) {

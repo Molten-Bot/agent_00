@@ -74,6 +74,8 @@ func (h Harness) prepareDraftReviewPatch(ctx context.Context, repo repoWorkspace
 	cmd := reviewDiffPatchCommand(repo.Dir, base, head)
 	cmd.Args = append(cmd.Args, "--no-textconv", "--binary", "--no-color")
 	cmd.StdoutWriter = writer
+	cmd.OmitOutputLogs = repo.PrivateReviewOutput
+	cmd.OmitFailureDetails = repo.PrivateReviewOutput
 	_, err = h.runCommand(ctx, "review", cmd)
 	closeErr := f.Close()
 	if writer.exceeded {

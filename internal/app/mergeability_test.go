@@ -215,7 +215,7 @@ func testPublishedChecksRepairConflictWhilePending(t *testing.T, conflictOnFirst
 	}
 
 	const url = "https://github.com/example/repo/pull/42"
-	repo := repoWorkspace{Dir: checkout, RelDir: "repo", Branch: "feature", BaseBranch: "main", PRURL: url, RequireExistingPR: true}
+	repo := repoWorkspace{Dir: checkout, RelDir: "repo", Branch: "feature", BaseBranch: "main", PRURL: url, RequireExistingPR: true, ResumeWorkflowPR: true}
 	admitted := true
 	var checks, repairs, sleeps, repairSteps int
 	var logs []string
@@ -256,6 +256,9 @@ func testPublishedChecksRepairConflictWhilePending(t *testing.T, conflictOnFirst
 			if checks != 1 || sleeps != wantSleeps {
 				t.Fatalf("repair did not replace pending checks: checks=%d sleeps=%d", checks, sleeps)
 			}
+			if !cmd.OmitOutputLogs || !cmd.OmitFailureDetails {
+				t.Error("conflict resolution before review must protect exact-file output")
+			}
 			writeFixture(checkout, "base edit and feature edit")
 			return execx.Result{Stdout: conflictResolutionConfirmation}, nil
 		default:
@@ -282,7 +285,10 @@ func testPublishedChecksRepairConflictWhilePending(t *testing.T, conflictOnFirst
 		advanceBase()
 		return nil
 	}
-	cfg, runtime := config.Config{}, agentruntime.Default()
+	cfg := config.Config{Workflow: &config.WorkflowRunConfig{
+		OriginalInputPrompt: "Write fixture.txt with exactly `base edit and feature edit` and LF.",
+	}}
+	runtime := agentruntime.Default()
 	if code, stage, err := h.checkPublishedPullRequest(ctx, cfg, &repo, runtime, checkout, codexRunOptions{}, "", "", "repo", "codex", false); err != nil || code != ExitSuccess {
 		t.Fatalf("checks failed at %s with code %d: %v", stage, code, err)
 	}

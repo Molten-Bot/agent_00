@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3464,13 +3465,17 @@ func TestRunFailedChecksTriggersCodexRemediation(t *testing.T) {
 	t.Parallel()
 
 	cfg := sampleConfig()
+	const originalPrompt = "Create literal.txt containing exactly PRIVATE_FIXTURE and a newline."
+	const remediationEcho = "CI remediation prompt echo: "
+	cfg.Prompt = originalPrompt + config.InputWorkflowInstructionsSeparator + "Keep the change focused."
+	cfg.Workflow = &config.WorkflowRunConfig{ID: "json-workflow", EventID: "json-submit", OriginalInputPrompt: originalPrompt}
 	now := time.Date(2026, 4, 2, 15, 4, 5, 0, time.UTC)
 	guid := "abcdef123456"
 	runDir := testRunDir(guid)
 	agentsPath := filepath.Join(runDir, "AGENTS.md")
 	repoDir := filepath.Join(runDir, "repo")
 	targetDir := filepath.Join(repoDir, cfg.TargetSubdir)
-	branch := "agent00-build-api"
+	branch := slug.BranchName(cfg.Prompt, now, guid)
 	prURL := "https://github.com/acme/repo/pull/42"
 
 	checkSummary := "X unit-tests failing"
@@ -3489,7 +3494,8 @@ func TestRunFailedChecksTriggersCodexRemediation(t *testing.T) {
 		{cmd: pushCommand(repoDir, branch)},
 		{cmd: prCreateCommand(repoDir, cfg, branch), res: execx.Result{Stdout: prURL + "\n"}},
 		{cmd: prChecksCommand(repoDir, prURL), res: execx.Result{Stdout: checkSummary + "\n"}, err: errors.New("checks failed")},
-		{cmd: codexCommand(targetDir, remediationPrompt(withAgentsPrompt(cfg.Prompt, agentsPath), prURL, checkSummary, 1, false))},
+		{cmd: codexCommand(targetDir, remediationPrompt(withAgentsPrompt(cfg.Prompt, agentsPath), prURL, checkSummary, 1, false)),
+			res: execx.Result{Stderr: remediationEcho + originalPrompt + "\n"}},
 		{cmd: statusCommand(repoDir), res: execx.Result{Stdout: " M file.go\n"}},
 		{cmd: addCommand(repoDir)},
 		{cmd: commitCommand(repoDir, remediationCommitMessage(cfg.CommitMessage, 1))},
@@ -3503,7 +3509,13 @@ func TestRunFailedChecksTriggersCodexRemediation(t *testing.T) {
 	h.Workspace = testWorkspaceManager(guid)
 	h.TargetDirOK = func(path string) bool { return path == targetDir }
 	h.Logf = func(format string, args ...any) {
-		logs = append(logs, fmt.Sprintf(format, args...))
+		line := fmt.Sprintf(format, args...)
+		_, encoded, _ := strings.Cut(line, " b64=")
+		decoded, _ := base64.StdEncoding.DecodeString(encoded)
+		if strings.Contains(line, remediationEcho) || strings.Contains(string(decoded), remediationEcho) {
+			t.Error("fresh JSON workflow leaked the remediation prompt into activity logs")
+		}
+		logs = append(logs, line)
 	}
 
 	res := h.Run(context.Background(), cfg)
@@ -9933,6 +9945,7 @@ func TestFinalReviewFixPromptRequiresMeasuredQualityTargets(t *testing.T) {
 		"",
 		repoWorkspace{PRURL: "https://example.test/org/repo/pull/1", Branch: "agent00-coverage"},
 		[]reviewFinding{{Severity: "high", Path: "apps/ube/vitest.config.ts", Line: 29, Title: "90% threshold is unsupported by current coverage"}},
+		nil,
 		1,
 		6,
 	)

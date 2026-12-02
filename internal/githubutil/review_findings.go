@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-var nativeReviewMarker = regexp.MustCompile(`^<!-- agent00-review [0-9a-f]{64} -->\n`)
+var nativeReviewMarker = regexp.MustCompile(`^<!-- agent00-review ([0-9a-f]{64}) -->\n`)
 
 // NativeReviewFinding identifies an original inline finding. GitHub keeps this
 // identity and its reviewed commit even after the checkout and activation end.
@@ -20,6 +20,7 @@ type NativeReviewFinding struct {
 	Path      string `json:"path"`
 	Line      int    `json:"originalLine"`
 	Body      string `json:"finding"`
+	ReviewKey string `json:"-"`
 }
 
 func (f NativeReviewFinding) Fingerprint() string {
@@ -33,14 +34,15 @@ func (t reviewThread) nativeFinding() (NativeReviewFinding, bool) {
 	}
 	c := t.Comments.Nodes[0]
 	r := c.Review
+	marker := nativeReviewMarker.FindStringSubmatch(r.Body)
 	if !c.ViewerDidAuthor || !r.ViewerDidAuthor || r.State != "COMMENTED" || r.SubmittedAt == "" ||
-		!nativeReviewMarker.MatchString(r.Body) || c.ID == "" || r.ID == "" || r.Commit.OID == "" ||
+		marker == nil || c.ID == "" || r.ID == "" || r.Commit.OID == "" ||
 		c.Path == "" || c.OriginalLine <= 0 || strings.TrimSpace(c.Body) == "" {
 		return NativeReviewFinding{}, false
 	}
 	return NativeReviewFinding{
 		ReviewID: r.ID, CommentID: c.ID, Head: r.Commit.OID,
-		Path: c.Path, Line: c.OriginalLine, Body: c.Body,
+		Path: c.Path, Line: c.OriginalLine, Body: c.Body, ReviewKey: marker[1],
 	}, true
 }
 

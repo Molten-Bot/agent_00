@@ -1,11 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,6 +48,40 @@ type inlineReviewFinding struct {
 	Line int    `json:"line"`
 	Side string `json:"side"`
 	Body string `json:"body"`
+
+	originalBody string
+}
+
+type localReviewFinding struct {
+	Published inlineReviewFinding
+	Original  string
+}
+
+type reviewWriteIntent struct {
+	githubutil.ReviewReceipt
+	OriginalFindings []reviewFinding `json:"originalFindings,omitempty"`
+}
+
+func reviewWriteIntentPath(runDir, key string) string {
+	return filepath.Join(runDir, "review-"+key+".pending.json")
+}
+
+// The private intent survives submission so repairs can reuse the original
+// findings even when a rerun's verdict differs from the submitted receipt.
+func savedReviewRepairFindings(runDir string, receipt githubutil.ReviewReceipt, review *preparedReviewContext) ([]reviewFinding, error) {
+	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
+	data, err := os.ReadFile(reviewWriteIntentPath(runDir, key))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var intent reviewWriteIntent
+	if json.Unmarshal(data, &intent) != nil || intent.Marker != receipt.Marker || !bytes.Equal(intent.Result, receipt.Result) {
+		return nil, fmt.Errorf("invalid review write intent for submitted receipt")
+	}
+	return intent.OriginalFindings, nil
 }
 
 var reviewHunkHeader = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@`)
@@ -120,7 +156,7 @@ func (h Harness) publishSubmittedReview(
 	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
 	receipt.Policy.CheckAppID = appID
 	receipt.Marker = "<!-- agent00-review " + key + " -->"
-	journal := filepath.Join(runDir, "review-"+key+".pending.json")
+	journal := reviewWriteIntentPath(runDir, key)
 	final := filepath.Join(runDir, "review-"+key+".receipt.json")
 	gh := h.reviewGH(repo.Dir, review.GitHubTokenEnvSanitized)
 	if saved, err := os.ReadFile(final); err == nil {
@@ -134,7 +170,7 @@ func (h Harness) publishSubmittedReview(
 	file, err := os.OpenFile(journal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	created := err == nil
 	if created {
-		err = json.NewEncoder(file).Encode(receipt)
+		err = json.NewEncoder(file).Encode(reviewWriteIntent{ReviewReceipt: receipt, OriginalFindings: review.OriginalFindings})
 		if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
 			return receipt, fmt.Errorf("save review write intent: %w", err)
 		}
@@ -150,6 +186,24 @@ func (h Harness) publishSubmittedReview(
 	var submitted githubutil.SubmittedReview
 	var writeErr error
 	if created {
+		var localFindings []localReviewFinding
+		var redacted bool
+		for i, comment := range inline {
+			if comment.originalBody != "" && comment.originalBody != comment.Body {
+				// The review marker scopes this ordinal to one submitted review.
+				// Distinct findings can have identical text after redaction.
+				comment.Body += fmt.Sprintf("\n\n<!-- agent00-finding %d -->", i+1)
+				inline[i].Body = comment.Body
+				redacted = true
+			}
+			localFindings = append(localFindings, localReviewFinding{Published: comment, Original: comment.originalBody})
+		}
+		if redacted {
+			path := filepath.Join(runDir, "review-"+key+".findings.json")
+			if err := saveReviewJournal(path, localFindings); err != nil {
+				return receipt, fmt.Errorf("save local review findings: %w", errors.Join(err, os.Remove(journal)))
+			}
+		}
 		if reviewOutcomeAllowsAutoMerge(outcome) {
 			body = githubutil.CleanReviewVerdict + "\nNo material issues found."
 			if positives := normalizeReviewCommentPoints(outcome.Positives, 3); len(positives) > 0 {
@@ -435,6 +489,40 @@ func (h Harness) priorReviewFindings(ctx context.Context, repo repoWorkspace, re
 	}
 	review.Findings = findings
 	return nil
+}
+
+// Keep the GitHub bodies in the review context for receipt fingerprints.
+// Restore local text only in the copy sent to the confirmation reviewer.
+func localReviewFindings(runDir string, findings map[string]githubutil.NativeReviewFinding) map[string]githubutil.NativeReviewFinding {
+	local := maps.Clone(findings)
+	evidence := map[string][]localReviewFinding{}
+	for id, finding := range findings {
+		comments, loaded := evidence[finding.ReviewKey]
+		if !loaded {
+			if data, err := os.ReadFile(filepath.Join(runDir, "review-"+finding.ReviewKey+".findings.json")); err == nil {
+				if json.Unmarshal(data, &comments) != nil {
+					comments = nil
+				}
+			}
+			evidence[finding.ReviewKey] = comments
+		}
+		var original string
+		for _, comment := range comments {
+			if public := comment.Published; public.Path == finding.Path && public.Line == finding.Line && public.Body == finding.Body {
+				if original != "" && original != comment.Original {
+					// Older journals did not distinguish identical redacted comments.
+					original = ""
+					break
+				}
+				original = comment.Original
+			}
+		}
+		if original != "" {
+			finding.Body = original
+			local[id] = finding
+		}
+	}
+	return local
 }
 
 func withFindingVerification(prompt string, findings map[string]githubutil.NativeReviewFinding) string {

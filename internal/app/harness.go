@@ -218,6 +218,7 @@ type repoWorkspace struct {
 	PendingReviewGate           *githubutil.PendingReviewGate
 	ReviewRequired              bool
 	ReviewSanitize              bool
+	PrivateReviewOutput         bool
 	PRVerification              string
 	PRVerificationPassed        bool
 }
@@ -233,6 +234,8 @@ type agentInvocationLogMetadata struct {
 	RepoDir string
 	Target  string
 	elapsed *time.Duration
+
+	privateOutput bool
 }
 
 // Harness executes the clone -> codex -> PR workflow.
@@ -1535,6 +1538,9 @@ func (h Harness) checkPublishedPullRequest(
 		return ExitSuccess, "", nil
 	}
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
+	// Checks may invoke remediation with the original prompt before review runs.
+	requirements, directives := exactFileReviewDirectives(cfg)
+	repo.PrivateReviewOutput = exactFileReviewRedactor(requirements, directives, nil) != nil
 	previousChecks := repo.ReviewChecks
 	repo.ReviewChecks = reviewCheckTiming{}
 	preserveIssueTitle := cfg.GitHubIssue != nil
@@ -2036,6 +2042,7 @@ checkHeadAttempt:
 			preserveIssueTitle,
 		)
 		remediationInvocation := newAgentInvocationLogMetadata(runtime, "remediation", attempt+1, repo.RelDir, repo.RelDir, codexTargetLabel)
+		remediationInvocation.privateOutput = repo.PrivateReviewOutput
 		h.logf(
 			"stage=%s status=start target=%s mode=remediation attempt=%d repo=%s repo_dir=%s%s",
 			agentStage,
@@ -2406,6 +2413,7 @@ func (h Harness) resolveBaseSyncConflictWithAgent(
 		mergeRes,
 	)
 	invocation := newAgentInvocationLogMetadata(runtime, "base_sync_conflict", attempt, repo.RelDir, repo.RelDir, codexTargetLabel)
+	invocation.privateOutput = repo.PrivateReviewOutput
 	h.logf(
 		"stage=%s status=start target=%s mode=base_sync_conflict attempt=%d repo=%s repo_dir=%s%s",
 		agentStage,
@@ -2418,7 +2426,7 @@ func (h Harness) resolveBaseSyncConflictWithAgent(
 	agentRes, agentErr := h.runCodexCapture(ctx, runtime, codexDir, prompt, codexOpts, agentsPath, responseMode, invocation)
 	resolutionConfirmed := conflictResolutionConfirmed(agentRes)
 	if agentErr != nil {
-		if !isReadOnlyGitIndexFailure(agentErr) {
+		if !isReadOnlyGitIndexFailure(agentErr, agentRes) {
 			return ExitCodex, agentStage, agentErr
 		}
 		h.logf(
@@ -2509,6 +2517,7 @@ func (h Harness) resolveRemoteBranchSyncConflictWithAgent(
 		mergeRes,
 	)
 	invocation := newAgentInvocationLogMetadata(runtime, "remote_branch_sync_conflict", attempt, repo.RelDir, repo.RelDir, codexTargetLabel)
+	invocation.privateOutput = repo.PrivateReviewOutput
 	h.logf(
 		"stage=%s status=start target=%s mode=remote_branch_sync_conflict attempt=%d repo=%s repo_dir=%s%s",
 		agentStage,
@@ -2521,7 +2530,7 @@ func (h Harness) resolveRemoteBranchSyncConflictWithAgent(
 	agentRes, agentErr := h.runCodexCapture(ctx, runtime, codexDir, prompt, codexOpts, agentsPath, responseMode, invocation)
 	resolutionConfirmed := conflictResolutionConfirmed(agentRes)
 	if agentErr != nil {
-		if !isReadOnlyGitIndexFailure(agentErr) {
+		if !isReadOnlyGitIndexFailure(agentErr, agentRes) {
 			return ExitCodex, agentStage, agentErr
 		}
 		h.logf(
@@ -2589,8 +2598,14 @@ func (h Harness) stageHarnessManagedConflictResolution(
 	syncKind string,
 	resolutionConfirmed bool,
 ) (execx.Result, bool, bool, error) {
-	checkRes, checkErr := h.runCommand(ctx, "git", conflictResolutionCheckCommand(repo.Dir))
+	cmd := conflictResolutionCheckCommand(repo.Dir)
+	cmd.OmitOutputLogs = repo.PrivateReviewOutput
+	cmd.OmitFailureDetails = repo.PrivateReviewOutput
+	checkRes, checkErr := h.runCommand(ctx, "git", cmd)
 	if checkErr != nil {
+		if repo.PrivateReviewOutput {
+			checkRes = execx.Result{}
+		}
 		return execx.Result{}, false, false, commandErrorWithDetails(
 			fmt.Sprintf("validate %s branch conflict resolution for repo %s", syncKind, repo.URL),
 			checkErr,
@@ -2643,8 +2658,14 @@ func (h Harness) stageHarnessManagedConflictResolution(
 }
 
 func (h Harness) validateStagedConflictResolution(ctx context.Context, repo *repoWorkspace, syncKind string) error {
-	checkRes, checkErr := h.runCommand(ctx, "git", stagedConflictResolutionCheckCommand(repo.Dir))
+	cmd := stagedConflictResolutionCheckCommand(repo.Dir)
+	cmd.OmitOutputLogs = repo.PrivateReviewOutput
+	cmd.OmitFailureDetails = repo.PrivateReviewOutput
+	checkRes, checkErr := h.runCommand(ctx, "git", cmd)
 	if checkErr != nil {
+		if repo.PrivateReviewOutput {
+			checkRes = execx.Result{}
+		}
 		return commandErrorWithDetails(
 			fmt.Sprintf("validate staged %s branch conflict resolution for repo %s", syncKind, repo.URL),
 			checkErr,
@@ -4977,6 +4998,10 @@ func (h Harness) runFinalReviewCycle(
 	if cfg.Workflow != nil {
 		reviewAgent = cfg.Workflow.ReviewAgent
 	}
+	exactRequirements, exactPolicy := exactFileReviewDirectives(cfg)
+	exactOverrides := exactFilePolicyOverrides(exactPolicy, exactRequirements)
+	exactFileRedactor := exactFileReviewRedactor(exactRequirements, exactPolicy, exactOverrides)
+	repo.PrivateReviewOutput = exactFileRedactor != nil
 	reviewHarness := h
 	focusedReview := capturedReviewPolicy(cfg, h.FinalReviewPasses).Complexity == "easy"
 	reviewHarness.focusedReview = focusedReview
@@ -5081,9 +5106,9 @@ func (h Harness) runFinalReviewCycle(
 				return ExitPR, "review", err
 			}
 		}
-		var exactFindings []reviewFinding
+		var exactFindings []exactFileMismatch
 		if !multiRepo {
-			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), reviewAgent.Instructions, cfg.TargetSubdir)
+			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactRequirements, exactOverrides)
 			if err != nil {
 				return ExitGit, "review", err
 			}
@@ -5106,7 +5131,12 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
-		reviewPrompt = withFindingVerification(reviewPrompt, reviewContext.Findings)
+		threadFindings := reviewContext.Findings
+		if exactFileRedactor != nil {
+			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates."
+			threadFindings = localReviewFindings(filepath.Dir(repo.Dir), threadFindings)
+		}
+		reviewPrompt = withFindingVerification(reviewPrompt, threadFindings)
 		reviewPrompt, err = withReviewSkillPrompt(reviewPrompt)
 		if err != nil {
 			return ExitConfig, "review", err
@@ -5125,6 +5155,7 @@ func (h Harness) runFinalReviewCycle(
 			reviewHarness.resolveTaskModel = h.lazyTaskModel(runtime, repo.Dir, reviewOpts, reviewAgent.Complexity, "review", "resolve_review_model")
 		}
 		invocation := newAgentInvocationLogMetadata(runtime, "review", pass, repo.RelDir, repo.RelDir, repo.RelDir)
+		invocation.privateOutput = exactFileRedactor != nil
 		reviewRes, err := reviewHarness.runCodexCapture(
 			reviewCtx,
 			runtime,
@@ -5173,7 +5204,14 @@ func (h Harness) runFinalReviewCycle(
 				repo.PRURL,
 			)
 		}
-		if err := validateReviewOutcome(outcome, len(exactFindings) > 0); err != nil {
+		validationOutcome := outcome
+		if exactFileRedactor != nil {
+			validationOutcome.Summary = exactFileRedactor.Replace(normalizeReviewWhitespace(outcome.Summary))
+		}
+		if err := validateReviewOutcome(validationOutcome, len(exactFindings) > 0); err != nil {
+			if exactFileRedactor != nil && !errors.Is(err, ErrReviewPending) {
+				return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %s", pass, exactFileRedactor.Replace(err.Error()))
+			}
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
 		}
 		if len(exactFindings) > 0 {
@@ -5182,7 +5220,11 @@ func (h Harness) runFinalReviewCycle(
 			}
 			outcome.Status = "findings"
 			outcome.MergeReady = false
-			outcome.Findings = append(exactFindings, outcome.Findings...)
+			findings := make([]reviewFinding, 0, len(exactFindings)+len(outcome.Findings))
+			for _, mismatch := range exactFindings {
+				findings = append(findings, mismatch.finding)
+			}
+			outcome.Findings = append(findings, outcome.Findings...)
 		}
 
 		if pass > 1 {
@@ -5190,15 +5232,31 @@ func (h Harness) runFinalReviewCycle(
 				return ExitPR, "review", err
 			}
 		}
-		commentBody := finalReviewCommentBody(outcome, pass, passLabelTotal)
-		inline := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
-		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, filepath.Dir(repo.Dir), pass, h.FinalReviewPasses, outcome, commentBody, inline)
+		publishedOutcome := outcome
+		if exactFileRedactor != nil {
+			publishedOutcome = redactExactFileReview(outcome, exactFileRedactor, exactRequirements, exactOverrides)
+		}
+		publishedOutcome.Positives = normalizeReviewCommentPoints(publishedOutcome.Positives, 3)
+		commentBody := finalReviewCommentBody(publishedOutcome, pass, passLabelTotal, exactFileRedactor)
+		inline := inlineReviewFindings(reviewContext.Diff, publishedOutcome.Findings)
+		if exactFileRedactor != nil {
+			originalInline := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
+			for i := range inline {
+				inline[i].Body = exactFileRedactor.Replace(inline[i].Body)
+				inline[i].originalBody = originalInline[i].Body
+			}
+		}
+		if exactFileRedactor != nil {
+			reviewContext.OriginalFindings = outcome.Findings
+		}
+		runDir := filepath.Dir(repo.Dir)
+		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, runDir, pass, h.FinalReviewPasses, publishedOutcome, commentBody, inline)
 		if err != nil {
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, fmt.Errorf("publish review pass %d: %w", pass, err))
 		}
 		// On reconciliation, the already-submitted verdict drives the cycle.
-		outcome = reviewOutcome{}
-		if err := json.Unmarshal(receipt.Result, &outcome); err != nil {
+		var submittedOutcome reviewOutcome
+		if err := json.Unmarshal(receipt.Result, &submittedOutcome); err != nil {
 			return ExitPR, "review", fmt.Errorf("decode saved review result: %w", err)
 		}
 		if receipt.Clean() {
@@ -5212,12 +5270,12 @@ func (h Harness) runFinalReviewCycle(
 			reviewMode,
 			pass,
 			passLabelTotal,
-			len(outcome.Findings),
+			len(submittedOutcome.Findings),
 			repo.URL,
 			repo.RelDir,
 			repo.PRURL,
 		)
-		if len(outcome.Findings) == 0 {
+		if len(submittedOutcome.Findings) == 0 {
 			return ExitSuccess, "", nil
 		}
 		if pass > h.FinalReviewPasses {
@@ -5240,13 +5298,27 @@ func (h Harness) runFinalReviewCycle(
 			return ExitGit, "git", err
 		}
 		fixInstructions := ""
-		if slices.ContainsFunc(exactFindings, func(finding reviewFinding) bool {
-			return finding.Title == exactFilePolicyFindingTitle
+		if slices.ContainsFunc(exactFindings, func(mismatch exactFileMismatch) bool {
+			return mismatch.finding.Title == exactFilePolicyFindingTitle
 		}) {
 			fixInstructions = reviewAgent.Instructions
 		}
-		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, outcome.Findings, pass, h.FinalReviewPasses)
+		fixFindings := submittedOutcome.Findings
+		if repo.PrivateReviewOutput {
+			original, err := savedReviewRepairFindings(runDir, receipt, reviewContext)
+			if err != nil {
+				return ExitPR, "review", fmt.Errorf("load original review findings: %w", err)
+			}
+			if original != nil {
+				fixFindings = original
+			} else if slices.Equal(submittedOutcome.Findings, publishedOutcome.Findings) {
+				// Older write intents did not store original findings.
+				fixFindings = outcome.Findings
+			}
+		}
+		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, fixFindings, exactFindings, pass, h.FinalReviewPasses)
 		fixInvocation := newAgentInvocationLogMetadata(runtime, "review_fix", pass, repo.RelDir, repo.RelDir, repo.RelDir)
+		fixInvocation.privateOutput = exactFileRedactor != nil
 		if _, err := h.runCodexCapture(
 			ctx,
 			runtime,
@@ -5276,7 +5348,10 @@ func (h Harness) runFinalReviewCycle(
 		}
 		hasRealFixDiff := hasTrackedWorktreeChanges(fixStatus.Stdout)
 		if fixHeadAfter != fixHeadBefore {
-			fixDiff, diffErr := h.runCommand(ctx, "git", reviewFixDiffCommand(repo.Dir, fixHeadBefore))
+			cmd := reviewFixDiffCommand(repo.Dir, fixHeadBefore)
+			cmd.OmitOutputLogs = repo.PrivateReviewOutput
+			cmd.OmitFailureDetails = repo.PrivateReviewOutput
+			fixDiff, diffErr := h.runCommand(ctx, "git", cmd)
 			if diffErr != nil {
 				return ExitGit, "git", fmt.Errorf("verify review fix diff for pass %d: %w", pass, diffErr)
 			}
@@ -5460,12 +5535,16 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 	))
 }
 
-func finalReviewCommentBody(outcome reviewOutcome, pass, total int) string {
+func finalReviewCommentBody(outcome reviewOutcome, pass, total int, redact *exactFileRedactor) string {
 	marker := fmt.Sprintf("<!-- agent00-review-cycle pass=%d total=%d -->", pass, total)
-	return truncateReviewCommentBody(marker + "\n" + conciseReviewCommentBody(outcome))
+	body := conciseReviewCommentBody(outcome)
+	if redact != nil {
+		body = redact.Replace(body)
+	}
+	return truncateReviewCommentBody(marker + "\n" + body)
 }
 
-func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWorkspace, findings []reviewFinding, pass, total int) string {
+func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWorkspace, findings []reviewFinding, exactFindings []exactFileMismatch, pass, total int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Automated review repair pass %d/%d.\n\n", pass, total)
 	b.WriteString("The isolated findings below are the complete repair input. Resolve them with the smallest coherent worktree diff. The findings take precedence over the original task prompt where they conflict. Preserve unrelated work. Do not collect or act on other PR comments or earlier pass findings.\n")
@@ -5485,6 +5564,12 @@ func finalReviewFixPrompt(originalPrompt, reviewInstructions string, repo repoWo
 	b.WriteString("\nIsolated findings from the current review pass:\n")
 	for i, finding := range findings {
 		b.WriteString(fmt.Sprintf("%d. %s\n", i+1, reviewFindingPoint(finding)))
+	}
+	if len(exactFindings) > 0 {
+		b.WriteString("\nWrite the exact bytes below to the corresponding repository-relative paths. The hex includes the required line ending.\n")
+		for _, mismatch := range exactFindings {
+			fmt.Fprintf(&b, "- %s expected bytes (hex): % x\n", mismatch.finding.Path, mismatch.expected)
+		}
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -5550,6 +5635,7 @@ type preparedReviewContext struct {
 	Diff                    string
 	DraftPatch              *draftReviewPatch
 	Findings                map[string]githubutil.NativeReviewFinding
+	OriginalFindings        []reviewFinding
 	ExactFileScope          exactFileReviewScope
 	GitHubTokenEnvSanitized bool
 }
@@ -5642,7 +5728,10 @@ func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, 
 		return nil, fmt.Errorf("summarize pull request diff: %w", err)
 	}
 	if draftPatch == nil {
-		diffPatchRes, err := h.runCommand(ctx, "review", reviewDiffPatchCommand(repo.Dir, baseRef, headRef))
+		cmd := reviewDiffPatchCommand(repo.Dir, baseRef, headRef)
+		cmd.OmitOutputLogs = repo.PrivateReviewOutput
+		cmd.OmitFailureDetails = repo.PrivateReviewOutput
+		diffPatchRes, err := h.runCommand(ctx, "review", cmd)
 		if err != nil {
 			return nil, fmt.Errorf("load pull request diff: %w", err)
 		}
@@ -5880,6 +5969,7 @@ func (h Harness) completeReviewRun(
 	if !ok {
 		return fmt.Errorf("review agent returned no valid structured outcome")
 	}
+	outcome.Positives = normalizeReviewCommentPoints(outcome.Positives, 3)
 	clean := reviewOutcomeAllowsAutoMerge(outcome)
 	if clean {
 		outcome.Status = "clean"
@@ -6215,12 +6305,16 @@ func reviewFindingPoint(finding reviewFinding) string {
 func cleanReviewCommentPoint(point string) string {
 	point = strings.TrimSpace(point)
 	point = strings.TrimLeft(point, "-* \t")
-	point = strings.Join(strings.Fields(point), " ")
+	point = normalizeReviewWhitespace(point)
 	const maxPointChars = 220
 	if len(point) <= maxPointChars {
 		return point
 	}
 	return strings.TrimSpace(point[:maxPointChars-3]) + "..."
+}
+
+func normalizeReviewWhitespace(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }
 
 const maxReviewCommentBodyChars = 60000
@@ -6269,7 +6363,6 @@ func parseReviewOutcomeJSON(raw string) (reviewOutcome, bool) {
 		return reviewOutcome{}, false
 	}
 	outcome.Status = strings.ToLower(strings.TrimSpace(outcome.Status))
-	outcome.Positives = normalizeReviewCommentPoints(outcome.Positives, 3)
 	return outcome, true
 }
 
@@ -6473,7 +6566,7 @@ func (h Harness) runCommandUnchecked(ctx context.Context, phase string, cmd exec
 		h.logf("event=command_finish phase=%s name=%s outcome=%s elapsed_ms=%d", phase, cmd.Name, status, time.Since(started).Milliseconds())
 	}()
 	onLine := func(stream, line string) {
-		if strings.TrimSpace(line) == "" {
+		if cmd.OmitOutputLogs || strings.TrimSpace(line) == "" {
 			return
 		}
 		h.logf("cmd phase=%s name=%s stream=%s b64=%s", phase, cmd.Name, stream, encodeLogLine(line))
@@ -7790,6 +7883,17 @@ func (h Harness) runCodexWithHeartbeat(
 	if err != nil {
 		return execx.Result{}, err
 	}
+	if invocation.privateOutput {
+		// Agent CLIs may echo the prompt or repeat its byte evidence in output.
+		cmd.OmitOutputLogs = true
+		cmd.OmitFailureDetails = true
+	}
+	diagnostic := func(detail string) string {
+		if invocation.privateOutput {
+			return "agent output withheld for exact-file review"
+		}
+		return detail
+	}
 
 	if session != nil {
 		cmd.Env = session.Environment(cmd.Env)
@@ -7875,16 +7979,16 @@ func (h Harness) runCodexWithHeartbeat(
 			if failed {
 				detail, fullDetail := codexFailureDetailWithErrorDetails(run.res, detail)
 				if _, handoff := draftHandoffRequest(run.res.Stdout); handoff || invocation.Mode == "pr_verification" {
-					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, detail)
+					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, diagnostic(detail))
 				}
 				if isImplementationTargetFailure(detail) {
-					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, detail)
+					return run.res, fmt.Errorf("%s reported failure: %s", agentStage, diagnostic(detail))
 				}
 				if isNonFatalValidationToolingFailure(fullDetail, run.res) {
 					h.logf(
 						"stage=%s status=warn action=validation_tooling_unavailable detail=%q%s",
 						agentStage,
-						detail,
+						diagnostic(detail),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil
@@ -7893,7 +7997,7 @@ func (h Harness) runCodexWithHeartbeat(
 					h.logf(
 						"stage=%s status=warn action=recovered_transient_registry_lookup detail=%q%s",
 						agentStage,
-						detail,
+						diagnostic(detail),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil
@@ -7902,12 +8006,12 @@ func (h Harness) runCodexWithHeartbeat(
 					h.logf(
 						"stage=%s status=warn action=remote_deployment_auth_unavailable detail=%q%s",
 						agentStage,
-						detail,
+						diagnostic(detail),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil
 				}
-				return run.res, fmt.Errorf("%s reported failure: %s", agentStage, detail)
+				return run.res, fmt.Errorf("%s reported failure: %s", agentStage, diagnostic(detail))
 			}
 			if run.err != nil {
 				if _, handoff := draftHandoffRequest(run.res.Stdout); handoff || invocation.Mode == "pr_verification" {
@@ -7920,7 +8024,7 @@ func (h Harness) runCodexWithHeartbeat(
 					h.logf(
 						"stage=%s status=warn action=validation_tooling_unavailable detail=%q%s",
 						agentStage,
-						strings.TrimSpace(strings.Join([]string{run.res.Stdout, run.res.Stderr}, "\n")),
+						diagnostic(strings.TrimSpace(strings.Join([]string{run.res.Stdout, run.res.Stderr}, "\n"))),
 						invocation.logFieldsSuffix(),
 					)
 					return run.res, nil
@@ -9960,13 +10064,19 @@ func addCommand(repoDir string) execx.Command {
 	return gitCommand(repoDir, "add", "-A")
 }
 
-func isReadOnlyGitIndexFailure(err error) bool {
+func isReadOnlyGitIndexFailure(err error, res execx.Result) bool {
 	if err == nil {
 		return false
 	}
 	detail := strings.ToLower(err.Error())
-	return strings.Contains(detail, "reported failure:") &&
-		strings.Contains(detail, "conflict contents resolved") &&
+	if !strings.Contains(detail, "reported failure:") {
+		return false
+	}
+	if failed, reported := codexReportedFailure(res); failed {
+		display, _ := codexFailureDetailWithErrorDetails(res, reported)
+		detail += "\n" + strings.ToLower(display)
+	}
+	return strings.Contains(detail, "conflict contents resolved") &&
 		strings.Contains(detail, "git index remains unmerged") &&
 		strings.Contains(detail, "git add") &&
 		strings.Contains(detail, "index.lock") &&

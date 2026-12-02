@@ -58,6 +58,7 @@ func (h Harness) verifyDraftHandoff(ctx context.Context, repo repoWorkspace, run
 	opts.Env = environWithoutKeys(opts.Env, "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
 		"GH_CONFIG_DIR", "GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK", reviewCheckTokenEnv)
 	invocation := newAgentInvocationLogMetadata(runtime, "pr_verification", 1, repo.RelDir, repo.RelDir, repo.RelDir)
+	invocation.privateOutput = repo.PrivateReviewOutput
 	result, err := h.runCodexWithHeartbeat(ctx, runtime, repo.Dir, prompt, opts, invocation.withRuntimeDefaults(runtime))
 	if err != nil {
 		return fmt.Errorf("verify draft pull request: %w", err)
@@ -70,6 +71,9 @@ func (h Harness) verifyDraftHandoff(ctx context.Context, repo repoWorkspace, run
 		return fmt.Errorf("draft verifier returned no valid structured evidence")
 	}
 	if outcome.Status != "passed" {
+		if invocation.privateOutput {
+			return fmt.Errorf("draft pull request verification did not pass: agent output withheld for exact-file review")
+		}
 		return fmt.Errorf("draft pull request verification did not pass: %s", truncateForPrompt(outcome.Evidence, maxErrorDetailChars))
 	}
 	_, err = repo.ReviewedPatch.verify(evidence.commits)

@@ -69,7 +69,8 @@ func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requirements := parseExactFileDirectives(tc.task, "")
-			if got := exactFilePolicyOverrides(tc.policy, "", requirements); !maps.Equal(got, tc.want) {
+			directives := parseExactFileRequirements(tc.policy, "", true)
+			if got := exactFilePolicyOverrides(directives, requirements); !maps.Equal(got, tc.want) {
 				t.Fatalf("overrides = %q, want %q", got, tc.want)
 			}
 		})

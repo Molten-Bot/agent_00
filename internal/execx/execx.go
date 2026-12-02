@@ -31,6 +31,8 @@ type Command struct {
 	// OmitFailureDetails keeps arguments and buffered output out of errors.
 	// The caller can extract a diagnostic after stripping sensitive output.
 	OmitFailureDetails bool
+	// OmitOutputLogs asks the caller to keep stdout and stderr out of activity logs.
+	OmitOutputLogs bool
 	// Started persists process identity before execution is acknowledged. A
 	// failure terminates the process group. Exited runs after Wait completes.
 	Started     func(int) error

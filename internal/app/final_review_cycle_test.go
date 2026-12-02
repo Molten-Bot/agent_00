@@ -35,6 +35,35 @@ type cleanReviewCycleRunner struct {
 	api              *reviewAPIStub
 }
 
+func TestPrivateReviewPatchWithoutDraftVerification(t *testing.T) {
+	t.Parallel()
+
+	const patch = "diff --git a/work.txt b/work.txt\n+private fixture\n"
+	h := New(sessionRunnerFunc(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		if slices.Contains(cmd.Args, "--unified=3") {
+			if !cmd.OmitOutputLogs || !cmd.OmitFailureDetails {
+				t.Error("review patch output and failure details must stay private")
+			}
+			return execx.Result{Stdout: patch}, nil
+		}
+		return execx.Result{}, nil
+	}))
+	h.Logf = func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "cmd phase=review ") {
+			t.Error("raw review patch entered activity logs")
+		}
+	}
+	repo := repoWorkspace{Dir: t.TempDir(), PrivateReviewOutput: true}
+	metadata := reviewPRMetadata{Number: 7, BaseRefName: "main", HeadRefOID: "repaired-head"}
+	review, err := h.prepareReviewEvidence(t.Context(), repo, config.ReviewConfig{}, metadata, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if review.Diff != patch || !strings.Contains(review.Prompt, patch) {
+		t.Fatal("reviewer lost the private patch")
+	}
+}
+
 func TestFinalReviewModeUsesConfiguredReviewCounts(t *testing.T) {
 	t.Parallel()
 
