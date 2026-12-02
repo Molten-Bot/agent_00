@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -60,6 +61,7 @@ type localReviewFinding struct {
 type reviewWriteIntent struct {
 	githubutil.ReviewReceipt
 	OriginalFindings []reviewFinding `json:"originalFindings,omitempty"`
+	StagedGuides     []string        `json:"stagedGuides,omitempty"`
 }
 
 func reviewWriteIntentPath(runDir, key string) string {
@@ -69,7 +71,7 @@ func reviewWriteIntentPath(runDir, key string) string {
 // The private intent survives submission so repairs can reuse the original
 // findings even when a rerun's verdict differs from the submitted receipt.
 func savedReviewRepairFindings(runDir string, receipt githubutil.ReviewReceipt, review *preparedReviewContext) ([]reviewFinding, error) {
-	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
+	key := review.journalKey(receipt)
 	data, err := os.ReadFile(reviewWriteIntentPath(runDir, key))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -82,6 +84,76 @@ func savedReviewRepairFindings(runDir string, receipt githubutil.ReviewReceipt, 
 		return nil, fmt.Errorf("invalid review write intent for submitted receipt")
 	}
 	return intent.OriginalFindings, nil
+}
+
+var temporaryReviewGuideName = regexp.MustCompile(`^\.agent00-agents-[0-9]+\.md$`)
+
+var legacyTemporaryGuideRemoval = regexp.MustCompile(`(?i)^(?:remove|delete|drop|exclude|omit)\b.*\b(?:temporary|untracked|staged|injected|harness[- ](?:created|generated))\b.*\b(?:guide|guidance|instructions?|agents)\b`)
+
+// Legacy write intents lack the injected paths. Require explicit removal of
+// temporary guidance in those verdicts, since a missing path alone can be a
+// legitimate finding. Check both the reviewed diff and head tree in either case.
+func (h Harness) savedGuideReview(ctx context.Context, repo repoWorkspace, review *preparedReviewContext, identity githubutil.ReviewReceipt, runDir string) (reviewWriteIntent, []string, error) {
+	var intent reviewWriteIntent
+	patch := review.DraftPatch
+	if patch == nil {
+		return intent, nil, nil
+	}
+	key := review.journalKey(identity)
+	data, err := os.ReadFile(reviewWriteIntentPath(runDir, key))
+	if errors.Is(err, os.ErrNotExist) {
+		return intent, nil, nil
+	}
+	if err != nil {
+		return intent, nil, err
+	}
+	if err := json.Unmarshal(data, &intent); err != nil {
+		return intent, nil, err
+	}
+	var saved reviewOutcome
+	if intent.Marker != "<!-- agent00-review "+key+" -->" ||
+		json.Unmarshal(intent.Result, &saved) != nil || saved.Status != "findings" || saved.MergeReady || len(saved.Findings) == 0 {
+		return intent, nil, nil
+	}
+	guides := intent.StagedGuides
+	for _, finding := range saved.Findings {
+		path := reviewFindingPath(repo.Dir, finding.Path)
+		if len(intent.StagedGuides) == 0 {
+			if !legacyTemporaryGuideRemoval.MatchString(strings.TrimSpace(finding.Title)) {
+				return intent, nil, nil
+			}
+			guides = append(guides, path)
+		} else if !slices.Contains(intent.StagedGuides, path) {
+			return intent, nil, nil
+		}
+	}
+	paths := make([]string, 0, len(guides))
+	for _, guide := range guides {
+		path, err := filepath.Rel(repo.Dir, guide)
+		if err != nil || !temporaryReviewGuideName.MatchString(path) {
+			return intent, nil, nil
+		}
+		if _, err := os.Lstat(guide); !errors.Is(err, os.ErrNotExist) {
+			return intent, nil, err
+		}
+		paths = append(paths, ":(literal)"+path)
+	}
+	diff := append([]string{"--no-replace-objects", "diff", "--name-only", "--no-renames", patch.commits.Base + "..." + patch.commits.Head, "--"}, paths...)
+	tree := append([]string{"--no-replace-objects", "ls-tree", "--full-tree", patch.commits.Head, "--"}, paths...)
+	for _, args := range [][]string{diff, tree} {
+		res, err := h.runCommand(ctx, "review", gitCommand(repo.Dir, args...))
+		if err != nil || res.Stdout != "" {
+			return intent, nil, err
+		}
+	}
+	return intent, guides, nil
+}
+
+func reviewReceiptForPass(cfg config.Config, repo repoWorkspace, review *preparedReviewContext, runDir string, pass, passes int) githubutil.ReviewReceipt {
+	return githubutil.ReviewReceipt{
+		PRURL: stringsx.FirstNonEmpty(review.Metadata.URL, repo.PRURL), Head: review.Metadata.HeadRefOID,
+		Run: filepath.Base(runDir), Pass: pass, Policy: capturedReviewPolicy(cfg, passes),
+	}
 }
 
 var reviewHunkHeader = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@`)
@@ -129,19 +201,14 @@ func (h Harness) publishSubmittedReview(
 	ctx context.Context, cfg config.Config, repo repoWorkspace, review *preparedReviewContext,
 	runDir string, pass, passes int, outcome reviewOutcome, body string, inline []inlineReviewFinding,
 ) (githubutil.ReviewReceipt, error) {
-	prURL := stringsx.FirstNonEmpty(review.Metadata.URL, repo.PRURL)
-	head := review.Metadata.HeadRefOID
+	receipt := reviewReceiptForPass(cfg, repo, review, runDir, pass, passes)
+	prURL, head := receipt.PRURL, receipt.Head
 	if githubutil.PullRequestRepository(prURL) == "" || head == "" {
 		return githubutil.ReviewReceipt{}, fmt.Errorf("missing pull request or reviewed head for review writeback")
 	}
-	policy := capturedReviewPolicy(cfg, passes)
 	appID, err := githubutil.RequiredReviewCheckApp(githubutil.PullRequestRepository(prURL))
 	if err != nil {
 		return githubutil.ReviewReceipt{}, err
-	}
-	receipt := githubutil.ReviewReceipt{
-		PRURL: prURL, Head: head, Run: filepath.Base(runDir), Pass: pass,
-		Policy: policy,
 	}
 	for _, id := range outcome.VerifiedThreadIDs {
 		finding, ok := review.Findings[id]
@@ -153,7 +220,7 @@ func (h Harness) publishSubmittedReview(
 		}
 	}
 	receipt.Result, _ = json.Marshal(outcome)
-	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
+	key := review.journalKey(receipt)
 	receipt.Policy.CheckAppID = appID
 	receipt.Marker = "<!-- agent00-review " + key + " -->"
 	journal := reviewWriteIntentPath(runDir, key)
@@ -170,7 +237,9 @@ func (h Harness) publishSubmittedReview(
 	file, err := os.OpenFile(journal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	created := err == nil
 	if created {
-		err = json.NewEncoder(file).Encode(reviewWriteIntent{ReviewReceipt: receipt, OriginalFindings: review.OriginalFindings})
+		err = json.NewEncoder(file).Encode(reviewWriteIntent{
+			ReviewReceipt: receipt, OriginalFindings: review.OriginalFindings, StagedGuides: review.StagedGuides,
+		})
 		if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
 			return receipt, fmt.Errorf("save review write intent: %w", err)
 		}
@@ -345,6 +414,18 @@ func reviewJournalKey(receipt githubutil.ReviewReceipt, patch *draftReviewPatch,
 	return fmt.Sprintf("%x", sha256.Sum256(encodedIdentity))
 }
 
+func guideReplacementReviewKey(key string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte("guide-replacement:"+key)))
+}
+
+func (review *preparedReviewContext) journalKey(receipt githubutil.ReviewReceipt) string {
+	key := reviewJournalKey(receipt, review.DraftPatch, review.ExactFileScope)
+	if review.ReplacesGuideReview {
+		return guideReplacementReviewKey(key)
+	}
+	return key
+}
+
 // A resumed verification can reuse a clean review on the same published head.
 // The review write journal is already tied to the retained issue workspace.
 func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.ReviewPolicy, maxPass int, patch *draftReviewPatch, exactFileScope exactFileReviewScope) (*githubutil.ReviewReceipt, error) {
@@ -366,7 +447,8 @@ func savedCleanReviewReceipt(runDir, prURL, head string, policy githubutil.Revie
 			continue
 		}
 		key := strings.TrimSuffix(strings.TrimPrefix(name, "review-"), ".receipt.json")
-		if key != reviewJournalKey(receipt, patch, exactFileScope) || receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
+		originalKey := reviewJournalKey(receipt, patch, exactFileScope)
+		if (key != originalKey && key != guideReplacementReviewKey(originalKey)) || receipt.Marker != "<!-- agent00-review "+key+" -->" || !receipt.Clean() ||
 			receipt.PRURL != prURL || receipt.Head != head || receipt.Run != filepath.Base(runDir) ||
 			receipt.Policy.Hash != policy.Hash || receipt.Policy.Complexity != policy.Complexity ||
 			receipt.Policy.FixPasses != policy.FixPasses || receipt.Pass < 1 || receipt.Pass > maxPass {

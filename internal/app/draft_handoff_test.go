@@ -221,6 +221,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		deliveryRefresh        string
 		mergedAtReview         string
 		repair                 bool
+		guideFinding           bool
+		savedGuideReceipt      bool
+		legacyGuideIntent      bool
+		missingGuideLookalike  bool
+		repeatGuideFinding     bool
 		policyRepair           bool
 		exactInitial           string
 		exactFinalBytes        string
@@ -294,6 +299,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
+			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "replace saved guide-only review repeated after restart", answer: localSuccess, change: true, delivery: true,
+			guideFinding: true, savedGuideReceipt: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "replace pre-upgrade guide-only review repeated after restart", answer: localSuccess, change: true, delivery: true,
+			guideFinding: true, savedGuideReceipt: true, legacyGuideIntent: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "preserve saved finding for a missing guide lookalike", answer: localSuccess, change: true, delivery: true,
+			guideFinding: true, savedGuideReceipt: true, legacyGuideIntent: true, missingGuideLookalike: true, wantExit: ExitCodex},
+		{name: "repeated temporary guide finding keeps draft gated", answer: localSuccess, change: true, delivery: true,
+			guideFinding: true, repeatGuideFinding: true, wantExit: ExitCodex},
 		{name: "deliver implementation worktree deletion", answer: "Draft handoff: " + draftHandoffStandard, change: true, deleteFile: true, delivery: true},
 		{name: "admit Easy review ahead of queued implementations", answer: localSuccess, change: true, delivery: true, reviewContention: true},
 		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
@@ -322,6 +337,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactLater: true, delivery: true},
 		{name: "repair exact bytes when reviewer inspection is blocked", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactReviewBlocked: true, delivery: true},
+		{name: "repair independently verified exact bytes when reviewer reports only the guide", answer: localSuccess, change: true,
+			repair: true, exactInitial: "wrong\n", guideFinding: true, delivery: true},
 		{name: "recover repaired head review from a mistyped Git range", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true, recoverReviewEvidence: true},
 		{name: "unavailable review evidence preserves fix budget", answer: localSuccess, change: true, repair: true,
@@ -501,6 +518,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			initialBase := base
 
 			api := &reviewAPIStub{t: t}
+			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
 			var publicationDraftWrites int
@@ -525,6 +543,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var conflictProbes, conflictRepairs int
 			var watchedHeads []string
 			var headBeforeRepair string
+			var guideFindingHead, reportedGuide string
+			var legacyGuidePosts int
+			const missingGuidePath = ".agent00-agents-123.md"
+			const missingGuideTitle = "Add the required missing file"
 			var merged, mergeChecksReady, refreshedDelivery bool
 			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
 				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" || (tc.exactInitial != "" && tc.repair)
@@ -668,6 +690,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
+					if reportedGuide != "" && strings.Contains(cmd.Stdin, "Remove temporary guide") {
+						t.Error("temporary guide finding leaked into GitHub review payload")
+					}
 					if tc.exactInitial != "" && (strings.Contains(cmd.Stdin, expectedHex) || strings.Contains(cmd.Stdin, prefixedHex)) {
 						t.Fatal("local byte evidence leaked into GitHub review payload")
 					}
@@ -873,8 +898,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatalf("CI remediation lost the failing check or draft URL")
 						}
 						return execx.Result{Stdout: "No fix available."}, nil
-					case tc.repair && strings.Contains(cmd.Stdin, "Automated review repair pass"):
+					case (tc.repair || tc.guideFinding) && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
+						if tc.missingGuideLookalike {
+							if !strings.Contains(cmd.Stdin, missingGuidePath) || !strings.Contains(cmd.Stdin, missingGuideTitle) {
+								t.Fatal("repair prompt lost the saved finding for the missing file")
+							}
+							return execx.Result{}, nil
+						}
+						if tc.guideFinding && !tc.repair {
+							return execx.Result{}, errors.New("repair must not run for a temporary guide finding")
+						}
 						wantFinding := exactFinding
 						if tc.exactPolicy != "" {
 							wantFinding = policyFinding
@@ -959,6 +993,71 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						wantRange := fmt.Sprintf("- Local merge-base diff range: %q", base+"..."+api.head)
 						if !strings.Contains(cmd.Stdin, `- Local base branch ref: "refs/remotes/origin/main"`) || !strings.Contains(cmd.Stdin, wantRange) {
 							t.Errorf("draft reviewer did not receive the fetched base ref and commit range %s", wantRange)
+						}
+						if tc.guideFinding {
+							guides, err := filepath.Glob(filepath.Join(cmd.Dir, ".agent00-agents-*.md"))
+							if err != nil || len(guides) != 1 || !strings.Contains(cmd.Stdin, "./"+filepath.Base(guides[0])) ||
+								!strings.Contains(cmd.Stdin, "outside the reviewed change") {
+								t.Errorf("review prompt must identify the staged guide as outside the reviewed change: guides=%v, err=%v", guides, err)
+							}
+							if reviewerRuns == 1 {
+								if len(guides) != 1 {
+									return execx.Result{}, errors.New("expected one staged guide during review")
+								}
+								guideFindingHead, reportedGuide = api.head, guides[0]
+								if got := git(remote, "diff", "--name-only", base, api.head); got != "work.txt" {
+									t.Fatalf("published diff lists %q, want only work.txt", got)
+								}
+							} else if !tc.repair {
+								if api.head != guideFindingHead || api.posts != legacyGuidePosts || repairs != 0 || ready != 0 {
+									t.Fatal("fresh review must run on the original draft head before writeback, repair, or readiness")
+								}
+								if _, err := os.Stat(reportedGuide); !errors.Is(err, os.ErrNotExist) {
+									t.Fatalf("first review guide still exists: %v", err)
+								}
+							} else if repairs != 1 || api.head == guideFindingHead {
+								return execx.Result{}, errors.New("independent exact-file finding must go directly to repair before another review")
+							}
+							if reviewerRuns == 1 || tc.repeatGuideFinding || (tc.savedGuideReceipt && !tc.missingGuideLookalike && reviewerRuns == 2) {
+								outcome := reviewOutcome{Status: "findings",
+									Findings: []reviewFinding{{Severity: "low", Path: "./" + filepath.Base(reportedGuide), Line: 1, Title: "Remove temporary guide"}}}
+								if tc.missingGuideLookalike {
+									outcome.Findings[0].Path, outcome.Findings[0].Title = missingGuidePath, missingGuideTitle
+								}
+								data, err := json.Marshal(outcome)
+								if tc.savedGuideReceipt && reviewerRuns == 1 {
+									if err != nil {
+										t.Fatal(err)
+									}
+									patch := reviewDiffPatchCommand(cmd.Dir, base, api.head)
+									patch.Args = append(patch.Args, "--no-textconv", "--binary", "--no-color")
+									res, err := (execx.OSRunner{}).Run(ctx, patch)
+									if err != nil {
+										t.Fatal(err)
+									}
+									runDir := filepath.Dir(cmd.Dir)
+									legacy := githubutil.ReviewReceipt{PRURL: prURL, Head: api.head, Run: filepath.Base(runDir),
+										Pass: 1, Policy: capturedReviewPolicy(cfg, 1), Result: data, ReviewID: 1, URL: prURL + "#pullrequestreview-1"}
+									evidence := draftReviewPatch{commits: draftPatchCommits{Base: base, Head: api.head}, digest: sha256.Sum256([]byte(res.Stdout))}
+									key := reviewJournalKey(legacy, &evidence, exactFileReviewUnchanged)
+									legacy.Marker = "<!-- agent00-review " + key + " -->"
+									if err := saveReviewJournal(filepath.Join(runDir, "review-"+key+".receipt.json"), legacy); err != nil {
+										t.Fatal(err)
+									}
+									intent := reviewWriteIntent{ReviewReceipt: legacy}
+									if !tc.legacyGuideIntent {
+										intent.StagedGuides = []string{reportedGuide}
+									}
+									if err := saveReviewJournal(reviewWriteIntentPath(runDir, key), intent); err != nil {
+										t.Fatal(err)
+									}
+									legacyGuidePosts, api.posts = 1, 1
+									api.review = githubutil.SubmittedReview{ID: legacy.ReviewID, Head: legacy.Head, URL: legacy.URL,
+										State: "COMMENTED", Body: legacy.Marker + "\n" + outcome.Findings[0].Title}
+									return execx.Result{Stdout: `{"status":"blocked","summary":"Fixture interrupted before retry."}`}, nil
+								}
+								return execx.Result{Stdout: string(data)}, err
+							}
 						}
 						if tc.missingReviewEvidence && !tc.largePatch {
 							outcome := reviewOutcome{Status: "blocked", Summary: "Unable to complete inspection of " + byteEvidence}
@@ -1782,7 +1881,6 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				return nil
 			}
-			cfg := sampleConfig()
 			reviewInstructions := ""
 			if tc.deleteFile {
 				cfg.Prompt = deletionTask
@@ -1840,7 +1938,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, "issue-workspace")
 				passes := 10
-				if tc.repair || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry {
+				if tc.repair || tc.guideFinding || tc.exactInitial != "" || tc.reviewContention || tc.resumeCheckConclusion != "" || tc.watchedWake || tc.implementationRetry {
 					passes = 1
 				}
 				if tc.concurrentDelivery {
@@ -2004,6 +2102,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantImplementations++
 			}
 			var result Result
+			if tc.savedGuideReceipt {
+				failed := run(t.Context())
+				if failed.ExitCode != ExitCodex || failed.PRURL != prURL || !draft || api.posts != 1 || repairs != 0 || ready != 0 {
+					t.Fatalf("interrupted review did not leave the old receipt and original draft: %+v", failed)
+				}
+				h.IssueCheckoutComplete = true
+				h.IssuePublicationReady = accepted
+				h.IssuePRVerification = savedRequirement
+				cfg.GitHubIssue.Claim.Attempt++
+			}
 			if tc.resumeSubmittedReview {
 				api.lostResponse, api.hideReview = true, true
 				failed := run(t.Context())
@@ -2106,6 +2214,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			if result.ExitCode != tc.wantExit {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
+			}
+			if tc.missingGuideLookalike {
+				if result.PRURL != prURL || api.head != guideFindingHead || reviewerRuns != 2 || api.posts != 1 ||
+					repairs != 1 || verifications != 0 || ready != 0 || !draft || !strings.Contains(fmt.Sprint(result.Err), "produced no repository changes") {
+					t.Fatalf("saved missing-file finding was not retained for repair: reviews=%d, posts=%d, repairs=%d, result=%+v", reviewerRuns, api.posts, repairs, result)
+				}
+				return
+			}
+			if tc.repeatGuideFinding {
+				if !errors.Is(result.Err, ErrReviewPending) || result.PRURL != prURL || api.head != guideFindingHead ||
+					reviewerRuns != 2 || api.posts != 0 || repairs != 0 || verifications != 0 || ready != 0 || !draft {
+					t.Fatalf("repeated guide finding must keep the same draft gated: reviews=%d, posts=%d, repairs=%d, result=%+v", reviewerRuns, api.posts, repairs, result)
+				}
+				return
 			}
 			if tc.checkAuthOutage != "" {
 				if checkAuthProbes != 1 || watchReads != 5 || waits != 3 || ready != 0 || merges != 0 || verifications != 0 ||
@@ -2495,6 +2617,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				git(remote, "update-ref", "refs/pull/42/head", api.head)
 			}
 			wantReviews := 1
+			if tc.savedGuideReceipt {
+				wantReviews++
+			}
 			if tc.headMoved || tc.evidenceOutage || tc.repair || tc.advanceBaseOnRetry || tc.publishedBaseMoved {
 				wantReviews = 2
 			}
@@ -2954,6 +3079,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil ||
 					ready != 1 || draft || (tc.repair && len(resolvedThreads) != len(threadIDs))) {
 					t.Fatalf("exact task lost delivery evidence: merge=%+v, ready=%d, draft=%t, resolved=%v", confirmedMerge, ready, draft, resolvedThreads)
+				}
+				if tc.guideFinding && !tc.repair {
+					receipt := result.ReviewReceipt
+					wantGuideReviewerRuns := 2
+					if tc.savedGuideReceipt {
+						wantGuideReviewerRuns++
+					}
+					if reviewerRuns != wantGuideReviewerRuns || repairs != 0 || !receipt.Clean() || receipt.Pass != 1 || receipt.ReviewID != int64(wantReviews) ||
+						receipt.Policy.FixPasses != 1 || receipt.Policy.Complexity != "easy" || receipt.Head != guideFindingHead ||
+						git(remote, "rev-parse", branch) != guideFindingHead || !strings.Contains(api.review.Body, githubutil.CleanReviewVerdict) ||
+						strings.Contains(api.review.Body, filepath.Base(reportedGuide)) ||
+						!confirmedMerge.ByApp || confirmedMerge.Run.AppMerge == nil || confirmedMerge.Run.MergeHead != guideFindingHead ||
+						confirmedMerge.Run.RequestID != taskID || ready != 1 || draft {
+						t.Fatalf("temporary guide finding disrupted draft delivery: reviews=%d, repairs=%d, receipt=%+v, run=%+v", reviewerRuns, repairs, receipt, confirmedMerge.Run)
+					}
 				}
 				if tc.recoverBaseMetadata {
 					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || confirmedMerge.Run.RequestID != taskID {
