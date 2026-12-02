@@ -90,6 +90,13 @@ func TestFilterVerifiedExactFileFindings(t *testing.T) {
 		{"explicit replacement", "docs/work.txt", "Replace `VERIFIED` with `PENDING`", 1, false, true},
 		{"restore original", "docs/work.txt", "Restore the pending marker", 1, false, true},
 		{"original task attribution", "docs/work.txt", "Line 1 must remain PENDING per the original task.", 1, false, true},
+		{"set first line", "docs/work.txt", "Set line 1 to PENDING", 1, false, true},
+		{"clear first line", "docs/work.txt", "Set line 1 to \"\".", 1, false, true},
+		{"set first line to checked value", "docs/work.txt", "Set the first line to VERIFIED.", 1, false, false},
+		{"set first line in another output", "docs/work.txt", "Set line 1 to PENDING in the generated index", 1, false, false},
+		{"delete verified file", "docs/work.txt", "Delete `./docs/work.txt`.", 2, false, true},
+		{"delete another file", "docs/work.txt", "Delete docs/work.txt.bak.", 1, false, false},
+		{"remove from index", "docs/work.txt", "Remove docs/work.txt from the generated index.", 1, false, false},
 		{"replacement attributed to original task", "docs/work.txt", "Replace VERIFIED with PENDING per the original task.", 1, false, true},
 		{"qualifier about another property", "docs/work.txt", "Line 1 must remain PENDING in the generated index", 1, false, false},
 		{"wrong line ending", "docs/work.txt", "Write docs/work.txt with exactly VERIFIED and CRLF.", 1, false, true},
@@ -134,5 +141,27 @@ func TestRedactPercentEncodedExactFileReview(t *testing.T) {
 	}
 	if got := redact.Replace(finding + "%56ALUE and %ZZ"); got != finding+"%56ALUE and %ZZ" {
 		t.Errorf("unrelated percent escapes changed: %q", got)
+	}
+}
+
+func TestRedactJSONUnicodeEscapedExactFileReview(t *testing.T) {
+	t.Parallel()
+	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VÉ🔒\n"}}
+	redact := exactFileReviewRedactor(verified, nil, nil)
+	const finding = "Remove the executable bit"
+	const unrelated = ` (keep \u005a and \uD800)`
+	for _, encoded := range []string{
+		`\u0056\u00c9\uD83D\udd12\u000a`,
+		`V\u00C9🔒\n`,
+		`\u0056É\uD83D\uDD12`,
+	} {
+		outcome := reviewOutcome{
+			Status: "findings", Summary: "Checked " + encoded + unrelated,
+			Findings: []reviewFinding{{Path: "docs/work.txt", Line: 1, Title: finding + " (" + encoded + ")"}},
+		}
+		got := redactExactFileReview(outcome, redact, verified, nil, verified)
+		if got.Summary != "Checked [exact-file value]"+unrelated || got.Findings[0].Title != finding+" ([exact-file value])" {
+			t.Errorf("encoded %q: summary = %q, title = %q", encoded, got.Summary, got.Findings[0].Title)
+		}
 	}
 }

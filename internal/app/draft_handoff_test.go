@@ -623,6 +623,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const reviewerTarget = "Preserve timeout 142."
 			const unrelatedFinding = "Remove the executable bit from this text fixture"
 			const mixedPercentBytes = "%56ERIFIED%0A"
+			const unicodeBytes = `\u0056ERIFIE\u0044\u000a`
 			if tc.exactReviewerEcho || tc.exactRefresh != "" {
 				threadIDs = append(threadIDs, "reviewer-thread")
 			}
@@ -703,7 +704,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if res, ok, err := api.handle(cmd); ok {
 					if tc.exactRefresh != "" && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
 						strings.Contains(cmd.Stdin, encodedBytes) || strings.Contains(cmd.Stdin, percentBytes) ||
-						strings.Contains(cmd.Stdin, mixedPercentBytes) || strings.Contains(cmd.Stdin, "Remove the trailing newline")) {
+						strings.Contains(cmd.Stdin, mixedPercentBytes) || strings.Contains(cmd.Stdin, `\u0056ERIFIE`) ||
+						strings.Contains(cmd.Stdin, "Remove the trailing newline") || strings.Contains(cmd.Stdin, "Delete work.txt.")) {
 						t.Fatal("exact-file bytes or discarded finding reached GitHub review writeback")
 					}
 					if reportedGuide != "" && strings.Contains(cmd.Stdin, "Remove temporary guide") {
@@ -1167,10 +1169,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									Findings: []reviewFinding{
 										{Severity: "high", Path: "work.txt", Line: 1, Title: contradiction},
 										{Severity: "high", Path: "work.txt", Line: 1, Title: "Remove the trailing newline"},
+										{Severity: "high", Path: "work.txt", Line: 1, Title: "Set line 1 to PENDING"},
+										{Severity: "high", Path: "work.txt", Line: 1, Title: "Delete work.txt."},
 									}}
 								if tc.exactRefresh == "mixed" {
 									outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "medium", Path: "work.txt", Line: 1,
-										Title: unrelatedFinding + " (" + encodedBytes + ", " + percentBytes + ", " + mixedPercentBytes + ")"})
+										Title: unrelatedFinding + " (" + strings.Join([]string{encodedBytes, percentBytes, mixedPercentBytes, unicodeBytes}, ", ") + ")"})
 								}
 								data, err := json.Marshal(outcome)
 								return execx.Result{Stdout: string(data)}, err

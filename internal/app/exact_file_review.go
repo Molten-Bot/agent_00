@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 )
@@ -317,6 +318,8 @@ func verifiedExactFilePrompt(head string, verified []exactFileRequirement) strin
 const exactFileTitleEnd = `(?: (?:per|according to|as required by) the original (?:task|prompt))?(?:[.!])?$`
 
 var exactFileReplacementTitle = regexp.MustCompile("(?i)^(?:replace|change) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+) (?:with|to) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)" + exactFileTitleEnd)
+var exactFileSetLineTitle = regexp.MustCompile("(?i)^(?:set|change) (?:line 1|the first line) to (?:`([^`]*)`|\"([^\"]*)\"|([a-z0-9_-]+))" + exactFileTitleEnd)
+var exactFileDeleteTitle = regexp.MustCompile("(?i)^(?:delete|remove) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+?)" + exactFileTitleEnd)
 var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
 var exactFileRemoveEndingTitle = regexp.MustCompile(`(?i)^(?:remove|strip|drop|omit) (?:the |a )?(?:final |trailing )?newline(?: from the file| at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 
@@ -332,14 +335,20 @@ func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, t
 			return true
 		}
 	}
-	if finding.Line != 1 {
-		return false
-	}
 	title := strings.TrimSpace(finding.Title)
-	if strings.HasSuffix(file.expected, "\n") && exactFileRemoveEndingTitle.MatchString(title) {
+	if match := exactFileDeleteTitle.FindStringSubmatch(title); match != nil && path.Clean(strings.Trim(match[1], "`")) == file.name {
 		return true
 	}
 	literal := strings.TrimRight(file.expected, "\r\n")
+	if match := exactFileSetLineTitle.FindStringSubmatch(title); match != nil {
+		return match[1]+match[2]+match[3] != literal
+	}
+	if finding.Line != 1 {
+		return false
+	}
+	if strings.HasSuffix(file.expected, "\n") && exactFileRemoveEndingTitle.MatchString(title) {
+		return true
+	}
 	if match := exactFileReplacementTitle.FindStringSubmatch(title); match != nil {
 		return strings.Trim(match[1], "`\"") == literal && strings.Trim(match[2], "`\"") != literal
 	}
@@ -385,8 +394,42 @@ type exactFileRedactor struct {
 	values    map[string]bool
 }
 
-func (r *exactFileRedactor) redactPercentEscapes(text string) string {
-	if !strings.Contains(text, "%") {
+func decodeExactFileJSONEscape(text string) (string, int) {
+	if len(text) < 2 {
+		return "", 0
+	}
+	switch text[1] {
+	case '/':
+		return "/", 2
+	case '"', '\\', 'b', 'f', 'n', 'r', 't':
+		decoded, _ := strconv.Unquote(`"` + text[:2] + `"`)
+		return decoded, 2
+	case 'u':
+		if len(text) < 6 {
+			return "", 0
+		}
+		first, err := strconv.ParseUint(text[2:6], 16, 16)
+		if err != nil {
+			return "", 0
+		}
+		if !utf16.IsSurrogate(rune(first)) {
+			return string(rune(first)), 6
+		}
+		if len(text) >= 12 && text[6:8] == "\\u" {
+			second, err := strconv.ParseUint(text[8:12], 16, 16)
+			if err == nil {
+				if decoded := utf16.DecodeRune(rune(first), rune(second)); decoded != '\uFFFD' {
+					return string(decoded), 12
+				}
+			}
+		}
+	}
+	return "", 0
+}
+
+func (r *exactFileRedactor) redactEncodedEscapes(text string) string {
+	hasUnicode := strings.Contains(text, "\\u")
+	if !hasUnicode && !strings.Contains(text, "%") {
 		return text
 	}
 	// Track the source offset of each decoded byte so matches can be replaced
@@ -394,6 +437,16 @@ func (r *exactFileRedactor) redactPercentEscapes(text string) string {
 	decoded := make([]byte, 0, len(text))
 	offsets := make([]int, 0, len(text)+1)
 	for i := 0; i < len(text); {
+		if hasUnicode && text[i] == '\\' {
+			if unescaped, n := decodeExactFileJSONEscape(text[i:]); n > 0 {
+				for range len(unescaped) {
+					offsets = append(offsets, i)
+				}
+				decoded = append(decoded, unescaped...)
+				i += n
+				continue
+			}
+		}
 		offsets = append(offsets, i)
 		if text[i] == '%' && i+3 <= len(text) {
 			if unescaped, err := url.PathUnescape(text[i : i+3]); err == nil {
@@ -441,7 +494,7 @@ func (r *exactFileRedactor) redactPercentEscapes(text string) string {
 }
 
 func (r *exactFileRedactor) Replace(text string) string {
-	text = r.redactPercentEscapes(text)
+	text = r.redactEncodedEscapes(text)
 	text = escapedHexBytes.ReplaceAllStringFunc(text, func(escaped string) string {
 		hex := strings.ReplaceAll(strings.ToLower(escaped), `\x`, "")
 		if r.spellings.Replace(hex) != hex {
