@@ -227,6 +227,10 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 	if err := s.IssueClaims.Save(record); err != nil {
 		return "", err
 	}
+	if s.issueAutomation != nil {
+		s.setIssueClaimSetup(record.ID)
+		defer s.setIssueClaimSetup("")
+	}
 	if !record.BranchReserved {
 		if err := s.reserveIssueBranch(ctx, record.IssueNodeID, issue.Claim.Branch, record.ReservationSHA); err != nil {
 			target, checkErr := s.issueClaimTarget(ctx, issue.Repository, issue.Number)

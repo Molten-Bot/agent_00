@@ -28,6 +28,7 @@ import (
 type issueAutomationState struct {
 	mu                sync.Mutex
 	admission         chan struct{}
+	settingUpClaim    string
 	status            issueAutomationStatus
 	instanceID        string
 	linkedPRPollAfter map[string]time.Time
@@ -48,6 +49,13 @@ func (s *issueAutomationState) lockAdmission(ctx context.Context) error {
 
 func (s *issueAutomationState) unlockAdmission() {
 	<-s.admission
+}
+
+func (s Server) setIssueClaimSetup(id string) {
+	s.issueAutomation.mu.Lock()
+	s.issueAutomation.settingUpClaim = id
+	s.issueAutomation.mu.Unlock()
+	s.Broker.notifyIssueTaskUpdate()
 }
 
 type issueAutomationStatus struct {

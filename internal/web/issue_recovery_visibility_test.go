@@ -18,6 +18,65 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 )
 
+func TestIssueClaimSetupVisibleBeforeWorkerAdmission(t *testing.T) {
+	t.Parallel()
+	s, github := recoveryServer(t)
+	handler := s.Handler()
+	updates, unsubscribe := s.Broker.Subscribe()
+	defer unsubscribe()
+	var requestID string
+	assertTask := func(status, executionState string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		var snapshot Snapshot
+		if err := json.Unmarshal(response.Body.Bytes(), &snapshot); err != nil || len(snapshot.Tasks) != 1 {
+			t.Fatalf("task snapshot = %s, decode error = %v", response.Body.String(), err)
+		}
+		task := snapshot.Tasks[0]
+		if status == "running" && (len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running") {
+			t.Fatalf("claim setup attempt = %+v, want running", task.IssueAttempts)
+		}
+		if requestID == "" {
+			requestID = task.RequestID
+		}
+		if task.RequestID != requestID || task.Status != status || task.ExecutionState != executionState {
+			t.Fatalf("task = %+v, want %s in state %s", task, status, executionState)
+		}
+	}
+	checks := 0
+	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		args := strings.Join(cmd.Args, " ")
+		if strings.Contains(args, "createLinkedBranch") || strings.Contains(args, "--method POST repos/acme/repo/issues/17/labels") {
+			if checks == 0 {
+				select {
+				case <-updates:
+				default:
+					t.Fatal("claim setup did not notify task subscribers")
+				}
+			}
+			checks++
+			assertTask("running", "running")
+		}
+		return github.Run(ctx, cmd)
+	})
+	s.SubmitLocalPrompt = func(_ context.Context, body []byte) (string, error) {
+		record := latestRecoveryRecord(t, s)
+		if err := s.IssueClaims.BeginExecution(record); err != nil {
+			return "", err
+		}
+		s.Broker.RecordTaskRunConfig(record.RequestID, body)
+		s.Broker.IngestLog("task status=queued reason=worker_capacity request_id=" + record.RequestID)
+		assertTask("pending", "queued")
+		return record.RequestID, nil
+	}
+	reconcileOrAdmitTestIssue(t.Context(), s)
+	if checks != 2 || latestRecoveryRecord(t, s).Phase != "submitted" {
+		t.Fatal("fixture did not reach branch reservation, labeling, and submission")
+	}
+	assertTask("pending", "queued")
+}
+
 func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 	s, github := recoveryServer(t)
 	wantStatuses := []string{"running", "running", "queued", "queued", "queued", "running", "merged"}

@@ -147,6 +147,13 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 		return snapshot
 	}
 
+	var settingUpClaim string
+	if s.issueAutomation != nil {
+		s.issueAutomation.mu.Lock()
+		settingUpClaim = s.issueAutomation.settingUpClaim
+		s.issueAutomation.mu.Unlock()
+	}
+
 	byRequest := make(map[string]Task, len(snapshot.Tasks))
 	for _, task := range snapshot.Tasks {
 		byRequest[task.RequestID] = task
@@ -330,12 +337,20 @@ func (s Server) withIssueTaskRecords(snapshot Snapshot, records []localruntime.I
 			continue
 		}
 		task.Controls.Stop = s.canStopRetainedIssueTask(latest, task)
+		// Claim setup performs GitHub work before the scheduler takes over.
+		// Once execution is recorded, honor the worker's queue state.
+		inClaimSetup := latest.ID == settingUpClaim && latest.Phase != "submitted" &&
+			latest.ExecutionAgentAttempts == nil && latest.Outcome == "" && latest.Control == "" &&
+			(task.IssueState == "reserving" || task.IssueState == "queued") && isPendingTaskStatus(task.Status)
+		if inClaimSetup {
+			task.Status, task.ExecutionState = "running", "running"
+		}
 
 		for i, attempt := range attempts {
 			stage := attempt.Step
 			status := stringsx.FirstNonEmpty(attempt.Outcome, attempt.State, attempt.Phase)
 			failure := attempt.FailureDetail()
-			if i == len(attempts)-1 && live {
+			if i == len(attempts)-1 && (live || inClaimSetup) {
 				stage = stringsx.FirstNonEmpty(stage, task.Stage)
 				status = stringsx.FirstNonEmpty(attempt.Outcome, task.Status, status)
 				if attemptErrorPending {
