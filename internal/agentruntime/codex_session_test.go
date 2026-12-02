@@ -297,16 +297,41 @@ func TestSignedInHomesStaysWithinProfileDirectory(t *testing.T) {
 	t.Parallel()
 	primary := filepath.Join(t.TempDir(), "codex")
 	outside := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outside, "auth.json"), []byte(`{"tokens":{"refresh_token":"outside"}}`), 0600); err != nil {
-		t.Fatal(err)
+	for _, home := range []string{outside, filepath.Join(outside, "extra")} {
+		if err := os.MkdirAll(home, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"tokens":{"refresh_token":"outside"}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	profiles := primary + "-profiles"
+	expectPrimary := func() {
+		t.Helper()
+		homes, err := SignedInHomes(primary)
+		if err != nil || len(homes) != 1 || homes[0] != primary {
+			t.Fatalf("SignedInHomes = %v, %v, want only the primary home", homes, err)
+		}
+		session, err := AcquireSignedInSession(t.Context(), primary, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Release()
+		if session.Home() != primary {
+			t.Fatalf("leased %s, want %s", session.Home(), primary)
+		}
+	}
+	if err := os.WriteFile(profiles, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	expectPrimary()
+	if err := os.Remove(profiles); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(outside, profiles); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if _, err := SignedInHomes(primary); err == nil {
-		t.Fatal("accepted a symlink as the profile directory")
-	}
+	expectPrimary()
 	if err := os.Remove(profiles); err != nil {
 		t.Fatal(err)
 	}
@@ -316,10 +341,7 @@ func TestSignedInHomesStaysWithinProfileDirectory(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(profiles, "outside")); err != nil {
 		t.Fatal(err)
 	}
-	homes, err := SignedInHomes(primary)
-	if err != nil || len(homes) != 1 || homes[0] != primary {
-		t.Fatalf("SignedInHomes = %v, %v, want only the primary home", homes, err)
-	}
+	expectPrimary()
 }
 
 func TestSignedInHomesKeepsPrimaryUntilExtraLogin(t *testing.T) {
@@ -446,6 +468,45 @@ func TestAcquireSignedInSessionSkipsBrokenLock(t *testing.T) {
 	defer cancel()
 	if _, err := AcquireSignedInSession(ctx, primary, cancel, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("waiting for busy profiles with a broken lock: %v, want context cancellation", err)
+	}
+}
+
+func TestAcquireSignedInSessionFallsBackToKeyringAfterBrokenLock(t *testing.T) {
+	t.Parallel()
+	primary := filepath.Join(t.TempDir(), "codex")
+	extra := filepath.Join(primary+"-profiles", "extra")
+	if err := os.Mkdir(primary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(primary, "config.toml"), []byte(`cli_auth_credentials_store = "keyring"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(extra, ".agent00-session.lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extra, "auth.json"), []byte(`{"tokens":{"refresh_token":"extra"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithCodexWorkers(t.Context(), 2)
+	session, err := AcquireSignedInSession(ctx, primary, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Release()
+	if session.Home() != primary || session.pooled {
+		t.Fatalf("leased %s in pool mode %v, want native session in %s", session.Home(), session.pooled, primary)
+	}
+	waiting, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if _, err := AcquireSignedInSession(waiting, primary, cancel, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting for busy primary: %v, want context cancellation", err)
+	}
+	if err := MarkCodexAuthenticationRequired(primary); err != nil {
+		t.Fatal(err)
+	}
+	session.Release()
+	if _, err := AcquireSignedInSession(ctx, primary, nil, nil); !errors.Is(err, ErrCodexAuthRequired) {
+		t.Fatalf("acquiring rejected primary: %v, want ErrCodexAuthRequired", err)
 	}
 }
 
