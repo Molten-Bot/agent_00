@@ -392,6 +392,51 @@ test('queued and paused tasks keep Stop in both task views', async t => {
   }
 });
 
+test('simple task cards show the current step at full height before the title', async t => {
+  const now = new Date().toISOString();
+  const prompt = {
+    request_id: 'simple-prompt', prompt: 'Update documentation', prompt_is_user_input: true,
+    source: 'prompt', status: 'running', stage: 'agent', agent_harness: 'codex',
+    started_at: now, updated_at: now,
+  };
+  const issue = {
+    ...prompt, request_id: 'simple-issue', task_id: 'issue-42', source: 'github_issues',
+    issue_title: 'Check the current step icon when this issue title wraps on a narrow screen',
+    issue_state: 'running_agent', controls: { stop: true },
+    issue_attempts: [{ number: 1, request_id: 'simple-issue', status: 'running' }],
+  };
+  const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, [prompt, issue]);
+  const toggle = page.locator('#task-view-toggle');
+  const card = id => page.locator(`#task-list .task[data-request-id="${id}"]`);
+  const issueCard = card(issue.request_id);
+  await issueCard.locator('.task-progress[data-current-step-id="agent"]').waitFor();
+  await toggle.click();
+
+  for (const width of [1280, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const task of [prompt, issue]) {
+      const stateIcon = card(task.request_id).locator('.task-current-state[data-progress-step="agent"]');
+      await stateIcon.locator('img.is-agent-logo').waitFor();
+      assert.equal(await stateIcon.evaluate(badge => {
+        const card = badge.parentElement;
+        const title = card.querySelector('.task-id');
+        const bounds = badge.getBoundingClientRect();
+        return badge === card.firstElementChild && badge.offsetHeight === card.clientHeight &&
+          bounds.right < title.getBoundingClientRect().left && card.scrollWidth === card.clientWidth;
+      }), true, `${task.request_id} at ${width}px`);
+    }
+  }
+  await issueCard.getByRole('button', { name: 'Stop task' }).waitFor();
+
+  await page.evaluate(tasks => render({ ...state.snapshot, tasks }, true), [prompt, {
+    ...issue, stage: 'pr', issue_state: 'running',
+  }]);
+  await issueCard.locator('.task-current-state[data-progress-step="pr"] svg.lucide-git-pull-request').waitFor();
+  await toggle.click();
+  await issueCard.locator('.task-progress[data-current-step-id="pr"]').waitFor();
+  assert.equal(await issueCard.locator('.task-current-state').count(), 0);
+});
+
 test('open task output updates when review gate and receipt arrive after completion', async t => {
   const task = {
     request_id: 'review-task', prompt: 'Review changes', repo: 'example/project',
