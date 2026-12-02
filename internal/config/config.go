@@ -31,7 +31,7 @@ const prBodyGeneratedByLine = "Proposed changes from Agent_00"
 // Kept for backward compatibility so legacy/custom PR bodies are normalized.
 const prBodyFormatReferenceLine = "Standard PR format reference: https://github.com/" + DefaultRepositoryOwner + "/" + DefaultRepositoryName + "/pull/580"
 const prBodyDefaultSummary = "This PR implements the requested changes described below.\nBuilt using AI-assisted engineering and reviewed before submission.\nOnly relevant files were modified."
-const prBodyFooter = "Curious how this was built? See how AI agents can help with your own projects: [Agent_00](https://molten.bot/code?source=pr)"
+const prBodyFooter = "Curious how this was built? See how AI agents can help with your own projects: [Agent_00](https://molten.bot/agent_00?source=pr)"
 const prBodyPromptHeading = "Original task prompt:"
 const githubPRBodyMaxBytes = 65_536 // A byte limit also fits GitHub's character limit.
 
