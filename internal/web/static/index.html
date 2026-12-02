@@ -1405,17 +1405,7 @@
       badge.title = label;
       badge.setAttribute("aria-label", label);
       badge.appendChild(createTaskStatusIcon(status));
-      if (hasStatusDetails) {
-        badge.classList.add("task-status-trigger");
-        const details = document.createElement("span");
-        details.className = "task-progress-details";
-        details.textContent = label;
-        bindTaskStatusDetails(badge, details);
-        const disclosure = document.createDocumentFragment();
-        disclosure.append(badge, details);
-        return disclosure;
-      }
-      return badge;
+      return hasStatusDetails ? renderTaskStatusDisclosure(badge) : badge;
     }
 
     function taskAutoMergeStepEnabled(task) {
@@ -1511,18 +1501,17 @@
       }
 
       const current = taskProgressStatus(task);
-      const badge = document.createElement("span");
+      const badge = document.createElement("button");
       badge.className = `task-current-state badge-icon ${statusClass(status)}`;
       badge.classList.toggle("is-running", status === "running" || status === "active");
       badge.dataset.progressStep = String(step.id || "");
       badge.title = `${step.label}: ${step.detail} · ${current.label}`;
-      badge.setAttribute("role", "img");
       badge.setAttribute("aria-label", badge.title);
       appendTaskStepIcon(badge, current.icon ? { ...step, icon: current.icon } : step, task, {
         iconClass: "task-current-state-icon",
         glyphClass: "task-current-state-glyph",
       });
-      return badge;
+      return renderTaskStatusDisclosure(badge);
     }
 
     function currentAgentLabel() {
@@ -12371,6 +12360,7 @@
             verifyingDraft ? "Waiting for draft verification evidence" : "Waiting for GitHub checks",
           head && `Reviewed head: ${head}`,
           refreshed && `Last GitHub refresh: ${refreshed}`,
+          task.warning,
         ].filter(Boolean).join(" · ");
         return { icon: verifyingDraft ? "wait" : "github", label };
       }
@@ -12398,6 +12388,26 @@
           trigger.setAttribute("aria-expanded", "false");
           trigger.focus({ preventScroll: true });
         });
+      }
+    }
+
+    function renderTaskStatusDisclosure(badge) {
+      badge.classList.add("task-status-trigger");
+      const details = document.createElement("span");
+      details.className = "task-progress-details";
+      details.textContent = badge.title;
+      bindTaskStatusDetails(badge, details);
+      const disclosure = document.createDocumentFragment();
+      disclosure.append(badge, details);
+      return disclosure;
+    }
+
+    function showTaskStatusDetails(badge, details) {
+      if (typeof details.showPopover === "function") {
+        details.showPopover({ source: badge });
+      } else {
+        details.hidden = false;
+        badge.setAttribute("aria-expanded", "true");
       }
     }
 
@@ -12508,7 +12518,7 @@
       clearTaskResult(node);
 
       if (!task) return;
-      if (task.issue_attempts?.length) {
+      if (task.issue_attempts?.length || !isCompletedTask(task)) {
         node.className = `task-result show ${statusClass(taskDisplayStatus(task))}`;
         const icon = renderTaskCurrentStateBadge(task);
         if (icon) node.appendChild(icon);
@@ -12519,11 +12529,6 @@
       }
 
       const status = normalizedTaskStatus(task.status);
-      const checksWaiting = status === "pending" && task.stage === "checks" && task.stage_status === "waiting";
-      if (!checksWaiting && status !== "completed" && status !== "no_changes" && status !== "merged" && status !== "error" && status !== "invalid" && status !== "duplicate" && status !== "stopped") {
-        return;
-      }
-
       const displayStatus = taskDisplayStatus(task);
       node.className = `task-result show ${statusClass(displayStatus)}`;
 
@@ -12535,10 +12540,7 @@
       detail.className = "task-result-detail";
       const prURL = taskPullRequestURL(task);
 
-      if (checksWaiting) {
-        title.textContent = "Waiting for GitHub checks";
-        detail.textContent = task.warning;
-      } else if (displayStatus === "warning") {
+      if (displayStatus === "warning") {
         title.textContent = "Review Warning";
         detail.textContent = String(task.warning || "").trim() || "Pull request needs human review.";
       } else if (task.review_gate) {
@@ -13692,11 +13694,7 @@
           progress.scrollLeft = previous.scrollLeft;
           if (previous.detailsOpen) {
             const details = progress.querySelector(".task-progress-details");
-            if (nativeTaskPopover) details.showPopover({ source: marker });
-            else {
-              details.hidden = false;
-              marker.setAttribute("aria-expanded", "true");
-            }
+            showTaskStatusDetails(marker, details);
             if (previous.focusedLink) focusTarget = details.querySelector("a") || marker;
           }
         } else if (marker) {
@@ -13708,14 +13706,7 @@
         for (const badge of listNode.querySelectorAll(".task-status-trigger")) {
           const id = badge.closest(".task").dataset.requestId;
           if (id === focusedBadgeID) badge.focus({ preventScroll: true });
-          if (openBadgeIDs.has(id)) {
-            const details = badge.nextElementSibling;
-            if (nativeTaskPopover) details.showPopover({ source: badge });
-            else {
-              details.hidden = false;
-              badge.setAttribute("aria-expanded", "true");
-            }
-          }
+          if (openBadgeIDs.has(id)) showTaskStatusDetails(badge, badge.nextElementSibling);
         }
       }
       applyTaskIconActivityClasses(listNode, tasks);
@@ -14239,6 +14230,8 @@
         selected.execution_state,
         selected.issue_pr_recovery_blocker,
         issueTask,
+        taskCurrentStateSignature(selected),
+        taskProgressStatus(selected).label,
         logs.length,
         lastLog?.time || "",
         lastLog?.stream || "",
@@ -14256,8 +14249,19 @@
       terminalNode.dataset.renderSig = renderSig;
       terminalNode.dataset.pendingRenderSig = "";
 
-      headLabelNode.textContent = issueTask ? selectedLabel : `${selectedLabel} | ${selected.status || "pending"} | ${selected.stage || "-"}`;
+      const previousBadge = resultNode.dataset.requestId === selected.request_id
+        ? resultNode.querySelector(".task-status-trigger")
+        : null;
+      const restoreFocus = previousBadge === document.activeElement;
+      const restoreDetails = previousBadge?.nextElementSibling.matches(
+        typeof HTMLElement.prototype.showPopover === "function" ? ":popover-open" : ":not([hidden])",
+      );
+      headLabelNode.textContent = selectedLabel;
       renderTaskResult(selected, resultNode);
+      resultNode.dataset.requestId = selected.request_id;
+      const badge = resultNode.querySelector(".task-status-trigger");
+      if (restoreFocus) badge?.focus({ preventScroll: true });
+      if (restoreDetails && badge) showTaskStatusDetails(badge, badge.nextElementSibling);
       const wasPinnedToBottom = terminalNode.scrollTop + terminalNode.clientHeight >= terminalNode.scrollHeight - 24;
       if (!renderXtermTaskLogs(logs, terminalNode)) {
         renderPlainTaskLogs(logs, terminalNode, wasPinnedToBottom);

@@ -352,23 +352,28 @@ test('task card distinguishes the titled pull request from the merged pull reque
   assert.equal(await result.locator('.task-result-link').getAttribute('href'), trackedURL);
 });
 
-test('task output shows GitHub check wait and recovery on the same task', async t => {
+test('task output discloses GitHub check wait and recovery on the same task', async t => {
   const task = {
     request_id: 'issue-checks', prompt: 'Update issue implementation', repo: 'example/project',
     status: 'pending', stage: 'checks', stage_status: 'waiting',
     warning: 'Verification will retry automatically.', updated_at: new Date().toISOString(),
     pr_url: 'https://github.com/example/project/pull/42',
-    logs: [{ text: 'Waiting for GitHub checks', stream: 'meta' }],
+    logs: [{ text: 'stage=checks action=wait_for_github_checks pending_checks=unit-tests', stream: 'meta' }],
   };
   const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, [task]);
   await page.locator('#task-list .task-output-toggle').click();
   const result = page.locator('#task-fullscreen-result');
-  await result.getByText('Waiting for GitHub checks', { exact: true }).waitFor();
-  await result.getByText(task.warning, { exact: true }).waitFor();
+  const details = result.locator('.task-progress-details');
+  const checks = result.getByRole('button', { name: /Waiting for GitHub checks: unit-tests/ });
+  assert.equal(await details.isVisible(), false);
+  await checks.click();
+  await details.getByText(task.warning, { exact: false }).waitFor();
   await page.evaluate(task => {
     queueStreamSnapshot(JSON.stringify({ ...state.snapshot, tasks: [{ ...task, status: 'running', stage_status: 'start', warning: '' }] }));
   }, task);
-  await result.getByText('Waiting for GitHub checks', { exact: true }).waitFor({ state: 'hidden' });
+  await checks.waitFor({ state: 'hidden' });
+  await details.waitFor();
+  assert.equal((await details.textContent()).includes('Waiting for GitHub checks'), false);
   assert.equal(await page.locator('#task-list .task[data-request-id="issue-checks"]').count(), 1);
 });
 
@@ -462,6 +467,7 @@ test('initializing issue tasks show status in the aligned first workflow step', 
   await card.locator('.task-output-toggle').click();
   const result = page.locator('#task-fullscreen-result');
   await result.locator('.task-current-state[data-progress-step="entry_workflow"] svg.lucide-diagram-flow-vertical').waitFor();
+  assert.equal(await page.locator('#task-fullscreen-head-label').textContent(), issue.issue_title);
   assert.equal(await result.getByText('running', { exact: true }).count(), 0);
   await page.locator('#task-fullscreen-close').click();
 
@@ -469,6 +475,55 @@ test('initializing issue tasks show status in the aligned first workflow step', 
   await progress.locator('.current svg.lucide-wrench').waitFor();
   assert.equal(await first.evaluate(node => node.classList.contains('done')), true);
   assert.equal(await progress.getByRole('link', { name: 'Open issue on GitHub.' }).getAttribute('href'), issue.github_issue_url);
+});
+
+test('Prompt console starts with an icon and a title-only header', async t => {
+  const task = {
+    request_id: 'initializing-prompt', source: 'prompt', prompt: 'Initialize Prompt task',
+    prompt_is_user_input: true, status: 'running', stage: 'task', updated_at: new Date().toISOString(),
+  };
+  const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, [task]);
+  await page.locator('#task-list .task-output-toggle').click();
+  assert.equal(await page.locator('#task-fullscreen-head-label').textContent(), task.prompt);
+  const result = page.locator('#task-fullscreen-result');
+  const icon = result.getByRole('button', { name: /^Prompt: .*Running/i });
+  await icon.locator('svg.lucide-pencil').waitFor();
+  assert.equal(await icon.getAttribute('data-progress-step'), 'entry_prompt');
+  assert.equal(await result.locator('.task-progress-details').isVisible(), false);
+});
+
+test('issue console status details support keyboard, touch and live updates', async t => {
+  const task = {
+    request_id: 'waiting-issue', task_id: 'issue-42', source: 'github_issues',
+    issue_title: 'Resume issue task', status: 'pending', stage: 'agent', stage_status: 'waiting_workspace',
+    issue_attempts: [{ number: 1, request_id: 'waiting-issue' }],
+    updated_at: new Date().toISOString(),
+    logs: [{ stream: 'meta', text: 'action=wait_for_workspace reason=disk_space' }],
+  };
+  const { page } = await openPage(t, 'current-work', { width: 390, height: 844 }, true, [task]);
+  await page.locator('#task-list .task-output-toggle').tap();
+  const result = page.locator('#task-fullscreen-result');
+  const details = result.locator('.task-progress-details');
+  const disk = result.getByRole('button', { name: /Waiting for workspace disk space/ });
+  await disk.waitFor();
+  assert.equal(await details.isVisible(), false);
+  await disk.focus();
+  await page.keyboard.press('Enter');
+  await details.getByText(/Waiting for workspace disk space/).waitFor();
+
+  await page.evaluate(next => render({ ...state.snapshot, tasks: [next] }, true), {
+    ...task, logs: [{ stream: 'meta', text: 'action=wait_for_workspace reason=host_memory_pressure' }],
+  });
+  const memory = result.getByRole('button', { name: /Waiting for available memory/ });
+  await details.getByText(/Waiting for available memory/).waitFor();
+  assert.equal(await memory.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await details.waitFor({ state: 'hidden' });
+  await page.locator('#task-fullscreen').waitFor();
+  await memory.tap();
+  await details.waitFor();
+  await memory.tap();
+  await details.waitFor({ state: 'hidden' });
 });
 
 test('simple task cards show the current step at full height before the title', async t => {
