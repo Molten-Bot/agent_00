@@ -491,7 +491,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 	t.Parallel()
 
 	var nilGate *codexAuthGate
-	if ready, msg, err := nilGate.probe(context.Background()); !ready || err != nil || msg == "" {
+	if ready, msg, _, err := nilGate.probe(context.Background()); !ready || err != nil || msg == "" {
 		t.Fatalf("nil probe = (%v, %q, %v)", ready, msg, err)
 	}
 
@@ -501,7 +501,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{Stderr: "auth check failed"}, errors.New("exit status 1")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(nil)
+		ready, msg, _, err := g.probe(nil)
 		if err != nil || ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}
@@ -516,7 +516,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("logged in using api key")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err != nil || !ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}
@@ -531,7 +531,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("NOT LOGGED IN")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err != nil || ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}
@@ -546,7 +546,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("command not found")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err == nil || ready || msg != "" {
 			t.Fatalf("probe() = (%v, %q, %v), want command-not-found error", ready, msg, err)
 		}
@@ -558,7 +558,7 @@ func TestProbeClassificationAndHelpers(t *testing.T) {
 			return execx.Result{}, errors.New("already logged in")
 		}}
 		g := &codexAuthGate{runner: runner, command: "codex"}
-		ready, msg, err := g.probe(context.Background())
+		ready, msg, _, err := g.probe(context.Background())
 		if err != nil || !ready {
 			t.Fatalf("probe() = (%v, %q, %v)", ready, msg, err)
 		}
@@ -837,25 +837,33 @@ func waitForCondition(t *testing.T, timeout time.Duration, check func() bool) {
 	t.Fatal("condition not met before timeout")
 }
 
-func TestCodexCapacityBeforeSubmission(t *testing.T) {
-	homes := []string{t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()}
-	t.Setenv("CODEX_HOME", homes[0])
+func TestCodexSlotsFromPersistentProfiles(t *testing.T) {
+	primary := filepath.Join(t.TempDir(), "codex")
+	t.Setenv("CODEX_HOME", primary)
 	t.Setenv("HARNESS_CODEX_AUTH_MODE", "")
-	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", "")
-	if got := codexCapacityMessage(4, true); !strings.Contains(got, "slots: 1.") || !strings.Contains(got, "HARNESS_CODEX_EXTRA_HOMES") {
-		t.Fatal(got)
+	if got := codexSlots(4); got != 1 {
+		t.Fatalf("codexSlots(4) = %d, want 1", got)
 	}
-	if got := codexCapacityMessage(4, false); !strings.Contains(got, "slots: 0.") {
-		t.Fatal(got)
-	}
+	homes := []string{primary, filepath.Join(primary+"-profiles", "second")}
 	for _, home := range homes {
-		auth := []byte(`{"tokens":{"refresh_token":"` + filepath.Base(filepath.Dir(home)) + filepath.Base(home) + `"}}`)
+		if err := os.MkdirAll(home, 0700); err != nil {
+			t.Fatal(err)
+		}
+		auth := []byte(`{"tokens":{"refresh_token":"` + filepath.Base(home) + `"}}`)
 		if err := os.WriteFile(filepath.Join(home, "auth.json"), auth, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", strings.Join(homes[1:], string(os.PathListSeparator)))
-	if got := codexCapacityMessage(4, true); got != "Codex execution slots: 4. Configured workers: 4." {
+	if got := codexSlots(4); got != 2 {
+		t.Fatalf("codexSlots(4) = %d, want 2", got)
+	}
+	if got := codexSlots(1); got != 1 {
+		t.Fatalf("codexSlots(1) = %d, want 1", got)
+	}
+	if got := codexCapacityMessage(4, true); got != "Codex execution slots: 2. Configured workers: 4." {
+		t.Fatal(got)
+	}
+	if got := codexCapacityMessage(4, false); got != "Codex execution slots: 0. Configured workers: 4." {
 		t.Fatal(got)
 	}
 }

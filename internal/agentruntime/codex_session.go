@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 var ErrCodexAuthRequired = errors.New("Codex authentication required; sign in again in the harness runtime")
@@ -48,6 +50,7 @@ type CodexSession struct {
 	release        sync.Once
 	invocationHome string
 	generation     string
+	pooled         bool
 }
 
 func (s *CodexSession) Isolated() bool { return s.invocationHome != "" }
@@ -65,13 +68,13 @@ func (s *CodexSession) Environment(env []string) []string {
 	if len(env) == 0 {
 		env = os.Environ()
 	}
-	pooled := s.Isolated() || os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != ""
+	pooled := s.Isolated() || s.pooled
 	env = slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
 		case "CODEX_HOME":
 			return true
-		case "HARNESS_CODEX_EXTRA_HOMES", "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN":
+		case "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN":
 			return pooled
 		}
 		return false
@@ -110,7 +113,7 @@ func AcquireCodexSession(ctx context.Context, home string) (*CodexSession, error
 
 // AcquireCodexSessionWithAdmission yields workspace admission while waiting for a login.
 func AcquireCodexSessionWithAdmission(ctx context.Context, home string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	return acquireAvailableSession(ctx, home, trySession, func() ([]string, error) { return []string{home}, nil }, yield, admit)
+	return acquireAvailableSession(ctx, home, trySession, func() ([]string, error) { return []string{home}, nil }, nil, yield, admit)
 }
 
 func trySession(home string) (*CodexSession, error) { return trySessionLock(home, false) }
@@ -137,46 +140,82 @@ func trySessionLock(home string, shared bool) (*CodexSession, error) {
 // SignedInHomes lists eligible independent logins. Pool mode requires file-backed
 // credentials so each slot can be associated with a distinct refresh token.
 func SignedInHomes(primary string) ([]string, error) {
-	extra := os.Getenv("HARNESS_CODEX_EXTRA_HOMES")
-	if extra == "" {
-		return []string{primary}, CheckCodexAuthentication(primary)
+	homes, _, err := signedInHomes(primary)
+	return homes, err
+}
+
+// SignedInSlots reports eligible signed-in leases up to the worker limit.
+func SignedInSlots(primary string, workers int) int {
+	homes, pooled, err := signedInHomes(primary)
+	if err != nil {
+		return 0
+	}
+	if !pooled && CodexWorkerLoginAvailable(primary) {
+		return workers
+	}
+	return min(workers, len(homes))
+}
+
+// A profile can retain auth.json after switching credential stores.
+func codexUsesFileCredentials(home string) (bool, error) {
+	config, err := os.ReadFile(filepath.Join(home, "config.toml"))
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read Codex credential store configuration: %w", err)
+	}
+	var settings struct {
+		CredentialStore string `toml:"cli_auth_credentials_store"`
+	}
+	if toml.Unmarshal(config, &settings) != nil {
+		return false, nil
+	}
+	return settings.CredentialStore == "" || settings.CredentialStore == "file", nil
+}
+
+func signedInHomes(primary string) ([]string, bool, error) {
+	// Keep independent profiles beside the primary home so granting access
+	// to a selected profile does not grant access to other profiles.
+	profiles := filepath.Clean(primary) + "-profiles"
+	// Unavailable optional profiles leave the native primary login usable.
+	info, err := os.Lstat(profiles)
+	if err != nil || !info.IsDir() {
+		return []string{primary}, false, CheckCodexAuthentication(primary)
+	}
+	entries, err := os.ReadDir(profiles)
+	if err != nil {
+		return []string{primary}, false, CheckCodexAuthentication(primary)
+	}
+	var extras []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			extras = append(extras, filepath.Join(profiles, entry.Name()))
+		}
 	}
 	var homes []string
-	seen := map[string]bool{}
 	generations := map[[sha256.Size]byte]bool{}
-	for _, home := range append([]string{primary}, filepath.SplitList(extra)...) {
-		if !filepath.IsAbs(home) {
-			return nil, errors.New("HARNESS_CODEX_EXTRA_HOMES requires absolute paths")
+	// Check the extras first so a profile awaiting login leaves the primary
+	// on its usual worker or native authentication path.
+	for _, home := range append(extras, primary) {
+		if home == primary && len(homes) == 0 {
+			return []string{primary}, false, CheckCodexAuthentication(primary)
 		}
-		canonical, err := filepath.EvalSymlinks(home)
-		if errors.Is(err, os.ErrNotExist) {
+		fileBacked, err := codexUsesFileCredentials(home)
+		if err != nil || !fileBacked {
 			continue
-		} else if err != nil {
-			return nil, err
-		}
-		if seen[canonical] {
-			continue
-		}
-		seen[canonical] = true
-		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
-			continue
-		} else if err != nil {
-			return nil, err
 		}
 		authPath := filepath.Join(home, "auth.json")
 		info, err := os.Lstat(authPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, errors.New("pooled Codex homes require regular auth.json files")
+		if err := CheckCodexAuthentication(home); err != nil {
+			continue
 		}
 		data, err := os.ReadFile(authPath)
 		if err != nil {
-			return nil, err
+			continue
 		}
 		var auth struct {
 			Tokens struct {
@@ -186,28 +225,61 @@ func SignedInHomes(primary string) ([]string, error) {
 		if json.Unmarshal(data, &auth) != nil || auth.Tokens.RefreshToken == "" {
 			continue
 		}
+		// A busy login remains eligible. A permanent lock error would
+		// prevent a worker from using this home even after admission.
+		session, err := trySession(home)
+		if err != nil {
+			continue
+		}
+		if session != nil {
+			session.Release()
+		}
 		generation := sha256.Sum256([]byte(auth.Tokens.RefreshToken))
 		if generations[generation] {
-			return nil, errors.New("pooled Codex homes share a refresh token; sign in independently in each home")
+			return nil, true, errors.New("pooled Codex homes share a refresh token; sign in independently in each home")
 		}
 		generations[generation] = true
-		homes = append(homes, home)
+		if home == primary {
+			homes = slices.Insert(homes, 0, home)
+		} else {
+			homes = append(homes, home)
+		}
 	}
-	if len(homes) == 0 {
-		return nil, ErrCodexAuthRequired
-	}
-	return homes, nil
+	return homes, true, nil
 }
 
 // AcquireSignedInSession checks every eligible login before yielding admission.
 func AcquireSignedInSession(ctx context.Context, primary string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	try := trySession
-	if runtime.GOOS != "windows" && ctx != nil && os.Getenv("HARNESS_CODEX_EXTRA_HOMES") == "" {
-		if workers, _ := ctx.Value(codexWorkersKey{}).(int); workers > 1 {
-			try = func(home string) (*CodexSession, error) { return tryWorkerSession(home, workers) }
-		}
+	var workers int
+	if runtime.GOOS != "windows" && ctx != nil {
+		workers, _ = ctx.Value(codexWorkersKey{}).(int)
 	}
-	return acquireAvailableSession(ctx, primary, try, func() ([]string, error) { return SignedInHomes(primary) }, yield, admit)
+	var pooled bool
+	tryPrimary := func() (*CodexSession, error) {
+		if err := CheckCodexAuthentication(primary); err != nil {
+			return nil, err
+		}
+		if workers > 1 {
+			return tryWorkerSession(primary, workers)
+		}
+		return trySession(primary)
+	}
+	try := func(home string) (*CodexSession, error) {
+		if !pooled {
+			return tryPrimary()
+		}
+		session, err := trySession(home)
+		if session != nil {
+			session.pooled = true
+		}
+		return session, err
+	}
+	eligible := func() ([]string, error) {
+		homes, independent, err := signedInHomes(primary)
+		pooled = independent
+		return homes, err
+	}
+	return acquireAvailableSession(ctx, primary, try, eligible, tryPrimary, yield, admit)
 }
 
 // Serialize slot selection in arrival order within each service pool. The
@@ -242,11 +314,11 @@ func joinSessionQueue(pool string) (chan struct{}, func()) {
 	}
 }
 
-func acquireAvailableSession(ctx context.Context, pool string, try func(string) (*CodexSession, error), eligible func() ([]string, error), yield func(), admit func(context.Context) error) (*CodexSession, error) {
+func acquireAvailableSession(ctx context.Context, primary string, try func(string) (*CodexSession, error), eligible func() ([]string, error), tryPrimary func() (*CodexSession, error), yield func(), admit func(context.Context) error) (*CodexSession, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	turn, leave := joinSessionQueue(filepath.Clean(pool))
+	turn, leave := joinSessionQueue(filepath.Clean(primary))
 	leave = sync.OnceFunc(leave)
 	defer leave()
 	waited := false
@@ -274,14 +346,35 @@ func acquireAvailableSession(ctx context.Context, pool string, try func(string) 
 		if err != nil {
 			return nil, err
 		}
+		var lockErr error
+		var session *CodexSession
+		busy := false
 		for _, home := range homes {
-			session, err := try(home)
+			candidate, err := try(home)
 			if err != nil {
-				return nil, err
-			}
-			if session == nil {
+				if lockErr == nil {
+					lockErr = err
+				}
 				continue
 			}
+			if candidate == nil {
+				busy = true
+				continue
+			}
+			session = candidate
+			break
+		}
+		if session == nil && !busy && lockErr != nil {
+			if tryPrimary == nil || slices.Contains(homes, primary) {
+				return nil, lockErr
+			}
+			// Pool mode can exclude a primary with native credentials.
+			session, err = tryPrimary()
+			if err != nil {
+				return nil, errors.Join(lockErr, err)
+			}
+		}
+		if session != nil {
 			// Other waiters may now claim other homes. Keep this lease across
 			// readmission so a later arrival cannot force another workspace yield.
 			leave()

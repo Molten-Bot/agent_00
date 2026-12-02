@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -45,6 +46,58 @@ func TestCodexGateInvalidatesReadyAfterRuntimeAuthenticationFailure(t *testing.T
 	state, err = g.Status(context.Background())
 	if err != nil || !state.Ready {
 		t.Fatalf("fresh login did not recover: %+v, %v", state, err)
+	}
+}
+
+func TestCodexGateRechecksPrimaryAfterLastExtraIsRejected(t *testing.T) {
+	for _, test := range []struct {
+		name, primaryStatus string
+		primaryReady        bool
+	}{
+		{name: "unsigned primary", primaryStatus: "Not logged in"},
+		{name: "native primary login", primaryStatus: "Logged in", primaryReady: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			primary := filepath.Join(t.TempDir(), "codex")
+			extra := filepath.Join(primary+"-profiles", "extra")
+			t.Setenv("CODEX_HOME", primary)
+			t.Setenv("HARNESS_CODEX_AUTH_MODE", "")
+			if err := os.MkdirAll(extra, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(extra, "auth.json"), []byte(`{"tokens":{"refresh_token":"fixture"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runner := &authGateRunnerStub{run: func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+				if slices.Contains(cmd.Env, "CODEX_HOME="+extra) {
+					return execx.Result{Stdout: "Logged in"}, nil
+				}
+				if test.primaryReady {
+					return execx.Result{Stdout: test.primaryStatus}, nil
+				}
+				return execx.Result{Stderr: test.primaryStatus}, errors.New("exit status 1")
+			}}
+			gate := newCodexAuthGateWithConfig(t.Context(), runner, "codex", "", codexGitHubReadyInitCfg(), false, nil)
+			if state, err := gate.Status(t.Context()); err != nil || !state.Ready || len(runner.calls) != 1 {
+				t.Fatalf("initial status = %+v, %v, probes = %d", state, err, len(runner.calls))
+			}
+			// Keep the test on the status path without launching device login.
+			gate.lastAutoStartAttempt = time.Now().UTC()
+			if err := agentruntime.MarkCodexAuthenticationRequired(extra); err != nil {
+				t.Fatal(err)
+			}
+			state, err := gate.Status(t.Context())
+			wantState := "needs_device_auth"
+			if test.primaryReady {
+				wantState = "ready"
+			}
+			if err != nil || state.Ready != test.primaryReady || state.State != wantState {
+				t.Fatalf("fallback status = %+v, %v, want %q", state, err, wantState)
+			}
+			if len(runner.calls) != 2 || !slices.Contains(runner.calls[1].Env, "CODEX_HOME="+primary) {
+				t.Fatalf("expected a status probe of the primary after rejection, got %d probes", len(runner.calls))
+			}
+		})
 	}
 }
 

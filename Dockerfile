@@ -32,8 +32,6 @@ ENV GIT_TERMINAL_PROMPT=0 \
     HARNESS_AGENT_HARNESS="" \
     HARNESS_AGENT_COMMAND="" \
     HARNESS_AGENTS_SEED_PATH=/opt/agent00/library/AGENTS.md \
-    HARNESS_WORKSPACE_RAM_BASE=/workspace \
-    HARNESS_WORKSPACE_DISK_BASE=/workspace \
     HOME=/workspace/config/home \
     NODE_PATH=/usr/local/lib/node_modules \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
@@ -72,7 +70,7 @@ RUN export DEBIAN_FRONTEND=noninteractive \
     && playwright install --with-deps chromium \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/* /tmp/* \
-    && mkdir -p /workspace/config/home /workspace/agent_00/tasks \
+    && mkdir -p /workspace/config/home \
     && chown -R node:node /workspace /opt/ms-playwright
 WORKDIR /workspace
 

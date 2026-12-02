@@ -253,20 +253,27 @@ func TestWaitingForCodexLoginDoesNotConsumeExecutionTimeout(t *testing.T) {
 }
 
 func TestDeviceLoginPoolOverlapsTaskChildren(t *testing.T) {
-	homes := []string{t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()}
+	primary := filepath.Join(t.TempDir(), "codex")
+	homes := []string{primary}
+	for i := 1; i < 4; i++ {
+		homes = append(homes, filepath.Join(primary+"-profiles", strconv.Itoa(i)))
+	}
 	for i, home := range homes {
+		if err := os.MkdirAll(home, 0700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"tokens":{"refresh_token":"fixture-`+strconv.Itoa(i)+`"}}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("HARNESS_CODEX_AUTH_MODE", "")
 	t.Setenv("CODEX_HOME", homes[0])
-	t.Setenv("HARNESS_CODEX_EXTRA_HOMES", strings.Join(homes[1:], string(os.PathListSeparator)))
+	t.Setenv("CODEX_SQLITE_HOME", filepath.Join(t.TempDir(), "shared-db"))
 	program := filepath.Join(t.TempDir(), "fixture-codex")
 	if err := os.WriteFile(program, []byte(`#!/bin/sh
 set -eu
 cat >/dev/null
-test -z "${HARNESS_CODEX_EXTRA_HOMES:-}"
+test -z "${CODEX_SQLITE_HOME:-}"
 printf '%s\n' "$CODEX_HOME" > "$TMPDIR/started"
 while [ ! -f "$TMPDIR/finish" ]; do sleep 0.01; done
 printf '{"tokens":{"refresh_token":"fixture-%s"}}' "$$" > "$CODEX_HOME/auth.next"

@@ -247,10 +247,15 @@ an enabled installation will scan its backlog after upgrading.
 
 ### Workspace storage
 
-PR reviews and runs with post-task review passes use `HARNESS_WORKSPACE_DISK_BASE`
-(default `/tmp`) unless a durable workspace root is pinned. Keep review storage
-outside `/dev`: native read-only sandboxes replace that mount, hiding checkouts
-under `/dev/shm`. Reviews retain their read-only filesystem restrictions.
+Docker uses the configuration mount (`/workspace/config` by default) for task
+workspaces. PR reviews and runs with post-task review passes use
+`HARNESS_WORKSPACE_DISK_BASE` (default `/tmp` outside Docker) unless a durable
+workspace root is pinned. Keep review storage outside `/dev`. Native read-only
+sandboxes replace that mount, hiding checkouts under `/dev/shm`. Reviews retain
+their read-only filesystem restrictions.
+
+For retained tasks under the previous Docker workspace root, follow the
+[Docker upgrade instructions](docker/config/README.md#docker-runtime-config-mount).
 
 Retained task checkouts need disk capacity. For long-running Docker installations,
 mount a persistent volume at the configured workspace base. Do not point both
@@ -543,8 +548,8 @@ restore a token that the provider has invalidated.
 
 On Unix, start the service with `--parallel 4` and the standard file-backed
 ChatGPT login to run up to four Codex commands, including reviews and model
-discovery. Prompt Studio and the startup log report effective capacity. Each
-worker leases a private directory under `CODEX_HOME/.agent00-workers` and
+discovery. The startup log reports effective capacity. Each worker leases a
+private directory under `CODEX_HOME/.agent00-workers` and
 receives the access token and account routing metadata. The rotating refresh
 token stays in the persistent profile. The worker removes its invocation home
 on exit. After a crash, the next holder clears the old home before reuse.
@@ -556,21 +561,20 @@ rejection routes subsequent attempts on that generation through the persistent
 profile. Windows, keyring and auto-selected credential stores, and
 ambient credential overrides retain the exclusive path.
 
-For a pool of independently authorized logins, keep the primary login in the
-usual home. For each additional home, set
-`CODEX_HOME` to its absolute path and run `codex login --device-auth`
-with file-backed credential storage. Keep the homes in private directories
-outside task workspaces and configure the same execution rules in each.
-Copying an existing login can invalidate its rotating refresh token.
+For a pool of independently authorized logins, keep the primary login in its
+usual home and create one private child directory per extra login under
+`${CODEX_HOME}-profiles`. With the default Docker home, an extra login can use
+`/workspace/config/home/.codex-profiles/second`. Set `CODEX_HOME` to the extra
+directory **for the login command** and run `codex login --device-auth` with
+file-backed credential storage. Use the same execution rules in each home.
+Existing independent homes can be moved into this directory while the service
+is stopped. Copying a login into a second home can invalidate its refresh token.
 
-Set `HARNESS_CODEX_EXTRA_HOMES` in the service environment to the extra
-paths, separated by the OS path-list separator (for example,
-`/srv/codex/second:/srv/codex/third:/srv/codex/fourth` on Linux). Restart the service with
-four workers. Prompt Studio shows effective Codex capacity before submission. The startup event `codex_capacity` reports the worker limit
-and effective signed-in slots. In pool mode, each eligible home needs its
-own file-backed device login. A task or model probe leases one home at a
-time. When all eligible homes are busy, the task waits for a session.
-To renew an extra login, drain the service and sign in again in that home.
+Once an extra profile has an eligible file-backed login, the harness leases one
+file-backed login per command. When all eligible homes are busy, the task waits
+for a session. The startup event `codex_capacity` reports the worker limit and
+effective signed-in slots. To renew an extra login, drain the service and sign
+in again in that home.
 
 ### Parallel Codex execution with an API key
 
