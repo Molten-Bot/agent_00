@@ -90,8 +90,7 @@ test('issue task cards and console omit attempt provenance', async t => {
   const result = page.locator('#task-fullscreen-result');
   await result.getByText('Merged', { exact: true }).waitFor();
   await assertNoProvenance(result);
-  assert.equal(await result.getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'),
-    'https://github.com/example/project/pull/17');
+  assert.equal(await result.getByRole('link', { name: 'Open pull request on GitHub.' }).count(), 0);
   assert.deepEqual(errors, []);
 });
 

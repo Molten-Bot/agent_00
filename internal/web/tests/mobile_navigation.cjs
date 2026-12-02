@@ -996,7 +996,8 @@ test('Studio keeps issue retries and completion under one task', async t => {
   await task.getByText(/Waiting to retry/).waitFor();
   assert.equal(await task.getByText(/GitHub checks unavailable|Retry after|Attempt history/).count(), 0);
   assert.equal(await cards.count(), 1);
-  assert.equal(await task.getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'), first.pr_url);
+  assert.equal(await task.locator('.task-issue-current a').count(), 0);
+  assert.equal(await task.locator('.task-top-actions').getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'), first.pr_url);
 
   await update({
     request_id: 'issue-retry', status: 'merged', issue_state: 'merged',
