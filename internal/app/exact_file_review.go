@@ -318,6 +318,7 @@ const exactFileTitleEnd = `(?: (?:per|according to|as required by) the original 
 
 var exactFileReplacementTitle = regexp.MustCompile("(?i)^(?:replace|change) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+) (?:with|to) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)" + exactFileTitleEnd)
 var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
+var exactFileRemoveEndingTitle = regexp.MustCompile(`(?i)^(?:remove|strip|drop|omit) (?:the |a )?(?:final |trailing )?newline(?: from the file| at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 
 func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, taskRequirements []exactFileRequirement) bool {
 	if path.Clean(strings.TrimSpace(finding.Path)) != file.name {
@@ -335,6 +336,9 @@ func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, t
 		return false
 	}
 	title := strings.TrimSpace(finding.Title)
+	if strings.HasSuffix(file.expected, "\n") && exactFileRemoveEndingTitle.MatchString(title) {
+		return true
+	}
 	literal := strings.TrimRight(file.expected, "\r\n")
 	if match := exactFileReplacementTitle.FindStringSubmatch(title); match != nil {
 		return strings.Trim(match[1], "`\"") == literal && strings.Trim(match[2], "`\"") != literal
@@ -369,8 +373,7 @@ func filterVerifiedExactFileFindings(outcome reviewOutcome, verified, requiremen
 }
 
 var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
-var escapedHexBytes = regexp.MustCompile(`(?i)(?:(?:\\x[0-9a-f]{2})+|(?:%[0-9a-f]{2})+)`)
-var hexEscapePrefixes = strings.NewReplacer(`\x`, "", "%", "")
+var escapedHexBytes = regexp.MustCompile(`(?i)(?:\\x[0-9a-f]{2})+`)
 var decimalByteList = regexp.MustCompile(
 	`\[\]byte\{[[:space:]]*[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*,?[[:space:]]*\}|` +
 		`\b[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)+\b|\[[0-9]+(?:[[:space:]]+[0-9]+)*\]`,
@@ -379,11 +382,68 @@ var decimalByteList = regexp.MustCompile(
 type exactFileRedactor struct {
 	spellings *strings.Replacer
 	decimal   map[string]bool
+	values    map[string]bool
+}
+
+func (r *exactFileRedactor) redactPercentEscapes(text string) string {
+	if !strings.Contains(text, "%") {
+		return text
+	}
+	// Track the source offset of each decoded byte so matches can be replaced
+	// in the original prose without changing unrelated escapes.
+	decoded := make([]byte, 0, len(text))
+	offsets := make([]int, 0, len(text)+1)
+	for i := 0; i < len(text); {
+		offsets = append(offsets, i)
+		if text[i] == '%' && i+3 <= len(text) {
+			if unescaped, err := url.PathUnescape(text[i : i+3]); err == nil {
+				decoded = append(decoded, unescaped[0])
+				i += 3
+				continue
+			}
+		}
+		decoded = append(decoded, text[i])
+		i++
+	}
+	if len(decoded) == len(text) {
+		return text
+	}
+	offsets = append(offsets, len(text))
+	ends := make([]int, len(text))
+	plain := string(decoded)
+	for value := range r.values {
+		for next := 0; next < len(plain); {
+			match := strings.Index(plain[next:], value)
+			if match < 0 {
+				break
+			}
+			start := next + match
+			from, to := offsets[start], offsets[start+len(value)]
+			if to-from > len(value) {
+				ends[from] = max(ends[from], to)
+			}
+			next = start + 1
+		}
+	}
+	var result strings.Builder
+	end := 0
+	for i := 0; i < len(text); i++ {
+		if i >= end {
+			if ends[i] == 0 {
+				result.WriteByte(text[i])
+			} else {
+				result.WriteString("[exact-file value]")
+			}
+		}
+		end = max(end, ends[i])
+	}
+	return result.String()
 }
 
 func (r *exactFileRedactor) Replace(text string) string {
+	text = r.redactPercentEscapes(text)
 	text = escapedHexBytes.ReplaceAllStringFunc(text, func(escaped string) string {
-		hex := hexEscapePrefixes.Replace(strings.ToLower(escaped))
+		hex := strings.ReplaceAll(strings.ToLower(escaped), `\x`, "")
 		if r.spellings.Replace(hex) != hex {
 			return "[exact-file value]"
 		}
@@ -412,6 +472,7 @@ func (r *exactFileRedactor) Replace(text string) string {
 func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overrides map[string]string) *exactFileRedactor {
 	var spellings []string
 	decimal := make(map[string]bool)
+	values := make(map[string]bool)
 	addByteSpellings := func(value string) {
 		prefixedUpper := fmt.Sprintf("%# X", value)
 		compactPrefixedUpper := fmt.Sprintf("%#X", value)
@@ -427,6 +488,7 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 			spellings = append(spellings, url.PathEscape(value), url.QueryEscape(value))
 		}
 		if value != "" {
+			values[value] = true
 			for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 				spellings = append(spellings, encoding.EncodeToString([]byte(value)))
 			}
@@ -471,7 +533,7 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	for _, spelling := range spellings {
 		replacements = append(replacements, spelling, "[exact-file value]")
 	}
-	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...), decimal: decimal}
+	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...), decimal: decimal, values: values}
 }
 
 func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, requirements []exactFileRequirement, overrides map[string]string, verified []exactFileRequirement) reviewOutcome {

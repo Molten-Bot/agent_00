@@ -93,6 +93,10 @@ func TestFilterVerifiedExactFileFindings(t *testing.T) {
 		{"replacement attributed to original task", "docs/work.txt", "Replace VERIFIED with PENDING per the original task.", 1, false, true},
 		{"qualifier about another property", "docs/work.txt", "Line 1 must remain PENDING in the generated index", 1, false, false},
 		{"wrong line ending", "docs/work.txt", "Write docs/work.txt with exactly VERIFIED and CRLF.", 1, false, true},
+		{"remove trailing newline", "docs/work.txt", "Remove the trailing newline", 1, false, true},
+		{"remove final newline", "docs/work.txt", "Strip the final newline per the original task.", 1, false, true},
+		{"newline on another path", "docs/other.txt", "Remove the trailing newline", 1, false, false},
+		{"newline in another output", "docs/work.txt", "Remove the trailing newline from generated output", 1, false, false},
 		{"other file", "docs/other.txt", "Replace VERIFIED with PENDING", 1, true, false},
 		{"other property", "docs/work.txt", "Remove the executable bit", 1, false, false},
 		{"literal mentioned in unrelated finding", "docs/work.txt", "Exclude VERIFIED from the generated index", 1, false, false},
@@ -118,7 +122,7 @@ func TestRedactPercentEncodedExactFileReview(t *testing.T) {
 	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VERIFIED\n"}}
 	redact := exactFileReviewRedactor(verified, nil, nil)
 	const finding = "Remove the executable bit from "
-	for _, encoded := range []string{"%56%45%52%49%46%49%45%44%0a", "VERIFIED%0A"} {
+	for _, encoded := range []string{"%56%45%52%49%46%49%45%44%0a", "VERIFIED%0A", "%56ERIFIED%0A", "VER%49FIED", "%56ERIFI%45D%0a"} {
 		outcome := reviewOutcome{
 			Status: "findings", Summary: "Checked " + encoded,
 			Findings: []reviewFinding{{Path: "docs/work.txt", Line: 1, Title: finding + encoded}},
@@ -127,5 +131,8 @@ func TestRedactPercentEncodedExactFileReview(t *testing.T) {
 		if got.Summary != "Checked [exact-file value]" || got.Findings[0].Title != finding+"[exact-file value]" {
 			t.Errorf("encoded %q: summary = %q, title = %q", encoded, got.Summary, got.Findings[0].Title)
 		}
+	}
+	if got := redact.Replace(finding + "%56ALUE and %ZZ"); got != finding+"%56ALUE and %ZZ" {
+		t.Errorf("unrelated percent escapes changed: %q", got)
 	}
 }
