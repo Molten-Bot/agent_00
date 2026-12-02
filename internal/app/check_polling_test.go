@@ -105,6 +105,71 @@ func TestPRCheckWatchRetainsPendingEvidenceWhenQueryTimesOut(t *testing.T) {
 	})
 }
 
+func TestPRCheckWatchHonorsPause(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const url = "https://github.com/example/repo/pull/42"
+		const pending = "CI\tpending\n"
+		var resume chan struct{}
+		reads, refreshes := 0, 0
+		h := New(issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+			reads++
+			if reads == 1 {
+				return execx.Result{Stdout: pending}, pendingCheckExit{}
+			}
+			// Pause while the passing result is in flight.
+			resume = make(chan struct{})
+			return execx.Result{Stdout: "CI\tpass\n"}, nil
+		}))
+		h.PRChecksWatchTimeout = time.Minute
+		h.ReleaseWorkspace = func() { resume = make(chan struct{}) }
+		h.WaitForGitHubPoll = func(ctx context.Context) error {
+			if resume == nil {
+				return nil
+			}
+			select {
+			case <-resume:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		poll := newCheckPoll("checks", url)
+		poll.refreshMergeability = func(context.Context) error {
+			refreshes++
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.runPRChecksWatch(t.Context(), prChecksCommand("/checkout", url), poll)
+			done <- err
+		}()
+		assertPaused := func(wantReads, wantRefreshes int) {
+			t.Helper()
+			synctest.Wait()
+			if reads != wantReads || refreshes != wantRefreshes {
+				t.Fatalf("paused watch made %d reads and %d mergeability refreshes, want %d and %d", reads, refreshes, wantReads, wantRefreshes)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("watch returned while paused: %v", err)
+			default:
+			}
+		}
+		time.Sleep(checkPollDelay(0, 0))
+		assertPaused(1, 1)
+		close(resume)
+		assertPaused(2, 2)
+		// A watch deadline must not start the fallback while paused.
+		time.Sleep(h.PRChecksWatchTimeout)
+		assertPaused(2, 2)
+		close(resume)
+		if err := <-done; !errors.Is(err, errPRChecksWatchTimeout) {
+			t.Fatalf("watch error = %v, want timeout after resume", err)
+		}
+	})
+}
+
 func TestPublishedChecksRecordMergeBeforeReview(t *testing.T) {
 	t.Parallel()
 	const url = "https://github.com/example/repo/pull/42"

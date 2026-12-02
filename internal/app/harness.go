@@ -299,8 +299,8 @@ type Harness struct {
 	// Suspend scheduler admission while only GitHub evidence is needed.
 	ReleaseWorkspace func()
 	AcquireWorkspace func(context.Context) error
-	// WaitForDraftPoll honors operator pauses before polling or restoring a draft.
-	WaitForDraftPoll func(context.Context) error
+	// WaitForGitHubPoll honors operator pauses during GitHub polling and draft restoration.
+	WaitForGitHubPoll func(context.Context) error
 	// Codex model discovery and execution share the same admission boundary.
 	OnCodexSessionWait func() func()
 	OnTaskState        func(string)
@@ -6751,6 +6751,11 @@ func (h Harness) watchPRChecks(ctx context.Context, cmd execx.Command, poll chec
 	// Poll in the harness to check for conflicts and apply the shared cooldown
 	// between check reads.
 	res, err := h.pollPRChecks(watchCtx, cmd, poll)
+	// A mergeability read can finish or the watch can expire while paused.
+	// Hold the result until the task can proceed to the next stage.
+	if waitErr := h.waitForGitHubPoll(ctx); waitErr != nil {
+		return res, waitErr
+	}
 	if errors.Is(context.Cause(watchCtx), errPRChecksWatchTimeout) {
 		return res, errPRChecksWatchTimeout
 	}
@@ -6764,15 +6769,21 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 	}
 	var lastPending execx.Result
 	for firstPoll := true; ; firstPoll = false {
+		if err := h.waitForGitHubPoll(ctx); err != nil {
+			return lastPending, err
+		}
 		res, err := h.runCheckQuery(ctx, "checks", cmd, checkQueryTimeout)
+		if waitErr := h.waitForGitHubPoll(ctx); waitErr != nil {
+			if lastPending.Stdout != "" {
+				return lastPending, waitErr
+			}
+			return res, waitErr
+		}
 		if errors.Is(err, errCheckQueryUnauthorized) && poll.head != "" && len(poll.watched) > 0 {
 			return res, &WatchedChecksWait{
 				Scope: githubutil.WatchedChecks{Head: poll.head, Names: slices.Sorted(maps.Keys(poll.watched))},
 				Cause: err,
 			}
-		}
-		if errors.Is(context.Cause(ctx), errPRChecksWatchTimeout) && lastPending.Stdout != "" {
-			return lastPending, err
 		}
 		snapshot, _ := latestCheckSnapshotFromText(res.Stdout)
 		// gh pr checks exits 8 while checks are still pending.
@@ -6803,6 +6814,9 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 			return res, err
 		}
 		if poll.refreshMergeability != nil {
+			if err := h.waitForGitHubPoll(ctx); err != nil {
+				return res, err
+			}
 			if err := poll.refreshMergeability(ctx); err != nil {
 				return res, err
 			}

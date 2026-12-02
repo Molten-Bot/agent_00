@@ -278,6 +278,9 @@ func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspac
 	confirmRestoredDraft := true
 	poll := newCheckPoll("pr_verification", repo.PRURL)
 	for remaining := h.prChecksWatchTimeout(); ; {
+		if err := h.waitForGitHubPoll(ctx); err != nil {
+			return err
+		}
 		state, err := h.readDraftPatchState(ctx, repo)
 		if err != nil {
 			return err
@@ -294,6 +297,10 @@ func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspac
 		}
 		if *state.Draft {
 			return nil
+		}
+		// The PR metadata can arrive after the operator pauses the task.
+		if err := h.waitForGitHubPoll(ctx); err != nil {
+			return err
 		}
 		refreshedAt := time.Now()
 		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {

@@ -58,14 +58,14 @@ func TestDraftPollWaitsForOperatorWithoutTimingOut(t *testing.T) {
 		watchdog := localruntime.NewStepWatchdog(time.Second, cancel)
 		defer watchdog.Close()
 		handle := &localTaskHandle{running: true, cancel: cancel}
-		h := app.Harness{WaitForDraftPoll: handle.WaitUntilRunnable}
+		h := app.Harness{WaitForGitHubPoll: handle.WaitUntilRunnable}
 		pauseWatchdogDuringTaskWaits(&h, watchdog)
 		watchdog.Advance("pr_verification")
 		if err := handle.Pause(); err != nil {
 			t.Fatal(err)
 		}
 		done := make(chan error, 1)
-		go func() { done <- h.WaitForDraftPoll(ctx) }()
+		go func() { done <- h.WaitForGitHubPoll(ctx) }()
 		synctest.Wait()
 		time.Sleep(2 * time.Second)
 		select {

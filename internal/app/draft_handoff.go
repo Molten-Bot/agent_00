@@ -130,7 +130,7 @@ func (h Harness) waitForDraftVerificationEvidence(ctx context.Context, repo repo
 	confirmRestoredDraft := true
 	baseMetadataChecks := 0
 	for remaining := h.prChecksWatchTimeout(); ; {
-		if err := h.waitForDraftPoll(ctx); err != nil {
+		if err := h.waitForGitHubPoll(ctx); err != nil {
 			return nil, err
 		}
 		evidence, err := h.collectDraftVerificationEvidence(ctx, repo, &wait)
@@ -186,9 +186,9 @@ func (h Harness) waitForDraftVerificationEvidence(ctx context.Context, repo repo
 	}
 }
 
-func (h Harness) waitForDraftPoll(ctx context.Context) error {
-	if h.WaitForDraftPoll != nil {
-		if err := h.WaitForDraftPoll(ctx); err != nil {
+func (h Harness) waitForGitHubPoll(ctx context.Context) error {
+	if h.WaitForGitHubPoll != nil {
+		if err := h.WaitForGitHubPoll(ctx); err != nil {
 			return err
 		}
 	}
@@ -236,7 +236,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	}
 	if !state.IsDraft {
 		// Pause can arrive while the metadata read is in flight.
-		if err := h.waitForDraftPoll(ctx); err != nil {
+		if err := h.waitForGitHubPoll(ctx); err != nil {
 			return nil, err
 		}
 		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {

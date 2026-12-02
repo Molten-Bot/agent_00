@@ -184,6 +184,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		earlyReady             bool
 		readyOnPassingPoll     bool
 		pauseDraftPolling      bool
+		pauseDraftPatchPolling bool
 		readyDuringVerifier    bool
 		checkAfterVerification bool
 		keepDraft              bool
@@ -410,6 +411,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "keep explicit draft after early readiness", answer: localSuccess, change: true, earlyReady: true, keepDraft: true},
 		{name: "restore readiness on the last check poll", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true},
 		{name: "pause before the next draft poll and draft restoration", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true, pauseDraftPolling: true},
+		{name: "pause nested draft restoration and confirmation", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, pauseDraftPatchPolling: true},
 		{name: "restore readiness changed during verification", answer: localSuccess, change: true, readyDuringVerifier: true},
 		{name: "readiness starts another required check during verification", answer: localSuccess, change: true, readyDuringVerifier: true, checkAfterVerification: true, wantChecksPending: true, wantExit: ExitPR},
 		{name: "empty rollup cannot erase observed pending checks", answer: localSuccess, change: true, pendingChecks: 1, wantExit: ExitPR, wantChecksPending: true,
@@ -1291,6 +1293,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.conflictBaseCurrent && liveBase != base && api.head == retainedHead {
 							metadataBase, mergeable = base, false
 						}
+						if tc.pauseDraftPatchPolling && evidenceReads == 1 && draftRestorations == 0 {
+							// The outer read saw a draft. Readiness changes and the
+							// operator pauses while the nested read is in flight.
+							draft, draftPollingPaused = false, true
+						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"base":%q,"head":%q,"baseRef":"main","headRef":%q,"state":"open","merged":%t,"draft":%t,"mergeable":%t}`,
 							metadataBase, api.head, branch, tc.mergedDuringEvidence && verifications > 0, draft, mergeable)}, nil
 					case args == fmt.Sprintf("api repos/acme/repo/pulls/42/reviews/%d", api.review.ID):
@@ -1376,6 +1383,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if !draft {
 								draftRestorations++
+								if tc.pauseDraftPatchPolling {
+									draftPollingPaused = true
+								}
 							}
 						}
 						draft = slices.Contains(cmd.Args, "--undo")
@@ -1762,11 +1772,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			h.PRChecksWatchTimeout = 10 * time.Second
-			if tc.pauseDraftPolling {
-				h.WaitForDraftPoll = func(context.Context) error {
+			if tc.pauseDraftPolling || tc.pauseDraftPatchPolling {
+				h.WaitForGitHubPoll = func(context.Context) error {
 					if draftPollingPaused {
 						draftPollingResumes++
-						if workspaceHeld || draft || draftRestorations != 0 || evidenceReads != draftPollingResumes {
+						if tc.pauseDraftPatchPolling {
+							if evidenceReads != 1 || draftRestorations != draftPollingResumes-1 || draft != (draftRestorations == 1) {
+								t.Fatalf("nested pause boundary %d: draft=%t restorations=%d outer reads=%d",
+									draftPollingResumes, draft, draftRestorations, evidenceReads)
+							}
+						} else if workspaceHeld || draft || draftRestorations != 0 || evidenceReads != draftPollingResumes {
 							t.Fatalf("pause boundary %d: workspace=%t draft=%t restorations=%d reads=%d",
 								draftPollingResumes, workspaceHeld, draft, draftRestorations, evidenceReads)
 						}
@@ -3170,7 +3185,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.earlyReady && verificationPolicyReads != 3 {
 				t.Fatalf("policy queried %d times, want initial read and two passing-rollup refreshes", verificationPolicyReads)
 			}
-			if tc.pauseDraftPolling && draftPollingResumes != 2 {
+			if (tc.pauseDraftPolling || tc.pauseDraftPatchPolling) && draftPollingResumes != 2 {
 				t.Fatalf("draft polling resumed %d times, want 2", draftPollingResumes)
 			}
 			if tc.largePatch {

@@ -223,8 +223,8 @@ func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 }
 
 func pauseWatchdogDuringTaskWaits(h *app.Harness, watchdog *localruntime.StepWatchdog) {
-	if wait := h.WaitForDraftPoll; wait != nil {
-		h.WaitForDraftPoll = func(ctx context.Context) error {
+	if wait := h.WaitForGitHubPoll; wait != nil {
+		h.WaitForGitHubPoll = func(ctx context.Context) error {
 			resume := watchdog.Pause()
 			defer resume()
 			return wait(ctx)
