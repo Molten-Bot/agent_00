@@ -2,10 +2,54 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 )
+
+func TestWorkflowTaskCapAppliesToCheckObservationRetry(t *testing.T) {
+	t.Parallel()
+	w := definition("issues")
+	w.IncludeBacklog = true
+	w.TaskCap = new(1)
+	e, items, _ := testEngine(t, w)
+	e.Submit = func(_ context.Context, r Run) (string, error) { return r.ID, nil }
+	*items = []Item{{Repository: w.Repository, Kind: "issue", Number: 1, Open: true, Labels: []string{"ready"}}}
+	tick(t, e)
+	runs, err := e.Runs()
+	if err != nil || len(runs) != 1 {
+		t.Fatal(runs, err)
+	}
+	original := runs[0]
+	if err := e.Complete(original.ID, Outcome{Status: OutcomeChecksPending, PRURL: "https://github.com/acme/repo/pull/42"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetIssueCheckFailure(original.ID, original.RequestID, "Check query failed", false); err != nil {
+		t.Fatal(err)
+	}
+	*items = append(*items, Item{Repository: w.Repository, Kind: "issue", Number: 2, Open: true, Labels: []string{"ready"}})
+	tick(t, e)
+	runs, err = e.Runs()
+	if err != nil || len(runs) != 2 || runs[1].Item.Number != 2 || runs[1].Status != "running" {
+		t.Fatalf("second issue did not take the released slot: %+v, %v", runs, err)
+	}
+	if err := e.SetIssueCheckFailure(original.ID, original.RequestID, "", true); !errors.Is(err, ErrTaskCapReached) {
+		t.Fatalf("retry while workflow is full = %v, want %v", err, ErrTaskCapReached)
+	}
+	if err := e.Complete(runs[1].ID, Outcome{Status: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	tick(t, e)
+	if err := e.SetIssueCheckFailure(original.ID, original.RequestID, "", true); err != nil {
+		t.Fatal(err)
+	}
+	runs, err = e.Runs()
+	if err != nil || len(runs) != 1 || runs[0].ID != original.ID || runs[0].RequestID != original.RequestID ||
+		runs[0].Status != OutcomeChecksPending || runs[0].LinkedPRURL() != "https://github.com/acme/repo/pull/42" {
+		t.Fatalf("retry did not resume the original activation: %+v, %v", runs, err)
+	}
+}
 
 func TestWorkflowTaskCapDefersMatchingIssues(t *testing.T) {
 	t.Parallel()

@@ -1894,6 +1894,9 @@ func (e *Engine) SetIssueCheckFailure(id, requestID, reason string, retry bool) 
 			if r.Status != "failed" || r.Outcome.Status != outcomeCheckObservationFailed || s.busy(r.Item) {
 				return fmt.Errorf("cannot resume the originating workflow's check verification")
 			}
+			if err := e.checkTaskCap(s, r.Workflow.ID); err != nil {
+				return err
+			}
 			r.Status, r.Reason = OutcomeChecksPending, "Waiting for GitHub check verification"
 			r.Outcome.Status = OutcomeChecksPending
 			r.Outcome.CompletedAt = time.Time{}

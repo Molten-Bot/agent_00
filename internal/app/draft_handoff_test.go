@@ -472,6 +472,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var staleAuthRecoveryChecks bool
 			var greenWatchedHead string
 			var partialWatchedRollup, watchedTimeoutSleeping bool
+			var failedFallbackRun bool
 			var watchedObservations int
 			var resumeCheckReads int
 			var resumedCheckPending bool
@@ -1083,6 +1084,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case args == "api repos/acme/repo/branches/main --jq .protected":
 						return execx.Result{Stdout: "false"}, nil
 					case args == "api repos/acme/repo/branches/main/protection/required_status_checks":
+						if failedFallbackRun {
+							return execx.Result{Stdout: `{"contexts":["CI"]}`}, nil
+						}
 						if tc.timeoutSnapshot != "" {
 							timeoutPolicyRead = timeoutSnapshots > 0
 							return execx.Result{Stderr: "Branch not protected"}, errors.New("exit status 1")
@@ -1118,6 +1122,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if workspaceHeld {
 									t.Fatal("retained check observation acquired workspace")
 								}
+							}
+							if failedFallbackRun {
+								return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
 							}
 							switch {
 							case partialWatchedRollup:
@@ -1163,6 +1170,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: `{"statuses":[]}`}, nil
 					case slices.Equal(cmd.Args, append(workflowDispatchRunsCommand("", branch).Args, "--repo", "acme/repo", "--commit", api.head)):
+						if failedFallbackRun {
+							return execx.Result{Stdout: fmt.Sprintf(`[{"headSha":%q,"status":"completed","conclusion":"failure"}]`, api.head)}, nil
+						}
 						return execx.Result{Stdout: "[]"}, nil
 					case tc.fallbackCI != "" && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
 						fallbackDispatches++
@@ -1983,6 +1993,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatalf("repair did not retain a fresh head: initial=%s repaired=%s repairs=%d timeouts=%d",
 							initialHead, repairedHead, repairs, timeoutSnapshots)
 					}
+					failedFallbackRun = true
+					scope := githubutil.WatchedChecks{Head: repairedHead}
+					scope, merged, err := h.ObserveIssueChecks(t.Context(), prURL, scope)
+					failedFallbackRun = false
+					if err != nil || merged || scope.Head != repairedHead || len(scope.Names) != 0 || ready != 0 {
+						t.Fatalf("failed fallback did not yield to the worker on the repaired head: scope=%+v merged=%t err=%v", scope, merged, err)
+					}
 					partialWatchedRollup = true
 					partial := run(t.Context())
 					if !errors.Is(partial.Err, ErrChecksUnavailable) || !strings.Contains(partial.Err.Error(), `watched check "Browser" is missing`) ||
@@ -1995,7 +2012,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				wantObservations := 3
 				if tc.repair {
-					wantObservations += 2
+					wantObservations += 3
 				}
 				if watchedObservations != wantObservations {
 					t.Fatalf("retained observations = %d, want %d", watchedObservations, wantObservations)

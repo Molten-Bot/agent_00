@@ -1173,11 +1173,13 @@ func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
 func TestWatchedIssueCheckRecoveryOutcomes(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, head, checks, required, wantError string
-		wantSubmit                              bool
+		name, head, checks, required, dispatch, wantError string
+		wantSubmit                                        bool
 	}{
 		{name: "moved head starts a new scope", head: "new-head", checks: `[{"name":"New CI","state":"PENDING"}]`, required: `["New CI"]`},
 		{name: "moved head still needs required checks", head: "new-head", checks: `[{"name":"Optional","conclusion":"SUCCESS"}]`, required: `["CI"]`, wantError: `required check "CI" is missing`},
+		{name: "moved head with fallback failure can proceed to repair", head: "new-head", checks: `[]`, required: `["CI"]`,
+			dispatch: `[{"headSha":"new-head","status":"completed","conclusion":"failure"}]`, wantSubmit: true},
 		{name: "missing required check", checks: watchedIssueGreen, required: `["CI","Lint"]`, wantError: `required check "Lint" is missing`},
 		{name: "failed check can proceed to repair", checks: strings.Replace(watchedIssueGreen, "SUCCESS", "FAILURE", 1), required: `["CI"]`, wantSubmit: true},
 	} {
@@ -1190,8 +1192,14 @@ func TestWatchedIssueCheckRecoveryOutcomes(t *testing.T) {
 				head = tc.head
 				f.prs = strings.ReplaceAll(f.prs, record.WatchedChecks.Head, head)
 			}
-			s.GitHubIssueRunner = watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch,
+			runner := watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch,
 				func() string { return head }, func() string { return tc.checks }, func() string { return tc.required })
+			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				if tc.dispatch != "" && strings.HasPrefix(strings.Join(cmd.Args, " "), "run list") {
+					return execx.Result{Stdout: tc.dispatch}, nil
+				}
+				return runner.Run(ctx, cmd)
+			})
 			submitted := 0
 			s.SubmitLocalPrompt = func(context.Context, []byte) (string, error) {
 				submitted++
@@ -1208,7 +1216,12 @@ func TestWatchedIssueCheckRecoveryOutcomes(t *testing.T) {
 			if saved.AgentAttempts != record.AgentAttempts || saved.RequestID != record.RequestID || saved.PRURL != record.PRURL {
 				t.Fatalf("observation changed claim identity or repair budget: %+v", saved)
 			}
-			if tc.head != "" && tc.wantError == "" {
+			if tc.head != "" && tc.wantSubmit {
+				if saved.WatchedChecks.Head != head || len(saved.WatchedChecks.Names) != 0 {
+					t.Fatalf("continuation retained old head check names: %+v", saved.WatchedChecks)
+				}
+			}
+			if tc.head != "" && tc.wantError == "" && !tc.wantSubmit {
 				if saved.WatchedChecks.Head != head || !reflect.DeepEqual(saved.WatchedChecks.Names, []string{"New CI"}) ||
 					!saved.NextAttemptAt.After(time.Now()) || saved.Failures != record.Failures {
 					t.Fatalf("moved head did not establish a fresh pending observation: %+v", saved)

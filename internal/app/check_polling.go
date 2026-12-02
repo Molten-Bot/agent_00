@@ -441,6 +441,11 @@ func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope *
 		name, _, _ := strings.Cut(summary, "\t")
 		return false, &WatchedChecksWait{Scope: *scope, Pending: []string{name}}
 	}
+	if len(visible) == 0 && bucket == "fail" {
+		// The fallback run failed before reporting checks. Let the worker
+		// handle that failure through the normal check path.
+		return false, nil
+	}
 	required, err := h.requiredCIStatusChecks(ctx, repo, false)
 	if err != nil {
 		return false, err
