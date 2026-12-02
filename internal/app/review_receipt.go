@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -60,6 +61,7 @@ type localReviewFinding struct {
 type reviewWriteIntent struct {
 	githubutil.ReviewReceipt
 	OriginalFindings []reviewFinding `json:"originalFindings,omitempty"`
+	StagedGuides     []string        `json:"stagedGuides,omitempty"`
 }
 
 func reviewWriteIntentPath(runDir, key string) string {
@@ -86,33 +88,43 @@ func savedReviewRepairFindings(runDir string, receipt githubutil.ReviewReceipt, 
 
 var temporaryReviewGuideName = regexp.MustCompile(`^\.agent00-agents-[0-9]+\.md$`)
 
-// Legacy receipts did not record the injected path separately. Recover only
-// guide-only verdicts on vanished root-level temporary paths, and check both
-// the reviewed diff and the head tree for committed paths with the same name.
-func (h Harness) staleGuideReview(ctx context.Context, repo repoWorkspace, patch *draftReviewPatch, saved, fresh reviewOutcome) (bool, error) {
-	if patch == nil || saved.Status != "findings" || saved.MergeReady || len(saved.Findings) == 0 {
-		return false, nil
+// Only a private write intent can establish which guides the harness injected.
+// Also check the reviewed diff and head tree for committed paths with the same name.
+func (h Harness) savedGuideReview(ctx context.Context, repo repoWorkspace, review *preparedReviewContext, identity githubutil.ReviewReceipt, runDir string) (reviewWriteIntent, []string, error) {
+	var intent reviewWriteIntent
+	patch := review.DraftPatch
+	if patch == nil {
+		return intent, nil, nil
 	}
-	guidePath := func(path string) string {
-		path = filepath.Clean(strings.TrimSpace(path))
-		if filepath.IsAbs(path) {
-			path, _ = filepath.Rel(repo.Dir, path)
-		}
-		return path
+	key := review.journalKey(identity)
+	data, err := os.ReadFile(reviewWriteIntentPath(runDir, key))
+	if errors.Is(err, os.ErrNotExist) {
+		return intent, nil, nil
 	}
-	paths := make([]string, 0, len(saved.Findings))
+	if err != nil {
+		return intent, nil, err
+	}
+	if err := json.Unmarshal(data, &intent); err != nil {
+		return intent, nil, err
+	}
+	var saved reviewOutcome
+	if intent.Marker != "<!-- agent00-review "+key+" -->" || len(intent.StagedGuides) == 0 ||
+		json.Unmarshal(intent.Result, &saved) != nil || saved.Status != "findings" || saved.MergeReady || len(saved.Findings) == 0 {
+		return intent, nil, nil
+	}
 	for _, finding := range saved.Findings {
-		path := guidePath(finding.Path)
-		if !temporaryReviewGuideName.MatchString(path) {
-			return false, nil
+		if !slices.Contains(intent.StagedGuides, reviewFindingPath(repo.Dir, finding.Path)) {
+			return intent, nil, nil
 		}
-		for _, current := range fresh.Findings {
-			if guidePath(current.Path) == path {
-				return false, nil
-			}
+	}
+	paths := make([]string, 0, len(intent.StagedGuides))
+	for _, guide := range intent.StagedGuides {
+		path, err := filepath.Rel(repo.Dir, guide)
+		if err != nil || !temporaryReviewGuideName.MatchString(path) {
+			return intent, nil, nil
 		}
-		if _, err := os.Lstat(filepath.Join(repo.Dir, path)); !errors.Is(err, os.ErrNotExist) {
-			return false, err
+		if _, err := os.Lstat(guide); !errors.Is(err, os.ErrNotExist) {
+			return intent, nil, err
 		}
 		paths = append(paths, ":(literal)"+path)
 	}
@@ -121,10 +133,17 @@ func (h Harness) staleGuideReview(ctx context.Context, repo repoWorkspace, patch
 	for _, args := range [][]string{diff, tree} {
 		res, err := h.runCommand(ctx, "review", gitCommand(repo.Dir, args...))
 		if err != nil || res.Stdout != "" {
-			return false, err
+			return intent, nil, err
 		}
 	}
-	return true, nil
+	return intent, intent.StagedGuides, nil
+}
+
+func reviewReceiptForPass(cfg config.Config, repo repoWorkspace, review *preparedReviewContext, runDir string, pass, passes int) githubutil.ReviewReceipt {
+	return githubutil.ReviewReceipt{
+		PRURL: stringsx.FirstNonEmpty(review.Metadata.URL, repo.PRURL), Head: review.Metadata.HeadRefOID,
+		Run: filepath.Base(runDir), Pass: pass, Policy: capturedReviewPolicy(cfg, passes),
+	}
 }
 
 var reviewHunkHeader = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@`)
@@ -172,19 +191,14 @@ func (h Harness) publishSubmittedReview(
 	ctx context.Context, cfg config.Config, repo repoWorkspace, review *preparedReviewContext,
 	runDir string, pass, passes int, outcome reviewOutcome, body string, inline []inlineReviewFinding,
 ) (githubutil.ReviewReceipt, error) {
-	prURL := stringsx.FirstNonEmpty(review.Metadata.URL, repo.PRURL)
-	head := review.Metadata.HeadRefOID
+	receipt := reviewReceiptForPass(cfg, repo, review, runDir, pass, passes)
+	prURL, head := receipt.PRURL, receipt.Head
 	if githubutil.PullRequestRepository(prURL) == "" || head == "" {
 		return githubutil.ReviewReceipt{}, fmt.Errorf("missing pull request or reviewed head for review writeback")
 	}
-	policy := capturedReviewPolicy(cfg, passes)
 	appID, err := githubutil.RequiredReviewCheckApp(githubutil.PullRequestRepository(prURL))
 	if err != nil {
 		return githubutil.ReviewReceipt{}, err
-	}
-	receipt := githubutil.ReviewReceipt{
-		PRURL: prURL, Head: head, Run: filepath.Base(runDir), Pass: pass,
-		Policy: policy,
 	}
 	for _, id := range outcome.VerifiedThreadIDs {
 		finding, ok := review.Findings[id]
@@ -213,7 +227,9 @@ func (h Harness) publishSubmittedReview(
 	file, err := os.OpenFile(journal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	created := err == nil
 	if created {
-		err = json.NewEncoder(file).Encode(reviewWriteIntent{ReviewReceipt: receipt, OriginalFindings: review.OriginalFindings})
+		err = json.NewEncoder(file).Encode(reviewWriteIntent{
+			ReviewReceipt: receipt, OriginalFindings: review.OriginalFindings, StagedGuides: review.StagedGuides,
+		})
 		if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
 			return receipt, fmt.Errorf("save review write intent: %w", err)
 		}

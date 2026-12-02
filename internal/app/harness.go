@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -5156,7 +5157,17 @@ func (h Harness) runFinalReviewCycle(
 		}
 		invocation := newAgentInvocationLogMetadata(runtime, "review", pass, repo.RelDir, repo.RelDir, repo.RelDir)
 		invocation.privateOutput = exactFileRedactor != nil
+		runDir := filepath.Dir(repo.Dir)
+		var savedGuideIntent reviewWriteIntent
 		var stagedGuides []string
+		if h.ResumeIssueWorkspace && len(exactFindings) == 0 {
+			identity := reviewReceiptForPass(cfg, *repo, reviewContext, runDir, pass, h.FinalReviewPasses)
+			savedGuideIntent, stagedGuides, err = h.savedGuideReview(ctx, *repo, reviewContext, identity, runDir)
+			if err != nil {
+				return ExitPR, "review", fmt.Errorf("check saved review for temporary guidance: %w", err)
+			}
+		}
+		replacesGuideReview := len(stagedGuides) > 0
 		retriedGuideReview := false
 	retryReviewGuide:
 		var stagedGuide string
@@ -5199,6 +5210,9 @@ func (h Harness) runFinalReviewCycle(
 		}
 		if stagedGuide != "" {
 			stagedGuides = append(stagedGuides, stagedGuide)
+			if filepath.Dir(stagedGuide) == filepath.Clean(repo.Dir) && temporaryReviewGuideName.MatchString(filepath.Base(stagedGuide)) {
+				reviewContext.StagedGuides = append(reviewContext.StagedGuides, stagedGuide)
+			}
 		}
 		outcome, ignoredGuideFindings := filterStagedReviewGuideFindings(outcome, repo.Dir, stagedGuides)
 		if ignoredGuideFindings > 0 && len(outcome.Findings) == 0 {
@@ -5270,7 +5284,6 @@ func (h Harness) runFinalReviewCycle(
 		if exactFileRedactor != nil {
 			reviewContext.OriginalFindings = outcome.Findings
 		}
-		runDir := filepath.Dir(repo.Dir)
 	retryReviewPublication:
 		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, runDir, pass, h.FinalReviewPasses, publishedOutcome, commentBody, inline)
 		if err != nil {
@@ -5281,18 +5294,13 @@ func (h Harness) runFinalReviewCycle(
 		if err := json.Unmarshal(receipt.Result, &submittedOutcome); err != nil {
 			return ExitPR, "review", fmt.Errorf("decode saved review result: %w", err)
 		}
-		if h.ResumeIssueWorkspace && !reviewContext.ReplacesGuideReview {
-			stale, err := h.staleGuideReview(ctx, *repo, patch, submittedOutcome, publishedOutcome)
-			if err != nil {
-				return ExitPR, "review", fmt.Errorf("check saved review for temporary guidance: %w", err)
+		if replacesGuideReview && !reviewContext.ReplacesGuideReview &&
+			receipt.Marker == savedGuideIntent.Marker && bytes.Equal(receipt.Result, savedGuideIntent.Result) {
+			if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
+				return ExitPR, "review", err
 			}
-			if stale {
-				if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
-					return ExitPR, "review", err
-				}
-				reviewContext.ReplacesGuideReview = true
-				goto retryReviewPublication
-			}
+			reviewContext.ReplacesGuideReview = true
+			goto retryReviewPublication
 		}
 		if receipt.Clean() {
 			repo.ReviewReceipt = &receipt
@@ -5671,6 +5679,7 @@ type preparedReviewContext struct {
 	DraftPatch              *draftReviewPatch
 	Findings                map[string]githubutil.NativeReviewFinding
 	OriginalFindings        []reviewFinding
+	StagedGuides            []string
 	ReplacesGuideReview     bool
 	ExactFileScope          exactFileReviewScope
 	GitHubTokenEnvSanitized bool
@@ -5931,11 +5940,7 @@ func filterStagedReviewGuideFindings(outcome reviewOutcome, repoDir string, stag
 	}
 	count := len(outcome.Findings)
 	outcome.Findings = slices.DeleteFunc(outcome.Findings, func(finding reviewFinding) bool {
-		path := filepath.Clean(strings.TrimSpace(finding.Path))
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(repoDir, path)
-		}
-		return slices.Contains(stagedGuides, path)
+		return slices.Contains(stagedGuides, reviewFindingPath(repoDir, finding.Path))
 	})
 	ignored := count - len(outcome.Findings)
 	if ignored > 0 {
@@ -5945,6 +5950,14 @@ func filterStagedReviewGuideFindings(outcome reviewOutcome, repoDir string, stag
 		outcome.Positives = nil
 	}
 	return outcome, ignored
+}
+
+func reviewFindingPath(repoDir, path string) string {
+	path = filepath.Clean(strings.TrimSpace(path))
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(repoDir, path)
+	}
+	return path
 }
 
 // normalizeFinalReviewOutcome keeps automated repair passes within their
