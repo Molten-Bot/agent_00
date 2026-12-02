@@ -1111,7 +1111,8 @@ test('Studio shows pending draft verification on the same issue task', async t =
   const first = {
     task_id: 'issue-verification', request_id: 'issue-run', issue_title: 'Update issue implementation',
     repo: 'example/project', base_branch: 'main', branch: 'agent00-issue-42',
-    status: 'running', stage: 'pr_verification', stage_status: 'waiting', issue_state: 'running',
+    status: 'running', stage: 'pr_verification', stage_status: 'waiting',
+    execution_state: 'polling_github', issue_state: 'polling_github', controls: { pause: true, stop: true },
     started_at: now, updated_at: now,
     github_issue_url: 'https://github.com/example/project/issues/42',
     pr_url: 'https://github.com/example/project/pull/43',
@@ -1128,6 +1129,9 @@ test('Studio shows pending draft verification on the same issue task', async t =
   const task = cards.locator('xpath=self::*[@data-task-id="issue-verification"]');
   const progress = task.locator('.task-progress[data-current-step-id="pr_verification"]');
   await progress.getByText(/Waiting for GitHub checks: Web and browser tests/).waitFor();
+  await task.locator('.task-progress.is-running').waitFor();
+  await task.getByRole('button', { name: 'Pause task' }).waitFor();
+  assert.equal(await task.getByRole('button', { name: /^(Force start|Run) task$/ }).count(), 0);
   await progress.locator('.current').getByRole('img', { name: 'GitHub checks logo' }).waitFor();
   await progress.getByText(new RegExp(`Reviewed head: ${head}.*Last GitHub refresh: 2026-11-26T16:00:00Z`)).waitFor();
 
@@ -1152,9 +1156,11 @@ test('Studio shows pending draft verification on the same issue task', async t =
   await update({
     status: 'pending', stage: 'checks', stage_status: 'waiting_workspace',
     issue_state: 'queued', execution_state: 'queued',
+    controls: { pause: true, stop: true, force_run: true },
     logs: [{ stream: 'meta', time: now, text: 'task status=queued request_id=issue-run reason=disk_space' }],
   });
   await checks.getByText('Waiting for workspace disk space').waitFor();
+  await task.getByRole('button', { name: 'Force start task' }).waitFor();
   assert.equal(await checks.getByRole('img', { name: 'GitHub checks logo' }).count(), 0);
 
   await update({

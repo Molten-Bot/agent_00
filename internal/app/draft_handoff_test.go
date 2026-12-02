@@ -1791,6 +1791,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				now = now.Add(delay)
 				waits++
+				if tc.pendingChecks > 0 && lastWait != "" && workspaceHeld {
+					t.Fatal("draft verification must poll the reviewed head with the workspace slot released")
+				}
 				if watchedTimeoutSleeping {
 					watchedTimeoutSleeping = false
 					if workspaceHeld {

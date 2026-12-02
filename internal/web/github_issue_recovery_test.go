@@ -1762,12 +1762,22 @@ func TestIssueRecoveryRecordsExternalMergeAsTerminalSuccess(t *testing.T) {
 
 func TestMergedIssueStopsCodexWaitAndReleasesReservation(t *testing.T) {
 	t.Parallel()
+	testMergedIssueStopsWorkerWithoutWorkspace(t, "waiting_for_codex_session")
+}
+
+func TestMergedIssueStopsGitHubPollingAndReleasesReservation(t *testing.T) {
+	t.Parallel()
+	testMergedIssueStopsWorkerWithoutWorkspace(t, "polling_github")
+}
+
+func testMergedIssueStopsWorkerWithoutWorkspace(t *testing.T, state string) {
+	t.Helper()
 	s, f := recoveryServer(t)
 	reconcileOrAdmitTestIssue(t.Context(), s)
 	record := latestRecoveryRecord(t, s)
 	record.PRURL = "https://github.com/acme/repo/pull/42"
 	record.PRVerification = "Verify draft on the current head."
-	record.State, record.Outcome = "waiting_for_codex_session", localruntime.IssueChecksPending
+	record.State, record.Outcome = state, localruntime.IssueChecksPending
 	record.NextAttemptAt = time.Now().Add(time.Hour)
 	if err := s.IssueClaims.BeginExecution(record); err != nil {
 		t.Fatal(err)
@@ -1776,7 +1786,7 @@ func TestMergedIssueStopsCodexWaitAndReleasesReservation(t *testing.T) {
 	if _, err := os.Stat(reserve); err != nil {
 		t.Fatal(err)
 	}
-	s.Broker.IngestLog("task request_id=" + record.RequestID + " task_state=waiting_for_codex_session")
+	s.Broker.IngestLog("task request_id=" + record.RequestID + " task_state=" + state)
 	s.StopTask = func(context.Context, string) error {
 		t.Fatal("merge cleanup used operator stop")
 		return nil

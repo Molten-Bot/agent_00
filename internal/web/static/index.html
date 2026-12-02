@@ -13268,7 +13268,7 @@
         const showIssueRetry = issueTask && !promptOnly && canRerunTask(task) && normalizedTaskStatus(task.status) !== "merged";
         const taskStatus = normalizedTaskStatus(task.status);
         const showIssueProgress = issueTask && !collapsed && !promptOnly &&
-          (["running", "running_agent", "waiting_for_codex_session", "waiting_for_github"].includes(task.issue_state) ||
+          (["running", "running_agent", "waiting_for_codex_session", "waiting_for_github", "polling_github"].includes(task.issue_state) ||
             (task.issue_state === "queued" && task.stage && task.stage !== "task")) &&
           (taskStatus === "running" || taskStatus === "pending");
         const progress = !collapsed && !promptOnly && (!issueTask || showIssueProgress) ? renderTaskProgress(task) : null;
@@ -13442,7 +13442,7 @@
           pauseRun.type = "button";
           pauseRun.className = "task-control-toggle task-icon-button";
           pauseRun.classList.add(canRun ? "task-control-run" : "task-control-pause");
-          pauseRun.title = canRun ? "Resume this queued task" : "Pause this queued task";
+          pauseRun.title = canRun ? "Resume this task" : "Pause this task";
           pauseRun.setAttribute("aria-label", canRun ? "Run task" : "Pause task");
           pauseRun.appendChild(createTaskActionIcon(canRun ? "play" : "pause"));
           const pauseRunLabel = document.createElement("span");

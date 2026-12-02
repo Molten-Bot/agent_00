@@ -1588,7 +1588,7 @@ func runLocalTask(
 	lease, _ := ctx.Value(taskWorkspaceLeaseKey{}).(*taskWorkspaceLease)
 	if lease != nil {
 		h.CheckTimings = lease.timings
-		h.ReleaseWorkspace = func() { lease.yield("waiting_for_github") }
+		h.ReleaseWorkspace = lease.pollGitHub
 		h.AcquireWorkspace = lease.acquire
 		h.OnCodexSessionWait = func() func() {
 			lease.yield("waiting_for_codex_session")
@@ -1648,7 +1648,7 @@ func runLocalTask(
 		lease.onState = h.OnTaskState
 		h.OnTaskState = lease.reportState
 		if lease.release == nil {
-			lease.yield("waiting_for_github")
+			lease.pollGitHub()
 		} else {
 			lease.reportState("running")
 		}

@@ -147,6 +147,17 @@ func TestTaskWorkspaceLeaseReleasesAndReadmitsAfterRemoteWait(t *testing.T) {
 	}
 	lease.disk.Review = true
 	lease.reportState("running")
+	lease.pollGitHub()
+	assertState("polling_github", "running")
+	if controls := lease.handle.Controls(); controls != (web.TaskControls{Pause: true, Stop: true}) {
+		t.Fatalf("controls while polling GitHub = %+v", controls)
+	}
+	if err := lease.handle.ForceRun(); err == nil {
+		t.Fatal("force start accepted while polling GitHub")
+	}
+	if lease.release != nil {
+		t.Fatal("GitHub polling kept its workspace reservation")
+	}
 	lease.yield("waiting_for_codex_session")
 	assertState("waiting_for_codex_session", "pending")
 

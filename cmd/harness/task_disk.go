@@ -165,6 +165,13 @@ func (l *taskWorkspaceLease) yield(state string) {
 	l.suspend()
 }
 
+func (l *taskWorkspaceLease) pollGitHub() {
+	// The task still owns its polling loop after releasing the local slot.
+	l.handle.SetRunning(true)
+	l.reportState("polling_github")
+	l.suspend()
+}
+
 func (l *taskWorkspaceLease) reportState(state string) {
 	if l.onState != nil {
 		l.onState(state)

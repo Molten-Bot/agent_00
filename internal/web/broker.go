@@ -2725,6 +2725,11 @@ func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[
 			}
 		case "running", "running_agent":
 			t.Status, t.ExecutionState = "running", fields["task_state"]
+		case "polling_github":
+			t.ExecutionState = fields["task_state"]
+			if t.Status != "paused" {
+				t.Status = "running"
+			}
 		}
 	}
 
@@ -2788,7 +2793,9 @@ func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[
 	}
 
 	if strings.HasPrefix(line, "task status=resumed") {
-		if t.Status == "" || t.Status == "paused" || t.Status == "pending" {
+		if t.ExecutionState == "polling_github" && t.Status == "paused" {
+			t.Status = "running"
+		} else if t.Status == "" || t.Status == "paused" || t.Status == "pending" {
 			t.Status = "pending"
 		}
 		t.Stage = stringsx.FirstNonEmpty(t.Stage, "task")
