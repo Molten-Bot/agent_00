@@ -90,6 +90,8 @@ type IssueClaimRecord struct {
 	ExecutionAgentAttempts *int `json:"executionAgentAttempts,omitempty"`
 }
 
+const WatchedChecksRetryDelay = 15 * time.Second
+
 // FailureDetail prefers the terminal run error over a later recovery status.
 func (r IssueClaimRecord) FailureDetail() string {
 	if r.RunError != "" {

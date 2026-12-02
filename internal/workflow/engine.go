@@ -260,6 +260,8 @@ const OutcomeReviewPending = "review_pending"
 // OutcomeChecksPending reserves the existing activation until its worker resumes.
 const OutcomeChecksPending = "check_verification_pending"
 
+const outcomeCheckObservationFailed = "check_observation_failed"
+
 // OutcomeAlreadyMerged records that GitHub confirmed the PR was already merged.
 const OutcomeAlreadyMerged = "already_merged"
 
@@ -389,7 +391,7 @@ func (e *Engine) StopIssueTask(persist func() error) error {
 func (e *Engine) save(s State) error {
 	active := make([]Run, 0, len(s.Runs))
 	for _, run := range s.Runs {
-		if run.needsReconciliation() {
+		if run.needsReconciliation() || (run.Status == "failed" && run.Outcome != nil && run.Outcome.Status == outcomeCheckObservationFailed) {
 			active = append(active, run)
 		} else if run.Status != "merged" && run.RequestID != "" && run.StartedAt != nil && !run.StartedAt.IsZero() {
 			// Keep the start for explicit retries after the activation is retired.
@@ -1873,6 +1875,46 @@ func (e *Engine) PrepareIssueRecovery(workflowID, policy, eventID, retryOf strin
 		})
 	}
 	return fmt.Errorf("recovery requires the originating workflow to be enabled with its original policy")
+}
+
+// SetIssueCheckFailure records a terminal observation error or rearms the same
+// activation after the operator requests recovery.
+func (e *Engine) SetIssueCheckFailure(id, requestID, reason string, retry bool) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(id)
+		if r == nil || r.Item.Kind != "issue" || r.RequestID != requestID || r.Outcome == nil || r.PRMergeConfirmed() {
+			if retry {
+				return ErrActivationNotFound
+			}
+			return errJournalUnchanged
+		}
+		now := e.now()
+		if retry {
+			if r.Outcome.Status == OutcomeChecksPending && (r.Status == OutcomeChecksPending || r.Status == "running") {
+				return errJournalUnchanged
+			}
+			if r.Status != "failed" || r.Outcome.Status != outcomeCheckObservationFailed || s.busy(r.Item) {
+				return fmt.Errorf("cannot resume the originating workflow's check verification")
+			}
+			if err := e.checkTaskCap(s, r.Workflow.ID); err != nil {
+				return err
+			}
+			r.Status, r.Reason = OutcomeChecksPending, "Waiting for GitHub check verification"
+			r.Outcome.Status = OutcomeChecksPending
+			r.Outcome.CompletedAt = time.Time{}
+		} else {
+			if r.Outcome.Status != OutcomeChecksPending || (r.Status != OutcomeChecksPending && r.Status != "running") {
+				return errJournalUnchanged
+			}
+			r.Status, r.Reason = "failed", reason
+			r.Outcome.Status = outcomeCheckObservationFailed
+			r.Outcome.CompletedAt = now
+			r.closeTimingWait(e.TimingLog, now)
+		}
+		r.Outcome.Reason = r.Reason
+		r.UpdatedAt, r.GitHubRetryAt = now, time.Time{}
+		return nil
+	})
 }
 
 // Complete durably records the task's semantic outcome independently of UI logs.

@@ -21,9 +21,16 @@ var ErrChecksUnavailable = errors.New("waiting for GitHub check verification")
 
 var errCheckHeadMismatch = fmt.Errorf("%w: pull request head changed or is still propagating", ErrChecksUnavailable)
 var errCheckQueryUnauthorized = fmt.Errorf("%w: GitHub check query returned HTTP 401 during an outage", ErrChecksUnavailable)
+
 // ErrCheckAccessRetry marks the single deferred attempt granted after a valid login probe.
 var ErrCheckAccessRetry = fmt.Errorf("%w; GitHub login is still valid", errCheckQueryUnauthorized)
 var errCheckQueryAuthRequired = errors.New("verify GitHub credential access to pull request checks")
+
+// IsTerminalCheckAuthError reports a credential failure that requires operator action.
+func IsTerminalCheckAuthError(err error) bool {
+	return errors.Is(err, errCheckQueryAuthRequired) ||
+		(!errors.Is(err, ErrChecksUnavailable) && isGitHubAuthFailure(execx.Result{}, err))
+}
 
 const checkQueryTimeout = 30 * time.Second
 

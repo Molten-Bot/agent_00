@@ -2,10 +2,12 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/stringsx"
+	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
@@ -52,6 +55,9 @@ func (s Server) WakeIssueRecovery() {
 }
 
 var errIssueRecoveryDeferred = errors.New("issue recovery deferred during memory pressure")
+var errTerminalIssueCheckObservation = errors.New("GitHub check observation failed")
+
+const issueCheckObservationIncident = "check_observation_failed"
 
 const issueAlreadyMergedError = "issue already has a merged PR"
 const mergedUnverifiedIssueError = "pull request merged before draft verification passed"
@@ -62,9 +68,14 @@ const retainedIssuePRPollInterval = 5 * time.Minute
 func (s Server) runIssueRecovery(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	watchedOnly := false
+	attempted := make(map[string]time.Time)
 	for ctx.Err() == nil {
-		err := s.ReconcileIssueWork(ctx)
-		if s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
+		if !watchedOnly {
+			clear(attempted)
+		}
+		err := s.reconcileIssueWork(ctx, watchedOnly, attempted)
+		if !watchedOnly && s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
 			s.MaintainIssueWorkspaces(ctx)
 			s.issueAutomation.unlockAdmission()
 		}
@@ -83,13 +94,75 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 			s.issueAutomation.status = status
 		}
 		s.issueAutomation.mu.Unlock()
+		var timer *time.Timer
+		var deadline <-chan time.Time
+		if next := s.nextWatchedIssueCheck(attempted); !next.IsZero() {
+			delay := time.Until(next)
+			if delay <= 0 {
+				// Alternate when both kinds of scans have work. An overdue
+				// watch skipped by a full scan still gets the next turn.
+				if watchedOnly {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						watchedOnly = false
+					case <-s.issueRecoveryWake:
+						watchedOnly = false
+					default:
+					}
+				} else {
+					watchedOnly = true
+				}
+				continue
+			}
+			timer = time.NewTimer(delay)
+			deadline = timer.C
+		}
+		watchedOnly = false
 		select {
 		case <-ctx.Done():
-			return
 		case <-ticker.C:
 		case <-s.issueRecoveryWake:
+		case <-deadline:
+			watchedOnly = true
+		}
+		if timer != nil {
+			timer.Stop()
 		}
 	}
+}
+
+func hasScheduledWatchedChecks(record localruntime.IssueClaimRecord) bool {
+	return record.Version == 2 && record.Outcome == localruntime.IssueChecksPending &&
+		record.State == localruntime.IssueChecksPending && record.WatchedChecks != nil &&
+		record.Control == "" && record.PRRecoveryBlocker == "" && !record.UnlockPending
+}
+
+func (s Server) nextWatchedIssueCheck(attempted map[string]time.Time) time.Time {
+	if s.IssueClaims == nil || (s.MemoryPressure != nil && s.MemoryPressure()) {
+		return time.Time{}
+	}
+	records, _ := s.IssueClaims.List() // ReconcileIssueWork reports scan errors.
+	var next time.Time
+	for _, record := range latestIssueRecords(records) {
+		if !hasScheduledWatchedChecks(record) || watchedDeadlineAttempted(record, attempted) {
+			continue
+		}
+		deadline := record.NextAttemptAt
+		if deadline.IsZero() {
+			deadline = time.Now()
+		}
+		if next.IsZero() || deadline.Before(next) {
+			next = deadline
+		}
+	}
+	return next
+}
+
+func watchedDeadlineAttempted(record localruntime.IssueClaimRecord, attempted map[string]time.Time) bool {
+	deadline, ok := attempted[record.ID]
+	return ok && deadline.Equal(record.NextAttemptAt)
 }
 
 func (s Server) admitDurableIssue(ctx context.Context, run config.Config, settings ReviewSettingsState, login string, submit func(context.Context, []byte) (string, error)) (string, error) {
@@ -249,13 +322,34 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 // ReconcileIssueWork checks existing claims after startup and worker teardown. It does not rely on
 // broker terminal status, labels, or elapsed time to establish worker liveness.
 func (s Server) ReconcileIssueWork(ctx context.Context) error {
+	return s.reconcileIssueWork(ctx, false, nil)
+}
+
+func latestIssueRecords(records []localruntime.IssueClaimRecord) map[string]localruntime.IssueClaimRecord {
+	latest := make(map[string]localruntime.IssueClaimRecord)
+	for _, record := range records {
+		key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
+		old, ok := latest[key]
+		if !ok || compareIssueTaskAttempts(record, old) > 0 {
+			latest[key] = record
+		}
+	}
+	return latest
+}
+
+func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool, attempted map[string]time.Time) error {
 	if s.IssueRecovery == nil || s.IssueClaims == nil || s.issueAutomation == nil {
 		return nil
 	}
 	if err := s.issueAutomation.lockAdmission(ctx); err != nil {
 		return err
 	}
-	defer s.issueAutomation.unlockAdmission()
+	admissionHeld := true
+	defer func() {
+		if admissionHeld {
+			s.issueAutomation.unlockAdmission()
+		}
+	}()
 	if s.MemoryPressure != nil && s.MemoryPressure() {
 		return errIssueRecoveryDeferred
 	}
@@ -270,59 +364,97 @@ func (s Server) ReconcileIssueWork(ctx context.Context) error {
 	// paced writes, each with its own command timeout.
 	scanUntil := time.Now().Add(30 * time.Second)
 	records, listErr := s.IssueClaims.List()
-	latest := map[string]localruntime.IssueClaimRecord{}
-	for _, record := range records {
-		key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
-		old, ok := latest[key]
-		if !ok || record.Run.GitHubIssue.Claim.Attempt > old.Run.GitHubIssue.Claim.Attempt || (record.Run.GitHubIssue.Claim.Attempt == old.Run.GitHubIssue.Claim.Attempt && record.UpdatedAt.After(old.UpdatedAt)) {
-			latest[key] = record
-		}
-	}
+	latest := latestIssueRecords(records)
 	var problems []error
 	if listErr != nil {
 		problems = append(problems, listErr)
 	}
+	observeChecks := func(ctx context.Context, record *localruntime.IssueClaimRecord, pr issuePullRequest) (bool, error) {
+		// The caller still holds this issue's control lock. Let unrelated
+		// admissions and task controls proceed during the GitHub reads.
+		s.issueAutomation.unlockAdmission()
+		admissionHeld = false
+		ready, err := s.observeIssueChecks(ctx, record, pr)
+		if lockErr := s.issueAutomation.lockAdmission(ctx); lockErr != nil {
+			return false, errors.Join(err, lockErr)
+		}
+		admissionHeld = true
+		// An unrelated issue may now have a newer attempt.
+		latest = nil
+		return ready, err
+	}
 	keys := make([]string, 0, len(latest))
-	for key := range latest {
+	for key, record := range latest {
+		if watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt) || watchedDeadlineAttempted(record, attempted)) {
+			continue
+		}
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	if len(keys) > 0 {
 		defer s.Broker.notifyIssueTaskUpdate()
 	}
-	cursor, err := s.IssueClaims.ScanPage("@reconcile", 0)
-	if err != nil {
-		return errors.Join(listErr, err)
+	cursor := 1
+	if !watchedOnly {
+		var err error
+		cursor, err = s.IssueClaims.ScanPage("@reconcile", 0)
+		if err != nil {
+			return errors.Join(listErr, err)
+		}
 	}
 	for offset := range keys {
 		if s.MemoryPressure != nil && s.MemoryPressure() {
 			break
 		}
-		index := (cursor - 1 + offset) % len(keys)
-		record := latest[keys[index]]
 		if ctx.Err() != nil {
 			return errors.Join(append(problems, ctx.Err())...)
 		}
 		if offset > 0 && !time.Now().Before(scanUntil) {
 			break
 		}
-		if record.Version != 2 {
+		if latest == nil {
+			records, err := s.IssueClaims.List()
+			if listErr == nil && err != nil {
+				problems = append(problems, err)
+				listErr = err
+			}
+			latest = latestIssueRecords(records)
+		}
+		index := (cursor - 1 + offset) % len(keys)
+		record := latest[keys[index]]
+		if record.Version != 2 || (watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt))) {
 			continue
 		}
-		if err := s.syncIssuePlanning(ctx, record); err != nil {
-			problems = append(problems, fmt.Errorf("sync issue planning status: %w", err))
+		if !watchedOnly {
+			if err := s.syncIssuePlanning(ctx, record); err != nil {
+				problems = append(problems, fmt.Errorf("sync issue planning status: %w", err))
+			}
 		}
-		if err := s.reconcileIssueRecord(ctx, record); err != nil {
+		// Remember only claims the scan reached. Unvisited deadlines stay
+		// eligible for the next timer, even when already overdue.
+		if attempted != nil && hasScheduledWatchedChecks(record) && !time.Now().Before(record.NextAttemptAt) {
+			attempted[record.ID] = record.NextAttemptAt
+		}
+		if err := s.reconcileIssueRecordWithObserver(ctx, record, observeChecks); err != nil {
 			problems = append(problems, fmt.Errorf("issue attempt %s: %w", record.ID, err))
 		}
-		if _, err := s.IssueClaims.ScanPage("@reconcile", (index+1)%len(keys)+1); err != nil {
-			return errors.Join(append(problems, err)...)
+		if !admissionHeld {
+			return errors.Join(problems...)
+		}
+		if !watchedOnly {
+			if _, err := s.IssueClaims.ScanPage("@reconcile", (index+1)%len(keys)+1); err != nil {
+				return errors.Join(append(problems, err)...)
+			}
 		}
 	}
 	return errors.Join(problems...)
 }
 
 func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.IssueClaimRecord) error {
+	return s.reconcileIssueRecordWithObserver(ctx, record, s.observeIssueChecks)
+}
+
+func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record localruntime.IssueClaimRecord, observeChecks func(context.Context, *localruntime.IssueClaimRecord, issuePullRequest) (bool, error)) error {
 	lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
 	if err != nil {
 		return err
@@ -426,6 +558,9 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 		if record.Fulfilled() || record.State == "blocked" || record.PRRecoveryBlocker != "" {
 			s.deferLinkedIssuePRPoll(record.ID, knownPR)
 		}
+	}
+	if record.Incident == issueCheckObservationIncident && record.State == "blocked" {
+		return errors.Join(linkedPRErr, s.publishIssueCheckFailure(record))
 	}
 	if linkedPRErr != nil && !cleanupPending {
 		if knownPR != "" {
@@ -575,9 +710,23 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 		if staleOwner || record.Control != "" || record.State == "blocked" || record.PRRecoveryBlocker != "" {
 			return nil
 		}
+		if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
+			return s.deferIssueRecord(record, err)
+		}
+		if record.WatchedChecks != nil {
+			var ready bool
+			ready, err = observeChecks(ctx, &record, linkedPR)
+			if err != nil || !ready {
+				return err
+			}
+			record, err = s.IssueClaims.Load(record.ID)
+			if err != nil || record.PRMerged() {
+				return err
+			}
+		}
 		lock.Close()
 		lock = nil
-		return s.resumeIssueChecks(ctx, record)
+		return s.submitIssueCheckContinuation(ctx, record)
 	}
 	// Recovery starts admission work with the ownership lookup, before
 	// resumeIssueAdmission takes over the reservation.
@@ -887,19 +1036,98 @@ func (s Server) restoreDraftVerification(record localruntime.IssueClaimRecord) (
 	return record, nil
 }
 
-func (s Server) resumeIssueChecks(ctx context.Context, record localruntime.IssueClaimRecord) error {
+func (s Server) validateIssueCheckContinuation(ctx context.Context, record localruntime.IssueClaimRecord) error {
 	if record.Run.Workflow != nil {
 		_, enabled, err := s.workflowIssueSettings(record.Run)
 		if err != nil {
-			return s.deferIssueRecord(record, err)
+			return err
 		}
 		if !enabled {
-			return s.deferIssueRecord(record, fmt.Errorf("check verification paused until the originating workflow is enabled with its original policy"))
+			return fmt.Errorf("check verification paused until the originating workflow is enabled with its original policy")
 		}
 	}
-	if err := s.ValidateIssueOwnership(ctx, record.Run); err != nil {
-		return s.deferIssueRecord(record, err)
+	return s.ValidateIssueOwnership(ctx, record.Run)
+}
+
+func (s Server) issueCheckTimingAttempt(ctx context.Context, requestID string) string {
+	if task, ok := s.Broker.Task(requestID); ok && task.TimingAttempt != "" {
+		return task.TimingAttempt
 	}
+	// The worker's timing history survives a daemon restart.
+	if s.LoadTaskTiming != nil {
+		spans, _ := s.LoadTaskTiming(ctx, requestID)
+		for i := len(spans) - 1; i >= 0; i-- {
+			if spans[i].Stage == tasktiming.Queue {
+				return spans[i].Attempt
+			}
+		}
+	}
+	return "retained-checks"
+}
+
+func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.IssueClaimRecord, pr issuePullRequest) (bool, error) {
+	if pr.URL == "" || pr.HeadSHA == "" {
+		return false, s.deferIssueRecord(*record, fmt.Errorf("%w: linked pull request head was missing", app.ErrChecksUnavailable))
+	}
+	scope := *record.WatchedChecks
+	if scope.Head != pr.HeadSHA {
+		// Check names from the previous commit are not evidence on this head.
+		scope = githubutil.WatchedChecks{Head: pr.HeadSHA}
+	}
+	h := app.New(s.GitHubIssueRunner)
+	h.GitHubCooldown = s.GitHubCooldown
+	h.ResumeIssueWorkspace = true
+	h.CheckAccessRetryUsed = record.CheckAccessRetryUsed
+	attempt := s.issueCheckTimingAttempt(ctx, record.RequestID)
+	span := tasktiming.Start(attempt, rand.Text(), tasktiming.Checks, time.Now())
+	scope, merged, err := h.ObserveIssueChecks(ctx, pr.URL, scope)
+	now := time.Now().UTC()
+	span.End(now).Write(s.logf, record.RequestID)
+	if merged {
+		// Read the merge receipt before settling the claim.
+		pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, pr.URL)
+		if err != nil {
+			return false, s.deferIssueRecord(*record, err)
+		}
+		if !pr.Merged {
+			return false, s.deferIssueRecord(*record, fmt.Errorf("%w: waiting for the pull request merge receipt", app.ErrChecksUnavailable))
+		}
+		return false, s.recordMergedIssuePR(ctx, *record, pr)
+	}
+	var wait *app.WatchedChecksWait
+	if errors.As(err, &wait) && wait.Cause == nil && wait.Missing == "" {
+		record.WatchedChecks = &wait.Scope
+		record.NextAttemptAt = now.Add(localruntime.WatchedChecksRetryDelay)
+		record.Error = fmt.Sprintf("Waiting for watched GitHub checks. Retry after %s.", record.NextAttemptAt.Format(time.RFC3339))
+		if err := s.IssueClaims.Save(*record); err != nil {
+			return false, err
+		}
+		s.logf("task request_id=%s stage=checks status=waiting action=wait_for_github_checks reviewed_head=%q pending_checks=%q last_github_refresh=%q next_poll_s=%d",
+			record.RequestID, scope.Head, strings.Join(wait.Pending, ", "), now.Format(time.RFC3339), int(localruntime.WatchedChecksRetryDelay/time.Second))
+		return false, nil
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		var rate *githubutil.RateLimitError
+		if !errors.Is(err, app.ErrChecksUnavailable) && !errors.As(err, &rate) {
+			return false, s.deferIssueRecord(*record, fmt.Errorf("%w: %w", errTerminalIssueCheckObservation, err))
+		}
+		s.logf("task request_id=%s stage=checks status=waiting action=check_observation_deferred reviewed_head=%q",
+			record.RequestID, scope.Head)
+		return false, s.deferIssueRecord(*record, err)
+	}
+	s.logf("task request_id=%s stage=checks status=waiting action=continue_after_github_checks reviewed_head=%q last_github_refresh=%q",
+		record.RequestID, scope.Head, now.Format(time.RFC3339))
+	record.WatchedChecks = &scope
+	if err := s.IssueClaims.Save(*record); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s Server) submitIssueCheckContinuation(ctx context.Context, record localruntime.IssueClaimRecord) error {
 	submit := s.issueRetrySubmitter()
 	if submit == nil {
 		return s.deferIssueRecord(record, fmt.Errorf("issue submission is unavailable"))
@@ -1249,6 +1477,7 @@ func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause 
 func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause error) error {
 	// Merge, because submission may have launched a worker before returning an
 	// ambiguous receipt. Never overwrite a running or completed worker here.
+	var blocked localruntime.IssueClaimRecord
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if current.PRMerged() {
 			return nil
@@ -1266,13 +1495,32 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			return nil
 		}
 		if current.Outcome == localruntime.IssueChecksPending {
-			if current.UpdatedAt.After(record.UpdatedAt) {
+			if current.State == "blocked" || current.UpdatedAt.After(record.UpdatedAt) {
+				return nil
+			}
+			var rate *githubutil.RateLimitError
+			errors.As(cause, &rate)
+			action := ""
+			switch {
+			case app.IsTerminalCheckAuthError(cause):
+				action = "Verify GitHub credentials and use Recover / retry"
+			case errors.Is(cause, errTerminalIssueCheckObservation):
+				action = "Resolve the GitHub check query error and use Recover / retry"
+			}
+			if rate == nil && action != "" {
+				current.State = "blocked"
+				current.Incident = issueCheckObservationIncident
+				current.Error = fmt.Sprintf("%s: %v", action, cause)
+				current.NextAttemptAt = time.Time{}
+				blocked = *current
 				return nil
 			}
 			current.State = localruntime.IssueChecksPending
 			current.Error = cause.Error()
-			var rate *githubutil.RateLimitError
-			if errors.As(cause, &rate) {
+			if errors.Is(cause, app.ErrCheckAccessRetry) {
+				current.CheckAccessRetryUsed = true
+			}
+			if rate != nil {
 				current.NextAttemptAt = rate.RetryAt
 			} else {
 				current.Failures++
@@ -1302,7 +1550,77 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 		s.scheduleIssueRetry(current, cause)
 		return nil
 	})
+	if err == nil && blocked.ID != "" {
+		err = s.publishIssueCheckFailure(blocked)
+	}
 	return errors.Join(cause, err)
+}
+
+func (s Server) publishIssueCheckFailure(record localruntime.IssueClaimRecord) error {
+	s.Broker.recordRetainedIssueCheckState(record.RequestID, record.PRURL, record.Error)
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		return s.Workflows.SetIssueCheckFailure(policy.EventID, record.RequestID, record.Error, false)
+	}
+	return nil
+}
+
+func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime.IssueClaimRecord) (issueRetryResult, int, error) {
+	lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+	if err != nil {
+		return issueRetryResult{}, http.StatusServiceUnavailable, err
+	}
+	if lock == nil {
+		return issueRetryResult{}, http.StatusConflict, fmt.Errorf("stop the active worker and its subprocesses before retrying")
+	}
+	defer lock.Close()
+	if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
+		return issueRetryResult{}, http.StatusConflict, err
+	}
+	prURL, err := s.resolveIssuePR(record)
+	if err != nil {
+		return issueRetryResult{}, http.StatusServiceUnavailable, err
+	}
+	pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, prURL)
+	if err != nil {
+		return issueRetryResult{}, http.StatusBadGateway, err
+	}
+	if !strings.EqualFold(pr.URL, prURL) {
+		return issueRetryResult{}, http.StatusBadGateway, fmt.Errorf("GitHub did not return the retained pull request")
+	}
+	if pr.Merged {
+		if err := s.recordMergedIssuePR(ctx, record, pr); err != nil {
+			return issueRetryResult{}, http.StatusServiceUnavailable, err
+		}
+		return issueRetryResult{}, http.StatusConflict, errors.New("issue task pull request is already merged")
+	}
+	if err := pr.recoveryBlocker(record.Run.GitHubIssue); err != nil {
+		return issueRetryResult{}, http.StatusConflict, err
+	}
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		if err := s.Workflows.SetIssueCheckFailure(policy.EventID, record.RequestID, record.Error, true); err != nil {
+			return issueRetryResult{}, http.StatusConflict, err
+		}
+	}
+	if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+		if current.PRMerged() {
+			return localruntime.ErrIssuePRMerged
+		}
+		current.State, current.Error, current.Incident = localruntime.IssueChecksPending, "", ""
+		current.PRURL, current.PRRecoveryBlocker = pr.URL, ""
+		current.CheckAccessRetryUsed = false
+		return nil
+	}); err != nil {
+		if errors.Is(err, localruntime.ErrIssuePRMerged) {
+			return issueRetryResult{}, http.StatusConflict, err
+		}
+		return issueRetryResult{}, http.StatusServiceUnavailable, err
+	}
+	s.issueAutomation.mu.Lock()
+	delete(s.issueAutomation.linkedPRPollAfter, record.ID+" "+strings.ToLower(pr.URL))
+	s.issueAutomation.mu.Unlock()
+	s.Broker.recordRetainedIssueCheckState(record.RequestID, pr.URL, "")
+	s.WakeIssueRecovery()
+	return issueRetryResult{RequestID: record.RequestID}, http.StatusAccepted, nil
 }
 
 const legacyIssueBranchRenameFailure = "reserved issue branch cannot be renamed; explicit recovery is required"
