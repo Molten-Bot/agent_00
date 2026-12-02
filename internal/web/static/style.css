@@ -3154,6 +3154,15 @@ select.prompt-control {
   z-index: 1;
 }
 
+.task-status-trigger {
+  cursor: pointer;
+}
+
+.task-status-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .task-status-glyph {
   width: 14px;
   height: 14px;

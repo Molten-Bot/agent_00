@@ -1389,7 +1389,8 @@
 
       const mergedPRURL = status === "merged" ? taskPullRequestURL(task) : "";
       const hasSeparateMergedPR = Boolean(mergedPRURL && mergedPRURL !== taskCardPullRequestURL(task));
-      const badge = document.createElement(hasSeparateMergedPR ? "a" : "span");
+      const hasStatusDetails = status === "queued" && Boolean(task.issue_attempts?.length);
+      const badge = document.createElement(hasSeparateMergedPR ? "a" : hasStatusDetails ? "button" : "span");
       badge.className = `badge badge-icon ${statusClass(status)}`;
       const label = hasSeparateMergedPR ? `Merged pull request: ${mergedPRURL}` : `Status: ${taskProgressStatus(task).label}.`;
       if (hasSeparateMergedPR) {
@@ -1397,13 +1398,23 @@
         badge.target = "_blank";
         badge.rel = "noopener noreferrer";
         badge.addEventListener("click", (event) => openExternalTaskLink(event, mergedPRURL));
-      } else {
+      } else if (!hasStatusDetails) {
         badge.setAttribute("role", "img");
       }
 
       badge.title = label;
       badge.setAttribute("aria-label", label);
       badge.appendChild(createTaskStatusIcon(status));
+      if (hasStatusDetails) {
+        badge.classList.add("task-status-trigger");
+        const details = document.createElement("span");
+        details.className = "task-progress-details";
+        details.textContent = label;
+        bindTaskStatusDetails(badge, details);
+        const disclosure = document.createDocumentFragment();
+        disclosure.append(badge, details);
+        return disclosure;
+      }
       return badge;
     }
 
@@ -12366,6 +12377,30 @@
       return { label: task.issue_attempts?.length ? issueTaskStatusLabel(task) : executionLabel || taskStatusLabel(taskDisplayStatus(task)) };
     }
 
+    function bindTaskStatusDetails(trigger, details, escapeTarget = trigger) {
+      trigger.type = "button";
+      trigger.addEventListener("click", (event) => event.stopPropagation());
+      details.addEventListener("click", (event) => event.stopPropagation());
+      if (typeof details.showPopover === "function") {
+        details.popover = "auto";
+        trigger.popoverTargetElement = details;
+      } else {
+        details.hidden = true;
+        trigger.setAttribute("aria-expanded", "false");
+        trigger.addEventListener("click", () => {
+          details.hidden = !details.hidden;
+          trigger.setAttribute("aria-expanded", String(!details.hidden));
+        });
+        escapeTarget.addEventListener("keydown", (event) => {
+          if (event.key !== "Escape" || details.hidden) return;
+          event.preventDefault();
+          details.hidden = true;
+          trigger.setAttribute("aria-expanded", "false");
+          trigger.focus({ preventScroll: true });
+        });
+      }
+    }
+
     function renderTaskProgress(task) {
       if (!TASK_PROGRESS_VISIBLE || !task) {
         return null;
@@ -12399,9 +12434,6 @@
       steps.className = "task-progress-steps";
       const details = document.createElement("div");
       details.className = "task-progress-details";
-      const nativePopover = typeof details.showPopover === "function";
-      if (nativePopover) details.popover = "auto";
-      else details.hidden = true;
       for (let i = 0; i < stepsModel.length; i += 1) {
         const step = stepsModel[i];
         const isIssueStep = step.id === "entry_github_issue";
@@ -12452,28 +12484,10 @@
         marker.title = `${step.label}: ${stateText}. ${step.detail}`;
         if (isCurrent) {
           marker.title += ` · ${current.label}`;
-          marker.type = "button";
           marker.setAttribute("aria-current", "step");
           marker.setAttribute("aria-label", marker.title);
           details.prepend(document.createTextNode(marker.title));
-          details.addEventListener("click", (event) => event.stopPropagation());
-          marker.addEventListener("click", (event) => event.stopPropagation());
-          if (nativePopover) {
-            marker.popoverTargetElement = details;
-          } else {
-            marker.setAttribute("aria-expanded", "false");
-            marker.addEventListener("click", () => {
-              details.hidden = !details.hidden;
-              marker.setAttribute("aria-expanded", String(!details.hidden));
-            });
-            progress.addEventListener("keydown", (event) => {
-              if (event.key !== "Escape" || details.hidden) return;
-              event.preventDefault();
-              details.hidden = true;
-              marker.setAttribute("aria-expanded", "false");
-              marker.focus({ preventScroll: true });
-            });
-          }
+          bindTaskStatusDetails(marker, details, progress);
         }
         steps.appendChild(marker);
       }
@@ -13126,6 +13140,12 @@
       const nativeTaskPopover = typeof HTMLElement.prototype.showPopover === "function";
       const openStatusSelector = nativeTaskPopover ? ".task-progress-details:popover-open" : ".task-progress-details:not([hidden])";
       const activeElement = document.activeElement;
+      const focusedBadgeID = activeElement?.matches(".task-status-trigger") &&
+        activeElement.closest(".task")?.dataset.requestId;
+      const openBadgeIDs = new Set(Array.from(
+        listNode.querySelectorAll(`.task-status-trigger + ${openStatusSelector}`),
+        (details) => details.closest(".task").dataset.requestId,
+      ));
       const focusedProgress = activeElement?.matches(".task-progress-step.current, .task-progress-details a")
         ? activeElement.closest(".task-progress")
         : null;
@@ -13683,6 +13703,20 @@
           progress.scrollLeft = Math.max(0, marker.offsetLeft + marker.offsetWidth + 8 - progress.clientWidth);
         }
         if (previous?.focused) focusTarget?.focus({ preventScroll: true });
+      }
+      if (focusedBadgeID || openBadgeIDs.size) {
+        for (const badge of listNode.querySelectorAll(".task-status-trigger")) {
+          const id = badge.closest(".task").dataset.requestId;
+          if (id === focusedBadgeID) badge.focus({ preventScroll: true });
+          if (openBadgeIDs.has(id)) {
+            const details = badge.nextElementSibling;
+            if (nativeTaskPopover) details.showPopover({ source: badge });
+            else {
+              details.hidden = false;
+              badge.setAttribute("aria-expanded", "true");
+            }
+          }
+        }
       }
       applyTaskIconActivityClasses(listNode, tasks);
       replaceLucideIcons(listNode);

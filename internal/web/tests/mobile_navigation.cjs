@@ -397,6 +397,39 @@ test('queued and paused tasks keep Stop in both task views', async t => {
   }
 });
 
+test('queued issue status details open by keyboard and touch', async t => {
+  const now = new Date().toISOString();
+  const task = {
+    request_id: 'queued-issue', task_id: 'issue-42', source: 'github_issues',
+    issue_title: 'Review issue task', status: 'queued', issue_state: 'awaiting_review',
+    review_gate: 'Waiting for human approval',
+    issue_attempts: [{ number: 1, request_id: 'queued-issue' }],
+    started_at: now, updated_at: now,
+  };
+  const { page } = await openPage(t, 'current-work', { width: 390, height: 844 }, true, [task]);
+  const card = page.locator('#task-list .task[data-request-id="queued-issue"]');
+  const approval = card.getByRole('button', { name: 'Status: Waiting for human approval.' });
+  const details = card.locator('.task-progress-details');
+  await approval.locator('svg.lucide-clock-3').waitFor();
+  assert.equal(await details.isVisible(), false);
+  await approval.focus();
+  await page.keyboard.press('Enter');
+  await details.getByText('Status: Waiting for human approval.', { exact: true }).waitFor();
+
+  await page.evaluate(next => render({ ...state.snapshot, tasks: [next] }), {
+    ...task, review_gate: 'Waiting for unresolved review threads',
+  });
+  const threads = card.getByRole('button', { name: 'Status: Waiting for unresolved review threads.' });
+  await details.getByText('Status: Waiting for unresolved review threads.', { exact: true }).waitFor();
+  assert.equal(await threads.evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await details.waitFor({ state: 'hidden' });
+  await threads.tap();
+  await details.waitFor();
+  await threads.tap();
+  await details.waitFor({ state: 'hidden' });
+});
+
 test('initializing issue tasks show status in the aligned first workflow step', async t => {
   const now = new Date().toISOString();
   const issue = {
@@ -1022,7 +1055,7 @@ test('Studio keeps Current Work visible during review recovery', {
   await history.getByText('Attempt history (1)', { exact: true }).click();
   await history.getByText(/waiting for pull request metadata/).waitFor();
   await update(waiting);
-  await card.getByRole('img', { name: 'Status: Waiting for review on the current head.' }).waitFor({ state: 'attached' });
+  await card.getByRole('button', { name: 'Status: Waiting for review on the current head.' }).waitFor({ state: 'attached' });
   await assertActive();
   for (const snapshot of [reserving, queued, retry]) {
     await update(snapshot);
@@ -1074,15 +1107,16 @@ test('Studio keeps issue retries and completion under one task', async t => {
     number: 2, request_id: 'issue-retry', status: 'running', stage: 'review', stages: ['checks', 'review', 'pr_verification', 'review'],
   }];
   await update({ status: 'queued', issue_state: 'awaiting_review' });
-  await task.getByRole('img', { name: 'Status: Waiting for review on the current head.' }).waitFor();
+  await task.getByRole('button', { name: 'Status: Waiting for review on the current head.' }).waitFor();
   for (const review_gate of [
     'Waiting for the trusted review policy check on the current pull request head',
     'Waiting for human approval',
     'Waiting for unresolved review threads',
   ]) {
     await update({ status: 'queued', issue_state: 'waiting', review_gate });
-    await task.getByRole('img', { name: `Status: ${review_gate}.` }).waitFor();
-    assert.equal(await task.getByText(review_gate, { exact: true }).count(), 0);
+    const label = `Status: ${review_gate}.`;
+    await task.getByRole('button', { name: label }).waitFor();
+    assert.equal(await task.getByText(label, { exact: true }).isVisible(), false);
   }
   await update({
     status: 'queued', issue_state: 'checks_pending', error: '',
@@ -1091,12 +1125,12 @@ test('Studio keeps issue retries and completion under one task', async t => {
       stages: ['checks', 'checks_pending'],
     }],
   });
-  await task.getByRole('img', { name: 'Status: Waiting for GitHub checks.' }).waitFor();
+  await task.getByRole('button', { name: 'Status: Waiting for GitHub checks.' }).waitFor();
   await update({
     request_id: 'issue-retry', status: 'queued', issue_state: 'retry_wait', error: 'GitHub checks unavailable',
     retry_at: new Date(Date.now() + 60_000).toISOString(), issue_attempts: attempts,
   });
-  await task.getByRole('img', { name: 'Status: Waiting to retry.' }).waitFor();
+  await task.getByRole('button', { name: 'Status: Waiting to retry.' }).waitFor();
   assert.equal(await task.getByText(/GitHub checks unavailable|Retry after|Attempt history/).count(), 0);
   assert.equal(await cards.count(), 1);
   assert.equal(await task.locator('.task-issue-current a').count(), 0);
