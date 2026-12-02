@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,6 +47,13 @@ type inlineReviewFinding struct {
 	Line int    `json:"line"`
 	Side string `json:"side"`
 	Body string `json:"body"`
+
+	originalBody string
+}
+
+type localReviewFinding struct {
+	Published inlineReviewFinding
+	Original  string
 }
 
 var reviewHunkHeader = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@`)
@@ -150,6 +158,18 @@ func (h Harness) publishSubmittedReview(
 	var submitted githubutil.SubmittedReview
 	var writeErr error
 	if created {
+		var localFindings []localReviewFinding
+		var redacted bool
+		for _, comment := range inline {
+			localFindings = append(localFindings, localReviewFinding{Published: comment, Original: comment.originalBody})
+			redacted = redacted || (comment.originalBody != "" && comment.originalBody != comment.Body)
+		}
+		if redacted {
+			path := filepath.Join(runDir, "review-"+key+".findings.json")
+			if err := saveReviewJournal(path, localFindings); err != nil {
+				return receipt, fmt.Errorf("save local review findings: %w", errors.Join(err, os.Remove(journal)))
+			}
+		}
 		if reviewOutcomeAllowsAutoMerge(outcome) {
 			body = githubutil.CleanReviewVerdict + "\nNo material issues found."
 			if positives := normalizeReviewCommentPoints(outcome.Positives, 3); len(positives) > 0 {
@@ -435,6 +455,40 @@ func (h Harness) priorReviewFindings(ctx context.Context, repo repoWorkspace, re
 	}
 	review.Findings = findings
 	return nil
+}
+
+// Keep the GitHub bodies in the review context for receipt fingerprints.
+// Restore local text only in the copy sent to the confirmation reviewer.
+func localReviewFindings(runDir string, findings map[string]githubutil.NativeReviewFinding) map[string]githubutil.NativeReviewFinding {
+	local := maps.Clone(findings)
+	evidence := map[string][]localReviewFinding{}
+	for id, finding := range findings {
+		comments, loaded := evidence[finding.ReviewKey]
+		if !loaded {
+			if data, err := os.ReadFile(filepath.Join(runDir, "review-"+finding.ReviewKey+".findings.json")); err == nil {
+				if json.Unmarshal(data, &comments) != nil {
+					comments = nil
+				}
+			}
+			evidence[finding.ReviewKey] = comments
+		}
+		var original string
+		for _, comment := range comments {
+			if public := comment.Published; public.Path == finding.Path && public.Line == finding.Line && public.Body == finding.Body {
+				if original != "" && original != comment.Original {
+					// Redaction can collapse distinct comments on the same line.
+					original = ""
+					break
+				}
+				original = comment.Original
+			}
+		}
+		if original != "" {
+			finding.Body = original
+			local[id] = finding
+		}
+	}
+	return local
 }
 
 func withFindingVerification(prompt string, findings map[string]githubutil.NativeReviewFinding) string {

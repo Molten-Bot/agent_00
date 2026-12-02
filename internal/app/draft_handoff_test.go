@@ -325,7 +325,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "redact a private literal split across reviewer lines", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactPrompt: "Write work.txt with exactly `private fixture` and LF.",
 			exactFinalBytes: "private fixture\n", exactReviewerEcho: true, delivery: true},
-		{name: "preserve an unrelated number in local repair findings", answer: localSuccess, change: true,
+		{name: "preserve an unrelated number in local repair and thread verification findings", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactPrompt: "Write work.txt with exactly 42 and LF.",
 			exactFinalBytes: "42\n", exactReviewerEcho: true, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
@@ -563,6 +563,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
 			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
 			privateLiteral := strings.TrimRight(repairedBytes, "\r\n")
+			verifierEcho := "draft verifier prompt echo " + verifiedPatchLine
 			const reviewerTarget = "Preserve timeout 142."
 			if tc.exactReviewerEcho {
 				threadIDs = append(threadIDs, "reviewer-thread")
@@ -766,6 +767,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Error("verification prompt omitted the empty configured check list")
 						}
 						if tc.retry && verifications == 1 {
+							if tc.exactPolicy != "" {
+								return execx.Result{Stdout: fmt.Sprintf(`{"status":"blocked","evidence":%q}`, verifierEcho)}, nil
+							}
 							return execx.Result{Stdout: `{"status":"blocked","evidence":"The requested change needs additional evidence"}`}, nil
 						}
 						if tc.verifierBlocked {
@@ -785,6 +789,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if tc.readyDuringVerifier {
 							draft = false
+						}
+						if tc.exactReviewerEcho {
+							return execx.Result{
+								Stdout: `{"status":"passed","evidence":"Verified work.txt and checks on the draft head."}`,
+								Stderr: verifierEcho + "\n" + cmd.Stdin,
+							}, nil
 						}
 						return execx.Result{Stdout: `{"status":"passed","evidence":"The live inventory lists work.txt, its patch shows the change, and CI and the clean review match the draft head."}`}, nil
 					case tc.timeoutSnapshot != "" && strings.Contains(cmd.Stdin, "Remediation round"):
@@ -947,6 +957,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if !strings.Contains(cmd.Stdin, strconv.Quote(id)+":") || !strings.Contains(cmd.Stdin, "+"+strings.TrimRight(repairedBytes, "\r\n")) {
 									return execx.Result{}, errors.New("clean review must verify the original findings on the repaired head")
 								}
+							}
+							if tc.exactReviewerEcho && !strings.Contains(cmd.Stdin, reviewerTarget) {
+								return execx.Result{}, errors.New("confirmation review lost the original reviewer finding")
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
 							if tc.exactReviewerEcho {
@@ -1547,6 +1560,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if tc.exactReviewerEcho && tc.exactPolicy != "" && strings.Contains(string(decoded), tc.exactPolicy) {
 						t.Error("captured review override leaked into activity logs")
+					}
+					if strings.Contains(line, verifierEcho) || strings.Contains(string(decoded), verifierEcho) {
+						t.Error("draft verifier output leaked into activity logs")
 					}
 				}
 				if strings.Contains(line, "action=record_review_latency") {

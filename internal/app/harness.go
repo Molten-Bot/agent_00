@@ -218,6 +218,7 @@ type repoWorkspace struct {
 	PendingReviewGate           *githubutil.PendingReviewGate
 	ReviewRequired              bool
 	ReviewSanitize              bool
+	PrivateReviewOutput         bool
 	PRVerification              string
 	PRVerificationPassed        bool
 }
@@ -4983,6 +4984,7 @@ func (h Harness) runFinalReviewCycle(
 	exactPolicy := parseExactFileRequirements(reviewAgent.Instructions, cfg.TargetSubdir, true)
 	exactOverrides := exactFilePolicyOverrides(exactPolicy, exactRequirements)
 	exactFileRedactor := exactFileReviewRedactor(exactRequirements, exactPolicy, exactOverrides)
+	repo.PrivateReviewOutput = exactFileRedactor != nil
 	reviewHarness := h
 	focusedReview := capturedReviewPolicy(cfg, h.FinalReviewPasses).Complexity == "easy"
 	reviewHarness.focusedReview = focusedReview
@@ -5112,10 +5114,12 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
+		threadFindings := reviewContext.Findings
 		if exactFileRedactor != nil {
 			reviewPrompt += "\n\nKeep exact-file literals and byte sequences out of the structured outcome, which is used for GitHub writeback. Describe any mismatch by path, line, and the requirement it violates."
+			threadFindings = localReviewFindings(filepath.Dir(repo.Dir), threadFindings)
 		}
-		reviewPrompt = withFindingVerification(reviewPrompt, reviewContext.Findings)
+		reviewPrompt = withFindingVerification(reviewPrompt, threadFindings)
 		reviewPrompt, err = withReviewSkillPrompt(reviewPrompt)
 		if err != nil {
 			return ExitConfig, "review", err
@@ -5219,8 +5223,10 @@ func (h Harness) runFinalReviewCycle(
 		commentBody := finalReviewCommentBody(publishedOutcome, pass, passLabelTotal, exactFileRedactor)
 		inline := inlineReviewFindings(reviewContext.Diff, publishedOutcome.Findings)
 		if exactFileRedactor != nil {
+			originalInline := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
 			for i := range inline {
 				inline[i].Body = exactFileRedactor.Replace(inline[i].Body)
+				inline[i].originalBody = originalInline[i].Body
 			}
 		}
 		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, filepath.Dir(repo.Dir), pass, h.FinalReviewPasses, publishedOutcome, commentBody, inline)
