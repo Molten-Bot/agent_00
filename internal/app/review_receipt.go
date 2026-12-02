@@ -188,9 +188,15 @@ func (h Harness) publishSubmittedReview(
 	if created {
 		var localFindings []localReviewFinding
 		var redacted bool
-		for _, comment := range inline {
+		for i, comment := range inline {
+			if comment.originalBody != "" && comment.originalBody != comment.Body {
+				// The review marker scopes this ordinal to one submitted review.
+				// Distinct findings can have identical text after redaction.
+				comment.Body += fmt.Sprintf("\n\n<!-- agent00-finding %d -->", i+1)
+				inline[i].Body = comment.Body
+				redacted = true
+			}
 			localFindings = append(localFindings, localReviewFinding{Published: comment, Original: comment.originalBody})
-			redacted = redacted || (comment.originalBody != "" && comment.originalBody != comment.Body)
 		}
 		if redacted {
 			path := filepath.Join(runDir, "review-"+key+".findings.json")
@@ -504,7 +510,7 @@ func localReviewFindings(runDir string, findings map[string]githubutil.NativeRev
 		for _, comment := range comments {
 			if public := comment.Published; public.Path == finding.Path && public.Line == finding.Line && public.Body == finding.Body {
 				if original != "" && original != comment.Original {
-					// Redaction can collapse distinct comments on the same line.
+					// Older journals did not distinguish identical redacted comments.
 					original = ""
 					break
 				}

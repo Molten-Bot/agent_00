@@ -282,7 +282,25 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 	}
 }
 
-func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overrides map[string]string) *strings.Replacer {
+var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
+
+type exactFileRedactor struct {
+	spellings *strings.Replacer
+}
+
+func (r *exactFileRedactor) Replace(text string) string {
+	text = commaSeparatedHexBytes.ReplaceAllStringFunc(text, func(list string) string {
+		// Normalize byte lists to the same form as the space-separated hex dump.
+		normalized := strings.ToLower(normalizeReviewWhitespace(strings.ReplaceAll(list, ",", " ")))
+		if r.spellings.Replace(normalized) != normalized {
+			return normalized
+		}
+		return list
+	})
+	return r.spellings.Replace(text)
+}
+
+func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overrides map[string]string) *exactFileRedactor {
 	var spellings []string
 	add := func(expected string) {
 		literal := strings.TrimSuffix(strings.TrimSuffix(expected, "\n"), "\r")
@@ -324,10 +342,10 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	for _, spelling := range spellings {
 		replacements = append(replacements, spelling, "[exact-file value]")
 	}
-	return strings.NewReplacer(replacements...)
+	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...)}
 }
 
-func redactExactFileReview(outcome reviewOutcome, redact *strings.Replacer) reviewOutcome {
+func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor) reviewOutcome {
 	redactText := func(value string) string { return redact.Replace(normalizeReviewWhitespace(value)) }
 	outcome.Summary = redactText(outcome.Summary)
 	outcome.Positives = slices.Clone(outcome.Positives)

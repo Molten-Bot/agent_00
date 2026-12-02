@@ -5518,7 +5518,7 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 	))
 }
 
-func finalReviewCommentBody(outcome reviewOutcome, pass, total int, redact *strings.Replacer) string {
+func finalReviewCommentBody(outcome reviewOutcome, pass, total int, redact *exactFileRedactor) string {
 	marker := fmt.Sprintf("<!-- agent00-review-cycle pass=%d total=%d -->", pass, total)
 	body := conciseReviewCommentBody(outcome)
 	if redact != nil {
