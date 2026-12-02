@@ -26,6 +26,7 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		failedSibling = `{"total_count":2,"check_runs":[` + green + `,{"id":2,"name":"lint","head_sha":"current","status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`
 	)
 	withStatus := `[{"context":"lint","state":"SUCCESS"},` + required[1:]
+	lintRun := strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`, "CR_green", "CR_lint").Replace(green)
 	for _, tc := range []struct {
 		name, runs, rules, flat, paginated, finalHead string
 		protection404, fullProtection, contexts       string
@@ -36,10 +37,13 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		{name: "normal poll", flat: overview, want: true},
 		{name: "paginated PR evidence first", paginated: required, runs: passingRuns, exactReads: 2, want: true},
 		{name: "clean paginated rollup omits failed optional sibling", paginated: required, runs: failedSibling, exactReads: 2},
+		{name: "commit inventory omits required check in paginated rollup",
+			paginated: `[{"id":"CR_lint","name":"lint","conclusion":"SUCCESS"},` + required[1:],
+			runs:      `{"total_count":1,"check_runs":[` + lintRun + `]}`, exactReads: 2},
 		{name: "linked Actions evidence", runs: `{"total_count":1,"check_runs":[` + green + `]}`, want: true, exactReads: 2},
 		{name: "partial rollup omits a required sibling", flat: overview, mergeState: "BLOCKED",
 			paginated: required,
-			runs:      `{"total_count":2,"check_runs":[` + green + "," + strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`, "CR_green", "CR_lint").Replace(green) + `]}`,
+			runs:      `{"total_count":2,"check_runs":[` + green + "," + lintRun + `]}`,
 			rules:     strings.Replace(rule, `"CI"`, `"lint"`, 1), exactReads: 2, want: true},
 		{name: "pending run", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, `"completed"`, `"in_progress"`, 1) + `]}`, exactReads: 2},
 		{name: "missing required context", runs: `{"total_count":1,"check_runs":[` + green + `]}`, rules: strings.Replace(rule, `"CI"`, `"lint"`, 1), exactReads: 2},

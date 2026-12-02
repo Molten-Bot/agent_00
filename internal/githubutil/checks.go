@@ -23,11 +23,11 @@ type WatchedChecks struct {
 	Names []string `json:"names"`
 }
 
-// ReadCommitCheckInventory discovers check run names and current legacy status results.
-func ReadCommitCheckInventory(ctx context.Context, gh ReviewCommand, repo, head string) ([]string, map[string]string, error) {
+// ReadCommitCheckInventory discovers check run and legacy status results.
+func ReadCommitCheckInventory(ctx context.Context, gh ReviewCommand, repo, head string) ([]StatusCheck, map[string]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, checkEvidenceTimeout)
 	defer cancel()
-	runs, err := commitCheckRunNames(ctx, gh, repo, head)
+	runs, err := commitCheckResults(ctx, gh, repo, head)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -35,12 +35,12 @@ func ReadCommitCheckInventory(ctx context.Context, gh ReviewCommand, repo, head 
 	return runs, statuses, err
 }
 
-func commitCheckRunNames(ctx context.Context, gh ReviewCommand, repo, head string) ([]string, error) {
+func commitCheckResults(ctx context.Context, gh ReviewCommand, repo, head string) ([]StatusCheck, error) {
 	raw, err := gh(ctx, "api", "--paginate", "repos/"+repo+"/commits/"+url.PathEscape(head)+"/check-runs?per_page=100")
 	if err != nil {
 		return nil, fmt.Errorf("load commit check runs: %w", err)
 	}
-	var names []string
+	var checks []StatusCheck
 	dec := json.NewDecoder(strings.NewReader(raw))
 	for pageNumber := 0; ; pageNumber++ {
 		var page map[string]json.RawMessage
@@ -58,10 +58,12 @@ func commitCheckRunNames(ctx context.Context, gh ReviewCommand, repo, head strin
 			if name == "" {
 				return nil, fmt.Errorf("unnamed entry in commit check run inventory")
 			}
-			names = append(names, name)
+			entry.Status = strings.ToUpper(entry.Status)
+			entry.Conclusion = strings.ToUpper(entry.Conclusion)
+			checks = append(checks, entry)
 		}
 	}
-	return names, nil
+	return checks, nil
 }
 
 func (check StatusCheck) checkName() string {

@@ -154,8 +154,10 @@ func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, 
 				return errWorkflowDispatchNotNeeded
 			}
 		}
+		number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
+		pr := githubutil.CheckPullRequest{Number: number, HeadRefOID: head}
 		present, pending, err := githubutil.CommitChecksForDispatch(ctx, queries.checkEvidenceReader(repo, "checks"),
-			githubutil.PullRequestRepository(repo.PRURL), head)
+			githubutil.PullRequestRepository(repo.PRURL), pr)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}
@@ -556,7 +558,14 @@ func checksGreenAt(checks []prCheckRollupEntry) time.Time {
 
 func (h Harness) requiredCIStatusChecks(ctx context.Context, repo repoWorkspace, requireEvidence bool) ([]string, error) {
 	target := githubutil.PullRequestRepository(repo.PRURL)
-	required, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, target, repo.BaseBranch, repo.ReviewSanitize, requireEvidence)
+	if requireEvidence {
+		required, err := githubutil.RequiredCheckNames(ctx, h.checkEvidenceReader(repo, "checks"), target, repo.BaseBranch)
+		if err != nil {
+			return nil, fmt.Errorf("load required checks: %w", err)
+		}
+		return required, nil
+	}
+	required, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, target, repo.BaseBranch, repo.ReviewSanitize)
 	if err != nil {
 		return nil, fmt.Errorf("load required checks: %w", err)
 	}
@@ -566,9 +575,6 @@ func (h Harness) requiredCIStatusChecks(ctx context.Context, repo repoWorkspace,
 			cmd = commandWithoutGitHubTokenEnv(cmd)
 		}
 		res, err := h.runCheckQuery(ctx, "checks", cmd, checkQueryTimeout)
-		if requireEvidence && err == nil && strings.TrimSpace(res.Stdout) == "" {
-			return "", fmt.Errorf("missing active branch rules")
-		}
 		return res.Stdout, err
 	}, target, repo.BaseBranch)
 	if err != nil {

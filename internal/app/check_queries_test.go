@@ -21,6 +21,7 @@ func TestDispatchMissingChecksRechecksCurrentHead(t *testing.T) {
 	t.Parallel()
 	repo := repoWorkspace{Dir: "/repo", PRURL: "https://github.com/acme/repo/pull/42", Branch: "task", BaseBranch: "main"}
 	const head = "abc123"
+	const link = `"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"abc123"}}]`
 	for _, tc := range []struct {
 		name, state, prHead, checks, runs string
 		wantErr                           error
@@ -30,9 +31,11 @@ func TestDispatchMissingChecksRechecksCurrentHead(t *testing.T) {
 		{name: "failing status", state: "OPEN", prHead: head, checks: `[{"context":"CI","state":"FAILURE"}]`, wantErr: errWorkflowDispatchNotNeeded},
 		{name: "review check only", state: "OPEN", prHead: head, checks: fmt.Sprintf(`[{"name":%q}]`, githubutil.ReviewCheckName)},
 		{name: "hidden completed run", state: "OPEN", prHead: head, checks: "[]",
-			runs: `{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":"abc123","status":"completed"}]}`, wantErr: errCommitChecksReported},
+			runs: `{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":"abc123","status":"completed",` + link + `}]}`, wantErr: errCommitChecksReported},
 		{name: "hidden pending run", state: "OPEN", prHead: head, checks: "[]",
-			runs: `{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":"abc123","status":"in_progress"}]}`, wantErr: errCommitChecksPending},
+			runs: `{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":"abc123","status":"in_progress",` + link + `}]}`, wantErr: errCommitChecksPending},
+		{name: "push-only run does not suppress dispatch", state: "OPEN", prHead: head, checks: "[]",
+			runs: `{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":"abc123","status":"completed","conclusion":"success","pull_requests":[]}]}`},
 		{name: "incomplete commit inventory", state: "OPEN", prHead: head, checks: "[]",
 			runs: `{"total_count":1,"check_runs":[]}`, wantErr: ErrChecksUnavailable},
 		{name: "head changed", state: "OPEN", prHead: "new-head", wantErr: errCheckHeadMismatch},
@@ -57,7 +60,10 @@ func TestDispatchMissingChecksRechecksCurrentHead(t *testing.T) {
 			}
 			if tc.wantErr == nil {
 				reads := emptyCommitCheckReads(repo.Dir, "acme/repo", head)
-				fake.exps = append(fake.exps, reads[:]...)
+				if tc.runs == "" {
+					fake.exps = append(fake.exps, reads[0])
+				}
+				fake.exps = append(fake.exps, reads[1])
 				fake.exps = append(fake.exps, expectedRun{cmd: workflowDispatchCommand(repo.Dir, repo.Branch)})
 			}
 			h := New(fake)
@@ -478,6 +484,7 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 		unavailable              bool
 		ready, noRequired        bool
 		hiddenProtection         bool
+		unprotected              bool
 		pinnedBuild              bool
 	}{
 		{name: "current required results", head: "current", rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":true},{"context":"lint","state":"SUCCESS","isRequired":true}]`},
@@ -507,7 +514,9 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 		{name: "ready with all requirements present", head: "current", ready: true, rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":true},{"context":"lint","state":"SUCCESS","isRequired":true}]`},
 		{name: "ready with no configured checks", head: "current", ready: true, noRequired: true, rollup: "[]"},
 		{name: "ready blocked when branch protection is unavailable", head: "current", ready: true, hiddenProtection: true,
-			want: "load required checks: required_status_checks HTTP 404"},
+			want: "verify branch protection: HTTP 404"},
+		{name: "ready reconciles missing watched result after generic protection 404", head: "current", ready: true,
+			unprotected: true, noRequired: true, rollup: "[]"},
 		{name: "ready with empty rollup and configured checks", head: "current", ready: true, rollup: "[]", want: `required check "build"`, unavailable: true},
 		{name: "ready with review-only rollup and configured checks", head: "current", ready: true,
 			rollup: `[{"name":"` + githubutil.ReviewCheckName + `","conclusion":"SUCCESS","isRequired":true}]`, want: `required check "build"`, unavailable: true},
@@ -535,7 +544,7 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 						return execx.Result{Stdout: tc.nextPage}, nil
 					}
 				case strings.Contains(args, "/protection/required_status_checks"):
-					if tc.hiddenProtection {
+					if tc.hiddenProtection || tc.unprotected {
 						return execx.Result{}, errors.New("required_status_checks HTTP 404")
 					}
 					if tc.noRequired {
@@ -545,11 +554,18 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 						return execx.Result{Stdout: `{"checks":[{"context":"build","app_id":2}]}`}, nil
 					}
 					return execx.Result{Stdout: `{"contexts":["build"]}`}, nil
+				case args == "api repos/acme/repo/branches/main --jq .protected":
+					if tc.unprotected {
+						return execx.Result{Stdout: "false"}, nil
+					}
+					return execx.Result{}, errors.New("HTTP 404")
 				case strings.Contains(args, "/commits/current/check-runs?"):
-					if strings.Contains(tc.rollup, `"name":"build"`) {
+					if tc.unprotected || strings.Contains(tc.rollup, `"name":"build"`) {
 						return execx.Result{Stdout: `{"total_count":1,"check_runs":[{"id":1,"name":"build","head_sha":"current","status":"completed","conclusion":"success","app":{"id":1},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`}, nil
 					}
 					return execx.Result{Stdout: `{"total_count":0,"check_runs":[]}`}, nil
+				case tc.unprotected && args == "api repos/acme/repo/commits/current/status?per_page=1":
+					return execx.Result{Stdout: `{"sha":"current","total_count":0,"statuses":[]}`}, nil
 				case strings.Contains(args, "/rules/branches/"):
 					if tc.noRequired {
 						return execx.Result{Stdout: `[]`}, nil
@@ -562,6 +578,9 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 			var err error
 			if tc.ready {
 				repo.BaseBranch, repo.Branch = "", ""
+				if tc.unprotected {
+					repo.ReviewReceipt = &githubutil.ReviewReceipt{PRURL: repo.PRURL, Head: "current", DraftCheckNames: []string{"build"}}
+				}
 				err = h.confirmHeadChecks(t.Context(), &repo, "current", true, false)
 			} else {
 				err = h.confirmHeadChecks(t.Context(), &repo, "current", false, false)

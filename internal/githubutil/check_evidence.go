@@ -252,31 +252,33 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 		if err != nil {
 			return nil, err
 		}
-		byID := make(map[string]PRCheck, len(rollup))
+		unmatched := make(map[string]PRCheck, len(rollup))
 		for _, check := range rollup {
-			if check.Context == "" && check.ID != "" {
-				byID[check.ID] = check
+			if !check.isReview() && check.Context == "" {
+				unmatched[check.ID] = check
 			}
 		}
-		missingRun := slices.ContainsFunc(runs, func(run commitCheckRun) bool {
+		mismatch := false
+		for _, run := range runs {
 			if run.Name == ReviewCheckName {
-				return false
+				continue
 			}
-			check := byID[run.NodeID]
-			return !run.matches(check) || !run.passed()
-		})
-		if !missingRun && len(statusContexts) == 0 {
-			hasStatuses, err := commitHasStatuses(ctx, gh, repo, pr.HeadRefOID)
-			if err != nil {
-				return nil, err
+			if !run.matches(unmatched[run.NodeID]) || !run.passed() {
+				mismatch = true
+				break
 			}
-			if hasStatuses {
-				return nil, fmt.Errorf("pull request rollup omitted commit statuses")
-			}
-			return rollup, nil
+			delete(unmatched, run.NodeID)
 		}
-		if !missingRun {
-			if err := verifyCommitStatuses(ctx, gh, repo, pr.HeadRefOID, statusContexts); err != nil {
+		if !mismatch && len(unmatched) == 0 {
+			if len(statusContexts) == 0 {
+				hasStatuses, err := commitHasStatuses(ctx, gh, repo, pr.HeadRefOID)
+				if err != nil {
+					return nil, err
+				}
+				if hasStatuses {
+					return nil, fmt.Errorf("pull request rollup omitted commit statuses")
+				}
+			} else if err := verifyCommitStatuses(ctx, gh, repo, pr.HeadRefOID, statusContexts); err != nil {
 				return nil, err
 			}
 			return rollup, nil
@@ -357,6 +359,21 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 type requiredCheckSource struct {
 	Context string
 	AppID   int64 `json:"app_id"`
+}
+
+// RequiredCheckNames reads the same branch policy used to reconcile PR checks.
+func RequiredCheckNames(ctx context.Context, gh ReviewCommand, repo, branch string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, checkEvidenceTimeout)
+	defer cancel()
+	sources, err := requiredCheckSources(ctx, gh, repo, branch)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, source := range sources {
+		names = append(names, source.Context)
+	}
+	return names, nil
 }
 
 func requiredCheckSources(ctx context.Context, gh ReviewCommand, repo, branch string) ([]requiredCheckSource, error) {
@@ -458,16 +475,19 @@ func (run commitCheckRun) passed() bool {
 }
 
 // CommitChecksForDispatch distinguishes running checks from completed runs
-// when the paginated PR rollup is empty. Either result suppresses dispatch.
-func CommitChecksForDispatch(ctx context.Context, gh ReviewCommand, repo, head string) (present, pending bool, err error) {
+// linked to the PR when its paginated rollup is empty.
+func CommitChecksForDispatch(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest) (present, pending bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, checkEvidenceTimeout)
 	defer cancel()
-	runs, err := readCommitCheckRuns(ctx, gh, repo, head)
+	if pr.Number <= 0 {
+		return false, false, fmt.Errorf("pull request number was missing")
+	}
+	runs, err := readCommitCheckRuns(ctx, gh, repo, pr.HeadRefOID)
 	if err != nil {
 		return false, false, err
 	}
 	for _, run := range runs {
-		if run.Name == ReviewCheckName {
+		if run.Name == ReviewCheckName || !run.linkedTo(repo, pr) {
 			continue
 		}
 		present = true
@@ -478,7 +498,7 @@ func CommitChecksForDispatch(ctx context.Context, gh ReviewCommand, repo, head s
 	if present {
 		return true, false, nil
 	}
-	present, err = commitHasStatuses(ctx, gh, repo, head)
+	present, err = commitHasStatuses(ctx, gh, repo, pr.HeadRefOID)
 	// Status contexts lack the PR linkage needed by the alternate check gate.
 	return present, present, err
 }
@@ -601,7 +621,6 @@ func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequ
 	if pr.Number <= 0 {
 		return nil, fmt.Errorf("pull request number was missing")
 	}
-	target := "https://api.github.com/repos/" + repo + "/pulls/" + strconv.Itoa(pr.Number)
 	names := make(map[string]bool)
 	checks := make([]commitCheckRun, 0, len(runs))
 	for _, check := range runs {
@@ -611,13 +630,18 @@ func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequ
 		if !check.passed() {
 			return nil, fmt.Errorf("commit check %q has not passed", check.Name)
 		}
-		if check.App.ID <= 0 || names[check.Name] || !slices.ContainsFunc(check.PullRequests, func(link checkRunPullRequest) bool {
-			return link.Number == pr.Number && strings.EqualFold(link.URL, target) && link.Head.SHA == pr.HeadRefOID
-		}) {
+		if check.App.ID <= 0 || names[check.Name] || !check.linkedTo(repo, pr) {
 			return nil, fmt.Errorf("cannot establish app and pull request linkage for check %q", check.Name)
 		}
 		names[check.Name] = true
 		checks = append(checks, check)
 	}
 	return checks, nil
+}
+
+func (run commitCheckRun) linkedTo(repo string, pr CheckPullRequest) bool {
+	target := "https://api.github.com/repos/" + repo + "/pulls/" + strconv.Itoa(pr.Number)
+	return slices.ContainsFunc(run.PullRequests, func(link checkRunPullRequest) bool {
+		return link.Number == pr.Number && strings.EqualFold(link.URL, target) && link.Head.SHA == pr.HeadRefOID
+	})
 }

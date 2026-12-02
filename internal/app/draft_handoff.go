@@ -258,6 +258,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		return nil, fmt.Errorf("%w: missing or invalid check results for the current draft head", ErrReviewPending)
 	}
 	visibleChecks := make(map[string]bool)
+	visibleRuns := make(map[string]string)
 	statusContexts := make(map[string]string)
 	pendingChecks := make(map[string]bool)
 	for _, check := range checks {
@@ -271,6 +272,8 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		visibleChecks[name] = true
 		if check.Context != "" {
 			statusContexts[check.Context] = check.State
+		} else {
+			visibleRuns[name] = check.Conclusion
 		}
 		wait.observedChecks[name] = true
 		passed, failed := githubutil.CIStatus([]githubutil.StatusCheck{check})
@@ -320,11 +323,12 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 			return nil, fmt.Errorf("load reviewed head check inventory: %w", err)
 		}
 		seenRuns := make(map[string]bool)
-		for _, name := range commitRuns {
+		for _, run := range commitRuns {
+			name := stringsx.FirstNonEmpty(run.Name, run.Context)
 			if name == githubutil.ReviewCheckName {
 				continue
 			}
-			if seenRuns[name] {
+			if seenRuns[name] || run.Status != "COMPLETED" || run.Conclusion != visibleRuns[name] {
 				pendingChecks[name] = true
 			}
 			seenRuns[name] = true

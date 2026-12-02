@@ -11134,7 +11134,7 @@ func (h Harness) reconcileNoChecksWithRequiredStatusChecks(ctx context.Context, 
 		return false, "", nil
 	}
 
-	names, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, targetRepo, baseBranch, false, false)
+	names, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, targetRepo, baseBranch, false)
 	if err != nil {
 		return false, "", err
 	}
@@ -11144,7 +11144,7 @@ func (h Harness) reconcileNoChecksWithRequiredStatusChecks(ctx context.Context, 
 	return false, strings.Join(names, "\n"), nil
 }
 
-func (h Harness) configuredRequiredStatusChecks(ctx context.Context, repoDir, targetRepo, baseBranch string, sanitized, requireEvidence bool) ([]string, error) {
+func (h Harness) configuredRequiredStatusChecks(ctx context.Context, repoDir, targetRepo, baseBranch string, sanitized bool) ([]string, error) {
 	cmd := requiredStatusChecksCommand(repoDir, targetRepo, baseBranch)
 	if sanitized {
 		cmd = commandWithoutGitHubTokenEnv(cmd)
@@ -11153,21 +11153,11 @@ func (h Harness) configuredRequiredStatusChecks(ctx context.Context, repoDir, ta
 	if errors.Is(err, ErrChecksUnavailable) {
 		return nil, err
 	}
-	if err != nil && requireEvidence {
-		// A generic 404 can also hide branch protection from this credential.
-		if explicitNoRequiredStatusChecks(requiredStatusChecksErrorText(res, err)) {
-			return nil, nil
-		}
-		return nil, err
-	}
 	if isRequiredStatusChecksNotConfigured(res, err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	if requireEvidence && strings.TrimSpace(res.Stdout) == "" {
-		return nil, fmt.Errorf("missing branch protection check configuration")
 	}
 	return parseRequiredStatusCheckNames(res.Stdout)
 }
