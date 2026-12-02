@@ -500,7 +500,7 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 			}
 			return g.command(ctx, args...)
 		}
-		checks, reconcileErr := githubutil.ReconcilePRChecks(ctx, readEvidence, repo, pr, append(observed, needs.observedChecks...), githubutil.CheckCommitInventory)
+		checks, reconcileErr := githubutil.ReconcilePRChecks(ctx, readEvidence, repo, pr, append(observed, needs.observedChecks...), githubutil.CheckDeliveryInventory)
 		switch {
 		case errors.Is(reconcileErr, githubutil.ErrReviewInterrupted),
 			errors.Is(reconcileErr, githubutil.ErrReviewHeadChanged),

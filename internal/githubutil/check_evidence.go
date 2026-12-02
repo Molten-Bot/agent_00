@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,8 +13,9 @@ import (
 )
 
 const (
-	maxCheckPages        = 10
-	checkEvidenceTimeout = 45 * time.Second
+	DefaultCIWorkflowPath = ".github/workflows/ci.yml"
+	maxCheckPages         = 10
+	checkEvidenceTimeout  = 45 * time.Second
 )
 
 type CheckPullRequest struct {
@@ -184,6 +186,9 @@ type CheckInventoryMode int
 const (
 	UsePaginatedRollup CheckInventoryMode = iota
 	CheckCommitInventory
+	// CheckDeliveryInventory also requires CI workflow evidence when neither
+	// the PR rollup nor branch policy identifies checks for the merge gate.
+	CheckDeliveryInventory
 )
 
 // ReconcilePRChecks runs only when a rollup appears incomplete. Every positive
@@ -334,6 +339,11 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 	if hasStatuses {
 		return nil, fmt.Errorf("cannot establish complete pull request check coverage from commit statuses")
 	}
+	if inventory == CheckDeliveryInventory && len(visible) == 0 && len(required) == 0 && len(checks) > 0 {
+		if err := verifyCIWorkflowChecks(ctx, gh, repo, pr.HeadRefOID, checks); err != nil {
+			return nil, err
+		}
+	}
 	raw, err := gh(ctx, "pr", "view", strconv.Itoa(pr.Number), "--repo", repo, "--json", "state,headRefOid,baseRefName,headRefName")
 	if err != nil {
 		return nil, err
@@ -354,6 +364,40 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 		})
 	}
 	return result, nil
+}
+
+func verifyCIWorkflowChecks(ctx context.Context, gh ReviewCommand, repo, head string, checks []commitCheckRun) error {
+	// A check's name and GitHub App do not identify the workflow that ran it.
+	endpoint := "repos/" + repo + "/actions/workflows/" + path.Base(DefaultCIWorkflowPath) + "/runs?head_sha=" + url.QueryEscape(head) + "&per_page=100"
+	raw, err := gh(ctx, "api", endpoint)
+	if err != nil {
+		return fmt.Errorf("read CI workflow runs: %w", err)
+	}
+	var result struct {
+		TotalCount *int `json:"total_count"`
+		Runs       []struct {
+			HeadSHA            string `json:"head_sha"`
+			CheckSuiteID       int64  `json:"check_suite_id"`
+			Status, Conclusion string
+		} `json:"workflow_runs"`
+	}
+	if json.Unmarshal([]byte(raw), &result) != nil || result.TotalCount == nil ||
+		result.Runs == nil || len(result.Runs) != *result.TotalCount || len(result.Runs) > 100 {
+		return fmt.Errorf("incomplete CI workflow run inventory")
+	}
+	suites := make(map[int64]bool, len(result.Runs))
+	for _, run := range result.Runs {
+		if run.HeadSHA != head || run.CheckSuiteID <= 0 || run.Status != "completed" || run.Conclusion != "success" {
+			return fmt.Errorf("CI workflow run has not passed on the current pull request head")
+		}
+		suites[run.CheckSuiteID] = true
+	}
+	if !slices.ContainsFunc(checks, func(check commitCheckRun) bool {
+		return check.Conclusion == "success" && suites[check.CheckSuite.ID]
+	}) {
+		return fmt.Errorf("no successful pull request check belongs to the CI workflow")
+	}
+	return nil
 }
 
 type requiredCheckSource struct {
@@ -456,6 +500,7 @@ type commitCheckRun struct {
 	HeadSHA                  string `json:"head_sha"`
 	CompletedAt              string `json:"completed_at"`
 	App                      struct{ ID int64 }
+	CheckSuite               struct{ ID int64 }    `json:"check_suite"`
 	PullRequests             []checkRunPullRequest `json:"pull_requests"`
 }
 

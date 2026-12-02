@@ -18,11 +18,12 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		repo          = "acme/repo"
 		prURL         = "https://github.com/acme/repo/pull/42"
 		state         = `"id":"PR_id","number":42,"state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current"`
-		green         = `{"id":1,"node_id":"CR_green","name":"CI","head_sha":"current","status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}`
+		green         = `{"id":1,"node_id":"CR_green","name":"CI","head_sha":"current","status":"completed","conclusion":"success","app":{"id":15368},"check_suite":{"id":42},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}`
 		overview      = `[{"name":"CI","conclusion":"SUCCESS"}]`
 		rule          = `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI","integration_id":15368}]}}]`
 		required      = `[{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`
 		passingRuns   = `{"total_count":1,"check_runs":[` + green + `]}`
+		ciRuns        = `{"total_count":1,"workflow_runs":[{"head_sha":"current","check_suite_id":42,"status":"completed","conclusion":"success"}]}`
 		failedSibling = `{"total_count":2,"check_runs":[` + green + `,{"id":2,"name":"lint","head_sha":"current","status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`
 	)
 	withStatus := `[{"context":"lint","state":"SUCCESS"},` + required[1:]
@@ -31,6 +32,7 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		name, runs, rules, flat, paginated, finalHead string
 		protection404, fullProtection, contexts       string
 		mergeState, commitStatus, configuredWorkflows string
+		workflowRuns                                  string
 		want, lowQuota                                bool
 		exactReads                                    int
 	}{
@@ -41,8 +43,18 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 			paginated: `[{"id":"CR_lint","name":"lint","conclusion":"SUCCESS"},` + required[1:],
 			runs:      `{"total_count":1,"check_runs":[` + lintRun + `]}`, exactReads: 2},
 		{name: "linked Actions evidence for a required check", runs: passingRuns, want: true, exactReads: 2},
-		{name: "linked Actions evidence with configured CI on an unprotected branch", runs: passingRuns, configuredWorkflows: "1",
+		{name: "linked Actions evidence with configured CI on an unprotected branch", runs: passingRuns, workflowRuns: ciRuns,
 			protection404: "false", rules: "[]", want: true, exactReads: 2},
+		{name: "unrelated app succeeds before configured CI registers", runs: strings.Replace(passingRuns, "15368", "777", 1), configuredWorkflows: "1",
+			protection404: "false", rules: "[]", exactReads: 2},
+		{name: "same app and check name from a different workflow suite", runs: passingRuns,
+			workflowRuns: strings.Replace(ciRuns, `"check_suite_id":42`, `"check_suite_id":43`, 1), protection404: "false", rules: "[]", exactReads: 2},
+		{name: "configured workflow ran on an older head", runs: passingRuns, workflowRuns: strings.Replace(ciRuns, "current", "older", 1),
+			protection404: "false", rules: "[]", exactReads: 2},
+		{name: "configured workflow still running after its job passed", runs: passingRuns,
+			workflowRuns: strings.Replace(ciRuns, "completed", "in_progress", 1), protection404: "false", rules: "[]", exactReads: 2},
+		{name: "configured workflow failed after its job passed", runs: passingRuns, workflowRuns: strings.Replace(ciRuns, "success", "failure", 1),
+			protection404: "false", rules: "[]", exactReads: 2},
 		{name: "configured CI has not registered", runs: `{"total_count":0,"check_runs":[]}`, configuredWorkflows: "1",
 			protection404: "false", rules: "[]", exactReads: 2},
 		{name: "partial rollup omits a required sibling", flat: overview, mergeState: "BLOCKED",
@@ -144,6 +156,11 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 						return reply(tc.configuredWorkflows)
 					}
 					return reply("0")
+				case args == "api repos/acme/repo/actions/workflows/ci.yml/runs?head_sha=current&per_page=100":
+					if tc.workflowRuns == "" {
+						return reply(`{"total_count":0,"workflow_runs":[]}`)
+					}
+					return reply(tc.workflowRuns)
 				case strings.Contains(args, "/rules/branches/main?"):
 					if tc.rules != "" {
 						return reply(tc.rules)

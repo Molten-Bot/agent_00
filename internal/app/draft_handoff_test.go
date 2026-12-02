@@ -350,7 +350,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
 		{name: "hidden pending run continues the checks watch", answer: localSuccess, change: true, delivery: true, fallbackCI: "pending"},
 		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
-		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
+		{name: "wait for configured CI when a missing rollup hides an unrelated check", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
@@ -573,6 +573,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
 			var alternateReads, initialEmptyWatches, missingRollupDispatches int
+			var deliveryCIRunReads int
 			var publicationDraftWrites int
 			var createStarted time.Time
 			var publicationReported bool
@@ -1503,9 +1504,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "1"}, nil
 						}
 						return execx.Result{Stdout: "0"}, nil
+					case tc.lateCI && args == "api repos/acme/repo/actions/workflows/ci.yml/runs?head_sha="+api.head+"&per_page=100":
+						deliveryCIRunReads++
+						if !mergeChecksReady {
+							return execx.Result{Stdout: `{"total_count":0,"workflow_runs":[]}`}, nil
+						}
+						return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"workflow_runs":[{"head_sha":%q,"check_suite_id":42,"status":"completed","conclusion":"success"}]}`, api.head)}, nil
 					case args == "api repos/acme/repo/branches/main --jq .protected":
 						return execx.Result{Stdout: "false"}, nil
 					case args == "api repos/acme/repo/branches/main/protection/required_status_checks":
+						if tc.lateCI {
+							return execx.Result{Stderr: "Branch not protected"}, errors.New("gh: Not Found (HTTP 404)")
+						}
 						if tc.removedCheck && evidenceReads == 1 {
 							return execx.Result{Stdout: `{"contexts":["CI","lint"]}`}, nil
 						}
@@ -1567,7 +1577,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
 								`[{"id":"CR_old","name":"lint","conclusion":"SUCCESS"}]`, false, "")}, nil
 						}
-						if tc.lateCI && api.posts > 0 && !mergeChecksReady && cmd.Dir == "" {
+						if tc.lateCI && api.posts > 0 && cmd.Dir == "" {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
 						}
 						if tc.checkAuthOutage != "" && cmd.Dir == "" && staleAuthRecoveryChecks {
@@ -1646,6 +1656,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]},
 								{"id":2,"node_id":"CR_failed","name":%q,"head_sha":%q,"status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`,
 								api.head, api.head, name, api.head, api.head)}, nil
+						}
+						if tc.lateCI && api.posts > 0 && cmd.Dir == "" {
+							checks := []string{fmt.Sprintf(`{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"check_suite":{"id":41},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}`, api.head, api.head)}
+							if mergeChecksReady {
+								checks = append(checks, fmt.Sprintf(`{"id":2,"node_id":"CR_build","name":"Build and test","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"check_suite":{"id":42},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}`, api.head, api.head))
+							}
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, len(checks), strings.Join(checks, ","))}, nil
 						}
 						if tc.missingRollup && (api.posts == 0 || draft || mergeChecksReady) ||
 							api.posts > 0 && !tc.noCI && tc.wantEvidenceError != `required check "CI" is missing` {
@@ -1896,15 +1913,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						mergeState := "CLEAN"
 						if tc.delivery && strings.Contains(args, "statusCheckRollup,mergeStateStatus") && !mergeChecksReady {
-							if tc.lateCI {
-								rollup = "[]"
-							} else if tc.noCI {
+							if tc.noCI {
 								mergeState = "BLOCKED"
 							} else {
 								rollup = `[{"name":"CI","status":"IN_PROGRESS"}]`
 							}
 						}
-						if tc.missingRollup && strings.Contains(args, "statusCheckRollup,mergeStateStatus") {
+						if (tc.missingRollup || tc.lateCI) && strings.Contains(args, "statusCheckRollup,mergeStateStatus") {
 							rollup = "[]"
 						}
 						mergeable := "MERGEABLE"
@@ -3202,6 +3217,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Tick(t.Context()); err != nil || merges != 0 {
 					t.Fatalf("merge ran before GitHub reported passing checks: merges=%d, err=%v", merges, err)
 				}
+				if tc.lateCI && (deliveryCIRunReads == 0 || ready != 1 || draft || mergeReceipts != 0) {
+					t.Fatalf("unrelated check passed the configured CI gate: reads=%d, ready=%d, draft=%t, receipts=%d", deliveryCIRunReads, ready, draft, mergeReceipts)
+				}
 				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "" || (tc.watchedWake && tc.repair) || tc.staleMergeableBase || tc.checkAuthOutage != "") &&
 					(ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
@@ -3460,6 +3478,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatalf("alternate delivery evidence: reads=%d, verifications=%d, ready=%d, draft=%t, reviews=%d, repairs=%d, resolved=%v, receipt=%+v, merge=%+v",
 							alternateReads, verifications, ready, draft, api.posts, repairs, resolvedThreads, receipt, confirmedMerge)
 					}
+				}
+				if tc.lateCI && (!confirmedMerge.ByApp || !confirmedMerge.PR.Merged || confirmedMerge.Run.AppMerge == nil ||
+					confirmedMerge.Run.RequestID != taskID || confirmedMerge.Run.MergeHead != api.head || deliveryCIRunReads < 3) {
+					t.Fatalf("configured CI did not deliver the reviewed head: reads=%d, task=%s, merge=%+v", deliveryCIRunReads, taskID, confirmedMerge)
 				}
 				if tc.retryBeforeCheckTick {
 					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
