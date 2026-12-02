@@ -69,6 +69,7 @@ func (r Runtime) ResolveModel(ctx context.Context, runner execx.Runner, dir stri
 	if !ok {
 		return selection, nil
 	}
+	cmd.Args = []string{"app-server", "--listen", "stdio://"}
 	if !apiKey {
 		home, err := CodexHome(opts.Env)
 		if err != nil {
@@ -87,6 +88,9 @@ func (r Runtime) ResolveModel(ctx context.Context, runner execx.Runner, dir stri
 		defer lock.Release()
 		home = lock.Home()
 		cmd.Env = lock.Environment(cmd.Env)
+		if lock.Isolated() {
+			cmd.Args = append(cmd.Args, "-c", `cli_auth_credentials_store="file"`)
+		}
 		if err := CheckCodexAuthentication(home); err != nil {
 			return selection, err
 		}
@@ -171,7 +175,6 @@ func codexModels(ctx context.Context, runner execx.StreamRunner, cmd execx.Comma
 	defer input.Close()
 	defer writer.Close()
 	cmd.StdinFile = input
-	cmd.Args = []string{"app-server", "--listen", "stdio://"}
 	enc := json.NewEncoder(writer)
 	err = enc.Encode(map[string]any{"id": 1, "method": "initialize", "params": map[string]any{"clientInfo": map[string]string{"name": "agent00", "version": "1"}}})
 	if err != nil {

@@ -42,9 +42,22 @@ func CodexHome(environ []string) (string, error) {
 
 // CodexSession owns the credential lock. On Unix, pass ChildFiles to the child
 // so it retains the lock if the harness exits while Codex is still running.
-type CodexSession struct{ file *os.File }
+type CodexSession struct {
+	file           *os.File
+	profileLock    *os.File
+	release        sync.Once
+	invocationHome string
+	generation     string
+}
 
-func (s *CodexSession) Home() string { return filepath.Dir(s.file.Name()) }
+func (s *CodexSession) Isolated() bool { return s.invocationHome != "" }
+
+func (s *CodexSession) Home() string {
+	if s.Isolated() {
+		return s.invocationHome
+	}
+	return filepath.Dir(s.file.Name())
+}
 
 // Environment pins the child to its leased profile and, in pool mode,
 // prevents ambient credential or state overrides from crossing profiles.
@@ -52,7 +65,7 @@ func (s *CodexSession) Environment(env []string) []string {
 	if len(env) == 0 {
 		env = os.Environ()
 	}
-	pooled := os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != ""
+	pooled := s.Isolated() || os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != ""
 	env = slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
@@ -66,11 +79,24 @@ func (s *CodexSession) Environment(env []string) []string {
 	return append(env, "CODEX_HOME="+s.Home())
 }
 
-func (s *CodexSession) Release() { _ = s.file.Close() }
+func (s *CodexSession) Release() {
+	s.release.Do(func() {
+		if s.Isolated() {
+			_ = os.RemoveAll(s.invocationHome)
+		}
+		_ = s.file.Close()
+		if s.profileLock != nil {
+			_ = s.profileLock.Close()
+		}
+	})
+}
 
 func (s *CodexSession) ChildFiles() []*os.File {
 	if runtime.GOOS == "windows" {
 		return nil
+	}
+	if s.profileLock != nil {
+		return []*os.File{s.file, s.profileLock}
 	}
 	return []*os.File{s.file}
 }
@@ -84,10 +110,12 @@ func AcquireCodexSession(ctx context.Context, home string) (*CodexSession, error
 
 // AcquireCodexSessionWithAdmission yields workspace admission while waiting for a login.
 func AcquireCodexSessionWithAdmission(ctx context.Context, home string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	return acquireAvailableSession(ctx, home, func() ([]string, error) { return []string{home}, nil }, yield, admit)
+	return acquireAvailableSession(ctx, home, trySession, func() ([]string, error) { return []string{home}, nil }, yield, admit)
 }
 
-func trySession(home string) (*CodexSession, error) {
+func trySession(home string) (*CodexSession, error) { return trySessionLock(home, false) }
+
+func trySessionLock(home string, shared bool) (*CodexSession, error) {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, fmt.Errorf("prepare persistent Codex home: %w", err)
 	}
@@ -95,7 +123,7 @@ func trySession(home string) (*CodexSession, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open Codex session lock: %w", err)
 	}
-	locked, err := tryCodexFileLock(file)
+	locked, err := tryCodexFileLock(file, shared)
 	if err != nil || !locked {
 		file.Close()
 		if err != nil {
@@ -173,7 +201,13 @@ func SignedInHomes(primary string) ([]string, error) {
 
 // AcquireSignedInSession checks every eligible login before yielding admission.
 func AcquireSignedInSession(ctx context.Context, primary string, yield func(), admit func(context.Context) error) (*CodexSession, error) {
-	return acquireAvailableSession(ctx, primary, func() ([]string, error) { return SignedInHomes(primary) }, yield, admit)
+	try := trySession
+	if runtime.GOOS != "windows" && ctx != nil && os.Getenv("HARNESS_CODEX_EXTRA_HOMES") == "" {
+		if workers, _ := ctx.Value(codexWorkersKey{}).(int); workers > 1 {
+			try = func(home string) (*CodexSession, error) { return tryWorkerSession(home, workers) }
+		}
+	}
+	return acquireAvailableSession(ctx, primary, try, func() ([]string, error) { return SignedInHomes(primary) }, yield, admit)
 }
 
 // Serialize slot selection in arrival order within each service pool. The
@@ -208,7 +242,7 @@ func joinSessionQueue(pool string) (chan struct{}, func()) {
 	}
 }
 
-func acquireAvailableSession(ctx context.Context, pool string, eligible func() ([]string, error), yield func(), admit func(context.Context) error) (*CodexSession, error) {
+func acquireAvailableSession(ctx context.Context, pool string, try func(string) (*CodexSession, error), eligible func() ([]string, error), yield func(), admit func(context.Context) error) (*CodexSession, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -241,7 +275,7 @@ func acquireAvailableSession(ctx context.Context, pool string, eligible func() (
 			return nil, err
 		}
 		for _, home := range homes {
-			session, err := trySession(home)
+			session, err := try(home)
 			if err != nil {
 				return nil, err
 			}
@@ -313,7 +347,11 @@ func MarkCodexAuthenticationRequired(home string) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(home, ".agent00-auth-required-*")
+	return writeCodexMarker(home, codexAuthFailureFile, fingerprint)
+}
+
+func writeCodexMarker(home, name, fingerprint string) error {
+	file, err := os.CreateTemp(home, name+"-*")
 	if err != nil {
 		return fmt.Errorf("record Codex authentication failure: %w", err)
 	}
@@ -323,7 +361,7 @@ func MarkCodexAuthenticationRequired(home string) error {
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return fmt.Errorf("write Codex authentication state: %w", err)
 	}
-	return os.Rename(file.Name(), filepath.Join(home, codexAuthFailureFile))
+	return os.Rename(file.Name(), filepath.Join(home, name))
 }
 
 // ClearCodexAuthenticationRequired is used after a successful device login.

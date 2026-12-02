@@ -523,9 +523,9 @@ container restarts. Mount `/workspace/config` when using plain `docker run` if
 you also need credentials to survive container replacement. Custom `CODEX_HOME`
 locations must be writable and mounted if persistence across replacement is needed.
 
-Codex invocations sharing a home run one at a time under a process-safe session
-lock, including device login. Git preparation and other task stages may still
-run concurrently. Waiting for the lock is cancelable and does not consume the
+Device login and commands that can renew the persistent credential hold an
+exclusive process-safe lock. Parallel workers using the file-backed login
+hold shared locks and have separate invocation homes. Waiting for the lock is cancelable and does not consume the
 agent execution timeout. The child retains the lock if the harness exits;
 the kernel releases it after the child exits. Do not delete the lock file to
 unblock tasks. Run external Codex clients with a separate
@@ -541,8 +541,23 @@ restore a token that the provider has invalidated.
 
 ### Parallel Codex execution with device login
 
-For four workers, sign in independently in four persistent Codex homes.
-Keep the primary login in the usual home. For each additional home, set
+On Unix, start the service with `--parallel 4` and the standard file-backed
+ChatGPT login to run up to four Codex commands, including reviews and model
+discovery. Prompt Studio and the startup log report effective capacity. Each
+worker leases a private directory under `CODEX_HOME/.agent00-workers` and
+receives the access token and account routing metadata. The rotating refresh
+token stays in the persistent profile. The worker removes its invocation home
+on exit. After a crash, the next holder clears the old home before reuse.
+
+With less than an hour of access-token validity left, the service uses the
+persistent profile exclusively so Codex can renew the login. An invocation
+that outlives its access token can require a retry. Worker authentication
+rejection routes subsequent attempts on that generation through the persistent
+profile. Windows, keyring and auto-selected credential stores, and
+ambient credential overrides retain the exclusive path.
+
+For a pool of independently authorized logins, keep the primary login in the
+usual home. For each additional home, set
 `CODEX_HOME` to its absolute path and run `codex login --device-auth`
 with file-backed credential storage. Keep the homes in private directories
 outside task workspaces and configure the same execution rules in each.

@@ -7898,7 +7898,9 @@ func (h Harness) lazyTaskModel(runtime agentruntime.Runtime, dir string, opts co
 
 func (h Harness) acquireCodexSession(ctx context.Context, home string) (*agentruntime.CodexSession, error) {
 	if h.OnCodexSessionWait == nil || h.AcquireWorkspace == nil {
-		return agentruntime.AcquireSignedInSession(ctx, home, nil, nil)
+		return agentruntime.AcquireSignedInSession(ctx, home, func() {
+			h.logf("stage=codex status=waiting action=acquire_auth_session reason=shared_login_busy")
+		}, nil)
 	}
 	resume := func() {}
 	finishTiming := func() {}
@@ -7952,9 +7954,6 @@ func (h Harness) runCodexWithHeartbeat(
 		if err != nil {
 			return execx.Result{}, err
 		}
-		if h.OnCodexSessionWait == nil {
-			h.logf("stage=codex status=waiting action=acquire_auth_session reason=shared_login_slot%s", invocation.logFieldsSuffix())
-		}
 		release, err := h.acquireCodexSession(ctx, home)
 		if err != nil {
 			return execx.Result{}, err
@@ -7965,7 +7964,7 @@ func (h Harness) runCodexWithHeartbeat(
 		if err := agentruntime.CheckCodexAuthentication(home); err != nil {
 			return execx.Result{}, err
 		}
-		if os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != "" {
+		if session.Isolated() || os.Getenv("HARNESS_CODEX_EXTRA_HOMES") != "" {
 			opts.Env = session.Environment(opts.Env)
 		}
 	}
@@ -7987,6 +7986,9 @@ func (h Harness) runCodexWithHeartbeat(
 	}
 
 	if session != nil {
+		if session.Isolated() {
+			cmd.Args = append(cmd.Args, "-c", `cli_auth_credentials_store="file"`)
+		}
 		cmd.Env = session.Environment(cmd.Env)
 		cmd.InheritedFiles = session.ChildFiles()
 	}
@@ -8057,7 +8059,10 @@ func (h Harness) runCodexWithHeartbeat(
 				agentruntime.RecordCodexAPIKeyRejection(key)
 				return execx.Result{}, agentruntime.ErrCodexAPIKeyRejected
 			}
-			if runtime.Harness == agentruntime.HarnessCodex && !apiKeyMode && codexInvocationAuthenticationFailed(run.res, run.err) {
+			if session != nil && session.Isolated() && run.err != nil && (codexInvocationAuthenticationFailed(run.res, run.err) || slices.Contains(strings.Split(run.res.Stderr, "\n"), "ERROR: workspace routing discovery unauthorized (401)")) {
+				return run.res, errors.Join(errors.New("Codex worker access token rejected; next attempt uses the persistent login"), session.RejectWorkerAccess())
+			}
+			if session != nil && codexInvocationAuthenticationFailed(run.res, run.err) {
 				home, _ := agentruntime.CodexHome(cmd.Env)
 				stateErr := agentruntime.MarkCodexAuthenticationRequired(home)
 				return run.res, errors.Join(agentruntime.ErrCodexAuthRequired, stateErr)
