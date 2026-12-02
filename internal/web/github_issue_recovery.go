@@ -66,9 +66,12 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	watchedOnly := false
+	attempted := make(map[string]time.Time)
 	for ctx.Err() == nil {
-		scanStarted := time.Now()
-		err := s.reconcileIssueWork(ctx, watchedOnly)
+		if !watchedOnly {
+			clear(attempted)
+		}
+		err := s.reconcileIssueWork(ctx, watchedOnly, attempted)
 		if !watchedOnly && s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
 			s.MaintainIssueWorkspaces(ctx)
 			s.issueAutomation.unlockAdmission()
@@ -90,8 +93,15 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 		s.issueAutomation.mu.Unlock()
 		var timer *time.Timer
 		var deadline <-chan time.Time
-		if next := s.nextWatchedIssueCheck(scanStarted); !next.IsZero() {
-			timer = time.NewTimer(time.Until(next))
+		if next := s.nextWatchedIssueCheck(attempted); !next.IsZero() {
+			delay := time.Until(next)
+			if delay <= 0 {
+				// Drain overdue observations before a queued full scan can
+				// revisit a claim that just consumed the scan budget.
+				watchedOnly = true
+				continue
+			}
+			timer = time.NewTimer(delay)
 			deadline = timer.C
 		}
 		watchedOnly = false
@@ -114,21 +124,30 @@ func hasScheduledWatchedChecks(record localruntime.IssueClaimRecord) bool {
 		record.Control == "" && record.PRRecoveryBlocker == "" && !record.UnlockPending
 }
 
-func (s Server) nextWatchedIssueCheck(scanStarted time.Time) time.Time {
-	if s.IssueClaims == nil {
+func (s Server) nextWatchedIssueCheck(attempted map[string]time.Time) time.Time {
+	if s.IssueClaims == nil || (s.MemoryPressure != nil && s.MemoryPressure()) {
 		return time.Time{}
 	}
 	records, _ := s.IssueClaims.List() // ReconcileIssueWork reports scan errors.
 	var next time.Time
-	for _, record := range records {
-		// A deadline already due when the scan started may be held by a
-		// worker or a recovery gate. Leave it to the regular ticker or wake.
-		if hasScheduledWatchedChecks(record) && record.NextAttemptAt.After(scanStarted) &&
-			(next.IsZero() || record.NextAttemptAt.Before(next)) {
-			next = record.NextAttemptAt
+	for _, record := range latestIssueRecords(records) {
+		if !hasScheduledWatchedChecks(record) || watchedDeadlineAttempted(record, attempted) {
+			continue
+		}
+		deadline := record.NextAttemptAt
+		if deadline.IsZero() {
+			deadline = time.Now()
+		}
+		if next.IsZero() || deadline.Before(next) {
+			next = deadline
 		}
 	}
 	return next
+}
+
+func watchedDeadlineAttempted(record localruntime.IssueClaimRecord, attempted map[string]time.Time) bool {
+	deadline, ok := attempted[record.ID]
+	return ok && deadline.Equal(record.NextAttemptAt)
 }
 
 func (s Server) admitDurableIssue(ctx context.Context, run config.Config, settings ReviewSettingsState, login string, submit func(context.Context, []byte) (string, error)) (string, error) {
@@ -285,17 +304,34 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 // ReconcileIssueWork checks existing claims after startup and worker teardown. It does not rely on
 // broker terminal status, labels, or elapsed time to establish worker liveness.
 func (s Server) ReconcileIssueWork(ctx context.Context) error {
-	return s.reconcileIssueWork(ctx, false)
+	return s.reconcileIssueWork(ctx, false, nil)
 }
 
-func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool) error {
+func latestIssueRecords(records []localruntime.IssueClaimRecord) map[string]localruntime.IssueClaimRecord {
+	latest := make(map[string]localruntime.IssueClaimRecord)
+	for _, record := range records {
+		key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
+		old, ok := latest[key]
+		if !ok || compareIssueTaskAttempts(record, old) > 0 {
+			latest[key] = record
+		}
+	}
+	return latest
+}
+
+func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool, attempted map[string]time.Time) error {
 	if s.IssueRecovery == nil || s.IssueClaims == nil || s.issueAutomation == nil {
 		return nil
 	}
 	if err := s.issueAutomation.lockAdmission(ctx); err != nil {
 		return err
 	}
-	defer s.issueAutomation.unlockAdmission()
+	admissionHeld := true
+	defer func() {
+		if admissionHeld {
+			s.issueAutomation.unlockAdmission()
+		}
+	}()
 	if s.MemoryPressure != nil && s.MemoryPressure() {
 		return errIssueRecoveryDeferred
 	}
@@ -310,21 +346,28 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool) error 
 	// paced writes, each with its own command timeout.
 	scanUntil := time.Now().Add(30 * time.Second)
 	records, listErr := s.IssueClaims.List()
-	latest := map[string]localruntime.IssueClaimRecord{}
-	for _, record := range records {
-		key := localruntime.IssueExecutionKey(record.Run.GitHubIssue)
-		old, ok := latest[key]
-		if !ok || record.Run.GitHubIssue.Claim.Attempt > old.Run.GitHubIssue.Claim.Attempt || (record.Run.GitHubIssue.Claim.Attempt == old.Run.GitHubIssue.Claim.Attempt && record.UpdatedAt.After(old.UpdatedAt)) {
-			latest[key] = record
-		}
-	}
+	latest := latestIssueRecords(records)
 	var problems []error
 	if listErr != nil {
 		problems = append(problems, listErr)
 	}
+	observeChecks := func(ctx context.Context, record *localruntime.IssueClaimRecord, pr issuePullRequest) (bool, error) {
+		// The caller still holds this issue's control lock. Let unrelated
+		// admissions and task controls proceed during the GitHub reads.
+		s.issueAutomation.unlockAdmission()
+		admissionHeld = false
+		ready, err := s.observeIssueChecks(ctx, record, pr)
+		if lockErr := s.issueAutomation.lockAdmission(ctx); lockErr != nil {
+			return false, errors.Join(err, lockErr)
+		}
+		admissionHeld = true
+		// An unrelated issue may now have a newer attempt.
+		latest = nil
+		return ready, err
+	}
 	keys := make([]string, 0, len(latest))
 	for key, record := range latest {
-		if watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt)) {
+		if watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt) || watchedDeadlineAttempted(record, attempted)) {
 			continue
 		}
 		keys = append(keys, key)
@@ -345,15 +388,23 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool) error 
 		if s.MemoryPressure != nil && s.MemoryPressure() {
 			break
 		}
-		index := (cursor - 1 + offset) % len(keys)
-		record := latest[keys[index]]
 		if ctx.Err() != nil {
 			return errors.Join(append(problems, ctx.Err())...)
 		}
 		if offset > 0 && !time.Now().Before(scanUntil) {
 			break
 		}
-		if record.Version != 2 {
+		if latest == nil {
+			records, err := s.IssueClaims.List()
+			if listErr == nil && err != nil {
+				problems = append(problems, err)
+				listErr = err
+			}
+			latest = latestIssueRecords(records)
+		}
+		index := (cursor - 1 + offset) % len(keys)
+		record := latest[keys[index]]
+		if record.Version != 2 || (watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt))) {
 			continue
 		}
 		if !watchedOnly {
@@ -361,8 +412,16 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool) error 
 				problems = append(problems, fmt.Errorf("sync issue planning status: %w", err))
 			}
 		}
-		if err := s.reconcileIssueRecord(ctx, record); err != nil {
+		// Remember only claims the scan reached. Unvisited deadlines stay
+		// eligible for the next timer, even when already overdue.
+		if attempted != nil && hasScheduledWatchedChecks(record) && !time.Now().Before(record.NextAttemptAt) {
+			attempted[record.ID] = record.NextAttemptAt
+		}
+		if err := s.reconcileIssueRecordWithObserver(ctx, record, observeChecks); err != nil {
 			problems = append(problems, fmt.Errorf("issue attempt %s: %w", record.ID, err))
+		}
+		if !admissionHeld {
+			return errors.Join(problems...)
 		}
 		if !watchedOnly {
 			if _, err := s.IssueClaims.ScanPage("@reconcile", (index+1)%len(keys)+1); err != nil {
@@ -374,6 +433,10 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool) error 
 }
 
 func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.IssueClaimRecord) error {
+	return s.reconcileIssueRecordWithObserver(ctx, record, s.observeIssueChecks)
+}
+
+func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record localruntime.IssueClaimRecord, observeChecks func(context.Context, *localruntime.IssueClaimRecord, issuePullRequest) (bool, error)) error {
 	lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
 	if err != nil {
 		return err
@@ -631,8 +694,12 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 		}
 		if record.WatchedChecks != nil {
 			var ready bool
-			ready, err = s.observeIssueChecks(ctx, &record, linkedPR)
+			ready, err = observeChecks(ctx, &record, linkedPR)
 			if err != nil || !ready {
+				return err
+			}
+			record, err = s.IssueClaims.Load(record.ID)
+			if err != nil || record.PRMerged() {
 				return err
 			}
 		}
@@ -1030,12 +1097,7 @@ func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.Iss
 	if err := s.IssueClaims.Save(*record); err != nil {
 		return false, err
 	}
-	current, err := s.IssueClaims.Load(record.ID)
-	if err != nil {
-		return false, err
-	}
-	*record = current
-	return !current.PRMerged(), nil
+	return true, nil
 }
 
 func (s Server) submitIssueCheckContinuation(ctx context.Context, record localruntime.IssueClaimRecord) error {

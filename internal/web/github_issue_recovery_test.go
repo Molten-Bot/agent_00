@@ -1238,6 +1238,13 @@ func TestWatchedIssueRecoveryGivesEachCheckQueryItsOwnTimeout(t *testing.T) {
 				if !ok || time.Until(deadline) != 30*time.Second {
 					t.Errorf("query %d got %s until deadline, want 30s", queries, time.Until(deadline))
 				}
+				admissionCtx, cancel := context.WithTimeout(ctx, time.Second)
+				if err := s.issueAutomation.lockAdmission(admissionCtx); err != nil {
+					t.Errorf("query %d blocked unrelated issue admission: %v", queries, err)
+				} else {
+					s.issueAutomation.unlockAdmission()
+				}
+				cancel()
 				time.Sleep(10 * time.Second)
 			}
 			res, err := runner.Run(ctx, cmd)
@@ -1252,6 +1259,72 @@ func TestWatchedIssueRecoveryGivesEachCheckQueryItsOwnTimeout(t *testing.T) {
 		}
 		if err := s.ReconcileIssueWork(t.Context()); err != nil || queries != 6 || submissions != 1 {
 			t.Fatalf("green observation: queries=%d submissions=%d err=%v", queries, submissions, err)
+		}
+	})
+}
+
+func TestWatchedIssueRecoveryReschedulesClaimsSkippedByScanLimit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		first := savedWatchedIssue(t, s, f)
+		second := first
+		issue, claim := *first.Run.GitHubIssue, *first.Run.GitHubIssue.Claim
+		issue.Number, issue.Claim = 18, &claim
+		claim.ID, claim.Branch = newIssueClaimID(), "agent00-issue-18"
+		second.Run.GitHubIssue = &issue
+		second.ID, second.RequestID = claim.ID, "request-2"
+		second.PRURL = "https://github.com/acme/repo/pull/43"
+		if err := s.IssueClaims.Save(second); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.publishIssueAttempt(t.Context(), &issue, "base", second.InstanceID); err != nil {
+			t.Fatal(err)
+		}
+		f.prs = strings.TrimSuffix(f.prs, "]") + "," +
+			strings.Replace(strings.TrimPrefix(recoveryPR("open", "null", claim.Branch, "main"), "["), `"number":42`, `"number":43`, 1)
+		pending := func() string {
+			return strings.Replace(watchedIssueGreen, `"conclusion":"SUCCESS"`, `"state":"PENDING"`, 1)
+		}
+		head := func() string { return first.WatchedChecks.Head }
+		required := func() string { return `["Browser","CI"]` }
+		firstRunner := watchedIssueRunner(f, first.Run.GitHubIssue.Claim.Branch, head, pending, required)
+		secondRunner := watchedIssueRunner(f, claim.Branch, head, pending, required)
+		var firstAt, secondAt time.Time
+		checkRunner := firstRunner
+		const slowPoll = 40 * time.Second
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			args := strings.Join(cmd.Args, " ")
+			if strings.HasPrefix(args, "pr view") {
+				if cmd.Args[2] == "43" {
+					secondAt, checkRunner = time.Now(), secondRunner
+				} else {
+					firstAt, checkRunner = time.Now(), firstRunner
+					time.Sleep(slowPoll / 2)
+				}
+			}
+			// The first observation's two slow reads each finish within
+			// their own command timeout.
+			if secondAt.IsZero() && strings.Contains(args, "id=PR_id") {
+				time.Sleep(slowPoll / 2)
+			}
+			return checkRunner.Run(ctx, cmd)
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.runIssueRecovery(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		wantSecond := first.NextAttemptAt.Add(slowPoll)
+		time.Sleep(time.Until(wantSecond) + time.Nanosecond)
+		synctest.Wait()
+		if !firstAt.Equal(first.NextAttemptAt) || !secondAt.Equal(wantSecond) {
+			t.Fatalf("observed at %v and %v, want %v and %v", firstAt, secondAt, first.NextAttemptAt, wantSecond)
 		}
 	})
 }
