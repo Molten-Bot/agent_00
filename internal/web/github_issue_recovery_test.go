@@ -3892,8 +3892,10 @@ func TestInvalidIssueRetryStaysBlockedThroughCleanup(t *testing.T) {
 		name            string
 		workerUncertain bool
 		legacyWaiting   bool
+		closedIssue     bool
 	}{
 		{name: "overdue retry with label deletion failure"},
+		{name: "closed issue with label deletion failure", closedIssue: true},
 		{name: "blocked retry with uncertain worker", workerUncertain: true},
 		{name: "persisted worker wait after invalid retry", legacyWaiting: true},
 	} {
@@ -3906,6 +3908,11 @@ func TestInvalidIssueRetryStaysBlockedThroughCleanup(t *testing.T) {
 			record.State = "retry_wait"
 			record.NextAttemptAt = time.Now().Add(-time.Second)
 			want := errIssueRetryMissingPrompt
+			if tc.closedIssue {
+				record.Run.Prompt = "Saved task prompt"
+				f.issue.State = "closed"
+				want = errIssueRetryClosed
+			}
 			if tc.workerUncertain {
 				record.State = "blocked"
 				record.Incident = invalidIssueRetryIncident
@@ -3961,6 +3968,16 @@ func TestInvalidIssueRetryStaysBlockedThroughCleanup(t *testing.T) {
 			got := latestRecoveryRecord(t, s)
 			if f.deletes != 1 || got.NextUnlockAt.IsZero() || got.UnlockError == "" {
 				t.Fatalf("label cleanup did not back off: deletes=%d deadline=%v error=%q", f.deletes, got.NextUnlockAt, got.UnlockError)
+			}
+			if tc.closedIssue {
+				response := httptest.NewRecorder()
+				s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+				var snapshot Snapshot
+				if err := json.Unmarshal(response.Body.Bytes(), &snapshot); response.Code != http.StatusOK || err != nil ||
+					len(snapshot.Tasks) != 1 || snapshot.Tasks[0].Status != "error" ||
+					snapshot.Tasks[0].Error != want.Error() || snapshot.Tasks[0].RetryAt != "" {
+					t.Fatalf("closed retry still appears active during cleanup: status=%d tasks=%+v err=%v", response.Code, snapshot.Tasks, err)
+				}
 			}
 
 			f.deleteError = false

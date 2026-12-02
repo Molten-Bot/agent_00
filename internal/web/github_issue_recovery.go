@@ -853,6 +853,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if err := s.unlockIssue(ctx, &record); err != nil {
 			return s.deferIssueUnlock(record.ID, err)
 		}
+		if record.Incident == invalidIssueRetryIncident {
+			return linkedPRErr
+		}
 	}
 	if linkedPRErr != nil {
 		return linkedPRErr
@@ -1829,6 +1832,17 @@ func (s Server) unlockIssue(ctx context.Context, record *localruntime.IssueClaim
 	fresh, err := s.fetchGitHubIssueMetadata(ctx, issue.Repository, issue.Number)
 	if err != nil {
 		return err
+	}
+	if record.State == "retry_wait" && record.Control == "" && strings.EqualFold(fresh.State, "closed") {
+		// Persist the dispatch block before attempting label cleanup, which has
+		// its own retry deadline and can fail independently.
+		if err := s.deferIssueRecord(*record, errIssueRetryClosed); err != nil {
+			return err
+		}
+		*record, err = s.IssueClaims.Load(record.ID)
+		if err != nil {
+			return err
+		}
 	}
 	if githubIssueHasAnyLabel(fresh, []string{issue.Claim.ExclusionLabel}) {
 		_, err = s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "--method", "DELETE", fmt.Sprintf("repos/%s/issues/%d/labels/%s", issue.Repository, issue.Number, url.PathEscape(issue.Claim.ExclusionLabel))}})

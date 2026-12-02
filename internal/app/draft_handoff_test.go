@@ -3154,6 +3154,29 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						runs[0].Outcome.PendingReviewGate != nil || runs[0].MergeHead != "" || merges != 0 || mergeReceipts != 0 {
 						t.Fatalf("stale base passed the gate or lost its task: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
 					}
+					if tc.deliveryRefresh == "readiness" {
+						const successor = "review-recovery"
+						prior := activation.ID
+						if err := delivery.FailIssueReviewRetry(prior, taskID, "saved issue task has no prompt"); err != nil {
+							t.Fatal(err)
+						}
+						if err := delivery.PrepareIssueRecovery(cfg.Workflow.ID, cfg.Workflow.PolicyHash, successor, prior, activation.Item, workflow.CapturedExecution(cfg.Workflow)); err != nil {
+							t.Fatal(err)
+						}
+						runs, err := delivery.Runs()
+						if err != nil || len(runs) != 2 || runs[0].ID != prior || runs[0].Status != "failed" ||
+							runs[1].ID != successor || runs[1].RetryOf != prior {
+							t.Fatalf("recovery did not preserve the prior failure while pending: %+v, %v", runs, err)
+						}
+						activation = runs[1]
+						delivery.Reconcile = func(id string) (string, error) {
+							if id == successor {
+								return taskID, nil
+							}
+							return "", nil
+						}
+						cfg.Workflow.EventID = successor
+					}
 
 					refreshedDelivery = true
 					h.IssueCheckoutComplete, h.IssuePublicationReady = true, accepted
@@ -3217,6 +3240,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.deliveryRefresh == "readiness" {
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 0 || !confirmedMerge.ByApp || confirmedMerge.Run.MergeHead != api.head ||
+						draft || ready == 0 || len(resolvedThreads) != len(threadIDs) {
+						t.Fatalf("recovered review did not retire the failure and deliver the repaired head: runs=%+v, merge=%+v, ready=%d, threads=%v, err=%v",
+							runs, confirmedMerge, ready, resolvedThreads, err)
+					}
 				}
 				if tc.retryBeforeCheckTick {
 					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
