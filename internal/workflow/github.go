@@ -281,21 +281,24 @@ func (g GitHub) reconcileIssuePages(ctx context.Context, repo string, pages [][]
 					continue
 				}
 				issue := row.collectionIssue
+				if string(issue.Status) == "null" && (repository.PlanningStatuses == nil || repository.PlanningStatuses.TotalCount == 0) {
+					issue.Status = nil
+				}
 				if row.LabelConnection == nil || len(row.LabelConnection.Nodes) != row.LabelConnection.TotalCount ||
 					row.AssigneeConnection == nil || len(row.AssigneeConnection.Nodes) != row.AssigneeConnection.TotalCount {
 					detail, err := g.recoverIssueDetail(ctx, repo, row.Number)
 					if err != nil {
 						recoveryErr = errors.Join(recoveryErr, err)
 					} else if detail.State == "open" {
+						if len(detail.Status) == 0 {
+							detail.Status = issue.Status
+						}
 						recovered = append(recovered, detail)
 					}
 					continue
 				}
 				issue.Labels = row.LabelConnection.Nodes
 				issue.Assignees = row.AssigneeConnection.Nodes
-				if string(issue.Status) == "null" && (repository.PlanningStatuses == nil || repository.PlanningStatuses.TotalCount == 0) {
-					issue.Status = nil
-				}
 				recovered = append(recovered, issue)
 			}
 		}

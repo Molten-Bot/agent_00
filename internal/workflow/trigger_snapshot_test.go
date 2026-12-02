@@ -349,8 +349,8 @@ func TestIssueSnapshotStaysUsableDuringGraphQLFailure(t *testing.T) {
 			if err := e.Tick(t.Context()); !errors.Is(err, graphErr) {
 				t.Fatalf("tick error = %v, want %v", err, graphErr)
 			}
-			if decisions, err := e.Preview(t.Context(), labeled); err != nil || len(decisions) != 2 || !decisions[0].Matches {
-				t.Fatalf("confirmed REST preview = %+v, err = %v", decisions, err)
+			if decisions, err := e.Preview(t.Context(), labeled); !errors.Is(err, graphErr) || len(decisions) != 0 {
+				t.Fatalf("partial preview = %+v, err = %v", decisions, err)
 			}
 			outage = false
 			tick(t, e)
@@ -358,6 +358,41 @@ func TestIssueSnapshotStaysUsableDuringGraphQLFailure(t *testing.T) {
 				t.Fatalf("outage blocked REST rows or reactivated backlog: submissions = %v", submitted)
 			}
 		})
+	}
+}
+
+func TestPartialIssueScanDoesNotFinishBaseline(t *testing.T) {
+	t.Parallel()
+	w := definition("issues")
+	e, _, _ := testEngine(t, w)
+	discoveryErr := errors.New("GraphQL unavailable")
+	var nodes []string
+	e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		if cmd.Args[1] == "graphql" {
+			if nodes == nil {
+				return execx.Result{}, discoveryErr
+			}
+			return execx.Result{Stdout: openIssuePage(nodes...)}, nil
+		}
+		return execx.Result{Stdout: "[]"}, nil
+	})}).Fetch
+	var submitted []int
+	e.Submit = func(_ context.Context, run Run) (string, error) {
+		submitted = append(submitted, run.Item.Number)
+		return "task", nil
+	}
+	if err := e.Tick(t.Context()); !errors.Is(err, discoveryErr) {
+		t.Fatalf("initial tick error = %v", err)
+	}
+	if decisions, err := e.Preview(t.Context(), w); !errors.Is(err, discoveryErr) || len(decisions) != 0 {
+		t.Fatalf("empty partial preview = %+v, err = %v", decisions, err)
+	}
+	nodes = []string{graphqlIssue(1, "OPEN", "ready", `{"name":"Todo"}`)}
+	tick(t, e)
+	nodes = append(nodes, graphqlIssue(2, "OPEN", "ready", `{"name":"Todo"}`))
+	tick(t, e)
+	if fmt.Sprint(submitted) != "[2]" {
+		t.Fatalf("submissions = %v, want only the issue added after the baseline", submitted)
 	}
 }
 
@@ -445,14 +480,15 @@ func TestLabeledIssueRecoveredFromIncompleteCollection(t *testing.T) {
 	}
 }
 
-func TestIssueRecoveryBatchesOmissionsAndSkipsMissingDetail(t *testing.T) {
+func TestIssueRecoveryBatchesOmissionsAndPreservesPlanningStatus(t *testing.T) {
 	t.Parallel()
 	w := definition("issues")
 	e, _, _ := testEngine(t, w)
 	var nodes []string
 	deleted := strings.Replace(graphqlIssue(1, "OPEN", "ready", `{"name":"Todo"}`), `"totalCount":1`, `"totalCount":101`, 1)
-	nodes = append(nodes, deleted)
-	for n := 2; n <= 100; n++ {
+	backlog := strings.Replace(graphqlIssue(2, "OPEN", "different", `{"name":"Backlog"}`), `"totalCount":1`, `"totalCount":101`, 1)
+	nodes = append(nodes, deleted, backlog)
+	for n := 3; n <= 100; n++ {
 		nodes = append(nodes, graphqlIssue(n, "OPEN", "ready", `{"name":"Todo"}`))
 	}
 	var commands []string
@@ -465,19 +501,23 @@ func TestIssueRecoveryBatchesOmissionsAndSkipsMissingDetail(t *testing.T) {
 			commands = append(commands, "GraphQL")
 			return execx.Result{Stdout: openIssuePage(nodes...)}, nil
 		case cmd.Args[1] == "repos/acme/repo/issues/1":
-			commands = append(commands, "detail")
+			commands = append(commands, "detail 1")
 			return execx.Result{Stderr: "gh: Not Found (HTTP 404)"}, errors.New("exit status 1")
+		case cmd.Args[1] == "repos/acme/repo/issues/2":
+			commands = append(commands, "detail 2")
+			return execx.Result{Stdout: `{"number":2,"state":"open","labels":[{"name":"ready"}]}`}, nil
 		default:
 			t.Fatalf("unexpected detail request for issue %s", cmd.Args[1])
 			return execx.Result{}, nil
 		}
 	})}).Fetch
 	decisions, err := e.Preview(t.Context(), w)
-	if err != nil || len(decisions) != 99 || strings.Join(commands, ",") != "REST,GraphQL,detail" {
+	if err != nil || len(decisions) != 99 || strings.Join(commands, ",") != "REST,GraphQL,detail 1,detail 2" {
 		t.Fatalf("preview count=%d, commands=%v, err=%v", len(decisions), commands, err)
 	}
 	for n, decision := range decisions {
-		if !decision.Matches || decision.Item.Number != n+2 {
+		if decision.Matches != (n != 0) || decision.Item.Number != n+2 ||
+			(n == 0 && (!decision.Item.HasIssueStatus || decision.Item.IssueStatus != "Backlog" || !contains(decision.Item.Labels, "ready"))) {
 			t.Fatalf("unexpected decision for issue %d: %+v", n+2, decision)
 		}
 	}

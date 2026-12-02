@@ -573,7 +573,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			api := &reviewAPIStub{t: t}
 			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
-			var implementations, creates, verifications, ready, evidenceReads, waits int
+			var implementations, creates, verifications, ready, evidenceReads, waits, issueDetailReads int
 			var alternateReads, initialEmptyWatches, missingRollupDispatches int
 			var publicationDraftWrites int
 			var createStarted time.Time
@@ -1364,9 +1364,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: `[{"planningStatuses":{"totalCount":5},"issues":{"nodes":[
 							{"number":17,"state":"OPEN","title":"Issue","html_url":"https://github.com/acme/repo/issues/17",
-							"labelConnection":{"totalCount":1,"nodes":[{"name":"ready"}]},"assigneeConnection":{"totalCount":0},"status":{"name":"Todo"}},
+							"labelConnection":{"totalCount":101,"nodes":[{"name":"other"}]},"assigneeConnection":{"totalCount":0},"status":{"name":"Todo"}},
 							{"number":18}
 						]}}]`}, nil
+					case tc.issueOmittedFromREST && args == "api repos/acme/repo/issues/17 -H X-GitHub-Api-Version: 2026-03-10":
+						issueDetailReads++
+						return execx.Result{Stdout: `{"number":17,"state":"open","title":"Issue","html_url":"https://github.com/acme/repo/issues/17","labels":[{"name":"ready"}],"status":{"name":"Todo"}}`}, nil
 					case tc.delivery && strings.HasPrefix(args, "api --paginate repos/acme/repo/issues?"):
 						if merged {
 							return execx.Result{Stdout: "[]"}, nil
@@ -3482,10 +3485,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					receipt := result.ReviewReceipt
 					if receipt == nil || !receipt.Clean() || receipt.Head != api.head || receipt.Pass != 2 ||
 						receipt.Policy.FixPasses != 1 || repairs != 1 || api.posts != 2 || len(resolvedThreads) != len(threadIDs) ||
-						ready != 1 || draft || activation.Item.Number != 17 || !confirmedMerge.ByApp ||
+						ready != 1 || draft || issueDetailReads < 2 || activation.Item.Number != 17 || !confirmedMerge.ByApp ||
 						confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil {
-						t.Fatalf("recovered issue lost delivery evidence: review=%+v repairs=%d reviews=%d threads=%v ready=%d merge=%+v",
-							receipt, repairs, api.posts, resolvedThreads, ready, confirmedMerge)
+						t.Fatalf("recovered issue lost delivery evidence: detail reads=%d review=%+v repairs=%d reviews=%d threads=%v ready=%d merge=%+v",
+							issueDetailReads, receipt, repairs, api.posts, resolvedThreads, ready, confirmedMerge)
 					}
 				}
 				if tc.missingRollup {

@@ -145,37 +145,72 @@ func TestWorkflowAPIStoreAndPreview(t *testing.T) {
 	}
 }
 
-func TestWorkflowIssueRetainsDurableClaimAndFreshPrompt(t *testing.T) {
+func TestWorkflowIssueAdmitsOmittedTodoWithDurableClaimAndFreshPrompt(t *testing.T) {
 	t.Parallel()
 	s, f := recoveryServer(t)
 	f.comments = issuePromptCommentPages
 	store := &workflow.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}
-	w := workflow.Definition{ID: "issues", Name: "Implement", Repository: "acme/repo", Enabled: true, Trigger: workflow.Trigger{Event: "issue.opened"}, Filters: workflow.Filters{Mode: "all"}, Task: workflow.Task{Kind: "implement", Instructions: "Add a regression test", IssueLinkMode: "reference"}, Merge: workflow.Merge{Method: "squash"}}
+	w := workflow.Definition{ID: "issues", Name: "Implement", Repository: "acme/repo", Enabled: true, IncludeBacklog: true, Trigger: workflow.Trigger{Event: "issue.labeled", Value: "ready"}, Filters: workflow.Filters{Mode: "all"}, Task: workflow.Task{Kind: "implement", Instructions: "Add a regression test", IssueLinkMode: "reference"}, Merge: workflow.Merge{Method: "squash"}}
 	if err := store.Initialize(workflow.Document{Version: workflow.Version, Workflows: []workflow.Definition{w}}); err != nil {
 		t.Fatal(err)
 	}
-	s.Workflows = &workflow.Engine{Store: store, Enabled: func() bool { return true }, Allowed: func(string) bool { return true }}
-	run := issueRunConfig(GitHubRepo{FullName: "acme/repo"}, f.issue, config.GitHubIssueLinkReference)
-	run.Workflow = &config.WorkflowRunConfig{ID: w.ID, EventID: "activation", Name: w.Name, Instructions: w.Task.Instructions}
-	run.Prompt = "Stale issue data"
-	if _, err := s.SubmitWorkflowRun(context.Background(), run, f.submit); err != nil {
+	status, detailReads := issueTodo, 0
+	runner := githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		args := strings.Replace(strings.Join(cmd.Args, " "), "api --include ", "api ", 1)
+		switch {
+		case strings.HasPrefix(args, "api --paginate repos/acme/repo/issues?"):
+			return execx.Result{Stdout: "[]"}, nil
+		case strings.Contains(args, "issues(states:OPEN"):
+			return execx.Result{Stdout: fmt.Sprintf(`[{"planningStatuses":{"totalCount":5},"issues":{"nodes":[{"number":17,"state":"OPEN","status":{"name":%q},"labelConnection":{"totalCount":101,"nodes":[]},"assigneeConnection":{"totalCount":0}}]}}]`, status)}, nil
+		case args == "api repos/acme/repo/issues/17 -H "+issueAPIVersion:
+			detailReads++
+		case args == "api --method PATCH repos/acme/repo/issues/17 -H "+issueAPIVersion+" -f status=In progress":
+			status = issueInProgress
+		default:
+			result, err := f.Run(ctx, cmd)
+			if strings.Contains(args, "defaultBranchRef") {
+				result.Stdout = strings.Replace(result.Stdout, `"repository":{`, `"repository":{"planningStatuses":{"totalCount":5},`, 1)
+				result.Stdout = strings.Replace(result.Stdout, `"issue":{`, fmt.Sprintf(`"issue":{"status":{"name":%q},`, status), 1)
+			}
+			return result, err
+		}
+		return execx.Result{Stdout: fmt.Sprintf(`{"number":17,"state":"open","title":"Issue","html_url":"https://github.com/acme/repo/issues/17","labels":[{"name":"ready"}],"status":{"name":%q}}`, status)}, nil
+	})
+	s.GitHubIssueRunner = runner
+	s.Workflows = &workflow.Engine{Store: store, StatePath: filepath.Join(t.TempDir(), "state.json"),
+		Enabled: func() bool { return true }, Allowed: func(string) bool { return true },
+		Fetch:  (workflow.GitHub{Runner: runner}).Fetch,
+		Status: func(string) workflow.Outcome { return workflow.Outcome{Status: "running"} },
+	}
+	var run config.Config
+	s.Workflows.Submit = func(ctx context.Context, activation workflow.Run) (string, error) {
+		item := activation.Item
+		run = config.Config{RepoURL: "https://github.com/" + w.Repository + ".git", Prompt: "Stale issue data",
+			GitHubIssue: &config.GitHubIssueConfig{Repository: item.Repository, Number: item.Number, URL: item.URL, LinkMode: config.GitHubIssueLinkReference},
+			Workflow:    &config.WorkflowRunConfig{ID: w.ID, EventID: activation.ID, Name: w.Name, Instructions: w.Task.Instructions},
+		}
+		return s.SubmitWorkflowRun(ctx, run, f.submit)
+	}
+	if err := s.Workflows.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.submissions) != 1 {
 		t.Fatal("workflow did not submit")
 	}
 	got := f.submissions[0]
-	if got.GitHubIssue.Claim == nil || got.GitHubIssue.Claim.Branch != "agent00-issue-17" || got.Workflow.EventID != "activation" {
-		t.Fatalf("lost durable ownership or workflow identity: %+v", got)
+	runs, err := s.Workflows.Runs()
+	if err != nil || len(runs) != 1 || runs[0].Item.Number != 17 || runs[0].Item.IssueStatus != issueTodo ||
+		got.GitHubIssue.Claim == nil || got.GitHubIssue.Claim.Branch != "agent00-issue-17" || got.Workflow.EventID != runs[0].ID {
+		t.Fatalf("lost recovered issue, durable ownership, or workflow identity: runs=%+v submission=%+v err=%v", runs, got, err)
 	}
 	if !strings.Contains(got.Prompt, "Add a regression test") || !strings.Contains(got.Prompt, "First page requirement") || strings.Contains(got.Prompt, "Stale issue data") {
 		t.Fatal("workflow instructions or fresh issue evidence missing")
 	}
 	record := latestRecoveryRecord(t, s)
-	if record.Version != 2 {
-		t.Fatal("workflow bypassed durable admission")
+	if record.Version != 2 || record.RequestID != runs[0].RequestID || record.PlanningStatus != issueInProgress || detailReads != 2 {
+		t.Fatalf("workflow bypassed direct detail or durable admission: detail reads=%d record=%+v", detailReads, record)
 	}
-	if _, err := s.SubmitWorkflowRun(context.Background(), run, f.submit); err == nil {
+	if _, err := s.SubmitWorkflowRun(t.Context(), run, f.submit); !errors.Is(err, errIssueRecoveryRequired) || len(f.submissions) != 1 {
 		t.Fatal("duplicate issue claim admitted")
 	}
 }

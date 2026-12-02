@@ -572,6 +572,10 @@ func (e *Engine) Preview(ctx context.Context, w Definition) ([]Decision, error) 
 	needs.include(w)
 	items, err := e.Fetch(githubutil.WithCaller(ctx, "workflow_preview"), w.Repository, needs)
 	kind := strings.Split(w.Trigger.Event, ".")[0]
+	var partial *issueSnapshotError
+	if kind == "issue" && errors.As(err, &partial) {
+		return nil, fmt.Errorf("incomplete GitHub issue discovery: %w", err)
+	}
 	if !usableSnapshot(kind, err) {
 		return nil, err
 	}
@@ -816,7 +820,11 @@ func (e *Engine) Tick(ctx context.Context) error {
 			}
 		}
 		var partial *issueSnapshotError
-		if !action && !(kind == "issue" && errors.As(fetched.err, &partial)) {
+		if kind == "issue" && errors.As(fetched.err, &partial) {
+			// Finish the initial baseline only after seeing a complete snapshot.
+			continue
+		}
+		if !action {
 			// The issue/PR snapshot contains every open item. Record closed
 			// items as non-matches so reopening can activate again.
 			for obsKey, old := range s.Observations {
