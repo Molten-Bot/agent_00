@@ -55,6 +55,8 @@ func (g GitHub) commandAfterWriteSlot(ctx context.Context, check func(context.Co
 
 // ScanNeeds combines the GitHub data required by enabled triggers in one repository.
 type ScanNeeds struct {
+	labeledIssues                                               bool
+	observedIssues                                              map[int]bool
 	Issues, PullRequests, Viewer, LinkedIssues, Reviews, Checks bool
 
 	// A selected Actions workflow is fetched independently of issue/PR scans.
@@ -66,6 +68,7 @@ func (n *ScanNeeds) include(w Definition) {
 		n.ActionWorkflow = strings.TrimSpace(w.Trigger.Value)
 		return
 	}
+	n.labeledIssues = n.labeledIssues || w.Trigger.Event == "issue.labeled"
 	n.Issues = n.Issues || strings.HasPrefix(w.Trigger.Event, "issue.")
 	n.PullRequests = n.PullRequests || strings.HasPrefix(w.Trigger.Event, "pr.")
 	n.Reviews = n.Reviews || w.Trigger.Event == "pr.changes_requested"
@@ -165,6 +168,102 @@ func (g GitHub) fetchActionRuns(ctx context.Context, repo, selector string) ([]I
 	return items, nil
 }
 
+// Reconcile suspicious REST listings against an independent open-issue index.
+// Keep the wire shape shared with the REST decoder so planning and filters
+// apply identically to recovered issues.
+const openIssueQuery = `query($owner:String!, $name:String!, $endCursor:String) {
+  repository(owner:$owner, name:$name) {
+    issues(states:OPEN, first:100, after:$endCursor) {
+      nodes { number title body url author { login __typename } issueType { name }
+        status { name } labels(first:100) { nodes { name } pageInfo { hasNextPage } }
+        assignees(first:100) { nodes { login } pageInfo { hasNextPage } } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}`
+
+const openIssueRows = `[.data.repository.issues.nodes[] |
+  {number,title,body,html_url:.url,user:{login:.author.login,type:.author.__typename},
+   type:.issueType,status,labels:.labels.nodes,assignees:.assignees.nodes,
+   incomplete:(.labels.pageInfo.hasNextPage or .assignees.pageInfo.hasNextPage)}]`
+
+type collectionIssue struct {
+	State              string
+	Incomplete         bool // GraphQL nested connection exceeded its first page.
+	Number             int
+	Title, Body        string
+	HTMLURL            string `json:"html_url"`
+	User               struct{ Login, Type string }
+	Labels             []struct{ Name string }
+	Assignees          []struct{ Login string }
+	Type               *struct{ Name string }
+	Status             json.RawMessage
+	PullRequest        *json.RawMessage `json:"pull_request"`
+	Draft              bool
+	Head, Base         struct{ Ref, SHA string }
+	RequestedReviewers []struct{ Login string }      `json:"requested_reviewers"`
+	RequestedTeams     []struct{ Name, Slug string } `json:"requested_teams"`
+}
+
+func (g GitHub) reconcileIssuePages(ctx context.Context, repo string, pages [][]collectionIssue, observed map[int]bool) ([][]collectionIssue, error) {
+	listed := make(map[int]bool)
+	empty := true
+	for _, page := range pages {
+		for _, row := range page {
+			empty = false
+			if row.PullRequest == nil {
+				listed[row.Number] = true
+			}
+		}
+	}
+	reconcile := empty
+	for number := range observed {
+		reconcile = reconcile || !listed[number]
+	}
+
+	if !reconcile {
+		return pages, nil
+	}
+	owner, name, _ := strings.Cut(repo, "/")
+	raw, err := g.command(ctx, "api", "graphql", "--paginate", "-f", "query="+openIssueQuery,
+		"-f", "owner="+owner, "-f", "name="+name, "--jq", openIssueRows)
+	if err != nil {
+		return nil, err
+	}
+	recovered, err := decodeGitHubPages[collectionIssue](raw)
+	if err != nil {
+		return nil, fmt.Errorf("decode reconciled GitHub issues: %w", err)
+	}
+	for _, page := range recovered {
+		var missing []collectionIssue
+		for _, row := range page {
+			if !listed[row.Number] {
+				if row.Incomplete {
+					raw, err := g.command(ctx, "api", fmt.Sprintf("repos/%s/issues/%d", repo, row.Number), "-H", "X-GitHub-Api-Version: 2026-03-10")
+					if err != nil {
+						return nil, err
+					}
+					var detail collectionIssue
+					if err := json.Unmarshal([]byte(raw), &detail); err != nil {
+						return nil, fmt.Errorf("decode issue detail: %w", err)
+					}
+					if detail.Number != row.Number {
+						return nil, fmt.Errorf("unexpected issue detail for #%d", row.Number)
+					}
+					if detail.State != "open" {
+						continue
+					}
+					row = detail
+				}
+				missing = append(missing, row)
+				listed[row.Number] = true
+			}
+		}
+		pages = append(pages, missing)
+	}
+	return pages, nil
+}
+
 func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer string, needs ScanNeeds) ([]Item, error) {
 	if err := g.Cooldown.CheckDiscovery(); err != nil {
 		return nil, err
@@ -177,27 +276,18 @@ func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer stri
 	if err != nil {
 		return nil, err
 	}
-	type issue struct {
-		Number             int
-		Title, Body        string
-		HTMLURL            string `json:"html_url"`
-		User               struct{ Login, Type string }
-		Labels             []struct{ Name string }
-		Assignees          []struct{ Login string }
-		Type               *struct{ Name string }
-		Status             json.RawMessage
-		PullRequest        *json.RawMessage `json:"pull_request"`
-		Draft              bool
-		Head, Base         struct{ Ref, SHA string }
-		RequestedReviewers []struct{ Login string }      `json:"requested_reviewers"`
-		RequestedTeams     []struct{ Name, Slug string } `json:"requested_teams"`
-	}
-	pages, err := decodeGitHubPages[issue](raw)
+	pages, err := decodeGitHubPages[collectionIssue](raw)
 	if err != nil {
 		return nil, fmt.Errorf("decode GitHub issues: %w", err)
 	}
 	if err := g.Cooldown.CheckDiscovery(); err != nil {
 		return nil, err
+	}
+	if resource == "issues" && needs.labeledIssues {
+		pages, err = g.reconcileIssuePages(ctx, repo, pages, needs.observedIssues)
+		if err != nil {
+			return nil, err
+		}
 	}
 	items := []Item{}
 	var pullRequestErr error
