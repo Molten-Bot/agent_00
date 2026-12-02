@@ -211,11 +211,16 @@ func TestCodexWaitYieldsWorkerToPostCheckVerification(t *testing.T) {
 			if got := receive(queued); got != "synthetic-review" {
 				t.Fatalf("readmission wait = %s, want synthetic review", got)
 			}
-			probe, err := agentruntime.AcquireCodexSession(ctx, home)
-			if err != nil {
-				t.Fatalf("reviewer kept the Codex lock while queued for workspace: %v", err)
+			probeCtx, stopProbe := context.WithTimeout(ctx, 75*time.Millisecond)
+			probe, err := agentruntime.AcquireCodexSession(probeCtx, home)
+			stopProbe()
+			if err == nil {
+				probe.Release()
+				t.Fatal("later arrival took the reviewer's reserved session")
 			}
-			probe.Release()
+			if err != context.DeadlineExceeded {
+				t.Fatal(err)
+			}
 			close(finishP1)
 			if got := receive(reviewerDone); got != "<nil>" {
 				t.Fatal(got)

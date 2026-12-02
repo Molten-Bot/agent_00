@@ -116,6 +116,7 @@
             <div class="prompt-titlebar-actions">
             </div>
           </div>
+          <p id="codex-capacity" class="panel-section-copy" hidden></p>
           <form id="local-prompt-form" class="prompt-form">
             <div class="prompt-compose-stack">
               <div id="prompt-builder-panel" class="prompt-panel">
@@ -1529,6 +1530,7 @@
       return {
         required,
         ready,
+        capacity: String(auth.capacity || ""),
         harness: String(auth.harness || "").trim(),
         state,
         message: String(auth.message || "").trim(),
@@ -3618,6 +3620,9 @@
     function applyAgentAuthGate(auth) {
       const previousAuth = state.agentAuth;
       state.agentAuth = normalizeAgentAuth(auth);
+      const capacity = document.getElementById("codex-capacity");
+      capacity.textContent = state.agentAuth.capacity;
+      capacity.hidden = !capacity.textContent;
       if ((state.agentAuth.required || previousAuth.required) &&
           (previousAuth.state !== state.agentAuth.state || previousAuth.ready !== state.agentAuth.ready ||
            authHarness(previousAuth) !== authHarness(state.agentAuth))) {
