@@ -550,6 +550,7 @@
         <section id="task-fullscreen-output-panel" class="panel log-wrap task-fullscreen-panel task-fullscreen-output-panel hidden" aria-hidden="true">
           <div class="task-head">
             <span id="task-fullscreen-head-label" class="task-fullscreen-head-label">Task output</span>
+            <span id="task-fullscreen-head-action" hidden></span>
           </div>
           <div>
             <div id="task-fullscreen-result" class="task-result hidden"></div>
@@ -1310,30 +1311,26 @@
       return link;
     }
 
-    function renderTaskPullRequestAction(task, text = "") {
+    function renderTaskPullRequestAction(task) {
       const prURL = taskCardPullRequestURL(task);
       if (!prURL || (!task.task_id && !isCompletedTask(task))) {
         return null;
       }
 
       const link = document.createElement("a");
-      link.className = text ? "task-issue-action" : "task-github-link";
+      link.className = "task-github-link";
       link.href = prURL;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
       link.title = "Open pull request on GitHub.";
       link.setAttribute("aria-label", "Open pull request on GitHub.");
 
-      if (text) {
-        link.textContent = text;
-      } else {
-        const logo = document.createElement("img");
-        logo.className = "task-github-logo";
-        logo.src = GITHUB_LOGO_URL;
-        logo.alt = "";
-        logo.setAttribute("aria-hidden", "true");
-        link.appendChild(logo);
-      }
+      const logo = document.createElement("img");
+      logo.className = "task-github-logo";
+      logo.src = GITHUB_LOGO_URL;
+      logo.alt = "";
+      logo.setAttribute("aria-hidden", "true");
+      link.appendChild(logo);
       link.addEventListener("click", (event) => {
         openExternalTaskLink(event, prURL, () => {
           trackAnalyticsEvent("task_pull_request_opened");
@@ -2079,6 +2076,7 @@
     const taskFullscreenList = document.getElementById("task-fullscreen-list");
     const taskFullscreenPanelTitle = document.getElementById("task-fullscreen-panel-title");
     const taskFullscreenHeadLabel = document.getElementById("task-fullscreen-head-label");
+    const taskFullscreenHeadAction = document.getElementById("task-fullscreen-head-action");
     const taskFullscreenResult = document.getElementById("task-fullscreen-result");
     const taskFullscreenAttemptHistory = document.getElementById("task-fullscreen-attempt-history");
     const taskFullscreenTerminal = document.getElementById("task-fullscreen-terminal");
@@ -12453,9 +12451,8 @@
 
       if (!task) return;
       if (task.issue_attempts?.length) {
-        const action = renderTaskPullRequestAction(task, "View pull request");
         node.className = `task-result show ${statusClass(taskDisplayStatus(task))}`;
-        node.appendChild(renderIssueTaskCurrent(task, true, action));
+        node.appendChild(renderIssueTaskCurrent(task, true));
         return;
       }
 
@@ -12896,8 +12893,8 @@
       return details;
     }
 
-    function renderIssueTaskCurrent(task, showStatus, action) {
-      if (!showStatus && !action && !task.issue_pr_recovery_blocker) return null;
+    function renderIssueTaskCurrent(task, showStatus) {
+      if (!showStatus && !task.issue_pr_recovery_blocker) return null;
       const current = document.createElement("div");
       current.className = "task-issue-current";
       current.addEventListener("click", (event) => event.stopPropagation());
@@ -12908,7 +12905,6 @@
         status.textContent = issueTaskStatusLabel(task);
         current.appendChild(status);
       }
-      if (action) current.appendChild(action);
       if (task.issue_pr_recovery_blocker) {
         const blocker = document.createElement("div");
         blocker.className = "task-issue-blocker";
@@ -13263,7 +13259,6 @@
         }
         const issueTask = Boolean(task.issue_attempts?.length);
         const showIssueRetry = issueTask && !promptOnly && canRerunTask(task) && normalizedTaskStatus(task.status) !== "merged";
-        const issuePrimaryAction = issueTask && !showIssueRetry && renderTaskPullRequestAction(task, "View pull request");
         const taskStatus = normalizedTaskStatus(task.status);
         const showIssueProgress = issueTask && !collapsed && !promptOnly &&
           (["running", "running_agent", "waiting_for_codex_session", "waiting_for_github"].includes(task.issue_state) ||
@@ -13271,7 +13266,7 @@
           (taskStatus === "running" || taskStatus === "pending");
         const progress = !collapsed && !promptOnly && (!issueTask || showIssueProgress) ? renderTaskProgress(task) : null;
         const inlineStatus = !collapsed && !promptOnly && taskIsWaitingForCodex(task) ? taskExecutionStateLabel(task) : "";
-        const issueCurrent = issueTask ? renderIssueTaskCurrent(task, !progress && !inlineStatus, issuePrimaryAction) : null;
+        const issueCurrent = issueTask ? renderIssueTaskCurrent(task, !progress && !inlineStatus) : null;
         if (requestID) {
           node.dataset.requestId = requestID;
         }
@@ -13336,7 +13331,7 @@
           if (assetAction) promptActions.appendChild(assetAction);
           const issueAction = renderTaskIssueAction(task);
           if (issueAction) promptActions.appendChild(issueAction);
-          const githubAction = !issuePrimaryAction && renderTaskPullRequestAction(task);
+          const githubAction = renderTaskPullRequestAction(task);
           if (githubAction) {
             promptActions.appendChild(githubAction);
           }
@@ -13477,7 +13472,7 @@
 
         const issueAction = renderTaskIssueAction(task);
         if (issueAction) topActions.appendChild(issueAction);
-        const githubAction = !issuePrimaryAction && renderTaskPullRequestAction(task);
+        const githubAction = renderTaskPullRequestAction(task);
         if (githubAction) {
           topActions.appendChild(githubAction);
         }
@@ -13770,6 +13765,7 @@
       if (taskFullscreenHeadLabel) {
         taskFullscreenHeadLabel.textContent = "Task output";
       }
+      updateFullscreenTaskHeadAction();
       clearTaskResult(taskFullscreenResult);
       updateFullscreenAttemptHistory();
       if (taskFullscreenTerminal) {
@@ -14125,9 +14121,18 @@
       node.dataset.requestId = task.request_id;
     }
 
+    function updateFullscreenTaskHeadAction(task) {
+      const action = task?.issue_attempts?.length ? renderTaskPullRequestAction(task) : null;
+      if (taskFullscreenHeadAction.firstElementChild?.href !== action?.href) {
+        taskFullscreenHeadAction.replaceChildren(...(action ? [action] : []));
+        taskFullscreenHeadAction.hidden = !action;
+      }
+    }
+
     function renderTerminalForTasks(tasks, headLabelNode, resultNode, terminalNode) {
       const selected = tasks.find(t => t.request_id === state.selectedTaskId);
       updateFullscreenAttemptHistory(selected);
+      updateFullscreenTaskHeadAction(selected);
       if (!selected) {
         headLabelNode.textContent = "Task output";
         clearTaskResult(resultNode);

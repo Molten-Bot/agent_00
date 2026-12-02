@@ -54,6 +54,7 @@ test('issue task cards and console omit attempt provenance', async t => {
   const failure = 'pull request merged before draft verification passed';
   const reviewDetail = 'Waiting for unresolved review threads';
   const workflowName = 'Ready issue through reviewed merge';
+  const prURL = 'https://github.com/example/project/pull/17';
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.origin !== new URL(baseURL).origin) return route.abort();
@@ -65,7 +66,7 @@ test('issue task cards and console omit attempt provenance', async t => {
     return route.fulfill({ json: {
       tasks: [{
         task_id: 'issue-17', request_id: 'req-17', status: 'merged', issue_state: 'merged',
-        pr_url: 'https://github.com/example/project/pull/17',
+        pr_url: prURL,
         workflow_id: 'delivery', workflow_name: workflowName,
         issue_attempts: [
           { number: 1, status: 'review_pending', stage: 'review', review_detail: reviewDetail },
@@ -90,8 +91,16 @@ test('issue task cards and console omit attempt provenance', async t => {
   const result = page.locator('#task-fullscreen-result');
   await result.getByText('Merged', { exact: true }).waitFor();
   await assertNoProvenance(result);
-  assert.equal(await result.getByRole('link', { name: 'Open pull request on GitHub.' }).getAttribute('href'),
-    'https://github.com/example/project/pull/17');
+  assert.equal(await result.getByRole('link', { name: 'Open pull request on GitHub.' }).count(), 0);
+  const prLink = page.locator('#task-fullscreen-output-panel .task-head')
+    .getByRole('link', { name: 'Open pull request on GitHub.' });
+  await expect(prLink).toHaveAttribute('href', prURL);
+  await page.context().route(prURL, route => route.fulfill({ body: 'Example pull request' }));
+  const popupPromise = page.waitForEvent('popup');
+  await prLink.click();
+  const popup = await popupPromise;
+  await popup.waitForURL(prURL);
+  await popup.close();
   assert.deepEqual(errors, []);
 });
 
