@@ -328,6 +328,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactLater: true, delivery: true},
 		{name: "repair exact bytes when reviewer inspection is blocked", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactReviewBlocked: true, delivery: true},
+		{name: "repair independently verified exact bytes when reviewer reports only the guide", answer: localSuccess, change: true,
+			repair: true, exactInitial: "wrong\n", guideFinding: true, delivery: true},
 		{name: "recover repaired head review from a mistyped Git range", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true, recoverReviewEvidence: true},
 		{name: "unavailable review evidence preserves fix budget", answer: localSuccess, change: true, repair: true,
@@ -675,6 +677,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
+					if reportedGuide != "" && strings.Contains(cmd.Stdin, "Remove temporary guide") {
+						t.Error("temporary guide finding leaked into GitHub review payload")
+					}
 					if tc.exactInitial != "" && (strings.Contains(cmd.Stdin, expectedHex) || strings.Contains(cmd.Stdin, prefixedHex)) {
 						t.Fatal("local byte evidence leaked into GitHub review payload")
 					}
@@ -882,7 +887,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "No fix available."}, nil
 					case (tc.repair || tc.guideFinding) && strings.Contains(cmd.Stdin, "Automated review repair pass"):
 						repairs++
-						if tc.guideFinding {
+						if tc.guideFinding && !tc.repair {
 							return execx.Result{}, errors.New("repair must not run for a temporary guide finding")
 						}
 						wantFinding := exactFinding
@@ -984,13 +989,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if got := git(remote, "diff", "--name-only", base, api.head); got != "work.txt" {
 									t.Fatalf("published diff lists %q, want only work.txt", got)
 								}
-							} else {
+							} else if !tc.repair {
 								if reviewerRuns != 2 || api.head != guideFindingHead || api.posts != 0 || repairs != 0 || ready != 0 {
 									t.Fatal("fresh review must run on the original draft head before writeback, repair, or readiness")
 								}
 								if _, err := os.Stat(reportedGuide); !errors.Is(err, os.ErrNotExist) {
 									t.Fatalf("first review guide still exists: %v", err)
 								}
+							} else if repairs != 1 || api.head == guideFindingHead {
+								return execx.Result{}, errors.New("independent exact-file finding must go directly to repair before another review")
 							}
 							if reviewerRuns == 1 || tc.repeatGuideFinding {
 								outcome := reviewOutcome{Status: "findings",
@@ -3001,7 +3008,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					ready != 1 || draft || (tc.repair && len(resolvedThreads) != len(threadIDs))) {
 					t.Fatalf("exact task lost delivery evidence: merge=%+v, ready=%d, draft=%t, resolved=%v", confirmedMerge, ready, draft, resolvedThreads)
 				}
-				if tc.guideFinding {
+				if tc.guideFinding && !tc.repair {
 					receipt := result.ReviewReceipt
 					if reviewerRuns != 2 || repairs != 0 || !receipt.Clean() || receipt.Pass != 1 ||
 						receipt.Policy.FixPasses != 1 || receipt.Policy.Complexity != "easy" || receipt.Head != guideFindingHead ||

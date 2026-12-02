@@ -49,6 +49,30 @@ func TestFilterStagedReviewGuideFindings(t *testing.T) {
 	}
 }
 
+func TestReviewGuideFallbackWhenStagingFails(t *testing.T) {
+	t.Parallel()
+	runDir := t.TempDir()
+	agentsPath := filepath.Join(runDir, "AGENTS.md")
+	if err := os.WriteFile(agentsPath, []byte("Shared guide"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The missing checkout forces staging to fail while the seed stays readable.
+	repoDir := filepath.Join(runDir, "missing-checkout")
+	runner := &captureRunner{}
+	h := New(runner)
+	runtime := agentruntime.Default()
+	invocation := newAgentInvocationLogMetadata(runtime, "review", 1, "repo", "repo", "repo")
+	var guide string
+	_, err := h.runCodexCaptureWithGuide(t.Context(), runtime, repoDir, "Review", codexRunOptions{},
+		agentsPath, config.DisabledResponseMode, invocation, &guide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guide != agentsPath || !strings.Contains(runner.cmd.Stdin, fmt.Sprintf("guide at %q is temporary guidance outside the reviewed change", agentsPath)) {
+		t.Fatalf("review did not identify the fallback guide as outside the reviewed change: guide=%q", guide)
+	}
+}
+
 type cleanReviewCycleRunner struct {
 	t                *testing.T
 	mu               sync.Mutex

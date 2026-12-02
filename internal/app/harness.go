@@ -5202,7 +5202,7 @@ func (h Harness) runFinalReviewCycle(
 		}
 		outcome, ignoredGuideFindings := filterStagedReviewGuideFindings(outcome, repo.Dir, stagedGuides)
 		if ignoredGuideFindings > 0 && len(outcome.Findings) == 0 {
-			if !retriedGuideReview {
+			if len(exactFindings) == 0 && !retriedGuideReview {
 				if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
 					return ExitPR, "review", err
 				}
@@ -5211,7 +5211,7 @@ func (h Harness) runFinalReviewCycle(
 				reviewPrompt += "\n\nThe previous verdict reported only temporary harness guidance. Reassess the committed change and return a fresh structured verdict."
 				goto retryReviewGuide
 			}
-			outcome = reviewOutcome{Status: "blocked", Summary: "Reviewer reported only temporary guidance after retry."}
+			outcome = reviewOutcome{Status: "blocked", Summary: "Reviewer reported only temporary guidance."}
 		}
 		outcome, ignoredHistoryFindings := normalizeFinalReviewOutcome(outcome)
 		if ignoredHistoryFindings > 0 {
@@ -5908,7 +5908,7 @@ func validateReviewOutcome(outcome reviewOutcome, hasIndependentFindings bool) e
 	return nil
 }
 
-// Filter only paths that the harness staged for this review pass. Findings on
+// Filter only paths supplied as temporary harness guidance. Findings on
 // other paths may still be valid summary findings even outside the diff hunks.
 func filterStagedReviewGuideFindings(outcome reviewOutcome, repoDir string, stagedGuides []string) (reviewOutcome, int) {
 	if len(stagedGuides) == 0 || outcome.Status != "findings" || outcome.MergeReady {
@@ -7348,7 +7348,7 @@ func (h Harness) runCodexCaptureWithGuide(
 		}
 
 		finalPrompt = withAgentsPrompt(finalPrompt, standardAgentsPath, repositoryAgentsPath)
-		if reviewGuide != nil && stagedAgentsPath != trimmedAgentsPath {
+		if reviewGuide != nil && (err != nil || stagedAgentsPath != trimmedAgentsPath) {
 			*reviewGuide = filepath.Clean(stagedAgentsPath)
 			finalPrompt += fmt.Sprintf("\n\nThe harness-created guide at %q is temporary guidance outside the reviewed change. Omit findings about this file.", standardAgentsPath)
 		}
