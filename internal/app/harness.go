@@ -1538,6 +1538,11 @@ func (h Harness) checkPublishedPullRequest(
 		return ExitSuccess, "", nil
 	}
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
+	if repo.ResumeWorkflowPR || (repo.IssueClaimBranch && h.ResumeIssueWorkspace) {
+		// Resumed checks may invoke remediation before the review cycle runs.
+		requirements, directives := exactFileReviewDirectives(cfg)
+		repo.PrivateReviewOutput = exactFileReviewRedactor(requirements, directives, nil) != nil
+	}
 	previousChecks := repo.ReviewChecks
 	repo.ReviewChecks = reviewCheckTiming{}
 	preserveIssueTitle := cfg.GitHubIssue != nil
@@ -1587,11 +1592,6 @@ checkHeadAttempt:
 					repo.ReviewRepairPass, err = h.loadReviewRepairPass(ctx, *repo, policy)
 					if err != nil {
 						return ExitPR, "checks", err
-					}
-					if repo.ReviewRepairPass > 0 {
-						// Resumed checks may invoke remediation before the review cycle restores privacy.
-						requirements, directives := exactFileReviewDirectives(cfg)
-						repo.PrivateReviewOutput = exactFileReviewRedactor(requirements, directives, nil) != nil
 					}
 				} else if err := h.savePublishedReviewRepair(*repo, checkHead, policy); err != nil {
 					return ExitPR, "checks", err
@@ -5135,7 +5135,7 @@ func (h Harness) runFinalReviewCycle(
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
 		threadFindings := reviewContext.Findings
 		if exactFileRedactor != nil {
-			reviewPrompt += "\n\nKeep exact-file literals and byte sequences out of the structured outcome, which is used for GitHub writeback. Describe any mismatch by path, line, and the requirement it violates."
+			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates."
 			threadFindings = localReviewFindings(filepath.Dir(repo.Dir), threadFindings)
 		}
 		reviewPrompt = withFindingVerification(reviewPrompt, threadFindings)

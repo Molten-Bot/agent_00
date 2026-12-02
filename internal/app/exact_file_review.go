@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"path"
@@ -342,6 +343,11 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 			fmt.Sprintf("%#x", value), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
 		list := fmt.Sprint([]byte(value))
 		decimal[list[1:len(list)-1]] = true
+		if value != "" {
+			for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+				spellings = append(spellings, encoding.EncodeToString([]byte(value)))
+			}
+		}
 	}
 	add := func(expected string) {
 		literal := strings.TrimSuffix(strings.TrimSuffix(expected, "\n"), "\r")
