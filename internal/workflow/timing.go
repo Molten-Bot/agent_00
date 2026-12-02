@@ -114,12 +114,14 @@ func (e *Engine) AcceptTimingAttempt(id, requestID, attempt string, acceptedAt t
 
 func (r Run) pendingChecksWait(observedAt time.Time) tasktiming.Span {
 	handoff := r.Outcome.CompletedAt
+	// Replay after a failed journal write must close the same span, even
+	// when a tick supplies a start time for a legacy outcome.
+	id := "checks-wait-" + handoff.UTC().Format(time.RFC3339Nano)
 	if handoff.IsZero() {
 		// Older outcomes have no worker handoff timestamp.
 		handoff = observedAt
 	}
-	// Replay after a failed journal write must close the same span.
-	return tasktiming.Start(r.timingAttempt(), "checks-wait-"+handoff.UTC().Format(time.RFC3339Nano), tasktiming.Checks, handoff)
+	return tasktiming.Start(r.timingAttempt(), id, tasktiming.Checks, handoff)
 }
 
 func (r *Run) resumeTimingWait(logf tasktiming.Logf, attempt string, acceptedAt time.Time) bool {

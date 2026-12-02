@@ -249,12 +249,14 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 		tickOffset  time.Duration
 		reloadFirst bool
 		legacy      bool
+		saveFails   bool
 	}{
 		{name: "tick before acceptance", tickOffset: -7 * time.Second},
 		{name: "acceptance before tick"},
 		{name: "reload before acceptance", reloadFirst: true},
 		{name: "legacy outcome observed before acceptance", tickOffset: -7 * time.Second, reloadFirst: true, legacy: true},
 		{name: "legacy outcome observed after acceptance timestamp", tickOffset: 17 * time.Second, reloadFirst: true, legacy: true},
+		{name: "legacy acceptance save fails before tick", legacy: true, saveFails: true},
 	} {
 		t.Run(sequence.name, func(t *testing.T) {
 			w := definition("delivery")
@@ -302,15 +304,30 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 
 			now = acceptedAt.Add(max(0, sequence.tickOffset))
 			ctx := tasktiming.WithRecorder(t.Context(), requestID, retryAttempt, e.now, e.TimingLog)
-			for range 2 {
-				if err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt); err != nil {
-					t.Fatal(err)
+			if sequence.saveFails {
+				statePath, blockedPath := e.StatePath, t.TempDir()
+				logTiming := e.TimingLog
+				e.TimingLog = func(format string, args ...any) {
+					logTiming(format, args...)
+					// Fail the save after the finish has reached the timing log.
+					e.StatePath = blockedPath
+				}
+				err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt)
+				e.StatePath, e.TimingLog = statePath, logTiming
+				if err == nil || !strings.Contains(err.Error(), "replace workflow file") {
+					t.Fatalf("expected journal save failure, got %v", err)
+				}
+			} else {
+				for range 2 {
+					if err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			tasktiming.Accepted(ctx, acceptedAt, time.Time{})
 			now = acceptedAt.Add(17 * time.Second)
 			tick(t, e)
-			checkHandoff := func(wantSpans int) []tasktiming.Span {
+			checkHandoff := func(wantSpans, wantFinishes int) []tasktiming.Span {
 				t.Helper()
 				spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
 				if err != nil || len(spans) != wantSpans || spans[0].Attempt != priorAttempt || spans[0].Stage != tasktiming.Checks ||
@@ -332,12 +349,12 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 					}
 				}
 				if strings.Count(log.String(), "attempt=prior span="+spans[0].ID+" stage=ci_wait started_at="+
-					startField+" ended_at="+acceptedAt.Format(time.RFC3339)) != 1 {
-					t.Fatalf("prior CI wait finished more than once:\n%s", log.String())
+					startField+" ended_at="+acceptedAt.Format(time.RFC3339)) != wantFinishes {
+					t.Fatalf("expected %d prior CI wait finish records:\n%s", wantFinishes, log.String())
 				}
 				return spans
 			}
-			checkHandoff(2)
+			checkHandoff(2, 1)
 
 			now = now.Add(3 * time.Second)
 			tasktiming.Set(ctx, "")
@@ -346,7 +363,11 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 			}
 			tick(t, e)
 			tick(t, e)
-			wait := checkHandoff(3)[2]
+			wantFinishes := 1
+			if sequence.saveFails {
+				wantFinishes = 2 // Replay logs another finish for the same span.
+			}
+			wait := checkHandoff(3, wantFinishes)[2]
 			if wait.Attempt != retryAttempt || wait.Stage != tasktiming.Checks ||
 				wait.StartedAt == nil || !wait.StartedAt.Equal(now) || wait.EndedAt != nil {
 				t.Fatalf("new wait did not join retry timeline: %+v\n%s", wait, log.String())
