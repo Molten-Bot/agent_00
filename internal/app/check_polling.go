@@ -169,7 +169,41 @@ func (h Harness) requireWorkspace(ctx context.Context) error {
 // Check a retained PR from outside its checkout before disk admission. This
 // defers work while CI is pending or has yet to report. The regular path verifies
 // branches, the checked-out head, and all required gates before proceeding.
-func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observation *reviewCheckTiming) (merged bool, err error) {
+func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observation *reviewCheckTiming) (bool, error) {
+	polling := h
+	if h.TaskPaused != nil && h.WaitForGitHubPoll != nil {
+		polling.WaitForGitHubPoll = h.checkGitHubPollPause
+	}
+	seen := resumedCheckHistory{pending: make(map[string]bool)}
+	for {
+		if err := h.waitForGitHubPoll(ctx); err != nil {
+			return false, err
+		}
+		var current reviewCheckTiming
+		merged, err := polling.pollResumedChecks(ctx, prURL, &current, &seen)
+		if merged {
+			return true, nil
+		}
+		waitErr := polling.waitForGitHubPoll(ctx)
+		// Start a fresh bounded watch after Resume. Retain the check names
+		// observed on the same head, but refresh the result before admission.
+		if errors.Is(err, errGitHubTaskPaused) || errors.Is(waitErr, errGitHubTaskPaused) {
+			continue
+		}
+		if waitErr != nil {
+			return false, waitErr
+		}
+		*observation = current
+		return false, err
+	}
+}
+
+type resumedCheckHistory struct {
+	head    string
+	pending map[string]bool
+}
+
+func (h Harness) pollResumedChecks(ctx context.Context, prURL string, observation *reviewCheckTiming, seen *resumedCheckHistory) (merged bool, err error) {
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
 	if h.IssueWatchedChecks != nil {
 		scope := *h.IssueWatchedChecks
@@ -181,8 +215,6 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 	resumeCtx, pollCtx := ctx, ctx
 	var reconcileAt time.Time
 	var incompleteRollupHead prStateView
-	var observedHead string
-	observedPending := make(map[string]bool)
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		resumeCtx, cancel = context.WithDeadlineCause(ctx, resumeDeadline, ErrChecksUnavailable)
@@ -201,14 +233,14 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 		}
 		if errors.Is(err, ErrChecksUnavailable) && timeout > 0 && incompleteRollupHead.HeadRefOID != "" &&
 			!time.Now().Before(reconcileAt) && resumeCtx.Err() == nil {
-			merged, err = h.reconcileResumedChecks(resumeCtx, prURL, incompleteRollupHead, observedPending)
+			merged, err = h.reconcileResumedChecks(resumeCtx, prURL, incompleteRollupHead, seen.pending)
 			if err != nil && errors.Is(context.Cause(resumeCtx), ErrChecksUnavailable) {
 				err = errors.Join(ErrChecksUnavailable, err)
 			}
 		}
-		if errors.Is(err, errCheckQueryUnauthorized) && observedHead != "" && len(observedPending) > 0 {
+		if errors.Is(err, errCheckQueryUnauthorized) && seen.head != "" && len(seen.pending) > 0 {
 			err = &WatchedChecksWait{
-				Scope: githubutil.WatchedChecks{Head: observedHead, Names: slices.Sorted(maps.Keys(observedPending))},
+				Scope: githubutil.WatchedChecks{Head: seen.head, Names: slices.Sorted(maps.Keys(seen.pending))},
 				Cause: err,
 			}
 		}
@@ -250,9 +282,9 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 			incompleteRollupHead = prStateView{}
 			ctx = resumeCtx
 		}
-		if observedHead != pr.HeadRefOID {
-			clear(observedPending)
-			observedHead = pr.HeadRefOID
+		if seen.head != pr.HeadRefOID {
+			clear(seen.pending)
+			seen.head = pr.HeadRefOID
 		}
 		switch pr.Mergeable {
 		case "CONFLICTING":
@@ -282,7 +314,7 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 			}
 			visible[name] = true
 			if passed, failed := githubutil.CIStatus([]githubutil.StatusCheck{check}); !passed && !failed {
-				observedPending[name] = true
+				seen.pending[name] = true
 				names = append(names, name)
 			}
 		}
@@ -310,10 +342,10 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 				if err != nil {
 					return false, err
 				}
-				missing, pending := resumedRollupPending(checks, required, observedPending)
+				missing, pending := resumedRollupPending(checks, required, seen.pending)
 				names = append(missing, pending...)
 			} else {
-				for name := range observedPending {
+				for name := range seen.pending {
 					if !visible[name] {
 						names = append(names, name)
 					}

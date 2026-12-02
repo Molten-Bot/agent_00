@@ -231,6 +231,65 @@ func TestResumedChecksYieldForConflictBeforeWorkspaceAdmission(t *testing.T) {
 	}
 }
 
+func TestResumedChecksHonorPauseBeforeWorkspaceAdmission(t *testing.T) {
+	t.Parallel()
+	for _, pauseDuration := range []time.Duration{30 * time.Second, 2 * time.Minute} {
+		t.Run(pauseDuration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reads := 0
+				paused := false
+				resume := make(chan struct{})
+				h := New(issueBranchRunner(func(context.Context, execx.Command) (execx.Result, error) {
+					reads++
+					if reads == 1 {
+						paused = true
+						return execx.Result{Stdout: `{"state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current","statusCheckRollup":[{"name":"CI","status":"IN_PROGRESS"}]}`}, nil
+					}
+					return execx.Result{Stdout: `{"state":"MERGED"}`}, nil
+				}))
+				h.PRChecksWatchTimeout = time.Minute
+				h.TaskPaused = func() bool { return paused }
+				h.WaitForGitHubPoll = func(ctx context.Context) error {
+					if !paused {
+						return nil
+					}
+					select {
+					case <-resume:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				type result struct {
+					merged bool
+					err    error
+				}
+				done := make(chan result, 1)
+				go func() {
+					merged, err := h.waitForResumedChecks(t.Context(), "https://github.com/example/repo/pull/42", &reviewCheckTiming{})
+					done <- result{merged, err}
+				}()
+				time.Sleep(pauseDuration)
+				synctest.Wait()
+				if reads != 1 {
+					t.Fatalf("retained PR read while paused, reads = %d", reads)
+				}
+				select {
+				case got := <-done:
+					t.Fatalf("retained watch finished while paused: %+v", got)
+				default:
+				}
+				paused = false
+				close(resume)
+				got := <-done
+				if !got.merged || got.err != nil || reads != 2 {
+					t.Fatalf("resumed watch = %+v after %d reads, want observed merge", got, reads)
+				}
+			})
+		})
+	}
+}
+
 func TestResumedCheckWaitUsesOnlyGitHubUntilChecksSettle(t *testing.T) {
 	t.Parallel()
 	const url = "https://github.com/example/repo/pull/42"

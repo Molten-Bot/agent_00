@@ -299,7 +299,7 @@ func (h Harness) confirmDraftPatchCommits(ctx context.Context, repo repoWorkspac
 			return nil
 		}
 		refreshedAt := time.Now()
-		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification"); err != nil {
+		if err := h.ensurePullRequestDraft(ctx, repo, "pr_verification", state.Head); err != nil {
 			return err
 		}
 		if confirmRestoredDraft {

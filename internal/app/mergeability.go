@@ -210,7 +210,11 @@ func (h Harness) ensurePullRequestMergeable(
 				return ExitPR, "pr_verification", ErrDraftConflictPending
 			}
 			if !*commits.Draft {
-				if err := h.ensurePullRequestDraft(ctx, *repo, "pr_verification"); err != nil {
+				if err := h.ensurePullRequestDraft(ctx, *repo, "pr_verification", commits.Head); err != nil {
+					if errors.Is(err, githubutil.ErrReviewInterrupted) {
+						h.recordObservedMerge(repo)
+						return ExitSuccess, "", nil
+					}
 					return ExitPR, "pr_verification", err
 				}
 			}

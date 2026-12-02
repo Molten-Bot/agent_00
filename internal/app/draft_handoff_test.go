@@ -184,6 +184,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		earlyReady             bool
 		readyOnPassingPoll     bool
 		pauseDraftPolling      bool
+		moveHeadDuringPause    bool
 		pauseDraftPatchPolling bool
 		readyDuringVerifier    bool
 		checkAfterVerification bool
@@ -411,6 +412,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "keep explicit draft after early readiness", answer: localSuccess, change: true, earlyReady: true, keepDraft: true},
 		{name: "restore readiness on the last check poll", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true},
 		{name: "pause before the next draft poll and draft restoration", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true, pauseDraftPolling: true},
+		{name: "head moves while draft restoration is paused", answer: localSuccess, change: true, earlyReady: true, readyOnPassingPoll: true, pauseDraftPolling: true, moveHeadDuringPause: true, wantExit: ExitPR},
 		{name: "pause nested draft restoration and confirmation", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, pauseDraftPatchPolling: true},
 		{name: "restore readiness changed during verification", answer: localSuccess, change: true, readyDuringVerifier: true},
 		{name: "readiness starts another required check during verification", answer: localSuccess, change: true, readyDuringVerifier: true, checkAfterVerification: true, wantChecksPending: true, wantExit: ExitPR},
@@ -1700,6 +1702,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if merged {
 							fileEvidence += fmt.Sprintf(`,"mergedAt":%q`, reportedMergeAt)
 						}
+						if tc.moveHeadDuringPause && draftPollingResumes == 2 {
+							head = "new-head"
+						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
 					case strings.Contains(args, "api repos/acme/repo/pulls?") && api.head != "":
 						return execx.Result{Stdout: fmt.Sprintf(`[{"html_url":%q,"title":"Issue","state":"open","head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}}]`, prURL, branch)}, nil
@@ -2493,6 +2498,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					result.ReviewReceipt.Policy.Complexity != "easy" {
 					t.Fatalf("reconciled draft lost captured review policy: %+v", result)
 				}
+			}
+			if tc.moveHeadDuringPause {
+				if creates != 1 || result.PRURL != prURL || !errors.Is(result.Err, ErrReviewHeadChanged) ||
+					draftPollingResumes != 2 || api.posts != 1 || reviewerRuns != 1 || api.review.Head != api.head ||
+					draft || draftRestorations != 0 || verifications != 0 || ready != 0 || merges != 0 {
+					t.Fatalf("stale review advanced after Resume: reviews=%d, draft writes=%d, verifications=%d, ready=%d, merges=%d, result=%+v",
+						api.posts, draftRestorations, verifications, ready, merges, result)
+				}
+				return
 			}
 			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
 			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && tc.checkAuthOutage == "" && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {

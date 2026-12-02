@@ -1141,7 +1141,7 @@ reviewCurrentHead:
 	}
 	findingsRemain := errors.Is(err, errFinalReviewFindingsRemain)
 	if findingsRemain {
-		if draftErr := h.ensurePullRequestDraft(ctx, *repo, "review"); draftErr != nil {
+		if draftErr := h.ensurePullRequestDraft(ctx, *repo, "review", ""); draftErr != nil {
 			return ExitPR, "review", draftErr
 		}
 	} else if err != nil {
@@ -1405,7 +1405,7 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 		repo.PRURL = pr.URL
 		if pr.URL != "" {
 			applyPRMetadata = true
-			if err := h.ensurePullRequestDraft(ctx, *repo, "review"); err != nil {
+			if err := h.ensurePullRequestDraft(ctx, *repo, "review", ""); err != nil {
 				return ExitPR, "pr", err
 			}
 			if h.OnPRTitle != nil {
@@ -1494,7 +1494,7 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 		repo.PRURL = prURL
 		applyPRMetadata = true
 		if repo.PRVerification != "" && !createdDraft {
-			if err := h.ensurePullRequestDraft(ctx, *repo, "review"); err != nil {
+			if err := h.ensurePullRequestDraft(ctx, *repo, "review", ""); err != nil {
 				return ExitPR, "pr", err
 			}
 		}
@@ -6163,7 +6163,7 @@ func (h Harness) markPullRequestReadyForReview(ctx context.Context, repo repoWor
 }
 
 // ensurePullRequestDraft holds an existing PR in draft until its gates pass.
-func (h Harness) ensurePullRequestDraft(ctx context.Context, repo repoWorkspace, stage string) error {
+func (h Harness) ensurePullRequestDraft(ctx context.Context, repo repoWorkspace, stage, expectedHead string) error {
 	prURL := strings.TrimSpace(repo.PRURL)
 	if prURL == "" {
 		return nil
@@ -6176,43 +6176,47 @@ func (h Harness) ensurePullRequestDraft(ctx context.Context, repo repoWorkspace,
 	var err error
 	if stage == "pr_verification" {
 		ctx = githubutil.WithDefaultCaller(ctx, "worker_pr_verification")
-		paused := errors.New("task paused during draft write admission")
-		for {
-			if err := h.waitForGitHubPoll(ctx); err != nil {
-				return err
+		view := prStateViewCommand(repo.Dir, prURL, "isDraft")
+		if repo.ReviewSanitize {
+			view = commandWithoutGitHubTokenEnv(view)
+		}
+		readState := func(ctx context.Context, queries Harness) (prStateView, error) {
+			state, err := queries.readCheckPRState(ctx, view)
+			if err != nil {
+				return state, err
 			}
-			_, err = h.runGitHubCommandAfterWriteSlot(ctx, h.GitHubCooldown, stage, cmd, func(context.Context) error {
-				if h.TaskPaused != nil && h.TaskPaused() {
-					// Release the shared permit before waiting for Resume.
-					return paused
-				}
+			if pullRequestStateIsMerged(state) {
+				return state, errMergedBeforeDraftVerification
+			}
+			if state.HeadRefOID == "" || !pullRequestStateIsOpen(state) {
+				return state, fmt.Errorf("%w: expected an open pull request with a published head before draft restoration", ErrReviewPending)
+			}
+			if state.HeadRefOID != expectedHead {
+				return state, ErrReviewHeadChanged
+			}
+			return state, nil
+		}
+		checkedHead := false
+		_, err = h.runPausableGitHubWrite(ctx, stage, cmd, func(ctx context.Context, queries Harness) error {
+			_, checkErr := readState(ctx, queries)
+			checkedHead = checkErr == nil
+			return checkErr
+		})
+		if err != nil && checkedHead && ctx.Err() == nil {
+			// A write may have succeeded even when gh lost its response.
+			state, viewErr := readState(ctx, h)
+			if viewErr == nil && state.IsDraft {
+				h.logf("stage=%s status=ok action=mark_draft reason=confirmed_after_error pr_url=%s", stage, prURL)
 				return nil
-			})
-			if !errors.Is(err, paused) {
-				break
+			}
+			if errors.Is(viewErr, ErrReviewHeadChanged) || errors.Is(viewErr, githubutil.ErrReviewInterrupted) {
+				return viewErr
 			}
 		}
 	} else {
 		_, err = h.runCommand(ctx, stage, cmd)
 	}
 	if err != nil {
-		if stage == "pr_verification" {
-			// A write may have succeeded even when gh lost its response.
-			view := ghCommand(repo.Dir, "pr", "view", prURL, "--json", "isDraft,state")
-			if repo.ReviewSanitize {
-				view = commandWithoutGitHubTokenEnv(view)
-			}
-			if res, viewErr := h.runCheckQuery(ctx, stage, view, checkQueryTimeout); viewErr == nil {
-				var state struct {
-					IsDraft bool   `json:"isDraft"`
-					State   string `json:"state"`
-				}
-				if json.Unmarshal([]byte(res.Stdout), &state) == nil && state.State == "OPEN" && state.IsDraft {
-					h.logf("stage=%s status=ok action=mark_draft reason=confirmed_after_error pr_url=%s", stage, prURL)
-					return nil
-				}
-			}
-		}
 		if isPRAlreadyDraftError(err) {
 			h.logf("stage=%s status=skip action=mark_draft reason=already_draft pr_url=%s", stage, prURL)
 			return nil

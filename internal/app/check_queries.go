@@ -71,12 +71,42 @@ func (h Harness) runGitHubCommandAfterWriteSlot(ctx context.Context, cooldown *g
 
 var errWorkflowDispatchNotNeeded = errors.New("checks already reported on the current pull request head")
 
+var errGitHubTaskPaused = errors.New("task paused during GitHub work")
+
+func (h Harness) checkGitHubPollPause(context.Context) error {
+	if h.TaskPaused != nil && h.TaskPaused() {
+		return errGitHubTaskPaused
+	}
+	return nil
+}
+
+func (h Harness) runPausableGitHubWrite(ctx context.Context, phase string, cmd execx.Command, check func(context.Context, Harness) error) (execx.Result, error) {
+	// A pause inside admission must release the permit before waiting for Resume.
+	admitted := h
+	admitted.WaitForGitHub = false
+	admitted.WaitForGitHubPoll = h.checkGitHubPollPause
+	for {
+		if err := h.waitForGitHubPoll(ctx); err != nil {
+			return execx.Result{}, err
+		}
+		res, err := h.runGitHubCommandAfterWriteSlot(ctx, h.GitHubCooldown, phase, cmd, func(ctx context.Context) error {
+			if err := admitted.waitForGitHubPoll(ctx); err != nil {
+				return err
+			}
+			if err := check(ctx, admitted); err != nil {
+				return err
+			}
+			return admitted.waitForGitHubPoll(ctx)
+		})
+		if !errors.Is(err, errGitHubTaskPaused) {
+			return res, err
+		}
+	}
+}
+
 func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, head string) error {
 	ctx = githubutil.WithDefaultCaller(ctx, "worker_checks")
-	queries := h
-	// Leave rate-limit waits to the outer command, after it releases the permit.
-	queries.WaitForGitHub = false
-	_, err := h.runGitHubCommandAfterWriteSlot(ctx, h.GitHubCooldown, "checks", workflowDispatchCommand(repo.Dir, repo.Branch), func(ctx context.Context) error {
+	_, err := h.runPausableGitHubWrite(ctx, "checks", workflowDispatchCommand(repo.Dir, repo.Branch), func(ctx context.Context, queries Harness) error {
 		stateCmd := prStateViewCommand(repo.Dir, repo.PRURL, "id")
 		if repo.ReviewSanitize {
 			stateCmd = commandWithoutGitHubTokenEnv(stateCmd)
@@ -136,8 +166,8 @@ func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Comm
 		sleep = sleepWithContext
 	}
 	for attempt := 0; ; attempt++ {
-		if ctx.Err() != nil {
-			return execx.Result{}, ctx.Err()
+		if err := h.waitForGitHubPoll(ctx); err != nil {
+			return execx.Result{}, err
 		}
 		queryCtx := ctx
 		cancel := func() {}
@@ -194,6 +224,9 @@ func (h Harness) runCheckQuery(ctx context.Context, phase string, cmd execx.Comm
 }
 
 func (h Harness) confirmCheckQueryAuthentication(ctx context.Context, phase string, cmd execx.Command, queryErr error) error {
+	if err := h.waitForGitHubPoll(ctx); err != nil {
+		return err
+	}
 	// Use the check's credential environment and bypass the identity cache.
 	probe := ghCommand(cmd.Dir, "api", "user", "--jq", ".login // empty")
 	probe.Env = cmd.Env

@@ -113,7 +113,11 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 		repo.PRVerification = h.IssuePRVerification
 		repo.ReviewRequired = repo.PRVerification != ""
 		if repo.ReviewRequired && h.IssueChecksPRURL == "" && !state.IsDraft {
-			if err := h.ensurePullRequestDraft(ctx, repoWorkspace{PRURL: repo.PRURL}, "pr_verification"); err != nil {
+			if err := h.ensurePullRequestDraft(ctx, *repo, "pr_verification", state.HeadRefOID); err != nil {
+				if errors.Is(err, githubutil.ErrReviewInterrupted) {
+					h.recordObservedMerge(repo)
+					continue
+				}
 				return published, ExitPR, "pr_verification", err
 			}
 		}
