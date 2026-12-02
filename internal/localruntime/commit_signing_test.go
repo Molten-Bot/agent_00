@@ -335,11 +335,14 @@ func TestSigningSubmissionWaitsForReplacementValidation(t *testing.T) {
 		Path: filepath.Join(t.TempDir(), "config.json"), Runner: signingTestRunner{},
 		GitHub: func() gitsigning.GitHub { return gitsigning.GitHub{BaseURL: server.URL, Client: server.Client()} },
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	if _, err := store.Configure(ctx, CommitSigningRequest{Enabled: true, PrivateKey: raw, Passphrase: "test-passphrase"}); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the watchdog separate from the callers so a slow race run cannot
+	// cancel them while the test deliberately holds validation open.
+	watchdog, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	block.Store(true)
 	configured := make(chan error, 1)
 	go func() {
@@ -348,7 +351,9 @@ func TestSigningSubmissionWaitsForReplacementValidation(t *testing.T) {
 	}()
 	select {
 	case <-reached:
-	case <-ctx.Done():
+	case err := <-configured:
+		t.Fatalf("replacement returned before reaching validation: %v", err)
+	case <-watchdog.Done():
 		t.Fatal("replacement never reached validation")
 	}
 	submitted := make(chan error, 1)
@@ -361,31 +366,38 @@ func TestSigningSubmissionWaitsForReplacementValidation(t *testing.T) {
 	select {
 	case err := <-submitted:
 		t.Fatalf("submission returned before replacement validation finished: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	select {
 	case err := <-snapshotLoaded:
 		t.Fatalf("snapshot loaded before replacement validation finished: %v", err)
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(200 * time.Millisecond):
+	case <-watchdog.Done():
+		t.Fatal("timed out while checking that callers wait for validation")
 	}
 	if snapshot, ready, err := store.TryValidatedSnapshot(ctx, nil); snapshot != nil || ready || err != nil {
 		t.Fatalf("TryValidatedSnapshot() during replacement = (%v, %t, %v), want unavailable", snapshot, ready, err)
 	}
-	canceledCtx, cancelSnapshot := context.WithCancel(ctx)
-	cancelSnapshot()
+	canceledCtx, cancelCaller := context.WithCancel(ctx)
+	cancelCaller()
+	if err := store.SubmissionRequirement(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled SubmissionRequirement() = %v, want context cancellation", err)
+	}
 	if snapshot, err := store.ValidatedSnapshot(canceledCtx); snapshot != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled ValidatedSnapshot() = (%v, %v), want context cancellation", snapshot, err)
 	}
 	unblock()
-	if err := <-configured; !errors.Is(err, gitsigning.ErrSetup) {
-		t.Fatalf("unregistered replacement = %v, want setup error", err)
+	select {
+	case err := <-configured:
+		if !errors.Is(err, gitsigning.ErrSetup) {
+			t.Fatalf("unregistered replacement = %v, want setup error", err)
+		}
+	case <-watchdog.Done():
+		t.Fatal("replacement did not finish after validation was released")
 	}
 	select {
 	case err := <-submitted:
 		if !errors.Is(err, ErrSigningSetupRequired) {
 			t.Fatalf("unregistered replacement admitted task: %v", err)
 		}
-	case <-ctx.Done():
+	case <-watchdog.Done():
 		t.Fatal("submission did not finish after replacement validation")
 	}
 	select {
@@ -393,7 +405,7 @@ func TestSigningSubmissionWaitsForReplacementValidation(t *testing.T) {
 		if !errors.Is(err, ErrSigningSetupRequired) {
 			t.Fatalf("unregistered replacement loaded into snapshot: %v", err)
 		}
-	case <-ctx.Done():
+	case <-watchdog.Done():
 		t.Fatal("snapshot load did not finish after replacement validation")
 	}
 }
