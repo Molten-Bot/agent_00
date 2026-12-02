@@ -85,6 +85,8 @@ func TestIssueTriggerContinuesWhenPullRequestSnapshotFails(t *testing.T) {
 				return execx.Result{}, viewErr
 			}
 			return execx.Result{Stdout: `{"number":2,"state":"OPEN","headRefOid":"abc"}`}, nil
+		case strings.Contains(args, openIssueQuery):
+			return execx.Result{Stdout: "[]"}, nil
 		case strings.HasPrefix(args, "api graphql"):
 			return execx.Result{Stdout: "0"}, nil
 		case strings.Contains(args, "/reviews?"):
@@ -305,5 +307,34 @@ func TestIssuePlanningStatusGatesWorkflowMatch(t *testing.T) {
 		if got, reason := Match(w, item); got != want {
 			t.Errorf("issue #%d matched = %v (%s), want %v", item.Number, got, reason, want)
 		}
+	}
+}
+
+func TestLabeledIssueRecoveredFromIncompleteCollection(t *testing.T) {
+	t.Parallel()
+	w := definition("issues")
+	w.IncludeBacklog = true
+	e, _, submitted := testEngine(t, w)
+	const row = `{"number":42,"labels":[{"name":"ready"}],"status":{"name":"Todo"}}`
+	listing := "[]"
+	reconciliations := 0
+	e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		if cmd.Args[1] == "graphql" {
+			reconciliations++
+			return execx.Result{Stdout: "[" + row + "]"}, nil
+		}
+		return execx.Result{Stdout: listing}, nil
+	})}).Fetch
+	ds, err := e.Preview(t.Context(), w)
+	if err != nil || len(ds) != 1 || !ds[0].Matches || ds[0].Item.IssueStatus != "Todo" {
+		t.Fatalf("preview = %v, err = %v", ds, err)
+	}
+	tick(t, e)
+	listing = `[{"number":1}]`
+	tick(t, e)
+	listing = "[" + row + "]"
+	tick(t, e)
+	if *submitted != 1 || reconciliations != 3 {
+		t.Fatalf("submissions = %d, reconciliations = %d", *submitted, reconciliations)
 	}
 }
