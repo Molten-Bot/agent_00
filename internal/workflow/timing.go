@@ -136,6 +136,9 @@ func (r *Run) resumeTimingWait(logf tasktiming.Logf, attempt string, acceptedAt 
 	if logf == nil || r.RequestID == "" || attempt == "" || acceptedAt.IsZero() {
 		return false
 	}
+	if r.Status == "merged" {
+		return false
+	}
 	if r.ObservedMerge != nil && (r.ObservedMerge.MergedAt.IsZero() || !acceptedAt.Before(r.ObservedMerge.MergedAt)) {
 		// The coordinator owns the wait finish once it checkpoints an operator merge.
 		return false

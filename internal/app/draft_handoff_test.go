@@ -1672,8 +1672,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 				}
 			}
+			const preflightAttempt = "preflight-retry"
 			timingAttempt := "attempt"
 			var checksHandoff, retryAcceptedAt time.Time
+			var preflightAcceptedAt, preflightHandoff time.Time
 			probe := func(state, outcome, status, failure string) *config.Config {
 				t.Helper()
 				if !tc.recoverBaseMetadata || *draftHandoffSnapshotProbe == "" {
@@ -2071,6 +2073,24 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if tc.retryBeforeCheckTick {
 						now = now.Add(12 * time.Second)
+						preflightAcceptedAt = now
+						if err := delivery.AcceptTimingAttempt(activation.ID, taskID, preflightAttempt, preflightAcceptedAt); err != nil {
+							t.Fatal(err)
+						}
+						preflightCtx := tasktiming.WithRecorder(t.Context(), taskID, preflightAttempt, func() time.Time { return now }, logTiming)
+						tasktiming.Accepted(preflightCtx, preflightAcceptedAt, time.Time{})
+						tasktiming.Set(preflightCtx, tasktiming.App)
+						now = now.Add(2 * time.Second)
+						tasktiming.Set(preflightCtx, "")
+						// Ownership verification handed the same draft back for another check retry.
+						preflightHandoff = now
+						if err := delivery.Complete(activation.ID, workflow.Outcome{
+							Status: workflow.OutcomeChecksPending, PRURL: result.PRURL, CompletedAt: preflightHandoff,
+							TimingAttempt: preflightAttempt, TimingAcceptedAt: preflightAcceptedAt,
+						}); err != nil {
+							t.Fatal(err)
+						}
+						now = now.Add(10 * time.Second)
 						retryAcceptedAt, timingAttempt = now, "check-retry"
 					} else {
 						if err := delivery.Tick(t.Context()); err != nil {
@@ -2616,13 +2636,22 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if tc.retryBeforeCheckTick {
 					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
-					wait := slices.IndexFunc(spans, func(span tasktiming.Span) bool {
+					firstWait := slices.IndexFunc(spans, func(span tasktiming.Span) bool {
 						return span.Attempt == "attempt" && span.Stage == tasktiming.Checks &&
 							span.StartedAt != nil && span.StartedAt.Equal(checksHandoff) &&
-							span.EndedAt != nil && span.EndedAt.Equal(retryAcceptedAt) &&
+							span.EndedAt != nil && span.EndedAt.Equal(preflightAcceptedAt) &&
 							span.WallMS != nil && *span.WallMS == 12000
 					})
-					if err != nil || wait < 0 || wait+1 >= len(spans) || spans[wait+1].Stage != tasktiming.Queue ||
+					wait := slices.IndexFunc(spans, func(span tasktiming.Span) bool {
+						return span.Attempt == preflightAttempt && span.Stage == tasktiming.Checks &&
+							span.StartedAt != nil && span.StartedAt.Equal(preflightHandoff) &&
+							span.EndedAt != nil && span.EndedAt.Equal(retryAcceptedAt) &&
+							span.WallMS != nil && *span.WallMS == 10000
+					})
+					if err != nil || firstWait < 0 || firstWait+1 >= len(spans) ||
+						spans[firstWait+1].Stage != tasktiming.Queue || spans[firstWait+1].Attempt != preflightAttempt ||
+						spans[firstWait+1].StartedAt == nil || !spans[firstWait+1].StartedAt.Equal(preflightAcceptedAt) ||
+						wait < 0 || wait+1 >= len(spans) || spans[wait+1].Stage != tasktiming.Queue ||
 						spans[wait+1].Attempt != timingAttempt || spans[wait+1].StartedAt == nil || !spans[wait+1].StartedAt.Equal(retryAcceptedAt) ||
 						result.ReviewReceipt.Policy.FixPasses != 1 || confirmedMerge.Run.MergeHead != api.head ||
 						!confirmedMerge.ByApp || !confirmedMerge.PR.Merged || ready != 1 || draft {

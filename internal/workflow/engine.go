@@ -1882,6 +1882,9 @@ func (e *Engine) Complete(id string, outcome Outcome) error {
 		if r == nil {
 			return ErrActivationNotFound
 		}
+		if r.Status == "merged" {
+			return errJournalUnchanged
+		}
 		if outcome.Status == OutcomeAlreadyMerged {
 			// A confirmed merge needs no further GitHub reads.
 			r.GitHubRetryAt = time.Time{}

@@ -463,6 +463,70 @@ func TestWorkflowOperatorMergeKeepsCheckWaitFinish(t *testing.T) {
 	}
 }
 
+func TestWorkflowLateRetryKeepsFinalizedMergeWait(t *testing.T) {
+	t.Parallel()
+	w := definition("delivery")
+	e, _, _ := testEngine(t, w)
+	const id, requestID, priorAttempt, retryAttempt = "activation", "task", "prior", "retry"
+	const prURL = "https://github.com/acme/repo/pull/7"
+	handoff := time.Date(2026, 12, 1, 14, 21, 40, 0, time.UTC)
+	mergedAt := handoff.Add(5 * time.Second)
+	acceptedAt := handoff.Add(12 * time.Second)
+	now := handoff
+	e.Now = func() time.Time { return now }
+	var log strings.Builder
+	e.TimingLog = func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) }
+	state, err := e.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Runs = []Run{{ID: id, RequestID: requestID, Status: "running", Workflow: w,
+		Item: Item{Kind: "issue", Repository: w.Repository, Number: 7}}}
+	if err := e.save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Complete(id, Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt, PRURL: prURL}); err != nil {
+		t.Fatal(err)
+	}
+	tick(t, e)
+	e.InspectPRState = func(context.Context, string, string) (Item, error) {
+		return Item{Merged: true, MergedAt: mergedAt}, nil
+	}
+	var finalized Run
+	e.RecordMerge = func(r Run, _ time.Time) error {
+		finalized = r
+		return nil
+	}
+	now = acceptedAt.Add(time.Second)
+	tick(t, e)
+	if finalized.Status != "merged" || finalized.ObservedMerge != nil || finalized.TimingWait != nil ||
+		finalized.Outcome == nil || finalized.Outcome.Status != OutcomeChecksPending {
+		t.Fatalf("unexpected final reconciliation: %+v", finalized)
+	}
+	// Current journals retire merged runs. Exercise acceptance against a
+	// journal that still contains the finalized run and its prior outcome.
+	state.Runs = []Run{finalized}
+	if err := writeAtomic(e.StatePath, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Complete(id, Outcome{Status: OutcomeAlreadyMerged, TimingAttempt: retryAttempt, TimingAcceptedAt: acceptedAt, PRURL: prURL}); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := e.Runs()
+	if err != nil || len(runs) != 1 || runs[0].Status != "merged" {
+		t.Fatalf("late completion changed finalized merge: %+v, err = %v", runs, err)
+	}
+	spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
+	if err != nil || len(spans) == 0 || spans[0].Stage != tasktiming.Checks || spans[0].Attempt != priorAttempt ||
+		spans[0].EndedAt == nil || !spans[0].EndedAt.Equal(mergedAt) || spans[0].WallMS == nil || *spans[0].WallMS != 5000 ||
+		strings.Count(log.String(), " stage=ci_wait ") != 2 {
+		t.Fatalf("late retry rewrote the finalized wait: %+v, err = %v\n%s", spans, err, log.String())
+	}
+}
+
 func TestSameTaskRetryKeepsTimingAndCapturedPolicy(t *testing.T) {
 	t.Parallel()
 	w := definition("delivery")
