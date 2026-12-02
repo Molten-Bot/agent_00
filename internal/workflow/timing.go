@@ -24,15 +24,17 @@ func (r Run) waitStage() tasktiming.Stage {
 	if r.Status != "waiting" && r.Status != awaitingReview && r.Status != OutcomeChecksPending {
 		return ""
 	}
-	if r.Status == OutcomeChecksPending && r.TimingChecksResumed {
-		// The retry is active while its predecessor's outcome is still in the journal.
-		return ""
+	if r.Status == OutcomeChecksPending {
+		if r.TimingChecksResumed {
+			// The retry is active while its predecessor's outcome is still in the journal.
+			return ""
+		}
+		// PR inspection can hit quota while the worker is resuming checks.
+		// Keep the CI wait open so acceptance can close it at the queue boundary.
+		return tasktiming.Checks
 	}
 	if !r.GitHubRetryAt.IsZero() {
 		return tasktiming.GitHub
-	}
-	if r.Status == OutcomeChecksPending {
-		return tasktiming.Checks
 	}
 	switch r.Reason {
 	case "Waiting for successful checks", "Waiting for the trusted review policy check on the current pull request head":

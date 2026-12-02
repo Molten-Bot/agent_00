@@ -2,11 +2,13 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 )
 
@@ -250,8 +252,10 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 		reloadFirst bool
 		legacy      bool
 		saveFails   bool
+		quota       bool
 	}{
 		{name: "tick before acceptance", tickOffset: -7 * time.Second},
+		{name: "quota poll between acceptance timestamp and journal update", tickOffset: -7 * time.Second, reloadFirst: true, quota: true},
 		{name: "acceptance before tick"},
 		{name: "reload before acceptance", reloadFirst: true},
 		{name: "legacy outcome observed before acceptance", tickOffset: -7 * time.Second, reloadFirst: true, legacy: true},
@@ -274,7 +278,7 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 				t.Fatal(err)
 			}
 			state.Runs = []Run{{ID: id, RequestID: requestID, Status: "running", Workflow: w}}
-			pending := Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt}
+			pending := Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt, PRURL: "https://github.com/acme/repo/pull/7"}
 			if sequence.legacy {
 				// Older workers persisted the pending outcome without CompletedAt.
 				state.Runs[0].Outcome = &pending
@@ -303,6 +307,23 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 			}
 
 			now = acceptedAt.Add(max(0, sequence.tickOffset))
+			if sequence.quota {
+				now = acceptedAt.Add(10 * time.Second)
+				quota := &githubutil.RateLimitError{RetryAt: acceptedAt.Add(20 * time.Second)}
+				e.InspectPRState = func(context.Context, string, string) (Item, error) {
+					return Item{}, quota
+				}
+				if err := e.Tick(t.Context()); !errors.Is(err, quota) {
+					t.Fatalf("expected quota error, got %v", err)
+				}
+				state, err := e.load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if run := state.run(id); run == nil || !run.GitHubRetryAt.Equal(quota.RetryAt) {
+					t.Fatalf("quota retry deadline not persisted: %+v", run)
+				}
+			}
 			ctx := tasktiming.WithRecorder(t.Context(), requestID, retryAttempt, e.now, e.TimingLog)
 			if sequence.saveFails {
 				statePath, blockedPath := e.StatePath, t.TempDir()
