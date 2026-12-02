@@ -235,6 +235,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		task.TaskID = id
 		task.RequestID = requestID
 		task.IssueTitle = stringsx.FirstNonEmpty(latest.Run.GitHubIssueTitle(), task.IssueTitle)
+		task.Prompt = stringsx.FirstNonEmpty(task.Prompt, latest.Run.Prompt)
 		task.GitHubIssueURL = stringsx.FirstNonEmpty(issue.URL, task.GitHubIssueURL)
 		task.Repo = stringsx.FirstNonEmpty(task.Repo, latest.Run.RepoURL)
 		task.Source = stringsx.FirstNonEmpty(task.Source, "github_issues")

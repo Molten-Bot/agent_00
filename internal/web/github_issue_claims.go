@@ -990,7 +990,8 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	if previous.PRAlreadyMerged || previous.PRMerged() {
 		return issueRetryResult{}, http.StatusConflict, errors.New(issueAlreadyMergedError)
 	}
-	if !automatic && previous.State == "blocked" && previous.Incident == issueCheckObservationIncident &&
+	if !automatic && previous.State == "blocked" &&
+		(previous.Incident == issueCheckObservationIncident || previous.Incident == invalidIssueRetryIncident) &&
 		previous.Outcome == localruntime.IssueChecksPending && previous.Control == "" &&
 		previous.ID == remote.Claim.ID && previous.InstanceID == remote.InstanceID && previous.InstanceID == s.instanceID() {
 		if requestedRun != nil {
@@ -1140,12 +1141,19 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 			}
 		}
 	}
-	issue, err := s.fetchGitHubIssue(ctx, repository, number)
+	issue, err := s.fetchOpenIssueForRetry(ctx, repository, number)
+	if errors.Is(err, errIssueRetryClosed) {
+		return issueRetryResult{}, http.StatusConflict, err
+	}
 	if err != nil {
 		return issueRetryResult{}, 502, err
 	}
-	if !strings.EqualFold(issue.State, "open") {
-		return issueRetryResult{}, 409, fmt.Errorf("closed issues cannot be retried")
+	if automatic && strings.TrimSpace(savedRun.Prompt) == "" {
+		return issueRetryResult{}, http.StatusConflict, errIssueRetryMissingPrompt
+	}
+	issue, err = s.loadGitHubIssueComments(ctx, repository, issue)
+	if err != nil {
+		return issueRetryResult{}, 502, err
 	}
 	target, err := s.issueClaimTarget(ctx, repository, number)
 	if err != nil {

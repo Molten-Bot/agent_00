@@ -403,9 +403,13 @@ func (s Server) fetchGitHubIssue(ctx context.Context, repository string, number 
 	if err != nil {
 		return GitHubIssue{}, err
 	}
+	return s.loadGitHubIssueComments(ctx, repository, issue)
+}
+
+func (s Server) loadGitHubIssueComments(ctx context.Context, repository string, issue GitHubIssue) (GitHubIssue, error) {
 	commentResult, err := s.runIssueGH(ctx, execx.Command{
 		Name: "gh",
-		Args: []string{"api", "--paginate", fmt.Sprintf("repos/%s/issues/%d/comments", repository, number)},
+		Args: []string{"api", "--paginate", fmt.Sprintf("repos/%s/issues/%d/comments", repository, issue.Number)},
 	})
 	if err != nil {
 		return GitHubIssue{}, fmt.Errorf("load GitHub issue comments: %w", err)
