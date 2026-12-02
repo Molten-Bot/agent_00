@@ -283,9 +283,14 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 }
 
 var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
+var decimalByteList = regexp.MustCompile(
+	`\[\]byte\{[[:space:]]*[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*,?[[:space:]]*\}|` +
+		`\b[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)+\b|\[[0-9]+(?:[[:space:]]+[0-9]+)*\]`,
+)
 
 type exactFileRedactor struct {
 	spellings *strings.Replacer
+	decimal   map[string]bool
 }
 
 func (r *exactFileRedactor) Replace(text string) string {
@@ -297,26 +302,38 @@ func (r *exactFileRedactor) Replace(text string) string {
 		}
 		return list
 	})
+	// Compare full decimal lists so ordinary line numbers remain readable.
+	text = decimalByteList.ReplaceAllStringFunc(text, func(list string) string {
+		listValues := strings.Trim(strings.TrimPrefix(list, "[]byte"), "[]{}")
+		normalized := normalizeReviewWhitespace(strings.ReplaceAll(listValues, ",", " "))
+		if r.decimal[normalized] {
+			return "[exact-file value]"
+		}
+		return list
+	})
 	return r.spellings.Replace(text)
 }
 
 func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overrides map[string]string) *exactFileRedactor {
 	var spellings []string
-	addHex := func(value string) {
+	decimal := make(map[string]bool)
+	addByteSpellings := func(value string) {
 		prefixedUpper := fmt.Sprintf("%# X", value)
 		compactPrefixedUpper := fmt.Sprintf("%#X", value)
 		spellings = append(spellings, fmt.Sprintf("% x", value),
 			fmt.Sprintf("% X", value), fmt.Sprintf("%x", value), fmt.Sprintf("%X", value),
 			fmt.Sprintf("%# x", value), prefixedUpper, strings.ReplaceAll(prefixedUpper, "0X", "0x"),
 			fmt.Sprintf("%#x", value), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
+		list := fmt.Sprint([]byte(value))
+		decimal[list[1:len(list)-1]] = true
 	}
 	add := func(expected string) {
 		literal := strings.TrimSuffix(strings.TrimSuffix(expected, "\n"), "\r")
 		quoted := strconv.Quote(expected)
 		spellings = append(spellings, quoted)
-		addHex(expected)
+		addByteSpellings(expected)
 		if literal != "" && literal != expected {
-			addHex(literal)
+			addByteSpellings(literal)
 		}
 		// Bare whitespace also appears in ordinary review prose.
 		if strings.TrimSpace(literal) != "" {
@@ -349,7 +366,7 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 	for _, spelling := range spellings {
 		replacements = append(replacements, spelling, "[exact-file value]")
 	}
-	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...)}
+	return &exactFileRedactor{spellings: strings.NewReplacer(replacements...), decimal: decimal}
 }
 
 func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor) reviewOutcome {

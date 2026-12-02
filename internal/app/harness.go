@@ -2409,6 +2409,7 @@ func (h Harness) resolveBaseSyncConflictWithAgent(
 		mergeRes,
 	)
 	invocation := newAgentInvocationLogMetadata(runtime, "base_sync_conflict", attempt, repo.RelDir, repo.RelDir, codexTargetLabel)
+	invocation.privateOutput = repo.PrivateReviewOutput
 	h.logf(
 		"stage=%s status=start target=%s mode=base_sync_conflict attempt=%d repo=%s repo_dir=%s%s",
 		agentStage,
@@ -2421,7 +2422,7 @@ func (h Harness) resolveBaseSyncConflictWithAgent(
 	agentRes, agentErr := h.runCodexCapture(ctx, runtime, codexDir, prompt, codexOpts, agentsPath, responseMode, invocation)
 	resolutionConfirmed := conflictResolutionConfirmed(agentRes)
 	if agentErr != nil {
-		if !isReadOnlyGitIndexFailure(agentErr) {
+		if !isReadOnlyGitIndexFailure(agentErr, agentRes) {
 			return ExitCodex, agentStage, agentErr
 		}
 		h.logf(
@@ -2512,6 +2513,7 @@ func (h Harness) resolveRemoteBranchSyncConflictWithAgent(
 		mergeRes,
 	)
 	invocation := newAgentInvocationLogMetadata(runtime, "remote_branch_sync_conflict", attempt, repo.RelDir, repo.RelDir, codexTargetLabel)
+	invocation.privateOutput = repo.PrivateReviewOutput
 	h.logf(
 		"stage=%s status=start target=%s mode=remote_branch_sync_conflict attempt=%d repo=%s repo_dir=%s%s",
 		agentStage,
@@ -2524,7 +2526,7 @@ func (h Harness) resolveRemoteBranchSyncConflictWithAgent(
 	agentRes, agentErr := h.runCodexCapture(ctx, runtime, codexDir, prompt, codexOpts, agentsPath, responseMode, invocation)
 	resolutionConfirmed := conflictResolutionConfirmed(agentRes)
 	if agentErr != nil {
-		if !isReadOnlyGitIndexFailure(agentErr) {
+		if !isReadOnlyGitIndexFailure(agentErr, agentRes) {
 			return ExitCodex, agentStage, agentErr
 		}
 		h.logf(
@@ -2592,8 +2594,14 @@ func (h Harness) stageHarnessManagedConflictResolution(
 	syncKind string,
 	resolutionConfirmed bool,
 ) (execx.Result, bool, bool, error) {
-	checkRes, checkErr := h.runCommand(ctx, "git", conflictResolutionCheckCommand(repo.Dir))
+	cmd := conflictResolutionCheckCommand(repo.Dir)
+	cmd.OmitOutputLogs = repo.PrivateReviewOutput
+	cmd.OmitFailureDetails = repo.PrivateReviewOutput
+	checkRes, checkErr := h.runCommand(ctx, "git", cmd)
 	if checkErr != nil {
+		if repo.PrivateReviewOutput {
+			checkRes = execx.Result{}
+		}
 		return execx.Result{}, false, false, commandErrorWithDetails(
 			fmt.Sprintf("validate %s branch conflict resolution for repo %s", syncKind, repo.URL),
 			checkErr,
@@ -2646,8 +2654,14 @@ func (h Harness) stageHarnessManagedConflictResolution(
 }
 
 func (h Harness) validateStagedConflictResolution(ctx context.Context, repo *repoWorkspace, syncKind string) error {
-	checkRes, checkErr := h.runCommand(ctx, "git", stagedConflictResolutionCheckCommand(repo.Dir))
+	cmd := stagedConflictResolutionCheckCommand(repo.Dir)
+	cmd.OmitOutputLogs = repo.PrivateReviewOutput
+	cmd.OmitFailureDetails = repo.PrivateReviewOutput
+	checkRes, checkErr := h.runCommand(ctx, "git", cmd)
 	if checkErr != nil {
+		if repo.PrivateReviewOutput {
+			checkRes = execx.Result{}
+		}
 		return commandErrorWithDetails(
 			fmt.Sprintf("validate staged %s branch conflict resolution for repo %s", syncKind, repo.URL),
 			checkErr,
@@ -10047,13 +10061,19 @@ func addCommand(repoDir string) execx.Command {
 	return gitCommand(repoDir, "add", "-A")
 }
 
-func isReadOnlyGitIndexFailure(err error) bool {
+func isReadOnlyGitIndexFailure(err error, res execx.Result) bool {
 	if err == nil {
 		return false
 	}
 	detail := strings.ToLower(err.Error())
-	return strings.Contains(detail, "reported failure:") &&
-		strings.Contains(detail, "conflict contents resolved") &&
+	if !strings.Contains(detail, "reported failure:") {
+		return false
+	}
+	if failed, reported := codexReportedFailure(res); failed {
+		display, _ := codexFailureDetailWithErrorDetails(res, reported)
+		detail += "\n" + strings.ToLower(display)
+	}
+	return strings.Contains(detail, "conflict contents resolved") &&
 		strings.Contains(detail, "git index remains unmerged") &&
 		strings.Contains(detail, "git add") &&
 		strings.Contains(detail, "index.lock") &&

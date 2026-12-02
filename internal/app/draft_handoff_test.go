@@ -230,6 +230,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactLater             bool
 		exactReviewBlocked     bool
 		exactReviewerEcho      bool
+		exactRepairConflict    bool
 		exactFindingCollision  bool
 		resumeSubmittedReview  bool
 		recoverReviewEvidence  bool
@@ -306,7 +307,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
 		{name: "repair bare JSON literal with local byte evidence before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: "{}\n", exactPrompt: "Create work.txt containing exactly JSON and a newline. The final byte must be ASCII 10. Make no other changes.",
-			exactWorkflow: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
+			exactWorkflow: true, exactReviewerEcho: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "repair exact task content with a second requirement before merge", answer: localSuccess, change: true,
 			repair: true, exactInitial: `{"status":"ok"}` + "\n", exactPrompt: exactTask + " Leave other files untouched.", delivery: true},
 		{name: "repair exact task content in a Markdown list before merge", answer: localSuccess, change: true,
@@ -323,7 +324,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "unavailable review evidence preserves fix budget when exact bytes match", answer: localSuccess, change: true, repair: true,
 			exactInitial: exactContent, delivery: true, missingReviewEvidence: true, wantExit: ExitCodex},
 		{name: "repair original bytes that conflict with composed review policy", answer: localSuccess, change: true,
-			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, exactReviewerEcho: true, delivery: true},
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, exactReviewerEcho: true,
+			exactRepairConflict: true, delivery: true},
 		{name: "redact a private literal split across reviewer lines", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactPrompt: "Write work.txt with exactly `private fixture` and LF.",
 			exactFinalBytes: "private fixture\n", exactReviewerEcho: true, delivery: true},
@@ -572,10 +574,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
 			prefixedHex := fmt.Sprintf("%# x", repairedBytes)
 			commaHex := strings.ReplaceAll(prefixedHex, " ", ", ")
+			decimalBytes := strings.Join(strings.Fields(strings.Trim(fmt.Sprint([]byte(repairedBytes)), "[]")), ", ")
 			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
 			privateLiteral := strings.TrimRight(repairedBytes, "\r\n")
 			literalHexEcho := fmt.Sprintf("% x followed by LF", privateLiteral)
 			verifierEcho := "draft verifier prompt echo " + verifiedPatchLine
+			conflictEcho := "conflict resolution output " + privateLiteral
 			const reviewerTarget = "Preserve timeout 142."
 			if tc.exactReviewerEcho {
 				threadIDs = append(threadIDs, "reviewer-thread")
@@ -585,7 +589,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			advanceBase := func() {
 				path := "concurrent.txt"
-				if tc.staleConflict == "conflicting" || tc.staleMergeableConflict {
+				if tc.staleConflict == "conflicting" || tc.staleMergeableConflict || tc.exactRepairConflict {
 					path = "work.txt"
 				} else if tc.staleMergeableBase && retainedHead != "" {
 					path = "another-concurrent.txt"
@@ -658,8 +662,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if tc.exactInitial != "" && (strings.Contains(cmd.Stdin, expectedHex) || strings.Contains(cmd.Stdin, prefixedHex)) {
 						t.Fatal("local byte evidence leaked into GitHub review payload")
 					}
-					if tc.exactReviewerEcho && strings.Contains(cmd.Stdin, commaHex) {
-						t.Error("comma-separated byte evidence leaked into GitHub review payload")
+					if tc.exactReviewerEcho && (strings.Contains(cmd.Stdin, commaHex) || strings.Contains(cmd.Stdin, decimalBytes)) {
+						t.Error("byte array leaked into GitHub review payload")
 					}
 					if tc.exactReviewerEcho && strings.Contains(cmd.Stdin, literalHexEcho) {
 						t.Error("hex literal without its line ending leaked into GitHub review payload")
@@ -703,6 +707,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					cmd.Args = append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, cmd.Args...)
 					res, err := (execx.OSRunner{}).Run(ctx, cmd)
+					if tc.exactRepairConflict && conflictRepairs > 0 &&
+						(args == "diff --no-color --no-ext-diff" || args == "diff --cached --no-color --no-ext-diff") {
+						if !cmd.OmitOutputLogs || !cmd.OmitFailureDetails {
+							t.Error("conflict validation must protect its diff output")
+						}
+						res.Stderr += conflictEcho + "\n"
+					}
 					// A ready PR opens concurrently after the pre-push lookup.
 					openReadyPR := tc.recoverReadyPR && accepted && api.head == ""
 					if err == nil && (openReadyPR || (tc.repair && repairs > 0) || (tc.advanceBaseOnRetry && creates > 0)) &&
@@ -727,6 +738,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{}, nil
 					case args == "--version":
 						return execx.Result{Stdout: "codex-cli test"}, nil
+					case tc.exactRepairConflict && strings.Contains(cmd.Stdin, "Base-branch sync conflict remediation"):
+						conflictRepairs++
+						if !cmd.OmitOutputLogs || !cmd.OmitFailureDetails || !draft || api.posts != 1 || ready != 0 ||
+							git(cmd.Dir, "rev-parse", "MERGE_HEAD") != base {
+							t.Error("private conflict resolver must use the moved base before publishing the repaired draft")
+						}
+						return execx.Result{Stdout: conflictResolutionConfirmation, Stderr: conflictEcho},
+							os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 					case tc.staleConflict != "" && strings.Contains(cmd.Stdin, "Base-branch sync conflict remediation"):
 						conflictRepairs++
 						if tc.staleConflict != "conflicting" || conflictProbes != 1 || !draft || api.posts != 1 || ready != 0 ||
@@ -844,6 +863,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if tc.exactReviewerEcho && !strings.Contains(cmd.Stdin, reviewerTarget) {
 								t.Error("repair prompt lost the original reviewer finding")
 							}
+							if tc.exactReviewerEcho && !tc.exactFindingCollision && !strings.Contains(cmd.Stdin, "[]byte{"+decimalBytes+"}") {
+								t.Error("repair prompt lost the original reviewer's decimal byte evidence")
+							}
+							if tc.exactRepairConflict {
+								advanceBase()
+							}
 							return execx.Result{Stderr: expectedHex + "\n"}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 						}
 						if tc.policyRepair || tc.concurrentDelivery {
@@ -947,15 +972,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									return execx.Result{Stdout: `{"status":"blocked","mergeReady":false,"summary":"Unable to complete inspection."}`}, nil
 								}
 								if tc.exactReviewerEcho && (!tc.resumeSubmittedReview || reviewerRuns == 1) {
+									required := strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + " or " + prefixedHex + ")"
+									if !tc.exactFindingCollision {
+										required = "[]byte{" + decimalBytes + "} or []byte{" + commaHex + "} or " + required
+									}
 									outcome := reviewOutcome{Status: "findings",
 										Summary: "Compare " + privateLiteral + " (" + literalHexEcho + ")",
 										Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1,
-											Title: reviewerTarget + " Require " + strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + " or " + prefixedHex + ")"}}}
+											Title: reviewerTarget + " Require " + required}}}
 									if tc.exactFindingCollision {
 										outcome.Findings = append(outcome.Findings, outcome.Findings[0])
 										outcome.Findings[1].Title = strings.Replace(outcome.Findings[0].Title, "142", "143", 1)
-									} else {
-										outcome.Findings[0].Title += " or []byte{" + commaHex + "}"
 									}
 									data, err := json.Marshal(outcome)
 									return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
@@ -1601,6 +1628,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if strings.Contains(line, verifierEcho) || strings.Contains(string(decoded), verifierEcho) {
 						t.Error("draft verifier output leaked into activity logs")
+					}
+					if tc.exactRepairConflict && (strings.Contains(line, conflictEcho) || strings.Contains(string(decoded), conflictEcho)) {
+						t.Error("conflict resolution output leaked into activity logs")
 					}
 				}
 				if strings.Contains(line, "action=record_review_latency") {
@@ -2566,6 +2596,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if !tc.repair && repairs != 0 {
 						t.Fatal("correct bytes must pass without repair")
+					}
+					if tc.exactRepairConflict && (conflictRepairs != 1 || git(remote, "rev-parse", api.head+"^2") != base) {
+						t.Fatal("repaired draft must contain one conflict resolution against the moved base")
 					}
 				}
 				if tc.repair && (repairs != 1 || reviewerRuns != wantReviewerRuns || result.ReviewReceipt.Pass != 2 ||

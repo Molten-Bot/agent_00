@@ -181,12 +181,19 @@ func TestIsReadOnlyGitIndexFailure(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
+		res  execx.Result
 		want bool
 	}{
 		{name: "nil", err: nil},
 		{
 			name: "sandbox protected index",
 			err:  errors.New("codex reported failure: Failure: Conflict contents resolved, but Git index remains unmerged. Error details: `git add` failed: fatal: Unable to create '.git/index.lock': Read-only file system"),
+			want: true,
+		},
+		{
+			name: "private sandbox protected index",
+			err:  errors.New("codex reported failure: agent output withheld for exact-file review"),
+			res:  execx.Result{Stdout: "Failure: Conflict contents resolved, but Git index remains unmerged.\nError details: git add failed: .git/index.lock: Read-only file system"},
 			want: true,
 		},
 		{name: "ordinary index contention", err: errors.New("codex reported failure: git add failed: .git/index.lock already exists")},
@@ -196,7 +203,7 @@ func TestIsReadOnlyGitIndexFailure(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := isReadOnlyGitIndexFailure(tt.err); got != tt.want {
+			if got := isReadOnlyGitIndexFailure(tt.err, tt.res); got != tt.want {
 				t.Fatalf("isReadOnlyGitIndexFailure(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
