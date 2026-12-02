@@ -54,6 +54,7 @@ func (s Server) WakeIssueRecovery() {
 }
 
 var errIssueRecoveryDeferred = errors.New("issue recovery deferred during memory pressure")
+var errTerminalIssueCheckObservation = errors.New("GitHub check observation failed")
 
 const issueAlreadyMergedError = "issue already has a merged PR"
 const mergedUnverifiedIssueError = "pull request merged before draft verification passed"
@@ -984,10 +985,8 @@ func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.Iss
 	h.ResumeIssueWorkspace = true
 	h.CheckAccessRetryUsed = record.CheckAccessRetryUsed
 	attempt := s.issueCheckTimingAttempt(ctx, record.RequestID)
-	observationCtx, cancel := context.WithTimeout(ctx, githubIssueCommandTimeout)
-	defer cancel()
 	span := tasktiming.Start(attempt, rand.Text(), tasktiming.Checks, time.Now())
-	scope, merged, err := h.ObserveIssueChecks(observationCtx, pr.URL, scope)
+	scope, merged, err := h.ObserveIssueChecks(ctx, pr.URL, scope)
 	now := time.Now().UTC()
 	span.End(now).Write(s.logf, record.RequestID)
 	if merged {
@@ -1014,6 +1013,13 @@ func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.Iss
 		return false, nil
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		var rate *githubutil.RateLimitError
+		if !errors.Is(err, app.ErrChecksUnavailable) && !errors.As(err, &rate) {
+			return false, s.deferIssueRecord(*record, fmt.Errorf("%w: %w", errTerminalIssueCheckObservation, err))
+		}
 		s.logf("task request_id=%s stage=checks status=waiting action=check_observation_deferred reviewed_head=%q",
 			record.RequestID, scope.Head)
 		return false, s.deferIssueRecord(*record, err)
@@ -1403,9 +1409,17 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 				return nil
 			}
 			var rate *githubutil.RateLimitError
-			if !errors.As(cause, &rate) && app.IsTerminalCheckAuthError(cause) {
+			errors.As(cause, &rate)
+			action := ""
+			switch {
+			case app.IsTerminalCheckAuthError(cause):
+				action = "Verify GitHub credentials and use Recover / retry"
+			case errors.Is(cause, errTerminalIssueCheckObservation):
+				action = "Resolve the GitHub check query error and use Recover / retry"
+			}
+			if rate == nil && action != "" {
 				current.State = "blocked"
-				current.Error = fmt.Sprintf("Verify GitHub credentials and use Recover / retry: %v", cause)
+				current.Error = fmt.Sprintf("%s: %v", action, cause)
 				current.NextAttemptAt = time.Time{}
 				return nil
 			}

@@ -1218,6 +1218,79 @@ func TestWatchedIssueCheckRecoveryOutcomes(t *testing.T) {
 	}
 }
 
+func TestWatchedIssueRecoveryGivesEachCheckQueryItsOwnTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		record := savedWatchedIssue(t, s, f)
+		expireIssueRetry(t, s, record.ID)
+		runner := watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch,
+			func() string { return record.WatchedChecks.Head }, func() string { return watchedIssueGreen },
+			func() string { return `["Browser","CI"]` })
+		queries, submissions := 0, 0
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			args := strings.Join(cmd.Args, " ")
+			rollup := strings.Contains(args, "id=PR_id")
+			if rollup || strings.HasPrefix(args, "pr view") || strings.HasPrefix(args, "run list") ||
+				strings.Contains(args, "/protection/required_status_checks") || strings.Contains(args, "/rules/branches/") {
+				queries++
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) != 30*time.Second {
+					t.Errorf("query %d got %s until deadline, want 30s", queries, time.Until(deadline))
+				}
+				time.Sleep(10 * time.Second)
+			}
+			res, err := runner.Run(ctx, cmd)
+			if rollup && !strings.Contains(args, "endCursor=") {
+				res.Stdout = strings.Replace(res.Stdout, `"hasNextPage":false`, `"hasNextPage":true,"endCursor":"page-2"`, 1)
+			}
+			return res, err
+		})
+		s.SubmitLocalPrompt = func(context.Context, []byte) (string, error) {
+			submissions++
+			return record.RequestID, nil
+		}
+		if err := s.ReconcileIssueWork(t.Context()); err != nil || queries != 6 || submissions != 1 {
+			t.Fatalf("green observation: queries=%d submissions=%d err=%v", queries, submissions, err)
+		}
+	})
+}
+
+func TestWatchedIssueRecoveryBlocksOnTerminalWorkflowRunQueryFailure(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	expireIssueRetry(t, s, record.ID)
+	runner := watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch,
+		func() string { return record.WatchedChecks.Head }, func() string { return watchedIssueGreen },
+		func() string { return `["Browser","CI"]` })
+	denied := errors.New("HTTP 403: Resource not accessible by integration")
+	probes := 0
+	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		if strings.HasPrefix(strings.Join(cmd.Args, " "), "run list") {
+			probes++
+			return execx.Result{}, denied
+		}
+		return runner.Run(ctx, cmd)
+	})
+	if err := s.ReconcileIssueWork(t.Context()); !errors.Is(err, denied) {
+		t.Fatalf("check query error = %v, want %v", err, denied)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	blocked := latestRecoveryRecord(t, s)
+	if blocked.State != "blocked" || !blocked.NextAttemptAt.IsZero() || !strings.Contains(blocked.Error, denied.Error()) ||
+		blocked.Failures != record.Failures || blocked.AgentAttempts != record.AgentAttempts || blocked.PRURL != record.PRURL ||
+		probes != 1 || len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("terminal query failure did not hold the retained claim: %+v, probes=%d submissions=%d deletes=%d", blocked, probes, len(f.submissions), f.deletes)
+	}
+	tasks := s.withIssueTasks(Snapshot{Tasks: s.Broker.TaskList()}).Tasks
+	if len(tasks) != 1 || tasks[0].Status != "error" || tasks[0].Error != blocked.Error || tasks[0].RetryAt != "" {
+		t.Fatalf("query failure not visible in task state: %+v", tasks)
+	}
+}
+
 func TestWatchedIssueRecoveryHonorsGitHubRetryDeadline(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
