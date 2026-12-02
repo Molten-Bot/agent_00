@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -313,8 +314,10 @@ func verifiedExactFilePrompt(head string, verified []exactFileRequirement) strin
 
 // Match explicit byte directives from reviewers that omit the structured flag.
 // Keep general prose and findings about other properties of the file.
-var exactFileReplacementTitle = regexp.MustCompile("(?i)^(?:replace|change) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+) (?:with|to) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?:[.!])?$")
-var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?(?:[.!])?$")
+const exactFileTitleEnd = `(?: (?:per|according to|as required by) the original (?:task|prompt))?(?:[.!])?$`
+
+var exactFileReplacementTitle = regexp.MustCompile("(?i)^(?:replace|change) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+) (?:with|to) (`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)" + exactFileTitleEnd)
+var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|(?:line 1|the (?:line|first line|file|content|marker)) must (?:be|remain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
 
 func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, taskRequirements []exactFileRequirement) bool {
 	if path.Clean(strings.TrimSpace(finding.Path)) != file.name {
@@ -366,7 +369,8 @@ func filterVerifiedExactFileFindings(outcome reviewOutcome, verified, requiremen
 }
 
 var commaSeparatedHexBytes = regexp.MustCompile(`(?i)\b0x[0-9a-f]{2}\b(?:[[:space:]]*,[[:space:]]*0x[0-9a-f]{2}\b)+`)
-var escapedHexBytes = regexp.MustCompile(`(?i)(?:\\x[0-9a-f]{2})+`)
+var escapedHexBytes = regexp.MustCompile(`(?i)(?:(?:\\x[0-9a-f]{2})+|(?:%[0-9a-f]{2})+)`)
+var hexEscapePrefixes = strings.NewReplacer(`\x`, "", "%", "")
 var decimalByteList = regexp.MustCompile(
 	`\[\]byte\{[[:space:]]*[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)*[[:space:]]*,?[[:space:]]*\}|` +
 		`\b[0-9]+(?:[[:space:]]*,[[:space:]]*[0-9]+)+\b|\[[0-9]+(?:[[:space:]]+[0-9]+)*\]`,
@@ -379,7 +383,7 @@ type exactFileRedactor struct {
 
 func (r *exactFileRedactor) Replace(text string) string {
 	text = escapedHexBytes.ReplaceAllStringFunc(text, func(escaped string) string {
-		hex := strings.ReplaceAll(strings.ToLower(escaped), `\x`, "")
+		hex := hexEscapePrefixes.Replace(strings.ToLower(escaped))
 		if r.spellings.Replace(hex) != hex {
 			return "[exact-file value]"
 		}
@@ -419,6 +423,9 @@ func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overri
 			fmt.Sprintf("%#x", value), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
 		list := fmt.Sprint([]byte(value))
 		decimal[list[1:len(list)-1]] = true
+		if strings.TrimSpace(value) != "" {
+			spellings = append(spellings, url.PathEscape(value), url.QueryEscape(value))
+		}
 		if value != "" {
 			for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 				spellings = append(spellings, encoding.EncodeToString([]byte(value)))

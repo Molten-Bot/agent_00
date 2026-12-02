@@ -89,6 +89,9 @@ func TestFilterVerifiedExactFileFindings(t *testing.T) {
 		{"structured mismatch", "./docs/work.txt", "Exact content differs", 1, true, true},
 		{"explicit replacement", "docs/work.txt", "Replace `VERIFIED` with `PENDING`", 1, false, true},
 		{"restore original", "docs/work.txt", "Restore the pending marker", 1, false, true},
+		{"original task attribution", "docs/work.txt", "Line 1 must remain PENDING per the original task.", 1, false, true},
+		{"replacement attributed to original task", "docs/work.txt", "Replace VERIFIED with PENDING per the original task.", 1, false, true},
+		{"qualifier about another property", "docs/work.txt", "Line 1 must remain PENDING in the generated index", 1, false, false},
 		{"wrong line ending", "docs/work.txt", "Write docs/work.txt with exactly VERIFIED and CRLF.", 1, false, true},
 		{"other file", "docs/other.txt", "Replace VERIFIED with PENDING", 1, true, false},
 		{"other property", "docs/work.txt", "Remove the executable bit", 1, false, false},
@@ -107,5 +110,22 @@ func TestFilterVerifiedExactFileFindings(t *testing.T) {
 				t.Fatalf("unrelated finding changed: %+v, ignored=%d", got, ignored)
 			}
 		})
+	}
+}
+
+func TestRedactPercentEncodedExactFileReview(t *testing.T) {
+	t.Parallel()
+	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VERIFIED\n"}}
+	redact := exactFileReviewRedactor(verified, nil, nil)
+	const finding = "Remove the executable bit from "
+	for _, encoded := range []string{"%56%45%52%49%46%49%45%44%0a", "VERIFIED%0A"} {
+		outcome := reviewOutcome{
+			Status: "findings", Summary: "Checked " + encoded,
+			Findings: []reviewFinding{{Path: "docs/work.txt", Line: 1, Title: finding + encoded}},
+		}
+		got := redactExactFileReview(outcome, redact, verified, nil, verified)
+		if got.Summary != "Checked [exact-file value]" || got.Findings[0].Title != finding+"[exact-file value]" {
+			t.Errorf("encoded %q: summary = %q, title = %q", encoded, got.Summary, got.Findings[0].Title)
+		}
 	}
 }

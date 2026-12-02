@@ -609,6 +609,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
 			colonHex := strings.ReplaceAll(expectedHex, " ", ":")
 			encodedBytes := base64.StdEncoding.EncodeToString([]byte(repairedBytes))
+			percentBytes := "%" + strings.ReplaceAll(expectedHex, " ", "%")
 			prefixedHex := fmt.Sprintf("%# x", repairedBytes)
 			commaHex := strings.ReplaceAll(prefixedHex, " ", ", ")
 			escapedHex := `\x` + strings.ReplaceAll(expectedHex, " ", `\x`)
@@ -700,7 +701,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if res, ok, err := api.handle(cmd); ok {
 					if tc.exactRefresh != "" && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
-						strings.Contains(cmd.Stdin, encodedBytes) || strings.Contains(cmd.Stdin, "restore the pending marker")) {
+						strings.Contains(cmd.Stdin, encodedBytes) || strings.Contains(cmd.Stdin, percentBytes)) {
 						t.Fatal("exact-file bytes or discarded finding reached GitHub review writeback")
 					}
 					if reportedGuide != "" && strings.Contains(cmd.Stdin, "Remove temporary guide") {
@@ -1159,11 +1160,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("refreshed review must use verified bytes on the same repaired draft before readiness")
 							}
 							if reviewerRuns == 3 {
-								outcome := reviewOutcome{Status: "findings", Summary: "restore the pending marker " + encodedBytes,
-									Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1, Title: "Restore the pending marker"}}}
+								const contradiction = "Line 1 must remain PENDING per the original task."
+								outcome := reviewOutcome{Status: "findings", Summary: contradiction + " " + encodedBytes,
+									Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1, Title: contradiction}}}
 								if tc.exactRefresh == "mixed" {
 									outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "medium", Path: "work.txt", Line: 1,
-										Title: unrelatedFinding + " (" + encodedBytes + ")"})
+										Title: unrelatedFinding + " (" + encodedBytes + ", " + percentBytes + ")"})
 								}
 								data, err := json.Marshal(outcome)
 								return execx.Result{Stdout: string(data)}, err
