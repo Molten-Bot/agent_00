@@ -59,7 +59,7 @@ func TestActionFailurePollsSelectedWorkflowAndDeduplicatesAttempts(t *testing.T)
 			]}`, attempt, status)}, nil
 		case slices.Equal(c.Args, []string{"api", otherPath}):
 			return execx.Result{Stdout: `{"workflow_runs":[{"id":42000000005,"run_attempt":1,"status":"completed","conclusion":"failure"}]}`}, nil
-		case slices.Contains(c.Args, "repos/acme/repo/issues?state=open&per_page=100"):
+		case slices.Contains(c.Args, "repos/acme/repo/issues?state=open&per_page=100"), slices.Contains(c.Args, "query="+openIssueQuery):
 			return execx.Result{Stdout: "[]"}, nil
 		default:
 			t.Fatalf("unexpected GitHub command: %v", c.Args)
