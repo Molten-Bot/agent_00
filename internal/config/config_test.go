@@ -758,7 +758,7 @@ func TestApplyDefaultsDoesNotDuplicateAgent00Footer(t *testing.T) {
 	}
 	cfg.ApplyDefaults()
 
-	if got := strings.Count(cfg.PRBody, "https://molten.bot/code?source=pr"); got != 1 {
+	if got := strings.Count(cfg.PRBody, "https://molten.bot/agent_00?source=pr"); got != 1 {
 		t.Fatalf("PRBody contains %d CTA links, want exactly 1: %q", got, cfg.PRBody)
 	}
 }
