@@ -588,8 +588,16 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 	missingRetryPrompt := record.Control == "" && strings.TrimSpace(record.Run.Prompt) == ""
 	if missingRetryPrompt && (record.State == localruntime.IssueChecksPending ||
-		(record.State == "retry_wait" && !cleanupPending)) {
+		record.State == "retry_wait") {
 		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
+	}
+	// Older reconciliation could overwrite an invalid retry block during cleanup.
+	if invalidRetry && record.State == "waiting_for_worker" {
+		cause := errIssueRetryClosed
+		if strings.TrimSpace(record.Run.Prompt) == "" {
+			cause = errIssueRetryMissingPrompt
+		}
+		return s.deferIssueRecord(record, cause)
 	}
 	if linkedPRErr != nil && !cleanupPending {
 		if knownPR != "" {
@@ -623,7 +631,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		blockStaleIssueClaim(&record)
 		return s.IssueClaims.Save(record)
 	}
-	if record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
+	if !invalidRetry && record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
 		strings.HasSuffix(record.FailureDetail(), legacyIssueBranchRenameFailure) {
 		record.RunError = record.FailureDetail()
 		record.Incident = localruntime.IssueIncidentBranchRecovery
@@ -635,7 +643,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	// Reclassify stored rollout incidents because older classifiers accepted
 	// ambiguous provisioning reports. Preserve the evidence before recovery
 	// checks can replace the last error.
-	if record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
+	if !invalidRetry && record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
 		(issueExplicitRetryError(record.Incident) == "" || record.Incident == localruntime.IssueIncidentExternalRollout) {
 		failure := record.FailureDetail()
 		reason := failurefollowup.NonRemediableFailureReason(errors.New(failure))
@@ -695,6 +703,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if staleOwner || record.Outcome == "merged" {
 			return err
 		}
+		if invalidRetry {
+			return nil
+		}
 		record.State = "waiting_for_worker"
 		record.Error = "worker descendants may still be running; issue remains locked"
 		if err != nil {
@@ -731,9 +742,6 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 
 	cooling := now.Before(record.NextAttemptAt)
-	if cooling && record.State == "retry_wait" && missingRetryPrompt {
-		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
-	}
 	// Failed admission can leave a label to clean up while dispatch cools down.
 	if cooling && (record.Outcome != "" || !record.UnlockPending) && !(linkedPRErr != nil && cleanupPending) {
 		return nil
@@ -796,9 +804,11 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if record.StoppedAt.IsZero() {
 			record.StoppedAt = time.Now().UTC()
 			record.Outcome = "interrupted"
-			record.Incident = "interrupted"
-			if !staleOwner {
-				record.Error = "worker exited before recording its outcome"
+			if !invalidRetry {
+				record.Incident = "interrupted"
+				if !staleOwner {
+					record.Error = "worker exited before recording its outcome"
+				}
 			}
 		}
 		record.UnlockPending = record.LabelAdded

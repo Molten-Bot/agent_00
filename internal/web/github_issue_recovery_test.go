@@ -3815,6 +3815,100 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 	}
 }
 
+func TestInvalidIssueRetryStaysBlockedThroughCleanup(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		workerUncertain bool
+		legacyWaiting   bool
+	}{
+		{name: "overdue retry with label deletion failure"},
+		{name: "blocked retry with uncertain worker", workerUncertain: true},
+		{name: "persisted worker wait after invalid retry", legacyWaiting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			ctx := t.Context()
+			reconcileOrAdmitTestIssue(ctx, s)
+			record := completeRecoveryRecord(t, s, "error", 1)
+			record.Run.Prompt = " \t"
+			record.State = "retry_wait"
+			record.NextAttemptAt = time.Now().Add(-time.Second)
+			want := errIssueRetryMissingPrompt
+			if tc.workerUncertain {
+				record.State = "blocked"
+				record.Incident = invalidIssueRetryIncident
+				record.Error = want.Error()
+				record.NextAttemptAt = time.Time{}
+				record.ProcessUncertain = true
+			}
+			if tc.legacyWaiting {
+				record.Run.Prompt = "Saved task prompt"
+				record.State = "waiting_for_worker"
+				record.Incident = invalidIssueRetryIncident
+				record.Error = "worker descendants may still be running; issue remains locked"
+				record.NextAttemptAt = time.Time{}
+				want = errIssueRetryClosed
+				f.issue.State = "closed"
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			checkBlocked := func(pending bool) {
+				t.Helper()
+				got := latestRecoveryRecord(t, s)
+				if got.ID != record.ID || got.State != "blocked" || got.Incident != invalidIssueRetryIncident ||
+					got.Error != want.Error() || !got.NextAttemptAt.IsZero() ||
+					got.LabelAdded != pending || got.UnlockPending != pending || len(f.submissions) != 1 {
+					t.Fatalf("invalid retry state=%q incident=%q error=%q retry=%v label=%t cleanup=%t submissions=%d",
+						got.State, got.Incident, got.Error, got.NextAttemptAt, got.LabelAdded, got.UnlockPending, len(f.submissions))
+				}
+			}
+
+			f.deleteError = true
+			if err := s.ReconcileIssueWork(ctx); err != nil && f.deletes == 0 {
+				t.Fatal(err)
+			}
+			checkBlocked(true)
+			if tc.workerUncertain {
+				if f.deletes != 0 {
+					t.Fatal("label cleanup ran while worker termination was uncertain")
+				}
+				if err := s.IssueClaims.Update(record.ID, func(r *localruntime.IssueClaimRecord) error {
+					r.ProcessUncertain = false
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if f.deletes == 0 {
+				if err := s.ReconcileIssueWork(ctx); err == nil {
+					t.Fatal("label deletion failure was hidden")
+				}
+			}
+			checkBlocked(true)
+			got := latestRecoveryRecord(t, s)
+			if f.deletes != 1 || got.NextUnlockAt.IsZero() || got.UnlockError == "" {
+				t.Fatalf("label cleanup did not back off: deletes=%d deadline=%v error=%q", f.deletes, got.NextUnlockAt, got.UnlockError)
+			}
+
+			f.deleteError = false
+			if err := s.IssueClaims.Update(record.ID, func(r *localruntime.IssueClaimRecord) error {
+				r.NextUnlockAt = time.Time{}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := s.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				checkBlocked(false)
+			}
+		})
+	}
+}
+
 func TestIssuePRMetadataFailureBlocksFulfillmentAndRetriesOriginalPR(t *testing.T) {
 	t.Parallel()
 	s, f := recoveryServer(t)
