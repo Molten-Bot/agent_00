@@ -738,6 +738,7 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 	t.Parallel()
 	const url = "https://github.com/example/repo/pull/42"
 	const state = `{"id":"PR_id","state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current"}`
+	const linked = `{"total_count":1,"check_runs":[{"id":1,"node_id":"CR_green","name":"CI","head_sha":"current","status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/example/repo/pulls/42","head":{"sha":"current"}}]}]}`
 	const completed = `[{"headSha":"current","status":"completed","conclusion":"success","workflowName":"CI workflow"}]`
 	policy := []expectedRun{
 		{cmd: requiredStatusChecksCommand("", "example/repo", "main"), res: execx.Result{Stdout: `{"contexts":["CI"]}`}},
@@ -746,11 +747,14 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 	dispatch := workflowDispatchRunsCommand("", "task")
 	dispatch.Args = append(dispatch.Args, "--repo", "example/repo", "--commit", "current")
 	for _, tc := range []struct {
-		name, state, checks                  string
+		name, state, checks, inventory       string
 		merged, retry                        bool
 		partial, rerun, noDispatch, sameName bool
 	}{
-		{name: "still missing", state: state, checks: "[]"},
+		{name: "still missing", state: state, checks: "[]", inventory: `{"total_count":0,"check_runs":[]}`},
+		{name: "exact-head CI admits review when both rollups are empty", state: state, checks: "[]", inventory: linked, noDispatch: true},
+		{name: "wrong app keeps resumed claim gated", state: state, checks: "[]",
+			inventory: strings.Replace(linked, "15368", "777", 1), noDispatch: true, retry: true},
 		{name: "optional result cannot satisfy required check", state: state, partial: true,
 			checks: `[{"name":"CI","conclusion":"SUCCESS","isRequired":false}]`},
 		{name: "PR-triggered result on second page", state: state, partial: true, noDispatch: true,
@@ -806,14 +810,43 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 					runner.exps = append(runner.exps, expectedRun{cmd: rollupCmd,
 						res: execx.Result{Stdout: checkRollupPageJSON("task", "current", "current", tc.checks, false, "")}})
 				}
+				if tc.inventory != "" || tc.sameName || tc.partial && !tc.noDispatch {
+					sourcePolicy := policy[0]
+					if tc.noDispatch && tc.inventory != "" {
+						sourcePolicy.res.Stdout = `{"checks":[{"context":"CI","app_id":15368}]}`
+					}
+					runner.exps = append(runner.exps, sourcePolicy, expectedRun{
+						cmd: ghCommand("", "api", "repos/example/repo/rules/branches/main?per_page=100"),
+						res: execx.Result{Stdout: "[]"},
+					})
+					if tc.inventory != "" {
+						runner.exps = append(runner.exps, expectedRun{
+							cmd: ghCommand("", "api", "repos/example/repo/commits/current/check-runs?per_page=100&page=1"),
+							res: execx.Result{Stdout: tc.inventory},
+						})
+						if tc.inventory == linked {
+							runner.exps = append(runner.exps, expectedRun{
+								cmd: ghCommand("", "api", "repos/example/repo/commits/current/status?per_page=1"),
+								res: execx.Result{Stdout: `{"sha":"current","total_count":0,"statuses":[]}`},
+							}, expectedRun{
+								cmd: ghCommand("", "pr", "view", "42", "--repo", "example/repo", "--json", "state,headRefOid,baseRefName,headRefName"),
+								res: execx.Result{Stdout: state},
+							})
+						}
+					}
+				}
 				h := New(runner)
 				h.PRChecksWatchTimeout = 5 * time.Second
 				start := time.Now()
-				merged, err := h.waitForResumedChecks(t.Context(), url, &reviewCheckTiming{})
+				var observation reviewCheckTiming
+				merged, err := h.waitForResumedChecks(t.Context(), url, &observation)
+				if tc.inventory == linked && (observation.head != "current" || observation.observedAt.IsZero()) {
+					t.Fatalf("exact-head evidence did not qualify for review admission: %+v", observation)
+				}
 				if merged != tc.merged || errors.Is(err, ErrChecksUnavailable) != tc.retry || len(runner.exps) != 0 || time.Since(start) != 4*time.Second {
 					t.Fatalf("remote check wait = (%t, %v) after %v, remaining queries=%d", merged, err, time.Since(start), len(runner.exps))
 				}
-				if tc.checks == "[]" || (tc.partial && !tc.noDispatch) {
+				if !tc.noDispatch && (tc.checks == "[]" || tc.partial) {
 					if err == nil || !strings.Contains(err.Error(), `"CI workflow" completed, but required checks are missing on current head current: CI`) {
 						t.Fatalf("missing actionable failure: %v", err)
 					}

@@ -93,6 +93,7 @@ type draftVerificationEvidence struct {
 		Mergeable         string          `json:"mergeable,omitempty"`
 		ReviewDecision    json.RawMessage `json:"reviewDecision,omitempty"`
 		Labels            json.RawMessage `json:"labels,omitempty"`
+		ID                string          `json:"id,omitempty"`
 		StatusCheckRollup json.RawMessage `json:"statusCheckRollup,omitempty"`
 		ChangedFiles      *int            `json:"changedFiles,omitempty"`
 		Files             []struct {
@@ -102,17 +103,19 @@ type draftVerificationEvidence struct {
 		} `json:"files,omitempty"`
 	}
 	requiredChecks []string
+	checkNames     []string
 	review         githubutil.SubmittedReview
 	commits        draftPatchCommits
 }
 
 type draftVerificationWait struct {
-	observedChecks map[string]bool
-	requiredChecks []string
-	policyLoaded   bool
-	pendingChecks  []string
-	checksPassed   bool
-	lastRefresh    time.Time
+	observedChecks    map[string]bool
+	incompleteRollups int
+	requiredChecks    []string
+	policyLoaded      bool
+	pendingChecks     []string
+	checksPassed      bool
+	lastRefresh       time.Time
 }
 
 // The coordinator gathers the reviewed head's evidence before starting the
@@ -125,6 +128,11 @@ func (h Harness) waitForDraftVerificationEvidence(ctx context.Context, repo repo
 		sleep = sleepWithContext
 	}
 	wait := draftVerificationWait{observedChecks: make(map[string]bool)}
+	if repo.ReviewReceipt != nil {
+		for _, name := range repo.ReviewReceipt.DraftCheckNames {
+			wait.observedChecks[name] = true
+		}
+	}
 	poll := newCheckPoll("pr_verification", repo.PRURL)
 	waitedForChecks := false
 	confirmRestoredDraft := true
@@ -200,16 +208,9 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	if receipt == nil || !receipt.Clean() {
 		return nil, fmt.Errorf("%w: missing a submitted clean review receipt for draft verification", ErrReviewPending)
 	}
-	readGH := func(ctx context.Context, args ...string) (string, error) {
-		cmd := ghCommand(repo.Dir, args...)
-		if repo.ReviewSanitize {
-			cmd = commandWithoutGitHubTokenEnv(cmd)
-		}
-		res, err := h.runCheckQuery(ctx, "pr_verification", cmd, checkQueryTimeout)
-		return res.Stdout, err
-	}
+	readGH := h.checkEvidenceReader(repo, "pr_verification")
 	rawMetadata, err := readGH(ctx, "pr", "view", repo.PRURL,
-		"--json", "number,url,state,isDraft,baseRefName,headRefName,headRefOid,statusCheckRollup,reviewDecision,labels,mergeable,changedFiles,files")
+		"--json", "id,number,url,state,isDraft,baseRefName,headRefName,headRefOid,statusCheckRollup,reviewDecision,labels,mergeable,changedFiles,files")
 	if err != nil {
 		return nil, fmt.Errorf("load draft pull request evidence: %w", err)
 	}
@@ -257,6 +258,8 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		return nil, fmt.Errorf("%w: missing or invalid check results for the current draft head", ErrReviewPending)
 	}
 	visibleChecks := make(map[string]bool)
+	visibleRuns := make(map[string]string)
+	statusContexts := make(map[string]string)
 	pendingChecks := make(map[string]bool)
 	for _, check := range checks {
 		if check.Name == githubutil.ReviewCheckName || check.Context == githubutil.ReviewCheckName {
@@ -267,6 +270,11 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 			return nil, fmt.Errorf("%w: unnamed check result for the current draft head", ErrReviewPending)
 		}
 		visibleChecks[name] = true
+		if check.Context != "" {
+			statusContexts[check.Context] = check.State
+		} else {
+			visibleRuns[name] = check.Conclusion
+		}
 		wait.observedChecks[name] = true
 		passed, failed := githubutil.CIStatus([]githubutil.StatusCheck{check})
 		if failed {
@@ -277,63 +285,127 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		}
 	}
 
-	for name := range wait.observedChecks {
-		if !visibleChecks[name] {
-			pendingChecks[name] = true
-		}
+	// Checks that are still present and pending stay on the normal poll path.
+	rollupPending := len(pendingChecks) > 0
+	if rollupPending {
+		wait.incompleteRollups = 0
 	}
 	targetRepo := githubutil.PullRequestRepository(receipt.PRURL)
-	// Reuse the policy for progress while waiting. Refresh it before accepting
-	// a passing rollup, since base-branch requirements can change.
-	if !wait.policyLoaded || (state.IsDraft && len(pendingChecks) == 0) {
-		required, err := h.configuredRequiredStatusChecks(ctx, repo.Dir, targetRepo, repo.BaseBranch, repo.ReviewSanitize, false)
+	markMissing := func(names []string) {
+		for _, name := range names {
+			if !visibleChecks[name] {
+				pendingChecks[name] = true
+			}
+		}
+	}
+	observed := slices.Sorted(maps.Keys(wait.observedChecks))
+	markMissing(observed)
+	// Reconciliation refreshes policy when required contexts are already known.
+	// Recheck an empty policy before relying on the lightweight rollup.
+	if !wait.policyLoaded || (state.IsDraft && len(pendingChecks) == 0 && len(wait.requiredChecks) == 0) {
+		required, err := h.requiredCIStatusChecks(ctx, repo, false)
 		if err != nil {
 			return nil, fmt.Errorf("load required checks for draft verification: %w", err)
 		}
-		ruleChecks, err := githubutil.RequiredBranchRuleStatusChecks(ctx, readGH, targetRepo, repo.BaseBranch)
-		if err != nil {
-			return nil, fmt.Errorf("load required ruleset checks for draft verification: %w", err)
-		}
-		required = append(required, ruleChecks...)
-		slices.Sort(required)
-		wait.requiredChecks = slices.Compact(slices.DeleteFunc(required, func(name string) bool { return name == githubutil.ReviewCheckName }))
+		wait.requiredChecks = slices.Compact(slices.Sorted(slices.Values(required)))
 		wait.policyLoaded = true
 	}
-	var missingRequired string
-	for _, name := range wait.requiredChecks {
-		if !visibleChecks[name] {
-			missingRequired = stringsx.FirstNonEmpty(missingRequired, name)
-			pendingChecks[name] = true
-		}
-	}
-	wait.pendingChecks = slices.Sorted(maps.Keys(pendingChecks))
-	if missingRequired != "" {
-		return nil, fmt.Errorf("%w: missing result for configured draft check %q", errDraftChecksPending, missingRequired)
-	}
-	if len(wait.pendingChecks) > 0 {
-		return nil, errDraftChecksPending
-	}
-	if !state.IsDraft {
+	markMissing(wait.requiredChecks)
+	if len(pendingChecks) == 0 && !state.IsDraft {
 		return nil, errDraftRestoring
 	}
-	commitChecks, err := githubutil.CommitCheckNames(ctx, readGH, targetRepo, receipt.Head)
-	if err != nil {
-		return nil, fmt.Errorf("load reviewed head check inventory: %w", err)
-	}
-	for _, name := range commitChecks {
-		if name != githubutil.ReviewCheckName {
+
+	// Discover unknown omissions before accepting a green rollup. A known
+	// omission goes straight to paginated PR reconciliation after the retry.
+	if state.IsDraft && len(pendingChecks) == 0 && len(wait.requiredChecks) == 0 {
+		commitRuns, commitStatuses, err := githubutil.ReadCommitCheckInventory(ctx, readGH, targetRepo, receipt.Head)
+		if err != nil {
+			return nil, fmt.Errorf("load reviewed head check inventory: %w", err)
+		}
+		seenRuns := make(map[string]bool)
+		for _, run := range commitRuns {
+			name := stringsx.FirstNonEmpty(run.Name, run.Context)
+			if name == githubutil.ReviewCheckName {
+				continue
+			}
+			if seenRuns[name] || run.Status != "COMPLETED" || run.Conclusion != visibleRuns[name] {
+				pendingChecks[name] = true
+			}
+			seenRuns[name] = true
 			wait.observedChecks[name] = true
 		}
+		for name, result := range commitStatuses {
+			if name == githubutil.ReviewCheckName {
+				continue
+			}
+			wait.observedChecks[name] = true
+			if !strings.EqualFold(result, "success") || !strings.EqualFold(result, statusContexts[name]) {
+				pendingChecks[name] = true
+			}
+		}
+		for name := range statusContexts {
+			if _, found := commitStatuses[name]; !found {
+				pendingChecks[name] = true
+			}
+		}
+		observed = slices.Sorted(maps.Keys(wait.observedChecks))
+		markMissing(observed)
 	}
-	// A rollup must account for checks already seen on this head, even if the
-	// latest response temporarily omits every result.
-	for _, name := range slices.Sorted(maps.Keys(wait.observedChecks)) {
-		if !visibleChecks[name] {
-			wait.pendingChecks = append(wait.pendingChecks, name)
+	wait.pendingChecks = slices.Sorted(maps.Keys(pendingChecks))
+	if len(pendingChecks) > 0 {
+		// Give the lightweight rollup a chance to refresh before escalating.
+		if rollupPending {
+			return nil, errDraftChecksPending
+		}
+		wait.incompleteRollups++
+		if wait.incompleteRollups < 2 || !state.IsDraft {
+			for _, name := range wait.requiredChecks {
+				if !visibleChecks[name] {
+					return nil, fmt.Errorf("%w: missing result for configured draft check %q", errDraftChecksPending, name)
+				}
+			}
+			return nil, errDraftChecksPending
 		}
 	}
-	if len(wait.pendingChecks) > 0 {
-		return nil, fmt.Errorf("%w: missing result for observed draft check %q", errDraftChecksPending, wait.pendingChecks[0])
+	// A green result with the right name can belong to an optional app.
+	// Verify required sources even when the lightweight rollup looks complete.
+	if len(pendingChecks) > 0 || len(wait.requiredChecks) > 0 {
+		pr := githubutil.CheckPullRequest{
+			ID: state.ID, Number: state.Number, HeadRefOID: receipt.Head,
+			BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
+		}
+		checks, err := githubutil.ReconcilePRChecks(ctx, readGH, targetRepo, pr, observed, githubutil.CheckCommitInventory)
+		if err != nil {
+			switch {
+			case errors.Is(err, githubutil.ErrReviewInterrupted):
+				return nil, errMergedBeforeDraftVerification
+			case errors.Is(err, githubutil.ErrReviewHeadChanged), IsTerminalCheckAuthError(err):
+				return nil, err
+			default:
+				return nil, fmt.Errorf("%w: %w", errDraftChecksPending, err)
+			}
+		}
+		statuses := githubutil.CheckStatuses(checks)
+		for _, name := range githubutil.CICheckNames(statuses) {
+			wait.observedChecks[name] = true
+		}
+		// Reconciliation read current branch policy. Keep those required
+		// contexts separate from checks actually reported on this head.
+		wait.requiredChecks = wait.requiredChecks[:0]
+		for _, check := range checks {
+			if check.IsRequired {
+				name := stringsx.FirstNonEmpty(check.Name, check.Context)
+				if name != githubutil.ReviewCheckName {
+					wait.requiredChecks = append(wait.requiredChecks, name)
+				}
+			}
+		}
+		slices.Sort(wait.requiredChecks)
+		wait.requiredChecks = slices.Compact(wait.requiredChecks)
+		state.StatusCheckRollup, err = json.Marshal(statuses)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	wait.checksPassed = true
@@ -358,6 +430,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		files[file.Path] = true
 	}
 	evidence.requiredChecks = append([]string{}, wait.requiredChecks...)
+	evidence.checkNames = slices.Sorted(maps.Keys(wait.observedChecks))
 	return &evidence, nil
 }
 

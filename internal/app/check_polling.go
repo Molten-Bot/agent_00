@@ -233,7 +233,7 @@ func (h Harness) pollResumedChecks(ctx context.Context, prURL string, observatio
 		}
 		if errors.Is(err, ErrChecksUnavailable) && timeout > 0 && incompleteRollupHead.HeadRefOID != "" &&
 			!time.Now().Before(reconcileAt) && resumeCtx.Err() == nil {
-			merged, err = h.reconcileResumedChecks(resumeCtx, prURL, incompleteRollupHead, seen.pending)
+			merged, err = h.reconcileResumedChecks(resumeCtx, prURL, incompleteRollupHead, seen.pending, observation)
 			if err != nil && errors.Is(context.Cause(resumeCtx), ErrChecksUnavailable) {
 				err = errors.Join(ErrChecksUnavailable, err)
 			}
@@ -436,6 +436,19 @@ func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope *
 	if err != nil {
 		return false, err
 	}
+	reported := githubutil.CICheckNames(githubutil.CheckStatuses(checks))
+	if index := slices.IndexFunc(scope.Names, func(name string) bool { return !slices.Contains(reported, name) }); index >= 0 {
+		checks, err = h.reconcileCurrentCheckRollup(ctx, repo, state, checks, scope.Names, githubutil.CheckCommitInventory)
+		if errors.Is(err, githubutil.ErrReviewInterrupted) {
+			return true, nil
+		}
+		if errors.Is(err, githubutil.ErrReviewHeadChanged) {
+			return false, ErrWatchedChecksHeadChanged
+		}
+		if err != nil {
+			return false, fmt.Errorf("%w: watched check %q is missing: %w", ErrChecksUnavailable, scope.Names[index], err)
+		}
+	}
 	visible := make(map[string]bool, len(checks))
 	var pending []string
 	var failed bool
@@ -496,7 +509,7 @@ func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope *
 
 // After the propagation wait, reconcile missing results with the paginated PR
 // rollup and current branch policy before deciding whether to retry.
-func (h Harness) reconcileResumedChecks(ctx context.Context, prURL string, expected prStateView, observedPending map[string]bool) (bool, error) {
+func (h Harness) reconcileResumedChecks(ctx context.Context, prURL string, expected prStateView, observedPending map[string]bool, observation *reviewCheckTiming) (bool, error) {
 	repo := repoWorkspace{PRURL: prURL, BaseBranch: expected.BaseRefName, Branch: expected.HeadRefName}
 	state, err := h.readCheckPRState(ctx, prStateViewCommand("", prURL, "id"))
 	if err != nil {
@@ -527,13 +540,27 @@ func (h Harness) reconcileResumedChecks(ctx context.Context, prURL string, expec
 		return false, err
 	}
 	missing, pending := resumedRollupPending(checks, required, observedPending)
-	if len(pending) > 0 || (len(missing) > 0 && bucket == "") {
-		return false, ErrChecksUnavailable
+	if len(missing) > 0 || len(pending) > 0 {
+		reconciled, err := h.reconcileCurrentCheckRollup(ctx, repo, state, checks, slices.Sorted(maps.Keys(observedPending)), githubutil.CheckCommitInventory)
+		switch {
+		case errors.Is(err, githubutil.ErrReviewInterrupted):
+			return true, nil
+		case IsTerminalCheckAuthError(err):
+			return false, err
+		case err != nil:
+			if len(pending) > 0 || bucket == "" || errors.Is(err, ErrChecksUnavailable) ||
+				errors.Is(err, githubutil.ErrReviewHeadChanged) || errors.Is(err, githubutil.ErrReviewBaseChanged) {
+				return false, fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+			}
+			workflow, _, _ := strings.Cut(summary, "\t")
+			slices.Sort(missing)
+			return false, fmt.Errorf("workflow dispatch %q completed, but required checks are missing on current head %s: %s: %w",
+				workflow, expected.HeadRefOID, strings.Join(slices.Compact(missing), ", "), err)
+		}
+		checks = reconciled
 	}
-	if len(missing) > 0 {
-		workflow, _, _ := strings.Cut(summary, "\t")
-		slices.Sort(missing)
-		return false, fmt.Errorf("workflow dispatch %q completed, but required checks are missing on current head %s: %s. Verify the workflow publishes these check names on the pull request head, then rerun CI and retry", workflow, expected.HeadRefOID, strings.Join(slices.Compact(missing), ", "))
+	if passed, _ := githubutil.CIStatus(githubutil.CheckStatuses(checks)); passed && bucket != "fail" {
+		*observation = reviewCheckTiming{head: expected.HeadRefOID, greenAt: checksGreenAt(checks), observedAt: h.Now()}
 	}
 	return false, nil
 }

@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=24">
+  <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -961,7 +961,7 @@
     const DASHBOARD_SHARE_IMAGE_URL = "https://app.molten.bot/logo.svg";
     const trackAnalyticsEvent = (...args) => window.trackAnalyticsEvent?.(...args);
     const COMPLETED_STATUSES = new Set(["completed", "no_changes", "merged", "error", "invalid", "duplicate", "stopped"]);
-    const TASK_PROGRESS_PREP_STAGES = new Set(["preflight", "auth", "workspace", "config", "submit", "task"]);
+    const TASK_PROGRESS_PREP_STAGES = new Set(["preflight", "auth", "workspace", "config"]);
     const TASK_PROGRESS_AGENT_STAGES = new Set(["codex", "claude", "agent"]);
     const LIBRARY_TASK_TYPE_ORDER = Object.freeze(["quality", "maintenance", "security", "review"]);
     const LIBRARY_TASK_TYPE_DEFS = Object.freeze({
@@ -1027,7 +1027,9 @@
     });
     const TASK_STATUS_ICON_NAMES = Object.freeze({
       completed: "circle-check",
+      merged: "git-merge",
       warning: "triangle-alert",
+      paused: "pause",
       stopped: "circle-stop",
       error: "circle-alert",
       pending: "clock-3",
@@ -1041,6 +1043,8 @@
       entry_library: "book-open",
       entry_json: "braces",
       entry_review: "git-pull-request",
+      wait: "clock-3",
+      pause: "pause",
       prepare: "wrench",
       clone: "git-branch-plus",
       branch: "git-branch",
@@ -1238,12 +1242,15 @@
         return "completed";
       }
       if (status === "merged") {
-        return "stopped";
+        return "merged";
       }
       if (status === "stopped") {
         return "stopped";
       }
-      if (status === "warning" || status === "duplicate" || status === "paused") {
+      if (status === "paused") {
+        return "paused";
+      }
+      if (status === "warning" || status === "duplicate") {
         return "warning";
       }
       if (status === "error" || status === "invalid") {
@@ -1387,20 +1394,24 @@
 
       const mergedPRURL = status === "merged" ? taskPullRequestURL(task) : "";
       const hasSeparateMergedPR = Boolean(mergedPRURL && mergedPRURL !== taskCardPullRequestURL(task));
-      const badge = document.createElement(hasSeparateMergedPR ? "a" : "span");
+      const blocker = task.issue_pr_recovery_blocker;
+      const hasStatusDetails = Boolean(blocker) || (status === "queued" && Boolean(task.issue_attempts?.length));
+      const badge = document.createElement(hasSeparateMergedPR ? "a" : hasStatusDetails ? "button" : "span");
       badge.className = `badge badge-icon ${statusClass(status)}`;
-      const label = hasSeparateMergedPR ? `Merged pull request: ${mergedPRURL}` : `Status: ${taskExecutionStateLabel(task) || taskStatusLabel(status)}.`;
+      const label = hasSeparateMergedPR ? `Merged pull request: ${mergedPRURL}` : `Status: ${taskProgressStatus(task).label}.`;
       if (hasSeparateMergedPR) {
         badge.href = mergedPRURL;
         badge.target = "_blank";
         badge.rel = "noopener noreferrer";
         badge.addEventListener("click", (event) => openExternalTaskLink(event, mergedPRURL));
+      } else if (!hasStatusDetails) {
+        badge.setAttribute("role", "img");
       }
 
       badge.title = label;
       badge.setAttribute("aria-label", label);
       badge.appendChild(createTaskStatusIcon(status));
-      return badge;
+      return hasStatusDetails ? renderTaskStatusDisclosure(badge, blocker ? `${label} ${blocker}` : label) : badge;
     }
 
     function taskAutoMergeStepEnabled(task) {
@@ -1483,7 +1494,7 @@
 
     function renderTaskCurrentStateBadge(task) {
       const status = taskDisplayStatus(task);
-      if (COMPLETED_STATUSES.has(normalizedTaskStatus(task?.status)) || !TASK_PROGRESS_VISIBLE) {
+      if ((task.issue_attempts?.length && !showIssueTaskProgress(task)) || isCompletedTask(task) || !TASK_PROGRESS_VISIBLE) {
         return renderTaskStatusBadge(task);
       }
 
@@ -1495,20 +1506,18 @@
         return renderTaskStatusBadge(task);
       }
 
-      const executionLabel = taskExecutionStateLabel(task);
-      const statusLabel = executionLabel || taskStatusLabel(status);
-      const badge = document.createElement("span");
+      const current = taskProgressStatus(task, step);
+      const badge = document.createElement("button");
       badge.className = `task-current-state badge-icon ${statusClass(status)}`;
       badge.classList.toggle("is-running", status === "running" || status === "active");
       badge.dataset.progressStep = String(step.id || "");
-      badge.title = `${step.label}: ${step.detail}`;
-      if (executionLabel) badge.title += ` · ${executionLabel}`;
-      badge.setAttribute("aria-label", `Current task stage: ${step.label}. Status: ${statusLabel}.`);
-      appendTaskStepIcon(badge, step, task, {
+      badge.title = `${step.label}: ${step.detail} · ${current.label}`;
+      badge.setAttribute("aria-label", badge.title);
+      appendTaskStepIcon(badge, current.icon ? { ...step, icon: current.icon } : step, task, {
         iconClass: "task-current-state-icon",
         glyphClass: "task-current-state-glyph",
       });
-      return badge;
+      return renderTaskStatusDisclosure(badge);
     }
 
     function currentAgentLabel() {
@@ -12167,6 +12176,9 @@
       }
 
       const stage = String(task?.stage || "").trim().toLowerCase();
+      if (!stage || stage === "task" || stage === "submit") {
+        return task.workflow_triggered ? "entry_workflow" : taskProgressEntryStepID(task);
+      }
       if (isReadOnlyReviewTask(task)) {
         if (taskAutoMergeStepEnabled(task) && signals.hasAutoMergeSeen) {
           return "auto_merge";
@@ -12320,34 +12332,132 @@
       return value;
     }
 
+    function taskProgressStatus(task, step) {
+      const status = normalizedTaskStatus(task.status);
+      const executionLabel = taskExecutionStateLabel(task);
+      if (status === "paused") {
+        return { icon: "pause", label: "Paused" };
+      }
+      if (taskIsWaitingForCodex(task)) {
+        return { icon: "wait", label: executionLabel };
+      }
+      if (status === "pending" && task.stage_status === "waiting_workspace") {
+        const queue = task.logs?.findLast(log => log.stream === "meta" &&
+          (parseTaskProgressField(log.text, "action") === "wait_for_workspace" ||
+            ["disk_space", "host_memory_pressure"].includes(parseTaskProgressField(log.text, "reason"))));
+        const reason = queue && parseTaskProgressField(queue.text, "reason");
+        const label = reason === "disk_space" ? "Waiting for workspace disk space" :
+          reason === "host_memory_pressure" ? "Waiting for available memory to resume workspace work" :
+          "Waiting to resume local workspace work";
+        return { icon: "wait", label };
+      }
+      if (["checks", "review_checks", "pr_verification"].includes(task.stage) && task.stage_status === "waiting" &&
+          (status === "running" || status === "pending")) {
+        const wait = task.logs?.findLast(log => {
+          if (log.stream !== "meta" || parseTaskProgressField(log.text, "stage") !== task.stage) return false;
+          return ["wait_for_github_checks", "wait_for_reviewed_head_evidence"].includes(parseTaskProgressField(log.text, "action"));
+        });
+        const pendingChecks = wait && parseTaskProgressField(wait.text, "pending_checks");
+        const head = wait && parseTaskProgressField(wait.text, "reviewed_head");
+        const refreshed = wait && parseTaskProgressField(wait.text, "last_github_refresh");
+        const verifyingDraft = task.stage === "pr_verification" && !pendingChecks;
+        const label = [
+          pendingChecks ? `Waiting for GitHub checks: ${pendingChecks}` :
+            verifyingDraft ? "Waiting for draft verification evidence" : "Waiting for GitHub checks",
+          head && `Reviewed head: ${head}`,
+          refreshed && `Last GitHub refresh: ${refreshed}`,
+          task.warning,
+        ].filter(Boolean).join(" · ");
+        return { icon: verifyingDraft ? "wait" : "github", label };
+      }
+      if (step?.id.startsWith("entry_") && !executionLabel && (status === "pending" || status === "queued")) {
+        return { icon: "wait", label: "Queued", queued: true };
+      }
+      if (step?.id.startsWith("entry_") && taskIsWaitingForGitHub(task)) {
+        return { icon: "github", label: executionLabel, queued: true };
+      }
+      return { label: task.issue_attempts?.length ? issueTaskStatusLabel(task) : executionLabel || taskStatusLabel(taskDisplayStatus(task)) };
+    }
+
+    function bindTaskStatusDetails(trigger, details, escapeTarget = trigger) {
+      trigger.type = "button";
+      trigger.addEventListener("click", (event) => event.stopPropagation());
+      details.addEventListener("click", (event) => event.stopPropagation());
+      if (typeof details.showPopover === "function") {
+        details.popover = "auto";
+        trigger.popoverTargetElement = details;
+      } else {
+        details.hidden = true;
+        trigger.setAttribute("aria-expanded", "false");
+        trigger.addEventListener("click", () => {
+          details.hidden = !details.hidden;
+          trigger.setAttribute("aria-expanded", String(!details.hidden));
+        });
+        escapeTarget.addEventListener("keydown", (event) => {
+          if (event.key !== "Escape" || details.hidden) return;
+          event.preventDefault();
+          details.hidden = true;
+          trigger.setAttribute("aria-expanded", "false");
+          trigger.focus({ preventScroll: true });
+        });
+      }
+    }
+
+    function renderTaskStatusDisclosure(badge, text = badge.title) {
+      badge.classList.add("task-status-trigger");
+      const details = document.createElement("span");
+      details.className = "task-progress-details";
+      details.textContent = text;
+      bindTaskStatusDetails(badge, details);
+      const disclosure = document.createDocumentFragment();
+      disclosure.append(badge, details);
+      return disclosure;
+    }
+
+    function showTaskStatusDetails(badge, details) {
+      if (typeof details.showPopover === "function") {
+        details.showPopover({ source: badge });
+      } else {
+        details.hidden = false;
+        badge.setAttribute("aria-expanded", "true");
+      }
+    }
+
+    function revealTaskProgressStep(progress, marker) {
+      const left = marker.offsetLeft;
+      const right = left + marker.offsetWidth + 8;
+      if (left < progress.scrollLeft) {
+        progress.scrollLeft = left;
+      } else if (right > progress.scrollLeft + progress.clientWidth) {
+        progress.scrollLeft = right - progress.clientWidth;
+      }
+    }
+
+    const taskProgressWidths = new WeakMap();
+    const taskProgressResizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver((entries) => {
+      for (const { target: progress } of entries) {
+        const width = progress.clientWidth;
+        const previousWidth = taskProgressWidths.get(progress);
+        taskProgressWidths.set(progress, width);
+        if (width && (width < previousWidth || !previousWidth)) {
+          revealTaskProgressStep(progress, progress.querySelector(".task-progress-step.current"));
+        }
+      }
+    }) : null;
+
     function renderTaskProgress(task) {
       if (!TASK_PROGRESS_VISIBLE || !task) {
         return null;
       }
 
-      const model = taskProgressModel(task);
-      const stepsModel = Array.isArray(model?.steps) ? model.steps : [];
-      if (stepsModel.length === 0) {
-        return null;
-      }
-      const index = Number.isFinite(model?.index) ? model.index : 0;
+      const { steps: stepsModel, index } = taskProgressModel(task);
+      if (!stepsModel.length) return null;
       const progress = document.createElement("div");
       progress.className = "task-progress";
       progress.dataset.currentStepId = stepsModel[index]?.id || "";
-      const taskStatus = normalizedTaskStatus(task?.status);
+      const taskStatus = normalizedTaskStatus(task.status);
       progress.classList.toggle("is-running", taskStatus === "running" || taskStatus === "active");
-
-      const waitingForCodex = taskIsWaitingForCodex(task);
-      const waitingForWorkspace = taskStatus === "pending" && task.stage_status === "waiting_workspace" && !waitingForCodex;
-      const waitingStage = ["checks", "review_checks", "pr_verification"].includes(task.stage);
-      const waitingForGitHub = !waitingForCodex && waitingStage && task.stage_status === "waiting" &&
-        (taskStatus === "running" || taskStatus === "pending");
-      const wait = waitingForGitHub && task.logs?.findLast(log => {
-        if (log.stream !== "meta" || parseTaskProgressField(log.text, "stage") !== task.stage) return false;
-        return ["wait_for_github_checks", "wait_for_reviewed_head_evidence"].includes(parseTaskProgressField(log.text, "action"));
-      });
-      const pendingChecks = wait && parseTaskProgressField(wait.text, "pending_checks");
-      const showGitHubIcon = waitingForGitHub && (task.stage !== "pr_verification" || Boolean(pendingChecks));
+      const current = taskProgressStatus(task, stepsModel[index]);
 
       const track = document.createElement("div");
       track.className = "task-progress-track";
@@ -12366,19 +12476,29 @@
 
       const steps = document.createElement("div");
       steps.className = "task-progress-steps";
+      const details = document.createElement("div");
+      details.className = "task-progress-details";
       for (let i = 0; i < stepsModel.length; i += 1) {
         const step = stepsModel[i];
         const isIssueStep = step.id === "entry_github_issue";
         const isGitHubStep = String(step?.icon || "").trim().toLowerCase() === "github";
         const githubHref = isIssueStep ? taskIssueURL(task) : isGitHubStep ? taskGitHubLinkURL(task) : "";
-        const marker = document.createElement(githubHref ? "a" : "span");
+        const isCurrent = i === index;
+        const marker = document.createElement(isCurrent ? "button" : githubHref ? "a" : "span");
         marker.className = "task-progress-step";
         if (githubHref) {
-          marker.href = githubHref;
-          marker.target = "_blank";
-          marker.rel = "noopener noreferrer";
-          if (isIssueStep) marker.setAttribute("aria-label", "Open issue on GitHub.");
-          marker.addEventListener("click", (event) => {
+          const link = isCurrent ? document.createElement("a") : marker;
+          link.href = githubHref;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          const linkLabel = isIssueStep ? "Open issue on GitHub." : "Open on GitHub";
+          if (isCurrent) {
+            link.textContent = linkLabel;
+            details.appendChild(link);
+          } else if (isIssueStep) {
+            link.setAttribute("aria-label", linkLabel);
+          }
+          link.addEventListener("click", (event) => {
             openExternalTaskLink(event, githubHref, () => {
               trackAnalyticsEvent("task_github_step_opened", {
                 progress_step: step.id,
@@ -12388,19 +12508,16 @@
         }
 
         let stateText = "upcoming";
-        if (i < index || step.done) {
+        if (isCurrent) {
+          marker.classList.add("current");
+          marker.classList.toggle("is-queued", Boolean(current.queued));
+          stateText = "current";
+        } else if (i < index || step.done) {
           marker.classList.add("done");
           stateText = "done";
-        } else if (i === index) {
-          marker.classList.add("current");
-          stateText = "current";
         }
 
-        if (i === index && showGitHubIcon) {
-          appendTaskStepIcon(marker, { ...step, icon: "github", label: "GitHub checks" }, task);
-        } else {
-          appendTaskStepIcon(marker, step, task);
-        }
+        appendTaskStepIcon(marker, isCurrent && current.icon ? { ...step, icon: current.icon } : step, task);
         if (step.pass) {
           const pass = document.createElement("span");
           pass.className = "task-progress-step-pass";
@@ -12410,39 +12527,18 @@
         }
 
         marker.title = `${step.label}: ${stateText}. ${step.detail}`;
+        if (isCurrent) {
+          marker.title += ` · ${current.label}`;
+          marker.setAttribute("aria-current", "step");
+          marker.setAttribute("aria-label", marker.title);
+          details.prepend(document.createTextNode(marker.title));
+          bindTaskStatusDetails(marker, details, progress);
+        }
         steps.appendChild(marker);
       }
 
       track.append(line, steps);
-      progress.append(track);
-      const executionLabel = waitingForCodex ? "" : taskExecutionStateLabel(task);
-      if (executionLabel || waitingForWorkspace || waitingForGitHub) {
-        const detail = document.createElement("div");
-        detail.className = "task-progress-status";
-        detail.classList.toggle("task-progress-wait", waitingForWorkspace || waitingForGitHub || taskStatus === "pending");
-        if (waitingForWorkspace) {
-          const queue = task.logs?.findLast(log => log.stream === "meta" &&
-            (parseTaskProgressField(log.text, "action") === "wait_for_workspace" ||
-              ["disk_space", "host_memory_pressure"].includes(parseTaskProgressField(log.text, "reason"))));
-          const reason = queue && parseTaskProgressField(queue.text, "reason");
-          detail.textContent = reason === "disk_space" ? "Waiting for workspace disk space" :
-            reason === "host_memory_pressure" ? "Waiting for available memory to resume workspace work" :
-            "Waiting to resume local workspace work";
-        } else if (waitingForGitHub) {
-          const head = wait && parseTaskProgressField(wait.text, "reviewed_head");
-          const refreshed = wait && parseTaskProgressField(wait.text, "last_github_refresh");
-          detail.textContent = [
-            pendingChecks ? `Waiting for GitHub checks: ${pendingChecks}` :
-              task.stage === "pr_verification" ? "Waiting for draft verification evidence" :
-              "Waiting for GitHub checks",
-            head && `Reviewed head: ${head}`,
-            refreshed && `Last GitHub refresh: ${refreshed}`,
-          ].filter(Boolean).join(" · ");
-        } else {
-          detail.textContent = executionLabel;
-        }
-        progress.append(detail);
-      }
+      progress.append(track, details);
       return progress;
     }
 
@@ -12457,58 +12553,56 @@
       clearTaskResult(node);
 
       if (!task) return;
-      if (task.issue_attempts?.length) {
+      if (task.issue_attempts?.length || !isCompletedTask(task)) {
         node.className = `task-result show ${statusClass(taskDisplayStatus(task))}`;
-        node.appendChild(renderIssueTaskCurrent(task, true));
+        const icon = renderTaskCurrentStateBadge(task);
+        if (icon) node.appendChild(icon);
+        replaceLucideIcons(node);
         return;
       }
 
       const status = normalizedTaskStatus(task.status);
-      const checksWaiting = status === "pending" && task.stage === "checks" && task.stage_status === "waiting";
-      if (!checksWaiting && status !== "completed" && status !== "no_changes" && status !== "merged" && status !== "error" && status !== "invalid" && status !== "duplicate" && status !== "stopped") {
-        return;
-      }
-
       const displayStatus = taskDisplayStatus(task);
       node.className = `task-result show ${statusClass(displayStatus)}`;
-
-      const title = document.createElement("span");
-      title.className = "task-result-title";
-      node.appendChild(title);
-
-      const detail = document.createElement("span");
-      detail.className = "task-result-detail";
       const prURL = taskPullRequestURL(task);
+      let title;
+      let detail;
+      let iconStatus = displayStatus;
 
-      if (checksWaiting) {
-        title.textContent = "Waiting for GitHub checks";
-        detail.textContent = task.warning;
-      } else if (displayStatus === "warning") {
-        title.textContent = "Review Warning";
-        detail.textContent = String(task.warning || "").trim() || "Pull request needs human review.";
+      if (displayStatus === "warning") {
+        title = "Review Warning";
+        detail = String(task.warning || "").trim() || "Pull request needs human review.";
       } else if (task.review_gate) {
-        title.textContent = "Merge Gate";
-        detail.textContent = task.review_gate;
+        title = "Merge Gate";
+        detail = task.review_gate;
+        iconStatus = "warning";
       } else if (status === "completed") {
-        title.textContent = "Task Success";
-        detail.textContent = prURL ? "Pull request ready." : "Completed.";
+        title = "Task Success";
+        detail = prURL ? "Pull request ready." : "Completed.";
       } else if (status === "no_changes") {
-        title.textContent = "Task Complete";
-        detail.textContent = "No code changes were detected.";
+        title = "Task Complete";
+        detail = "No code changes were detected.";
       } else if (status === "merged") {
-        title.textContent = "PR Merged";
-        detail.textContent = prURL ? "Pull request merged." : "Done.";
+        title = "PR Merged";
+        detail = prURL ? "Pull request merged." : "Done.";
       } else if (status === "stopped") {
-        title.textContent = "Task Stopped";
-        detail.textContent = task.error ? task.error : "Task was stopped by operator.";
+        title = "Task Stopped";
+        detail = task.error || "Task was stopped by operator.";
       } else if (status === "duplicate") {
-        title.textContent = "Duplicate Ignored";
-        detail.textContent = task.error ? task.error : "An equivalent prompt/repo/branch submission was ignored.";
+        title = "Duplicate Ignored";
+        detail = task.error || "An equivalent prompt/repo/branch submission was ignored.";
       } else {
-        title.textContent = "Task Failed";
-        detail.textContent = task.error ? task.error : "See logs for failure details.";
+        title = "Task Failed";
+        detail = task.error || "See logs for failure details.";
       }
-      node.appendChild(detail);
+
+      const badge = document.createElement("button");
+      badge.className = `badge badge-icon ${statusClass(iconStatus)}`;
+      badge.title = `${title} · ${detail}`;
+      badge.setAttribute("aria-label", badge.title);
+      badge.appendChild(createTaskStatusIcon(iconStatus));
+      node.appendChild(renderTaskStatusDisclosure(badge));
+      replaceLucideIcons(node);
 
       const reviewURL = String(task.review_url || "");
       if (/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+#pullrequestreview-\d+$/.test(reviewURL)) {
@@ -12775,12 +12869,22 @@
       return normalizedTaskStatus(task?.status) === "pending" && task.execution_state === "waiting_for_codex_session";
     }
 
+    function taskIsWaitingForGitHub(task) {
+      return normalizedTaskStatus(task?.status) === "pending" && task.execution_state === "waiting_for_github";
+    }
+
+    function showIssueTaskProgress(task) {
+      const status = normalizedTaskStatus(task.status);
+      return ["running", "active", "pending"].includes(status) ||
+        (status === "queued" && ["queued", "reserving"].includes(task.issue_state));
+    }
+
     function taskExecutionStateLabel(task) {
       const status = normalizedTaskStatus(task?.status);
       if (taskIsWaitingForCodex(task)) {
         return "Waiting for Codex Session";
       }
-      if (status === "pending" && task.execution_state === "waiting_for_github") {
+      if (taskIsWaitingForGitHub(task)) {
         return "Waiting for GitHub";
       }
       if (status === "running" && task.execution_state === "running_agent") {
@@ -12898,27 +13002,6 @@
       };
       details.addEventListener("toggle", load);
       return details;
-    }
-
-    function renderIssueTaskCurrent(task, showStatus) {
-      if (!showStatus && !task.issue_pr_recovery_blocker) return null;
-      const current = document.createElement("div");
-      current.className = "task-issue-current";
-      current.addEventListener("click", (event) => event.stopPropagation());
-
-      if (showStatus) {
-        const status = document.createElement("div");
-        status.className = "task-issue-status";
-        status.textContent = issueTaskStatusLabel(task);
-        current.appendChild(status);
-      }
-      if (task.issue_pr_recovery_blocker) {
-        const blocker = document.createElement("div");
-        blocker.className = "task-issue-blocker";
-        blocker.textContent = task.issue_pr_recovery_blocker;
-        current.appendChild(blocker);
-      }
-      return current;
     }
 
     function renderIssueTaskHistory(task) {
@@ -13088,17 +13171,33 @@
       const previousTaskRects = shouldAnimateReflow ? captureTaskRects(listNode) : new Map();
       const scrollAnchor = captureTaskScrollAnchor(listNode);
       const previousProgressByTask = new Map();
+      const nativeTaskPopover = typeof HTMLElement.prototype.showPopover === "function";
+      const openStatusSelector = nativeTaskPopover ? ".task-progress-details:popover-open" : ".task-progress-details:not([hidden])";
+      const activeElement = document.activeElement;
+      const focusedBadgeID = activeElement?.matches(".task-status-trigger") &&
+        activeElement.closest(".task")?.dataset.requestId;
+      const openBadgeIDs = new Set(Array.from(
+        listNode.querySelectorAll(`.task-status-trigger + ${openStatusSelector}`),
+        (details) => details.closest(".task").dataset.requestId,
+      ));
+      const focusedProgress = activeElement?.matches(".task-progress-step.current, .task-progress-details a")
+        ? activeElement.closest(".task-progress")
+        : null;
       for (const progress of listNode.querySelectorAll(".task[data-request-id] .task-progress")) {
+        taskProgressResizeObserver?.unobserve(progress);
         previousProgressByTask.set(progress.closest(".task").dataset.requestId, {
           stepID: progress.dataset.currentStepId,
           scrollLeft: progress.scrollLeft,
+          width: taskProgressWidths.get(progress),
+          focused: focusedProgress === progress,
+          focusedLink: focusedProgress === progress && activeElement.matches("a"),
+          detailsOpen: Boolean(progress.querySelector(openStatusSelector)),
         });
       }
       listNode.dataset.renderSig = renderSig;
       listNode.dataset.taskOrderSig = nextOrderSig;
       listNode.dataset.pendingRenderSig = "";
-      const nativeRuntimePopover = typeof HTMLElement.prototype.showPopover === "function";
-      const openSelector = nativeRuntimePopover ? ".task-runtime-details:popover-open" : ".task-runtime-details:not([hidden])";
+      const openSelector = nativeTaskPopover ? ".task-runtime-details:popover-open" : ".task-runtime-details:not([hidden])";
       const openRuntimeID = listNode.querySelector(openSelector)?.closest(".task")?.dataset.requestId;
       const focusedRuntimeID = listNode.contains(document.activeElement) &&
         document.activeElement.matches(".task-runtime-complexity button") &&
@@ -13266,14 +13365,7 @@
         }
         const issueTask = Boolean(task.issue_attempts?.length);
         const showIssueRetry = issueTask && !promptOnly && canRerunTask(task) && normalizedTaskStatus(task.status) !== "merged";
-        const taskStatus = normalizedTaskStatus(task.status);
-        const showIssueProgress = issueTask && !collapsed && !promptOnly &&
-          (["running", "running_agent", "waiting_for_codex_session", "waiting_for_github", "polling_github"].includes(task.issue_state) ||
-            (task.issue_state === "queued" && task.stage && task.stage !== "task")) &&
-          (taskStatus === "running" || taskStatus === "pending");
-        const progress = !collapsed && !promptOnly && (!issueTask || showIssueProgress) ? renderTaskProgress(task) : null;
-        const inlineStatus = !collapsed && !promptOnly && taskIsWaitingForCodex(task) ? taskExecutionStateLabel(task) : "";
-        const issueCurrent = issueTask ? renderIssueTaskCurrent(task, !progress && !inlineStatus) : null;
+        const progress = !collapsed && !promptOnly && (!issueTask || showIssueTaskProgress(task)) ? renderTaskProgress(task) : null;
         if (requestID) {
           node.dataset.requestId = requestID;
         }
@@ -13296,7 +13388,7 @@
           id.title = name;
         }
 
-        const badge = issueTask ? null : renderTaskStatusBadge(task);
+        const badge = !progress || isCompletedTask(task) ? renderTaskStatusBadge(task) : null;
 
         const topActions = document.createElement("div");
         topActions.className = "task-top-actions";
@@ -13357,7 +13449,6 @@
           const body = document.createElement("div");
           body.className = "task-body";
           body.appendChild(top);
-          if (issueCurrent) body.appendChild(issueCurrent);
           if (timing) body.appendChild(timing);
           if (compactState) {
             node.classList.add("task-compact-state-left");
@@ -13521,12 +13612,11 @@
           if (previewLink) repos.appendChild(previewLink);
           const branch = document.createElement("div");
           branch.textContent = formatTaskBranch(task);
-          const update = document.createElement(inlineStatus ? "span" : "div");
+          const update = document.createElement("div");
           update.className = "task-timing-summary";
           update.dataset.requestId = requestID;
           applyTaskTimingSummary(update, task);
-          meta.append(repos, branch);
-          if (!inlineStatus) meta.appendChild(update);
+          meta.append(repos, branch, update);
           if (task.review_policy) {
             const policy = document.createElement("div");
             const { name, fix_passes, complexity } = task.review_policy;
@@ -13552,7 +13642,7 @@
             const details = document.createElement("span");
             details.className = "task-runtime-details";
             details.textContent = text;
-            if (nativeRuntimePopover) {
+            if (nativeTaskPopover) {
               details.popover = "auto";
               trigger.popoverTargetElement = details;
               details.addEventListener("beforetoggle", (event) => {
@@ -13570,26 +13660,16 @@
             }
             trigger.addEventListener("focus", () => {
               if (!trigger.matches(":focus-visible")) return;
-              if (nativeRuntimePopover) details.showPopover({ source: trigger });
+              if (nativeTaskPopover) details.showPopover({ source: trigger });
               else details.hidden = false;
             });
             trigger.addEventListener("blur", () => {
-              if (nativeRuntimePopover) details.hidePopover();
+              if (nativeTaskPopover) details.hidePopover();
               else details.hidden = true;
             });
             runtime.addEventListener("click", (event) => event.stopPropagation());
             runtime.append(trigger, details);
             meta.appendChild(runtime);
-          }
-
-          if (inlineStatus) {
-            const timingStatus = document.createElement("div");
-            timingStatus.className = "task-timing-status";
-            const status = document.createElement("span");
-            status.className = "task-inline-status";
-            status.textContent = `| ${inlineStatus}`;
-            timingStatus.append(update, " ", status);
-            meta.appendChild(timingStatus);
           }
 
           footer.append(meta, topActions);
@@ -13599,7 +13679,7 @@
         }
 
         node.classList.toggle("task-has-side-actions", showTaskSideActions);
-        if (collapsed && !issueTask) {
+        if (collapsed) {
           const compactState = renderTaskCurrentStateBadge(task);
           if (compactState) {
             node.classList.add("task-compact-state-left");
@@ -13609,7 +13689,6 @@
           node.classList.add("task-history-status-left");
           node.appendChild(badge);
         }
-        if (issueCurrent) body.appendChild(issueCurrent);
         if (timing) body.appendChild(timing);
         node.appendChild(body);
         if (showTaskSideActions) {
@@ -13640,13 +13719,30 @@
       animateTaskReflow(listNode, previousTaskRects);
       for (const progress of listNode.querySelectorAll(".task-progress")) {
         const previous = previousProgressByTask.get(progress.closest(".task").dataset.requestId);
-        if (previous?.stepID === progress.dataset.currentStepId) {
+        const marker = progress.querySelector(".task-progress-step.current");
+        const width = progress.clientWidth;
+        const sameStep = previous?.stepID === progress.dataset.currentStepId;
+        let focusTarget = marker;
+        if (sameStep) {
           progress.scrollLeft = previous.scrollLeft;
-        } else if (progress.classList.contains("is-running")) {
-          const marker = progress.querySelector(".task-progress-step.current");
-          if (marker) {
-            progress.scrollLeft = Math.max(0, marker.offsetLeft + marker.offsetWidth + 8 - progress.clientWidth);
+          if (previous.detailsOpen) {
+            const details = progress.querySelector(".task-progress-details");
+            showTaskStatusDetails(marker, details);
+            if (previous.focusedLink) focusTarget = details.querySelector("a") || marker;
           }
+        }
+        if (marker && (!sameStep || width < previous.width)) {
+          revealTaskProgressStep(progress, marker);
+        }
+        taskProgressWidths.set(progress, width);
+        taskProgressResizeObserver?.observe(progress);
+        if (previous?.focused) focusTarget?.focus({ preventScroll: true });
+      }
+      if (focusedBadgeID || openBadgeIDs.size) {
+        for (const badge of listNode.querySelectorAll(".task-status-trigger")) {
+          const id = badge.closest(".task").dataset.requestId;
+          if (id === focusedBadgeID) badge.focus({ preventScroll: true });
+          if (openBadgeIDs.has(id)) showTaskStatusDetails(badge, badge.nextElementSibling);
         }
       }
       applyTaskIconActivityClasses(listNode, tasks);
@@ -13657,7 +13753,7 @@
           const button = runtime.querySelector("button");
           const details = runtime.querySelector(".task-runtime-details");
           if (id === focusedRuntimeID) button.focus({ preventScroll: true });
-          if (nativeRuntimePopover) {
+          if (nativeTaskPopover) {
             if (id === openRuntimeID) details.showPopover({ source: button });
             else if (id === focusedRuntimeID) details.hidePopover();
           } else {
@@ -14170,6 +14266,8 @@
         selected.execution_state,
         selected.issue_pr_recovery_blocker,
         issueTask,
+        taskCurrentStateSignature(selected),
+        taskProgressStatus(selected).label,
         logs.length,
         lastLog?.time || "",
         lastLog?.stream || "",
@@ -14187,8 +14285,19 @@
       terminalNode.dataset.renderSig = renderSig;
       terminalNode.dataset.pendingRenderSig = "";
 
-      headLabelNode.textContent = issueTask ? selectedLabel : `${selectedLabel} | ${selected.status || "pending"} | ${selected.stage || "-"}`;
+      const previousBadge = resultNode.dataset.requestId === selected.request_id
+        ? resultNode.querySelector(".task-status-trigger")
+        : null;
+      const restoreFocus = previousBadge === document.activeElement;
+      const restoreDetails = previousBadge?.nextElementSibling.matches(
+        typeof HTMLElement.prototype.showPopover === "function" ? ":popover-open" : ":not([hidden])",
+      );
+      headLabelNode.textContent = selectedLabel;
       renderTaskResult(selected, resultNode);
+      resultNode.dataset.requestId = selected.request_id;
+      const badge = resultNode.querySelector(".task-status-trigger");
+      if (restoreFocus) badge?.focus({ preventScroll: true });
+      if (restoreDetails && badge) showTaskStatusDetails(badge, badge.nextElementSibling);
       const wasPinnedToBottom = terminalNode.scrollTop + terminalNode.clientHeight >= terminalNode.scrollHeight - 24;
       if (!renderXtermTaskLogs(logs, terminalNode)) {
         renderPlainTaskLogs(logs, terminalNode, wasPinnedToBottom);
@@ -15242,8 +15351,9 @@
         }
       }
       if (event.key === "Escape" && !event.defaultPrevented && (state.taskFullscreenOpen || state.workflowFullscreenTrigger)) {
-        // Let the browser dismiss the runtime popover before closing fullscreen.
-        if (typeof HTMLElement.prototype.showPopover === "function" && document.querySelector(".task-runtime-details:popover-open")) return;
+        // Let the browser dismiss task details before closing fullscreen.
+        if (typeof HTMLElement.prototype.showPopover === "function" &&
+            document.querySelector(".task-runtime-details:popover-open, .task-progress-details:popover-open")) return;
         event.preventDefault();
         closeFullscreen("escape_key");
         return;

@@ -1954,8 +1954,7 @@ select.prompt-control {
 
 .prompt-hint,
 .submit-status,
-.placeholder,
-.task-result-detail {
+.placeholder {
   color: var(--muted);
 }
 
@@ -2702,18 +2701,6 @@ select.prompt-control {
   display: block;
 }
 
-.task-issue-current {
-  margin-top: 6px;
-  color: var(--text-soft);
-  font-size: 0.78rem;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 12px;
-}
-
 .task-issue-action {
   border: 0;
   padding: 0;
@@ -2722,20 +2709,6 @@ select.prompt-control {
   font: inherit;
   cursor: pointer;
   text-decoration: underline;
-}
-
-.task-issue-status {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.task-issue-blocker {
-  flex-basis: 100%;
-}
-
-.task-merged .task-issue-status,
-.task-result.merged .task-issue-status {
-  color: color-mix(in srgb, var(--good) 55%, var(--text));
 }
 
 .task.task-merged {
@@ -3170,6 +3143,15 @@ select.prompt-control {
 .task-progress-step > * {
   position: relative;
   z-index: 1;
+}
+
+.task-status-trigger {
+  cursor: pointer;
+}
+
+.task-status-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .task-status-glyph {
@@ -4660,18 +4642,6 @@ select.prompt-control {
   white-space: nowrap;
 }
 
-.task-meta > .task-timing-status {
-  display: flex;
-  align-items: flex-end;
-  column-gap: 4px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.task-inline-status {
-  white-space: nowrap;
-}
-
 .task-runtime-complexity button {
   display: grid;
   place-items: center;
@@ -4696,7 +4666,8 @@ select.prompt-control {
   height: 16px;
 }
 
-.task-runtime-details {
+.task-runtime-details,
+.task-progress-details {
   max-width: min(24rem, calc(100vw - 24px));
   padding: 7px 9px;
   border: 1px solid var(--border);
@@ -4710,7 +4681,8 @@ select.prompt-control {
 }
 
 @supports (position-area: block-start) {
-  .task-runtime-details {
+  .task-runtime-details,
+  .task-progress-details {
     position-area: block-start span-inline-end;
     position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline;
     justify-self: start;
@@ -4792,22 +4764,16 @@ select.prompt-control {
 }
 
 .task-progress-track {
+  --task-progress-step-size: 24px;
   position: relative;
   width: max-content;
   min-width: 100%;
   height: 42px;
 }
 
-.task-progress-status {
-  color: var(--meta);
-  font-size: 0.8rem;
-  overflow-wrap: anywhere;
-}
-
 .task-progress-line {
   position: absolute;
-  left: 26px;
-  right: 26px;
+  inset-inline: calc(var(--task-progress-step-size) / 2);
   top: 50%;
   height: 3px;
   transform: translateY(-50%);
@@ -4837,8 +4803,8 @@ select.prompt-control {
 }
 
 .task-progress-step {
-  width: 24px;
-  height: 24px;
+  width: var(--task-progress-step-size);
+  height: var(--task-progress-step-size);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4853,6 +4819,28 @@ select.prompt-control {
 
 a.task-progress-step {
   text-decoration: none;
+}
+
+button.task-progress-step {
+  padding: 0;
+  cursor: pointer;
+}
+
+button.task-progress-step:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.task-progress-details a {
+  display: block;
+  margin-top: 4px;
+}
+
+.task-progress-details:not([popover]) {
+  position: sticky;
+  left: 0;
+  width: fit-content;
+  max-width: 100%;
 }
 
 .task-progress-step.has-icon {
@@ -4939,6 +4927,10 @@ html.pink .task-progress-step.current.has-icon {
   background: var(--running);
   border-color: rgba(255, 255, 255, 0.24);
   box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.24);
+}
+
+.task-progress-step.current.is-queued {
+  border-style: dashed;
 }
 
 .task-progress-step.current .task-progress-step-icon {
@@ -5087,17 +5079,6 @@ html.pink .task-progress-step.current .task-progress-step-icon.is-agent-logo {
 .task-result.invalid {
   color: var(--surface-danger);
   background: rgba(239, 68, 68, 0.1);
-}
-
-.task-result-title {
-  font-size: 0.7rem;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-
-.task-result.completed .task-result-detail {
-  color: var(--surface-success);
 }
 
 .task-result-link {
