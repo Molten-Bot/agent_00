@@ -116,6 +116,12 @@ func TestFilterVerifiedExactFileFindings(t *testing.T) {
 		{"other property", "docs/work.txt", "Remove the executable bit", 1, false, false},
 		{"literal mentioned in unrelated finding", "docs/work.txt", "Exclude VERIFIED from the generated index", 1, false, false},
 		{"different line", "docs/work.txt", "Restore PENDING", 2, false, false},
+		{"different whole-file literal", "docs/work.txt", "The file must contain RELEASED.", 1, false, true},
+		{"different whole-file literal without a line", "docs/work.txt", "The content must contain `RELEASED`.", 0, false, true},
+		{"different quoted whole-file value", "docs/work.txt", "The file must remain `RELEASED`.", 1, false, true},
+		{"substring of verified file", "docs/work.txt", "The file must contain `VER`.", 1, false, false},
+		{"whole-file requirement on another path", "docs/other.txt", "The file must contain RELEASED.", 1, false, false},
+		{"file permission requirement", "docs/work.txt", "The file must remain executable.", 1, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			finding := reviewFinding{Path: tc.path, Line: tc.line, Title: tc.title, ExactFileContentMismatch: tc.mismatch}
@@ -162,6 +168,7 @@ func TestRedactJSONUnicodeEscapedExactFileReview(t *testing.T) {
 		`\u0056\u00c9\uD83D\udd12\u000a`,
 		`V\u00C9🔒\n`,
 		`\u0056É\uD83D\uDD12`,
+		`\u0056É\U0001F512\n`,
 	} {
 		outcome := reviewOutcome{
 			Status: "findings", Summary: "Checked " + encoded + unrelated,
@@ -179,10 +186,11 @@ func TestRedactGoEscapedExactFileReview(t *testing.T) {
 	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VERIFIED\n"}}
 	redact := exactFileReviewRedactor(verified, nil, nil)
 	const finding = "Remove the executable bit"
-	const unrelated = ` (keep \x5a, \132, \400 and \xZZ)`
+	const unrelated = ` (keep \x5a, \132, \400, \xZZ, \U0000005A and \U00110000)`
 	for _, encoded := range []string{
 		`\x56ERIFIED\n`, `VER\x49FIED`, `\x56ERIFI\x45D\x0a`,
 		`\126ERIFIED\n`, `VER\111FIED`, `\126ERIFI\x45D\012`,
+		`\U00000056ERIFIED\n`, `VER\U00000049FIED`, `\U00000056ERIFI\x45D\012`,
 	} {
 		outcome := reviewOutcome{
 			Status: "findings", Summary: `Checked "` + encoded + `"` + unrelated,
