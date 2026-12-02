@@ -586,7 +586,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		(invalidRetry && record.Outcome == localruntime.IssueChecksPending && !cleanupPending)) {
 		return errors.Join(linkedPRErr, s.publishIssueCheckFailure(record))
 	}
-	if record.State == localruntime.IssueChecksPending && record.Control == "" && strings.TrimSpace(record.Run.Prompt) == "" {
+	missingRetryPrompt := record.Control == "" && strings.TrimSpace(record.Run.Prompt) == ""
+	if missingRetryPrompt && (record.State == localruntime.IssueChecksPending ||
+		(record.State == "retry_wait" && !cleanupPending)) {
 		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
 	}
 	if linkedPRErr != nil && !cleanupPending {
@@ -729,8 +731,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 
 	cooling := now.Before(record.NextAttemptAt)
-	if cooling && record.Control == "" && record.State == "retry_wait" &&
-		strings.TrimSpace(record.Run.Prompt) == "" {
+	if cooling && record.State == "retry_wait" && missingRetryPrompt {
 		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
 	}
 	// Failed admission can leave a label to clean up while dispatch cools down.

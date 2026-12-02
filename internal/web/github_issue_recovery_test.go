@@ -3678,6 +3678,7 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 		{name: "closed issue awaiting checks", state: "closed", checks: true, want: errIssueRetryClosed},
 		{name: "missing prompt while awaiting checks", state: "open", blankPrompt: true, checks: true, want: errIssueRetryMissingPrompt},
 		{name: "missing prompt when linked PR lookup times out", state: "open", blankPrompt: true, checks: true, prTimeout: true, want: errIssueRetryMissingPrompt},
+		{name: "missing prompt when retry wait PR lookup times out", state: "open", blankPrompt: true, prTimeout: true, want: errIssueRetryMissingPrompt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := recoveryServer(t)
@@ -3700,6 +3701,16 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 			} else {
 				reconcileOrAdmitTestIssue(ctx, s)
 				record = completeRecoveryRecord(t, s, "error", 1)
+				if tc.prTimeout {
+					if err := s.ReconcileIssueWork(ctx); err != nil {
+						t.Fatal(err)
+					}
+					record = latestRecoveryRecord(t, s)
+					if record.State != "retry_wait" || record.UnlockPending || record.LabelAdded {
+						t.Fatal("expected retry wait after label cleanup")
+					}
+					record.PRURL = "https://github.com/acme/repo/pull/42"
+				}
 				record.State = "retry_wait"
 			}
 			f.issue.State = tc.state
