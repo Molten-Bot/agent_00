@@ -1866,7 +1866,8 @@ func (s Server) unlockIssue(ctx context.Context, record *localruntime.IssueClaim
 	if err != nil {
 		return err
 	}
-	if record.State == "retry_wait" && record.Control == "" && strings.EqualFold(fresh.State, "closed") {
+	failedWorker := record.State == "verifying" && record.Outcome != "" && !record.Fulfilled() && !record.PRMerged()
+	if (record.State == "retry_wait" || failedWorker) && record.Control == "" && strings.EqualFold(fresh.State, "closed") {
 		// Persist the dispatch block before attempting label cleanup, which has
 		// its own retry deadline and can fail independently.
 		if err := s.deferIssueRecord(*record, errIssueRetryClosed); err != nil {

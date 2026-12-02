@@ -259,6 +259,7 @@ type observation struct {
 	Generation  uint64 `json:"generation"`
 }
 type State struct {
+	RetryParents map[string]string         `json:"retryParents,omitempty"`
 	Schedules    map[string]ScheduleCursor `json:"schedules,omitempty"`
 	RetryStarts  map[string]time.Time      `json:"retryStarts,omitempty"`
 	Version      int                       `json:"version"`
@@ -447,6 +448,12 @@ func (e *Engine) save(s State) error {
 				s.RetryStarts = make(map[string]time.Time)
 			}
 			s.RetryStarts[run.ID] = *run.StartedAt
+			if run.Item.Kind == "issue" && run.RetryOf != "" {
+				if s.RetryParents == nil {
+					s.RetryParents = make(map[string]string)
+				}
+				s.RetryParents[run.ID] = run.RetryOf
+			}
 		}
 	}
 	s.Runs = active
@@ -1815,12 +1822,12 @@ func (s *State) retireIssueRetryFailures(merged Run) {
 	}
 	retryAncestors := map[string]bool{}
 	for id := merged.RetryOf; id != "" && !retryAncestors[id]; {
-		prior := s.run(id)
-		if prior == nil {
-			break
-		}
 		retryAncestors[id] = true
-		id = prior.RetryOf
+		if prior := s.run(id); prior != nil {
+			id = prior.RetryOf
+		} else {
+			id = s.RetryParents[id]
+		}
 	}
 	// Issue recovery can use a new event while retaining the task and PR.
 	for i := range s.Runs {

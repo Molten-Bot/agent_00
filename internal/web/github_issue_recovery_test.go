@@ -3980,9 +3980,11 @@ func TestInvalidIssueRetryStaysBlockedThroughCleanup(t *testing.T) {
 		workerUncertain bool
 		legacyWaiting   bool
 		closedIssue     bool
+		firstCleanup    bool
 	}{
 		{name: "overdue retry with label deletion failure"},
 		{name: "closed issue with label deletion failure", closedIssue: true},
+		{name: "first cleanup of failed worker", closedIssue: true, firstCleanup: true},
 		{name: "blocked retry with uncertain worker", workerUncertain: true},
 		{name: "persisted worker wait after invalid retry", legacyWaiting: true},
 	} {
@@ -3999,6 +4001,10 @@ func TestInvalidIssueRetryStaysBlockedThroughCleanup(t *testing.T) {
 				record.Run.Prompt = "Saved task prompt"
 				f.issue.State = "closed"
 				want = errIssueRetryClosed
+			}
+			if tc.firstCleanup {
+				record.State = "verifying"
+				record.NextAttemptAt = time.Time{}
 			}
 			if tc.workerUncertain {
 				record.State = "blocked"
