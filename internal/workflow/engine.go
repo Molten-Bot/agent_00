@@ -673,19 +673,6 @@ func (e *Engine) Tick(ctx context.Context) error {
 			key := strings.ToLower(w.Repository)
 			needs := needsByRepo[key]
 			needs.include(w)
-			if w.Trigger.Event == "issue.labeled" {
-				prefix := w.ID + ":" + w.ExecutionPolicyHash() + ":" + key + "#"
-				for entity, observation := range s.Observations {
-					if suffix, ok := strings.CutPrefix(entity, prefix); ok && observation.Fingerprint != "" {
-						if needs.observedIssues == nil {
-							needs.observedIssues = make(map[int]bool)
-						}
-						if number, err := strconv.Atoi(suffix); err == nil {
-							needs.observedIssues[number] = true
-						}
-					}
-				}
-			}
 			needsByRepo[key] = needs
 		}
 	}

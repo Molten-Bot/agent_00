@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/execx"
@@ -138,18 +139,22 @@ func TestOnlyEnabledTriggersRequestGitHubData(t *testing.T) {
 	calls := 0
 	e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
 		calls++
-		if !strings.Contains(strings.Join(cmd.Args, " "), "/issues?") {
+		args := strings.Join(cmd.Args, " ")
+		if strings.Contains(args, openIssueQuery) {
+			return execx.Result{Stdout: "[]"}, nil
+		}
+		if !strings.Contains(args, "/issues?") {
 			t.Fatalf("unneeded GitHub call %v", cmd.Args)
 		}
 		return execx.Result{Stdout: `[{"number":1,"pull_request":{}}]`}, nil
 	})}).Fetch
 	tick(t, e)
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatalf("issue-only poll made %d GitHub calls", calls)
 	}
 	e.Enabled = func() bool { return false }
 	tick(t, e)
-	if calls != 1 {
+	if calls != 2 {
 		t.Fatal("disabled feature polled GitHub")
 	}
 }
@@ -188,18 +193,22 @@ func TestIssueLabelScanCost(t *testing.T) {
 			calls := 0
 			e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
 				calls++
-				if strings.Join(cmd.Args, " ") != "api --paginate repos/acme/repo/issues?state=open&per_page=100 -H X-GitHub-Api-Version: 2026-03-10" {
+				args := strings.Join(cmd.Args, " ")
+				if strings.Contains(args, openIssueQuery) {
+					return execx.Result{Stdout: "[]"}, nil
+				}
+				if args != "api --paginate repos/acme/repo/issues?state=open&per_page=100 -H X-GitHub-Api-Version: 2026-03-10" {
 					t.Fatalf("unexpected lookup %v", cmd.Args)
 				}
 				return execx.Result{Stdout: "[" + strings.Join(rows, ",") + "]"}, nil
 			})}).Fetch
 			ds, err := e.Preview(context.Background(), w)
-			if err != nil || len(ds) != 0 || calls != 1 {
+			if err != nil || len(ds) != 0 || calls != 2 {
 				t.Fatalf("preview decisions=%v calls=%d err=%v", ds, calls, err)
 			}
 			tick(t, e)
-			if calls != 2 {
-				t.Fatalf("poll made %d calls", calls-1)
+			if calls != 4 {
+				t.Fatalf("poll made %d calls", calls-2)
 			}
 		})
 	}
@@ -223,6 +232,9 @@ func TestMixedWorkflowsShareCollectionListings(t *testing.T) {
 		case strings.Contains(args, "/issues?"):
 			calls = append(calls, "issues")
 			return execx.Result{Stdout: `[{"number":1,"labels":[{"name":"ready"}]},{"number":2,"pull_request":{}}]`}, nil
+		case strings.Contains(args, openIssueQuery):
+			calls = append(calls, "graphql")
+			return execx.Result{Stdout: `[{"number":1}]`}, nil
 		case strings.Contains(args, "/pulls?"):
 			calls = append(calls, "pulls")
 			return execx.Result{Stdout: `[{"number":2,"head":{"ref":"topic","sha":"abc"}}]`}, nil
@@ -232,59 +244,62 @@ func TestMixedWorkflowsShareCollectionListings(t *testing.T) {
 		}
 	})}).Fetch
 	tick(t, e)
-	if strings.Join(calls, ",") != "issues,pulls" || *submitted != 2 {
+	if strings.Join(calls, ",") != "issues,graphql,pulls" || *submitted != 2 {
 		t.Fatalf("calls=%v submissions=%d", calls, *submitted)
 	}
-	if len(logs) != 1 || !strings.Contains(logs[0], "gh_calls=2 duration_ms=") {
+	if len(logs) != 1 || !strings.Contains(logs[0], "gh_calls=3 duration_ms=") {
 		t.Fatalf("scan logs=%v", logs)
 	}
 }
 
 func TestWorkflowDiscoveryDoesNotConsumeEventDuringQuotaPause(t *testing.T) {
 	t.Parallel()
-	w := definition("quota-discovery")
-	e, _, submitted := testEngine(t, w)
-	now := time.Now().Truncate(time.Second)
-	reset := now.Add(time.Minute)
-	e.Now = func() time.Time { return now }
-	cooldown := &githubutil.Cooldown{Now: e.Now, Logf: t.Logf}
-	calls := 0
-	runner := fakeRunner(func(_ context.Context, _ execx.Command) (execx.Result, error) {
-		calls++
-		remaining, deadline := 100, reset
-		items := `[{"number":1,"labels":[{"name":"ready"}]}]`
-		switch calls {
-		case 2:
-			remaining = 0
-		case 3, 4:
-			deadline = now.Add(time.Hour)
-			items = `[{"number":1,"labels":[{"name":"ready"}]},{"number":2,"labels":[{"name":"ready"}]}]`
+	synctest.Test(t, func(t *testing.T) {
+		w := definition("quota-discovery")
+		e, _, submitted := testEngine(t, w)
+		reset := time.Now().Add(time.Minute)
+		cooldown := &githubutil.Cooldown{Logf: t.Logf}
+		calls := 0
+		runner := fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			if strings.Contains(strings.Join(cmd.Args, " "), openIssueQuery) {
+				return execx.Result{Stdout: `[{"number":1}]`}, nil
+			}
+			calls++
+			remaining, deadline := 100, reset
+			items := `[{"number":1,"labels":[{"name":"ready"}]}]`
+			switch calls {
+			case 2:
+				remaining = 0
+			case 3, 4:
+				deadline = reset.Add(time.Hour)
+				items = `[{"number":1,"labels":[{"name":"ready"}]},{"number":2,"labels":[{"name":"ready"}]}]`
+			}
+			return execx.Result{Stdout: items, Stderr: fmt.Sprintf(
+				"* Request to https://api.github.com/repos/acme/repo/issues\n< HTTP/2.0 200 OK\n< X-RateLimit-Resource: core\n< X-RateLimit-Limit: 5000\n< X-RateLimit-Remaining: %d\n< X-RateLimit-Reset: %d\n\n* Request took 1ms\n",
+				remaining, deadline.Unix())}, nil
+		})
+		e.Fetch = (GitHub{Runner: runner, Cooldown: cooldown}).Fetch
+		tick(t, e)
+		time.Sleep(30 * time.Second)
+		for range 2 {
+			var rate *githubutil.RateLimitError
+			if err := e.Tick(t.Context()); !errors.As(err, &rate) || !rate.RetryAt.Equal(reset) {
+				t.Fatalf("discovery cooldown = %v", err)
+			}
 		}
-		return execx.Result{Stdout: items, Stderr: fmt.Sprintf(
-			"* Request to https://api.github.com/repos/acme/repo/issues\n< HTTP/2.0 200 OK\n< X-RateLimit-Resource: core\n< X-RateLimit-Limit: 5000\n< X-RateLimit-Remaining: %d\n< X-RateLimit-Reset: %d\n\n* Request took 1ms\n",
-			remaining, deadline.Unix())}, nil
+		if calls != 2 || *submitted != 0 {
+			t.Fatalf("during quota pause: calls=%d submitted=%d", calls, *submitted)
+		}
+		time.Sleep(time.Until(reset))
+		tick(t, e)
+		// The new window has 100 requests left across the next hour.
+		time.Sleep(time.Hour / 100)
+		tick(t, e)
+		runs, err := e.Runs()
+		if *submitted != 1 || len(runs) != 1 || runs[0].Item.Number != 2 || err != nil {
+			t.Fatalf("resumed discovery: submitted=%d runs=%+v err=%v", *submitted, runs, err)
+		}
 	})
-	e.Fetch = (GitHub{Runner: runner, Cooldown: cooldown}).Fetch
-	tick(t, e)
-	now = now.Add(30 * time.Second)
-	for range 2 {
-		var rate *githubutil.RateLimitError
-		if err := e.Tick(t.Context()); !errors.As(err, &rate) || !rate.RetryAt.Equal(reset) {
-			t.Fatalf("discovery cooldown = %v", err)
-		}
-	}
-	if calls != 2 || *submitted != 0 {
-		t.Fatalf("during quota pause: calls=%d submitted=%d", calls, *submitted)
-	}
-	now = reset
-	tick(t, e)
-	// The new window has 100 requests left across the next hour.
-	now = now.Add(time.Hour / 100)
-	tick(t, e)
-	runs, err := e.Runs()
-	if *submitted != 1 || len(runs) != 1 || runs[0].Item.Number != 2 || err != nil {
-		t.Fatalf("resumed discovery: submitted=%d runs=%+v err=%v", *submitted, runs, err)
-	}
 }
 
 func TestIssuePlanningStatusGatesWorkflowMatch(t *testing.T) {
@@ -315,26 +330,51 @@ func TestLabeledIssueRecoveredFromIncompleteCollection(t *testing.T) {
 	w := definition("issues")
 	w.IncludeBacklog = true
 	e, _, submitted := testEngine(t, w)
-	const row = `{"number":42,"labels":[{"name":"ready"}],"status":{"name":"Todo"}}`
-	listing := "[]"
-	reconciliations := 0
+	const unrelated = `{"number":1,"state":"open"}`
+	const eligible = `{"number":42,"state":"open","labels":[{"name":"ready"}],"status":{"name":"Todo"}}`
+	listing := "[" + unrelated + "]"
 	e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
-		if cmd.Args[1] == "graphql" {
-			reconciliations++
-			return execx.Result{Stdout: "[" + row + "]"}, nil
+		switch {
+		case strings.Contains(strings.Join(cmd.Args, " "), "/issues?"):
+			return execx.Result{Stdout: listing}, nil
+		case cmd.Args[1] == "graphql":
+			return execx.Result{Stdout: `[{"number":1},{"number":42}]
+				[{"number":42},{"number":43},{"number":44},{"number":45}]`}, nil
+		case cmd.Args[1] == "repos/acme/repo/issues/1" && listing == "[]":
+			return execx.Result{Stdout: unrelated}, nil
+		case strings.Join(cmd.Args, " ") == "api repos/acme/repo/issues/42 -H X-GitHub-Api-Version: 2026-03-10":
+			return execx.Result{Stdout: eligible}, nil
+		case cmd.Args[1] == "repos/acme/repo/issues/43":
+			return execx.Result{Stdout: `{"number":43,"state":"open","labels":[{"name":"ready"}],"status":{"name":"Backlog"}}`}, nil
+		case cmd.Args[1] == "repos/acme/repo/issues/44":
+			return execx.Result{Stdout: `{"number":44,"state":"open","labels":[{"name":"other"}],"status":{"name":"Todo"}}`}, nil
+		case cmd.Args[1] == "repos/acme/repo/issues/45":
+			return execx.Result{Stdout: `{"number":45,"state":"closed","labels":[{"name":"ready"}],"status":{"name":"Todo"}}`}, nil
+		default:
+			t.Fatalf("unexpected GitHub call %v", cmd.Args)
+			return execx.Result{}, nil
 		}
-		return execx.Result{Stdout: listing}, nil
 	})}).Fetch
-	ds, err := e.Preview(t.Context(), w)
-	if err != nil || len(ds) != 1 || !ds[0].Matches || ds[0].Item.IssueStatus != "Todo" {
-		t.Fatalf("preview = %v, err = %v", ds, err)
+
+	decisions, err := e.Preview(t.Context(), w)
+	if err != nil || len(decisions) != 4 {
+		t.Fatalf("preview = %+v, err = %v", decisions, err)
+	}
+	for _, decision := range decisions {
+		if decision.Matches != (decision.Item.Number == 42) {
+			t.Errorf("unexpected preview decision: %+v", decision)
+		}
+	}
+	if *submitted != 0 {
+		t.Fatal("preview submitted work")
 	}
 	tick(t, e)
-	listing = `[{"number":1}]`
+	listing = "[" + unrelated + "," + eligible + "]"
 	tick(t, e)
-	listing = "[" + row + "]"
+	listing = "[]"
 	tick(t, e)
-	if *submitted != 1 || reconciliations != 3 {
-		t.Fatalf("submissions = %d, reconciliations = %d", *submitted, reconciliations)
+	runs, err := e.Runs()
+	if err != nil || *submitted != 1 || len(runs) != 1 || runs[0].Item.Number != 42 || runs[0].Item.IssueStatus != "Todo" {
+		t.Fatalf("submissions = %d, runs = %+v, err = %v", *submitted, runs, err)
 	}
 }
