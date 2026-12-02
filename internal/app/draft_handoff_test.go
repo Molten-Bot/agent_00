@@ -341,6 +341,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			pullHeadFallback: "fork", wantExit: ExitPR},
 		{name: "gate missing pull head ref for wrong origin", answer: localSuccess, change: true, delivery: true,
 			pullHeadFallback: "wrong origin", wantExit: ExitPR},
+		{name: "gate missing pull head ref for origin with extra path", answer: localSuccess, change: true, delivery: true,
+			pullHeadFallback: "extra origin path", wantExit: ExitPR},
 		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "replace saved guide-only review repeated after restart", answer: localSuccess, change: true, delivery: true,
@@ -845,8 +847,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatal("checkout-backed Git command ran without workspace admission")
 					}
 					if args == "remote get-url origin" {
-						if tc.pullHeadFallback == "wrong origin" {
+						switch tc.pullHeadFallback {
+						case "wrong origin":
 							return execx.Result{Stdout: "git@github.com:other/repo.git"}, nil
+						case "extra origin path":
+							return execx.Result{Stdout: "https://github.com/acme/repo/extra"}, nil
 						}
 						return execx.Result{Stdout: repoURL}, nil
 					}
@@ -2548,7 +2553,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				switch tc.pullHeadFallback {
 				case "fork":
 					wantError = "source branch fallback requires a same-repository pull request"
-				case "wrong origin":
+				case "wrong origin", "extra origin path":
 					wantError = "source branch fallback requires origin to match the pull request repository"
 				case "moved branch":
 					wantError, wantFetches = "fetched source branch does not match the pull request head", 1

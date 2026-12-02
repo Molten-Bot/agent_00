@@ -5825,8 +5825,7 @@ func (h Harness) fetchReviewHead(ctx context.Context, repoDir string, metadata r
 	if err != nil {
 		return fmt.Errorf("read origin for pull request head fallback: %w", err)
 	}
-	originRepo, ok := parseGitHubRepoRef(origin.Stdout)
-	if !ok || !strings.EqualFold(originRepo.owner+"/"+originRepo.name, githubutil.PullRequestRepository(metadata.URL)) {
+	if !reviewOriginMatches(origin.Stdout, githubutil.PullRequestRepository(metadata.URL)) {
 		return fmt.Errorf("source branch fallback requires origin to match the pull request repository: %w", fetchErr)
 	}
 	if _, err := h.runCommand(ctx, "review", fetchBranchFromRemoteCommand(repoDir, publishRemoteOrigin, "refs/heads/"+metadata.HeadRefName)); err != nil {
@@ -5842,6 +5841,34 @@ func (h Harness) fetchReviewHead(ctx context.Context, repoDir string, metadata r
 	}
 	h.logf("stage=review status=ok action=fetch_pull_request_source_branch pr=%d", metadata.Number)
 	return nil
+}
+
+func reviewOriginMatches(origin, repository string) bool {
+	if strings.ContainsAny(origin, "?#") {
+		return false
+	}
+	ref, ok := parseGitHubRepoRef(origin)
+	if !ok {
+		return false
+	}
+	identity := ref.owner + "/" + ref.name
+	if !config.ValidGitHubRepository(identity) || !strings.EqualFold(identity, repository) {
+		return false
+	}
+	if !ref.urlStyle {
+		return true // The SCP-style parser matches the entire remote.
+	}
+	remote := ref.urlValue
+	switch remote.Scheme {
+	case "http", "https", "ssh":
+	default:
+		return false
+	}
+	// Compare the full, encoded path so extra or escaped segments cannot
+	// change which repository Git contacts.
+	path := strings.TrimSuffix(remote.EscapedPath(), "/")
+	return strings.EqualFold(remote.Host, "github.com") &&
+		strings.EqualFold(strings.TrimSuffix(path, ".git"), "/"+identity)
 }
 
 func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, reviewCfg config.ReviewConfig, metadata reviewPRMetadata, gitHubTokenEnvSanitized, focused bool) (*preparedReviewContext, error) {
