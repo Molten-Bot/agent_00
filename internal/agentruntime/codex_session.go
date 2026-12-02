@@ -225,6 +225,15 @@ func signedInHomes(primary string) ([]string, bool, error) {
 		if json.Unmarshal(data, &auth) != nil || auth.Tokens.RefreshToken == "" {
 			continue
 		}
+		// A busy login remains eligible. A permanent lock error would
+		// prevent a worker from using this home even after admission.
+		session, err := trySession(home)
+		if err != nil {
+			continue
+		}
+		if session != nil {
+			session.Release()
+		}
 		generation := sha256.Sum256([]byte(auth.Tokens.RefreshToken))
 		if generations[generation] {
 			return nil, true, errors.New("pooled Codex homes share a refresh token; sign in independently in each home")

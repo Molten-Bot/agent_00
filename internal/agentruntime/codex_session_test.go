@@ -456,6 +456,10 @@ func TestAcquireSignedInSessionSkipsBrokenLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer primarySession.Release()
+	homes, err := SignedInHomes(primary)
+	if err != nil || len(homes) != 2 || homes[0] != primary || homes[1] != healthy {
+		t.Fatalf("eligible homes with busy primary and broken extra = %v, %v", homes, err)
+	}
 	session, err := AcquireSignedInSession(t.Context(), primary, nil, nil)
 	if err != nil {
 		t.Fatal(err)
