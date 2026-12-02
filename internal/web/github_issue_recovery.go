@@ -582,14 +582,38 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			s.deferLinkedIssuePRPoll(record.ID, knownPR)
 		}
 	}
+	missingRetryPrompt := record.Control == "" && strings.TrimSpace(record.Run.Prompt) == "" &&
+		(record.State == localruntime.IssueChecksPending || record.State == "retry_wait")
+	// A worker may have published before saving its PR URL. Keep looking for
+	// a merge on the owned branch even when the claim cannot retry.
+	if allowed && checkLinkedPR && knownPR == "" && linkedPRErr == nil && record.BranchReserved &&
+		(missingRetryPrompt || invalidRetry) {
+		issue := record.Run.GitHubIssue
+		pollKey := "branch:" + issue.Claim.Branch
+		if !s.linkedIssuePRDeferred(record.ID, pollKey) {
+			s.deferLinkedIssuePRPoll(record.ID, pollKey)
+			remote, err := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
+			if err == nil && remote.Claim.ID == record.ID && remote.InstanceID == record.InstanceID {
+				pr, lookupErr := s.findIssuePR(ctx, issue)
+				if lookupErr == nil && pr.Merged {
+					return s.recordMergedIssuePR(ctx, record, pr)
+				}
+				err = lookupErr
+			}
+			linkedPRErr = err
+		}
+	}
 	if record.State == "blocked" && (record.Incident == issueCheckObservationIncident ||
 		(invalidRetry && record.Outcome == localruntime.IssueChecksPending && !cleanupPending)) {
 		return errors.Join(linkedPRErr, s.publishIssueCheckFailure(record))
 	}
-	missingRetryPrompt := record.Control == "" && strings.TrimSpace(record.Run.Prompt) == ""
-	if missingRetryPrompt && (record.State == localruntime.IssueChecksPending ||
-		record.State == "retry_wait") {
+	if missingRetryPrompt {
 		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
+	}
+	if invalidRetry && record.State == "blocked" && record.Outcome == workflow.OutcomeReviewPending {
+		if err := s.publishIssueReviewRetryFailure(record); err != nil {
+			return err
+		}
 	}
 	// Older reconciliation could overwrite an invalid retry block during cleanup.
 	if invalidRetry && record.State == "waiting_for_worker" {
@@ -1596,9 +1620,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			current.Error = cause.Error()
 			current.NextAttemptAt = time.Time{}
 			current.UnlockPending = current.LabelAdded
-			if current.Outcome == localruntime.IssueChecksPending {
-				blocked = *current
-			}
+			blocked = *current
 			return nil
 		}
 		if errors.Is(cause, localruntime.ErrIssueOwnershipChanged) {
@@ -1667,7 +1689,12 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 		return nil
 	})
 	if err == nil && blocked.ID != "" {
-		err = s.publishIssueCheckFailure(blocked)
+		switch blocked.Outcome {
+		case localruntime.IssueChecksPending:
+			err = s.publishIssueCheckFailure(blocked)
+		case workflow.OutcomeReviewPending:
+			err = s.publishIssueReviewRetryFailure(blocked)
+		}
 	}
 	if invalidRetry {
 		return err
@@ -1679,6 +1706,13 @@ func (s Server) publishIssueCheckFailure(record localruntime.IssueClaimRecord) e
 	s.Broker.recordRetainedIssueCheckState(record.RequestID, record.PRURL, record.Error)
 	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
 		return s.Workflows.SetIssueCheckFailure(policy.EventID, record.RequestID, record.Error, false)
+	}
+	return nil
+}
+
+func (s Server) publishIssueReviewRetryFailure(record localruntime.IssueClaimRecord) error {
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		return s.Workflows.FailIssueReviewRetry(policy.EventID, record.RequestID, record.Error)
 	}
 	return nil
 }

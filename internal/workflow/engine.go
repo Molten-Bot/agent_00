@@ -287,6 +287,7 @@ const OutcomeReviewPending = "review_pending"
 const OutcomeChecksPending = "check_verification_pending"
 
 const outcomeCheckObservationFailed = "check_observation_failed"
+const outcomeReviewRetryFailed = "review_retry_failed"
 
 // OutcomeAlreadyMerged records that GitHub confirmed the PR was already merged.
 const OutcomeAlreadyMerged = "already_merged"
@@ -437,7 +438,8 @@ func (e *Engine) StopIssueTask(persist func() error) error {
 func (e *Engine) save(s State) error {
 	active := make([]Run, 0, len(s.Runs))
 	for _, run := range s.Runs {
-		if run.needsReconciliation() || (run.Status == "failed" && run.Outcome != nil && run.Outcome.Status == outcomeCheckObservationFailed) {
+		if run.needsReconciliation() || (run.Status == "failed" && run.Outcome != nil &&
+			(run.Outcome.Status == outcomeCheckObservationFailed || run.Outcome.Status == outcomeReviewRetryFailed)) {
 			active = append(active, run)
 		} else if run.Status != "merged" && run.RequestID != "" && run.StartedAt != nil && !run.StartedAt.IsZero() {
 			// Keep the start for explicit retries after the activation is retired.
@@ -1982,6 +1984,23 @@ func (e *Engine) SetIssueCheckFailure(id, requestID, reason string, retry bool) 
 		}
 		r.Outcome.Reason = r.Reason
 		r.UpdatedAt, r.GitHubRetryAt = now, time.Time{}
+		return nil
+	})
+}
+
+// FailIssueReviewRetry releases an issue activation whose retained review cannot resume.
+func (e *Engine) FailIssueReviewRetry(id, requestID, reason string) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(id)
+		if r == nil || r.Item.Kind != "issue" || r.RequestID != requestID || r.PRMergeConfirmed() ||
+			!r.hasPendingReview() || (r.Status != awaitingReview && r.Status != "running" && r.Status != "failed") {
+			return errJournalUnchanged
+		}
+		now := e.now()
+		r.Status, r.Reason = "failed", reason
+		r.Outcome.Status, r.Outcome.Reason, r.Outcome.CompletedAt = outcomeReviewRetryFailed, reason, now
+		r.MergeHead, r.UpdatedAt, r.GitHubRetryAt = "", now, time.Time{}
+		r.closeTimingWait(e.TimingLog, now)
 		return nil
 	})
 }

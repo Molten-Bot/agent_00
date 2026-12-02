@@ -917,7 +917,7 @@ func TestIssueRecoveryRetriesUnlockAndAdmissionAfterRestart(t *testing.T) {
 
 func TestLabeledIssueDraftVerificationRetryKeepsWorkflowPolicy(t *testing.T) {
 	t.Parallel()
-	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata", "worker ambiguous conflict"} {
+	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata", "worker ambiguous conflict", "stale base without saved prompt"} {
 		t.Run(outcome, func(t *testing.T) {
 			testLabeledIssueDraftVerificationRetry(t, outcome)
 		})
@@ -2075,7 +2075,8 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	if err := engine.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	refresh := outcome == "stale base" || outcome == "legacy receipt"
+	missingPrompt := outcome == "stale base without saved prompt"
+	refresh := outcome == "stale base" || outcome == "legacy receipt" || missingPrompt
 	workerRefresh := outcome == "worker stale base" || outcome == "worker stale PR metadata" || outcome == "worker ambiguous conflict"
 	workerOutcome := outcome
 	if refresh {
@@ -2084,6 +2085,9 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		workerOutcome = workflow.OutcomeReviewPending
 	}
 	previous := completeRecoveryRecord(t, s, workerOutcome, 1)
+	if missingPrompt {
+		previous.Run.Prompt = " \t"
+	}
 	previous.PublicationReady, previous.CheckoutComplete = true, true
 	previous.PRVerification = "Verify CI and the submitted review on the published head."
 	const prURL = "https://github.com/acme/repo/pull/42"
@@ -2114,7 +2118,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	wantVerification := previous.PRVerification
 	if refresh {
 		previous.PRURL = prURL
-		if outcome == "stale base" {
+		if outcome != "legacy receipt" {
 			previous.CompletedPRVerification = previous.PRVerification
 		} else {
 			wantVerification = "Re-evaluate the issue's acceptance criteria"
@@ -2134,7 +2138,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		execution := runs[0].ReviewPolicy()
 		taskOutcome.ReviewReceipt.Policy.FixPasses = execution.ReviewCycles
 		taskOutcome.ReviewReceipt.Policy.Complexity = execution.ReviewAgent.Complexity
-		if outcome == "stale base" {
+		if outcome != "legacy receipt" {
 			taskOutcome.ReviewReceipt.Base, taskOutcome.ReviewReceipt.BaseBranch = "old-base", "main"
 			engine.CheckReviewBase = func(context.Context, githubutil.ReviewReceipt) error {
 				return githubutil.ErrReviewBaseChanged
@@ -2167,6 +2171,31 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	}
 	if err := s.ReconcileIssueWork(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if missingPrompt {
+		if err := engine.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		current := latestRecoveryRecord(t, s)
+		if current.ID != previous.ID || current.RequestID != previous.RequestID || current.PRURL != prURL ||
+			current.State != "blocked" || current.Error != errIssueRetryMissingPrompt.Error() ||
+			!current.NextAttemptAt.IsZero() || len(f.submissions) != 1 || merges != 0 {
+			t.Fatalf("invalid draft refresh resumed: state=%q error=%q submissions=%d merges=%d", current.State, current.Error, len(f.submissions), merges)
+		}
+		runs, err := engine.Runs()
+		if err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].Reason != current.Error ||
+			runs[0].LinkedPRURL() != prURL || runs[0].Outcome == nil || runs[0].Outcome.Status == workflow.OutcomeReviewPending {
+			t.Fatalf("invalid draft refresh remains active in the journal: %+v, %v", runs, err)
+		}
+		f.prs = recoveryPR("closed", `"2026-06-01T15:00:00Z"`, previous.Run.GitHubIssue.Claim.Branch, "main")
+		if err := s.ReconcileIssueWork(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		runs, err = engine.Runs()
+		if err != nil || len(runs) != 0 || !latestRecoveryRecord(t, s).PRMerged() {
+			t.Fatalf("observed merge did not supersede failed review retry: %+v, %v", runs, err)
+		}
+		return
 	}
 	if !refresh {
 		if current := latestRecoveryRecord(t, s); current.State != "retry_wait" {
@@ -3810,6 +3839,48 @@ func TestRetainedIssueRetryRequiresPromptAndOpenIssue(t *testing.T) {
 					t.Fatalf("explicit recovery did not rebuild the prompt: status=%d submissions=%d response=%s",
 						response.Code, len(f.submissions), response.Body)
 				}
+			}
+		})
+	}
+}
+
+func TestBlankPromptIssueRetryDiscoversMergeWithoutSavedPR(t *testing.T) {
+	t.Parallel()
+	for _, timing := range []string{"before block", "after block"} {
+		t.Run(timing, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			ctx := t.Context()
+			reconcileOrAdmitTestIssue(ctx, s)
+			record := completeRecoveryRecord(t, s, "error", 1)
+			record.Run.Prompt = " \t"
+			record.State = "retry_wait"
+			record.NextAttemptAt = time.Now().Add(time.Hour)
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			s.Broker.now = func() time.Time { return now }
+			if timing == "after block" {
+				f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+				if err := s.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				got := latestRecoveryRecord(t, s)
+				if got.State != "blocked" || got.Error != errIssueRetryMissingPrompt.Error() || got.PRURL != "" {
+					t.Fatalf("open branch PR changed invalid retry: state=%q error=%q PR=%q", got.State, got.Error, got.PRURL)
+				}
+				now = now.Add(retainedIssuePRPollInterval)
+			}
+			f.prs = recoveryPR("closed", `"2026-06-01T15:00:00Z"`, record.Run.GitHubIssue.Claim.Branch, "main")
+			if err := s.ReconcileIssueWork(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := latestRecoveryRecord(t, s)
+			if got.ID != record.ID || !got.PRMerged() || got.PRMergedByApp ||
+				got.PRURL != "https://github.com/acme/repo/pull/42" || !got.NextAttemptAt.IsZero() ||
+				got.LabelAdded || got.UnlockPending || len(f.submissions) != 1 {
+				t.Fatalf("unrecorded merge not recovered: state=%q PR=%q cleanup=%t submissions=%d",
+					got.State, got.PRURL, got.UnlockPending, len(f.submissions))
 			}
 		})
 	}
