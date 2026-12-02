@@ -302,13 +302,24 @@ type requiredCheckSource struct {
 }
 
 func requiredCheckSources(ctx context.Context, gh ReviewCommand, repo, branch string) ([]requiredCheckSource, error) {
-	endpoint := "repos/" + repo + "/branches/" + url.PathEscape(branch) + "/protection/required_status_checks"
-	raw, err := gh(ctx, "api", endpoint)
+	branchEndpoint := "repos/" + repo + "/branches/" + url.PathEscape(branch)
+	raw, err := gh(ctx, "api", branchEndpoint+"/protection/required_status_checks")
 	var required []requiredCheckSource
 	if err != nil {
 		detail := strings.ToLower(err.Error())
 		if !strings.Contains(detail, "branch not protected") && !strings.Contains(detail, "required status checks not enabled") && !strings.Contains(detail, "required status checks are not enabled") {
-			return nil, fmt.Errorf("load branch protection check sources: %w", err)
+			if !strings.Contains(detail, "http 404") {
+				return nil, fmt.Errorf("load branch protection check sources: %w", err)
+			}
+			// GitHub may return a generic 404 for an unprotected branch.
+			// Require explicit branch evidence before treating it as such.
+			protected, branchErr := gh(ctx, "api", branchEndpoint, "--jq", ".protected")
+			if branchErr != nil {
+				return nil, fmt.Errorf("verify branch protection: %w", branchErr)
+			}
+			if strings.TrimSpace(protected) != "false" {
+				return nil, fmt.Errorf("load branch protection check sources: %w", err)
+			}
 		}
 	} else {
 		var protection struct {

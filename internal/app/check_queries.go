@@ -441,25 +441,30 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		if receipt := repo.ReviewReceipt; receipt != nil && receipt.Head == expected && receipt.PRURL == repo.PRURL {
 			watched = append(slices.Clone(watched), receipt.DraftCheckNames...)
 		}
-		var visible, requiredVisible = make(map[string]bool), make(map[string]bool)
-		for _, check := range checks {
-			name := stringsx.FirstNonEmpty(check.Name, check.Context)
-			visible[name] = true
-			requiredVisible[name] = requiredVisible[name] || check.IsRequired
-		}
-		if slices.ContainsFunc(watched, func(name string) bool { return !visible[name] }) ||
-			slices.ContainsFunc(required, func(name string) bool { return !requiredVisible[name] }) {
-			number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
-			pr := githubutil.CheckPullRequest{
-				ID: state.ID, Number: number, HeadRefOID: expected, BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
-			}
-			checks, err = githubutil.ReconcileCheckRollup(ctx, h.checkEvidenceReader(*repo, "checks"),
-				githubutil.PullRequestRepository(repo.PRURL), pr, checks, watched)
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
-			}
-		}
 	}
+	missing, err := validateHeadChecks(checks, watched, required, ready)
+	if missing {
+		number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
+		pr := githubutil.CheckPullRequest{
+			ID: state.ID, Number: number, HeadRefOID: expected, BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
+		}
+		checks, err = githubutil.ReconcileCheckRollup(ctx, h.checkEvidenceReader(*repo, "checks"),
+			githubutil.PullRequestRepository(repo.PRURL), pr, checks, watched)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
+		}
+		_, err = validateHeadChecks(checks, watched, required, ready)
+	}
+	if err != nil {
+		return err
+	}
+	if !ready {
+		repo.ReviewChecks.greenAt = checksGreenAt(checks)
+	}
+	return nil
+}
+
+func validateHeadChecks(checks []prCheckRollupEntry, watched, required []string, ready bool) (missing bool, err error) {
 	visible := make(map[string]bool, len(watched))
 	passing := make(map[string]bool, len(required))
 	for _, check := range checks {
@@ -475,10 +480,10 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		}
 		passed, failed := githubutil.CIStatus([]githubutil.StatusCheck{check.StatusCheck})
 		if failed {
-			return fmt.Errorf("check %q failed on the current pull request head", name)
+			return false, fmt.Errorf("check %q failed on the current pull request head", name)
 		}
 		if (ready || len(watched) > 0) && !passed {
-			return fmt.Errorf("%w: check %q is still pending on the reviewed head", ErrChecksUnavailable, name)
+			return false, fmt.Errorf("%w: check %q is still pending on the reviewed head", ErrChecksUnavailable, name)
 		}
 		visible[name] = true
 		if !check.IsRequired {
@@ -491,18 +496,15 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 	}
 	for _, name := range watched {
 		if !visible[name] {
-			return fmt.Errorf("%w: watched check %q is missing", ErrChecksUnavailable, name)
+			return true, fmt.Errorf("%w: watched check %q is missing", ErrChecksUnavailable, name)
 		}
 	}
 	for _, name := range required {
-		if !passing[name] {
-			return fmt.Errorf("%w: required check %q has no passing result on the current head", ErrChecksUnavailable, name)
+		if passed, present := passing[name]; !passed {
+			return !present, fmt.Errorf("%w: required check %q has no passing result on the current head", ErrChecksUnavailable, name)
 		}
 	}
-	if !ready {
-		repo.ReviewChecks.greenAt = checksGreenAt(checks)
-	}
-	return nil
+	return false, nil
 }
 
 func checksGreenAt(checks []prCheckRollupEntry) time.Time {

@@ -24,6 +24,7 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, runs, rules, flat, paginated, finalHead string
+		protection404                                 string
 		partial                                       bool
 		want, lowQuota                                bool
 		exactReads                                    int
@@ -43,6 +44,12 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		{name: "ambiguous duplicate context", runs: `{"total_count":2,"check_runs":[` + green + "," + strings.Replace(green, `"id":1,`, `"id":2,`, 1) + `]}`, exactReads: 2},
 		{name: "unlinked run", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "/pulls/42", "/pulls/43", 1) + `]}`, exactReads: 2},
 		{name: "moved head", runs: `{"total_count":1,"check_runs":[` + green + `]}`, finalHead: "newer", exactReads: 2},
+		{name: "generic protection 404 on unprotected branch without CI", protection404: "false",
+			rules: "[]", runs: `{"total_count":0,"check_runs":[]}`, want: true, exactReads: 2},
+		{name: "generic protection 404 with protected branch", protection404: "true",
+			rules: "[]", runs: `{"total_count":0,"check_runs":[]}`},
+		{name: "unprotected branch still gates failed runs", protection404: "false",
+			rules: "[]", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "success", "failure", 1) + `]}`, exactReads: 2},
 		{name: "low quota", lowQuota: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -79,7 +86,14 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 					}
 					return reply(`{"data":{"node":{` + state + `,"commits":{"nodes":[{"commit":{"oid":"current","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":` + checks + `}}}}]}}}}`)
 				case strings.Contains(args, "/protection/required_status_checks"):
+					if tc.protection404 != "" {
+						return execx.Result{}, errors.New("gh: Not Found (HTTP 404)")
+					}
 					return reply(`{"contexts":[]}`)
+				case strings.Contains(args, "/branches/main --jq .protected"):
+					return reply(tc.protection404)
+				case strings.Contains(args, "/actions/workflows?per_page=1"):
+					return reply("0")
 				case strings.Contains(args, "/rules/branches/main?"):
 					if tc.rules != "" {
 						return reply(tc.rules)

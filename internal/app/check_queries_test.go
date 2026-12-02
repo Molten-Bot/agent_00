@@ -460,15 +460,16 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 		unavailable              bool
 		ready, noRequired        bool
 		hiddenProtection         bool
+		pinnedBuild              bool
 	}{
 		{name: "current required results", head: "current", rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":true},{"context":"lint","state":"SUCCESS","isRequired":true}]`},
 		{name: "changed head", head: "older", rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":true},{"context":"lint","state":"SUCCESS","isRequired":true}]`, want: "head changed", unavailable: true},
 		{name: "missing ruleset check", head: "current", rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":true}]`, want: "required check \"lint\"", unavailable: true},
-		{name: "same-name optional pass with missing required check", head: "current", rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":false},{"context":"lint","state":"SUCCESS","isRequired":true}]`, want: "required check \"build\"", unavailable: true},
+		{name: "same-name optional pass with missing required check", head: "current", pinnedBuild: true, rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":false},{"context":"lint","state":"SUCCESS","isRequired":true}]`, want: "required check \"build\" is missing or from a different GitHub App", unavailable: true},
 		{name: "same-name optional pass with pending required check", head: "current", rollup: `[{"name":"build","isRequired":true},{"name":"build","conclusion":"SUCCESS","isRequired":false},{"context":"lint","state":"SUCCESS","isRequired":true}]`, want: "required check \"build\"", unavailable: true},
 		{name: "same-name optional pending with passing required check", head: "current", rollup: `[{"name":"build","isRequired":false},{"name":"build","conclusion":"SUCCESS","isRequired":true},{"context":"lint","state":"SUCCESS","isRequired":true}]`},
 		{name: "optional failures with passing required checks", head: "current", rollup: `[{"name":"build","conclusion":"FAILURE","isRequired":false},{"name":"build","conclusion":"SUCCESS","isRequired":true},{"context":"lint","state":"SUCCESS","isRequired":true},{"context":"preview","state":"FAILURE","isRequired":false}]`},
-		{name: "same-name optional failure with missing required check", head: "current", rollup: `[{"name":"build","conclusion":"FAILURE","isRequired":false},{"context":"lint","state":"SUCCESS","isRequired":true}]`, want: "required check \"build\"", unavailable: true},
+		{name: "same-name optional failure with missing required check", head: "current", rollup: `[{"name":"build","conclusion":"FAILURE","isRequired":false},{"context":"lint","state":"SUCCESS","isRequired":true}]`, want: "pull request check \"build\" has not passed", unavailable: true},
 		{name: "required check on later page", head: "current", rollup: `[{"name":"build","conclusion":"SUCCESS","isRequired":true}]`,
 			more: true, nextPage: checkRollupPageJSON("task", "current", "current", `[{"context":"lint","state":"SUCCESS","isRequired":true}]`, false, "")},
 		{name: "later required failure blocks passing results from first page", head: "current",
@@ -521,6 +522,9 @@ func TestRequiredCheckConfirmationUsesCurrentHeadAndRules(t *testing.T) {
 					}
 					if tc.noRequired {
 						return execx.Result{Stdout: `{"contexts":[]}`}, nil
+					}
+					if tc.pinnedBuild {
+						return execx.Result{Stdout: `{"checks":[{"context":"build","app_id":2}]}`}, nil
 					}
 					return execx.Result{Stdout: `{"contexts":["build"]}`}, nil
 				case strings.Contains(args, "/commits/current/check-runs?"):

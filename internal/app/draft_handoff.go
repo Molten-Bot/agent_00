@@ -279,7 +279,8 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	}
 
 	// Checks that are still present and pending stay on the normal poll path.
-	if len(pendingChecks) > 0 {
+	rollupPending := len(pendingChecks) > 0
+	if rollupPending {
 		wait.incompleteRollups = 0
 	}
 	targetRepo := githubutil.PullRequestRepository(receipt.PRURL)
@@ -308,7 +309,9 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		return nil, errDraftRestoring
 	}
 
-	if state.IsDraft && len(pendingChecks) == 0 {
+	// Inventory can reveal siblings missing from both PR rollups. Read it
+	// before accepting a green rollup or escalating a repeated omission.
+	if state.IsDraft && !rollupPending && (len(pendingChecks) == 0 || wait.incompleteRollups > 0) {
 		commitChecks, err := githubutil.CommitCheckNames(ctx, readGH, targetRepo, receipt.Head)
 		if err != nil {
 			return nil, fmt.Errorf("load reviewed head check inventory: %w", err)
@@ -324,7 +327,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	wait.pendingChecks = slices.Sorted(maps.Keys(pendingChecks))
 	if len(pendingChecks) > 0 {
 		// Give the lightweight rollup a chance to refresh before escalating.
-		if slices.ContainsFunc(wait.pendingChecks, func(name string) bool { return visibleChecks[name] }) {
+		if rollupPending {
 			return nil, errDraftChecksPending
 		}
 		wait.incompleteRollups++
@@ -340,7 +343,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 			ID: state.ID, Number: state.Number, HeadRefOID: receipt.Head,
 			BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
 		}
-		checks, err := githubutil.ReconcilePRChecks(ctx, readGH, targetRepo, pr, append(observed, wait.requiredChecks...))
+		checks, err := githubutil.ReconcilePRChecks(ctx, readGH, targetRepo, pr, observed)
 		if err != nil {
 			switch {
 			case errors.Is(err, githubutil.ErrReviewInterrupted):
@@ -355,6 +358,19 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		for _, name := range githubutil.CICheckNames(statuses) {
 			wait.observedChecks[name] = true
 		}
+		// Reconciliation read current branch policy. Keep those required
+		// contexts separate from checks actually reported on this head.
+		wait.requiredChecks = wait.requiredChecks[:0]
+		for _, check := range checks {
+			if check.IsRequired {
+				name := stringsx.FirstNonEmpty(check.Name, check.Context)
+				if name != githubutil.ReviewCheckName {
+					wait.requiredChecks = append(wait.requiredChecks, name)
+				}
+			}
+		}
+		slices.Sort(wait.requiredChecks)
+		wait.requiredChecks = slices.Compact(wait.requiredChecks)
 		state.StatusCheckRollup, err = json.Marshal(statuses)
 		if err != nil {
 			return nil, err

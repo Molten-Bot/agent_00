@@ -257,6 +257,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		noCI                   bool
 		lateCI                 bool
 		missingRollup          bool
+		removedCheck           bool
+		hiddenFailedCheck      bool
 		fallbackCI             string
 		operatorMerge          bool
 		mergedDuringEvidence   bool
@@ -306,6 +308,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver repaired head with missing check rollups", answer: localSuccess, change: true, repair: true, delivery: true,
 			missingRollup: true, policyRepair: true, requiredChecks: `{"checks":[{"context":"CI","app_id":15368}]}`},
+		{name: "removed requirement never reported on the reviewed head", answer: localSuccess, change: true, removedCheck: true,
+			checkRollups: []string{"[]", "[]"}},
+		{name: "required check omission also hides a failed optional run", answer: localSuccess, change: true, hiddenFailedCheck: true,
+			checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR,
+			wantEvidenceError: `commit check "lint" has not passed`},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
 		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -893,7 +900,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							strings.Contains(cmd.Stdin, "AGENTS.md") || strings.Contains(cmd.Stdin, "Backpressure") {
 							t.Error("verification prompt must be self-contained and forbid live lookups")
 						}
-						if tc.requiredChecks == `{"contexts":["CI"]}` && !strings.Contains(cmd.Stdin, "Configured CI check names:\n[\"CI\"]") {
+						if (tc.requiredChecks == `{"contexts":["CI"]}` || tc.removedCheck) && !strings.Contains(cmd.Stdin, "Configured CI check names:\n[\"CI\"]") {
 							t.Error("verification prompt omitted configured CI checks")
 						}
 						if slices.Equal(tc.checkRollups, []string{"[]"}) && !strings.Contains(cmd.Stdin, "Configured CI check names:\n[]") {
@@ -1470,6 +1477,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case args == "api repos/acme/repo/branches/main --jq .protected":
 						return execx.Result{Stdout: "false"}, nil
 					case args == "api repos/acme/repo/branches/main/protection/required_status_checks":
+						if tc.removedCheck && evidenceReads == 1 {
+							return execx.Result{Stdout: `{"contexts":["CI","lint"]}`}, nil
+						}
+						if tc.removedCheck {
+							return execx.Result{Stdout: `{"contexts":["CI"]}`}, nil
+						}
 						if failedFallbackRun {
 							return execx.Result{Stdout: `{"contexts":["CI"]}`}, nil
 						}
@@ -1497,7 +1510,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
-						if (tc.missingRollup && (evidenceReads > 0 || verifications > 0) || tc.wantEvidenceError == `required check "CI" is missing`) && api.posts > 0 {
+						if tc.missingRollup && (api.posts == 0 || evidenceReads > 0 || verifications > 0) ||
+							tc.wantEvidenceError == `required check "CI" is missing` && api.posts > 0 {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
 						}
 						if tc.lateCI && api.posts > 0 && !mergeChecksReady && cmd.Dir == "" {
@@ -1553,6 +1567,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, `[{"name":"CI","conclusion":"SUCCESS","isRequired":true}]`, false, "")}, nil
 					case args == "api repos/acme/repo/commits/"+api.head+"/check-runs?per_page=100&page=1":
 						alternateReads++
+						if tc.hiddenFailedCheck {
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":2,"check_runs":[
+								{"id":1,"name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]},
+								{"id":2,"name":"lint","head_sha":%q,"status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`,
+								api.head, api.head, api.head, api.head)}, nil
+						}
 						if tc.missingRollup && (draft || mergeChecksReady) {
 							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"check_runs":[{"id":1,"name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`, api.head, api.head)}, nil
 						}
@@ -1560,6 +1580,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case args == "api repos/acme/repo/commits/"+api.head+"/status?per_page=1":
 						return execx.Result{Stdout: fmt.Sprintf(`{"sha":%q,"total_count":0,"statuses":[]}`, api.head)}, nil
 					case args == "api --paginate repos/acme/repo/commits/"+api.head+"/check-runs?per_page=100":
+						if tc.hiddenFailedCheck {
+							return execx.Result{Stdout: `{"check_runs":[{"name":"CI"},{"name":"lint"}]}`}, nil
+						}
 						if tc.checkRuns != "" {
 							return execx.Result{Stdout: tc.checkRuns}, nil
 						}
@@ -3243,7 +3266,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if tc.missingRollup {
 					receipt := result.ReviewReceipt
-					if alternateReads != 5 || verifications != 1 || ready != 1 || draft || api.posts != 2 || repairs != 1 ||
+					if alternateReads != 6 || verifications != 1 || ready != 1 || draft || api.posts != 2 || repairs != 1 ||
 						len(resolvedThreads) != len(threadIDs) || receipt == nil || receipt.Head != api.head || receipt.Pass != 2 ||
 						receipt.Policy.FixPasses != 1 || !confirmedMerge.ByApp || !confirmedMerge.PR.Merged ||
 						confirmedMerge.Run.RequestID != taskID || confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil {
