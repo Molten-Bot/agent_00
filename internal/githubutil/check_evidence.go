@@ -179,21 +179,29 @@ func ReadPRCheckRollup(ctx context.Context, gh ReviewCommand, pr CheckPullReques
 	return nil, fmt.Errorf("pull request check rollup exceeded pagination limit")
 }
 
+type CheckInventoryMode int
+
+const (
+	UsePaginatedRollup CheckInventoryMode = iota
+	CheckCommitNames
+	RequireCommitInventory
+)
+
 // ReconcilePRChecks runs only when a rollup appears incomplete. Every positive
 // result accounts for known contexts and fresh branch requirements. The REST
 // inventory is accepted as a whole, never used to fill individual green rows.
-func ReconcilePRChecks(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, observed []string) ([]PRCheck, error) {
+func ReconcilePRChecks(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, observed []string, inventory CheckInventoryMode) ([]PRCheck, error) {
 	ctx, cancel := context.WithTimeout(ctx, checkEvidenceTimeout)
 	defer cancel()
 	rollup, err := ReadPRCheckRollup(ctx, gh, pr)
 	if err != nil {
 		return nil, err
 	}
-	return ReconcileCheckRollup(ctx, gh, repo, pr, rollup, observed)
+	return ReconcileCheckRollup(ctx, gh, repo, pr, rollup, observed, inventory)
 }
 
 // ReconcileCheckRollup reuses a paginated rollup already loaded by a gate.
-func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, rollup []PRCheck, observed []string) ([]PRCheck, error) {
+func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, rollup []PRCheck, observed []string, inventory CheckInventoryMode) ([]PRCheck, error) {
 	ctx, cancel := context.WithTimeout(ctx, checkEvidenceTimeout)
 	defer cancel()
 
@@ -221,15 +229,33 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 	if err != nil {
 		return nil, err
 	}
-	if len(visible) > 0 &&
+	if inventory != RequireCommitInventory && len(visible) > 0 &&
 		!slices.ContainsFunc(observed, func(name string) bool { return !visible[name] }) &&
 		!slices.ContainsFunc(required, func(check requiredCheckSource) bool {
 			check.AppID = max(0, check.AppID)
 			return !requiredVisible[check]
 		}) {
-		return rollup, nil
+		if inventory == UsePaginatedRollup {
+			return rollup, nil
+		}
+		// Draft verification also checks for siblings missing from both rollups.
+		names, err := CommitCheckNames(ctx, gh, repo, pr.HeadRefOID)
+		if err != nil {
+			return nil, err
+		}
+		missing := slices.DeleteFunc(names, func(name string) bool { return visible[name] || name == ReviewCheckName })
+		if len(missing) == 0 {
+			return rollup, nil
+		}
+		observed = append(slices.Clone(observed), missing...)
 	}
 
+	for _, check := range required {
+		// Name-only policy cannot override GitHub's PR-scoped required flag.
+		if check.AppID <= 0 && visible[check.Context] && !requiredVisible[requiredCheckSource{Context: check.Context}] {
+			return nil, fmt.Errorf("pull request check %q is optional; required check source is unknown", check.Context)
+		}
+	}
 	checks, err := readLinkedCheckRuns(ctx, gh, repo, pr)
 	if err != nil {
 		return nil, err
@@ -311,13 +337,22 @@ func requiredCheckSources(ctx context.Context, gh ReviewCommand, repo, branch st
 			if !strings.Contains(detail, "http 404") {
 				return nil, fmt.Errorf("load branch protection check sources: %w", err)
 			}
-			// GitHub may return a generic 404 for an unprotected branch.
-			// Require explicit branch evidence before treating it as such.
+			// A generic 404 can mean checks are disabled or protection is hidden.
 			protected, branchErr := gh(ctx, "api", branchEndpoint, "--jq", ".protected")
 			if branchErr != nil {
 				return nil, fmt.Errorf("verify branch protection: %w", branchErr)
 			}
-			if strings.TrimSpace(protected) != "false" {
+			switch strings.TrimSpace(protected) {
+			case "false":
+			case "true":
+				hasChecks, protectionErr := gh(ctx, "api", branchEndpoint+"/protection", "--jq", `has("required_status_checks") and (.required_status_checks != null)`)
+				if protectionErr != nil {
+					return nil, fmt.Errorf("verify required status check protection: %w", protectionErr)
+				}
+				if strings.TrimSpace(hasChecks) != "false" {
+					return nil, fmt.Errorf("load branch protection check sources: %w", err)
+				}
+			default:
 				return nil, fmt.Errorf("load branch protection check sources: %w", err)
 			}
 		}

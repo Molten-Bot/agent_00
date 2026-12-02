@@ -500,7 +500,11 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 			}
 			return g.command(ctx, args...)
 		}
-		checks, reconcileErr := githubutil.ReconcilePRChecks(ctx, readEvidence, repo, pr, append(observed, needs.observedChecks...))
+		inventory := githubutil.UsePaginatedRollup
+		if p.MergeStateStatus == "UNSTABLE" {
+			inventory = githubutil.RequireCommitInventory
+		}
+		checks, reconcileErr := githubutil.ReconcilePRChecks(ctx, readEvidence, repo, pr, append(observed, needs.observedChecks...), inventory)
 		switch {
 		case errors.Is(reconcileErr, githubutil.ErrReviewInterrupted),
 			errors.Is(reconcileErr, githubutil.ErrReviewHeadChanged),

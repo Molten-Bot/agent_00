@@ -309,9 +309,9 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 		return nil, errDraftRestoring
 	}
 
-	// Inventory can reveal siblings missing from both PR rollups. Read it
-	// before accepting a green rollup or escalating a repeated omission.
-	if state.IsDraft && !rollupPending && (len(pendingChecks) == 0 || wait.incompleteRollups > 0) {
+	// Discover unknown omissions before accepting a green rollup. A known
+	// omission goes straight to paginated PR reconciliation after the retry.
+	if state.IsDraft && len(pendingChecks) == 0 {
 		commitChecks, err := githubutil.CommitCheckNames(ctx, readGH, targetRepo, receipt.Head)
 		if err != nil {
 			return nil, fmt.Errorf("load reviewed head check inventory: %w", err)
@@ -343,7 +343,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 			ID: state.ID, Number: state.Number, HeadRefOID: receipt.Head,
 			BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
 		}
-		checks, err := githubutil.ReconcilePRChecks(ctx, readGH, targetRepo, pr, observed)
+		checks, err := githubutil.ReconcilePRChecks(ctx, readGH, targetRepo, pr, observed, githubutil.CheckCommitNames)
 		if err != nil {
 			switch {
 			case errors.Is(err, githubutil.ErrReviewInterrupted):

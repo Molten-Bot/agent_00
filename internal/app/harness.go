@@ -1552,16 +1552,22 @@ func (h Harness) checkPublishedPullRequest(
 	repo.ReviewChecks = reviewCheckTiming{}
 	preserveIssueTitle := cfg.GitHubIssue != nil
 	var checkHead string
+	reconcileEmptyWatch := false
 	// A watch follows a PR number, so bracket its result with reads of the
 	// published commit. Review only starts once checks are tied to that head.
 	if repo.IssueClaimBranch {
 		defer func() {
 			if resultErr == nil && !repo.PRAlreadyMerged {
 				repo.ReviewChecks = reviewCheckTiming{head: checkHead, observedAt: h.Now()}
-				if err := h.confirmHeadChecks(ctx, repo, checkHead, false); err != nil {
+				if err := h.confirmHeadChecks(ctx, repo, checkHead, false, reconcileEmptyWatch); err != nil {
 					exitCode, stage, resultErr = ExitPR, "checks", err
-				} else if previousChecks.head == checkHead && !previousChecks.observedAt.Before(repo.ReviewChecks.greenAt) {
-					repo.ReviewChecks.observedAt = previousChecks.observedAt
+				} else {
+					if reconcileEmptyWatch {
+						h.logf("stage=checks status=ok reason=reconciled_head_checks pr_url=%s", repo.PRURL)
+					}
+					if previousChecks.head == checkHead && !previousChecks.observedAt.Before(repo.ReviewChecks.greenAt) {
+						repo.ReviewChecks.observedAt = previousChecks.observedAt
+					}
 				}
 			}
 			if errors.Is(resultErr, githubutil.ErrReviewInterrupted) {
@@ -1963,7 +1969,13 @@ checkHeadAttempt:
 				if repo.IssueClaimBranch && !confirmedFailure {
 					snapshot, _ := latestCheckSnapshotFromText(checkRes.Stdout)
 					if !snapshot.HasFailures {
-						if noChecksReported || strings.Contains(checkErr.Error(), "exit status 8") {
+						if noChecksReported {
+							// The deferred gate must find passing evidence when
+							// neither the watch nor its fallbacks found results.
+							reconcileEmptyWatch = true
+							return ExitSuccess, "", nil
+						}
+						if strings.Contains(checkErr.Error(), "exit status 8") {
 							return ExitPR, "checks", fmt.Errorf("%w: current check results are pending or missing", ErrChecksUnavailable)
 						}
 						return ExitPR, "checks", commandErrorWithDetails("read PR checks", checkErr, checkRes, maxGitErrorDetailChars)

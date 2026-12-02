@@ -543,7 +543,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
-			var alternateReads int
+			var alternateReads, initialEmptyWatches, missingRollupDispatches int
 			var publicationDraftWrites int
 			var createStarted time.Time
 			var publicationReported bool
@@ -1580,6 +1580,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case args == "api repos/acme/repo/commits/"+api.head+"/status?per_page=1":
 						return execx.Result{Stdout: fmt.Sprintf(`{"sha":%q,"total_count":0,"statuses":[]}`, api.head)}, nil
 					case args == "api --paginate repos/acme/repo/commits/"+api.head+"/check-runs?per_page=100":
+						if tc.missingRollup {
+							t.Fatal("known missing draft check must use the paginated PR rollup before commit names")
+						}
 						if tc.hiddenFailedCheck {
 							return execx.Result{Stdout: `{"check_runs":[{"name":"CI"},{"name":"lint"}]}`}, nil
 						}
@@ -1588,6 +1591,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: `{"check_runs":[]}`}, nil
 					case args == "api --paginate repos/acme/repo/commits/"+api.head+"/status?per_page=100":
+						if tc.missingRollup {
+							t.Fatal("known missing draft check must use the paginated PR rollup before commit statuses")
+						}
 						if tc.commitStatuses != "" {
 							return execx.Result{Stdout: tc.commitStatuses}, nil
 						}
@@ -1597,6 +1603,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: fmt.Sprintf(`[{"headSha":%q,"status":"completed","conclusion":"failure"}]`, api.head)}, nil
 						}
 						return execx.Result{Stdout: "[]"}, nil
+					case tc.missingRollup && slices.Equal(cmd.Args, workflowDispatchRunsCommand("", branch).Args):
+						return execx.Result{Stdout: "[]"}, nil
+					case tc.missingRollup && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
+						missingRollupDispatches++
+						return execx.Result{Stderr: "workflow not found"}, errors.New("exit status 1")
 					case tc.fallbackCI != "" && slices.Equal(cmd.Args, workflowDispatchCommand("", branch).Args):
 						fallbackDispatches++
 						if tc.fallbackCI != "empty" || fallbackRechecks != 1 || api.head != fallbackHead {
@@ -1677,6 +1688,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if tc.noCI {
 							return execx.Result{Stderr: "no required checks reported"}, errors.New("exit status 1")
+						}
+						if tc.missingRollup && api.posts == 0 {
+							initialEmptyWatches++
+							return execx.Result{Stderr: "no checks reported"}, errors.New("exit status 1")
 						}
 						if watchReads <= tc.watchOutages {
 							return execx.Result{Stderr: "HTTP 503: service unavailable"}, errors.New("exit status 1")
@@ -2976,6 +2991,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if tc.policyRepair {
 					wantTree, wantWatchReads := "work.txt", 2
+					if tc.missingRollup {
+						wantWatchReads += initialEmptyWatches - 1
+					}
 					if tc.queuedReviewBase {
 						wantTree, wantWatchReads = "concurrent.txt\nwork.txt", 3
 					}
@@ -3265,6 +3283,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
 				if tc.missingRollup {
+					if initialEmptyWatches < 2 || initialEmptyWatches > maxPRChecksNoReportRetries+1 || missingRollupDispatches != 1 {
+						t.Fatalf("initial watch attempts=%d, failed fallback dispatches=%d", initialEmptyWatches, missingRollupDispatches)
+					}
 					receipt := result.ReviewReceipt
 					if alternateReads != 6 || verifications != 1 || ready != 1 || draft || api.posts != 2 || repairs != 1 ||
 						len(resolvedThreads) != len(threadIDs) || receipt == nil || receipt.Head != api.head || receipt.Pass != 2 ||

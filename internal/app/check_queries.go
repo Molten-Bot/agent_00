@@ -395,7 +395,7 @@ func (h Harness) checkEvidenceReader(repo repoWorkspace, phase string) githubuti
 	}
 }
 
-func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, expected string, ready bool) error {
+func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, expected string, ready, watchEmpty bool) error {
 	stateCmd := prStateViewCommand(repo.Dir, repo.PRURL, "id")
 	if repo.ReviewSanitize {
 		stateCmd = commandWithoutGitHubTokenEnv(stateCmd)
@@ -442,21 +442,27 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 			watched = append(slices.Clone(watched), receipt.DraftCheckNames...)
 		}
 	}
-	missing, err := validateHeadChecks(checks, watched, required, ready)
-	if missing {
+	verifyAll := ready || watchEmpty
+	missing, err := validateHeadChecks(checks, watched, required, verifyAll)
+	if missing || (err == nil && watchEmpty && len(githubutil.CICheckNames(githubutil.CheckStatuses(checks))) == 0) {
 		number, _ := strconv.Atoi(githubutil.PullRequestSelector(repo.PRURL))
 		pr := githubutil.CheckPullRequest{
 			ID: state.ID, Number: number, HeadRefOID: expected, BaseRefName: state.BaseRefName, HeadRefName: state.HeadRefName,
 		}
 		checks, err = githubutil.ReconcileCheckRollup(ctx, h.checkEvidenceReader(*repo, "checks"),
-			githubutil.PullRequestRepository(repo.PRURL), pr, checks, watched)
+			githubutil.PullRequestRepository(repo.PRURL), pr, checks, watched, githubutil.UsePaginatedRollup)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}
-		_, err = validateHeadChecks(checks, watched, required, ready)
+		_, err = validateHeadChecks(checks, watched, required, verifyAll)
 	}
 	if err != nil {
 		return err
+	}
+	if watchEmpty {
+		if passed, _ := githubutil.CIStatus(githubutil.CheckStatuses(checks)); !passed {
+			return fmt.Errorf("%w: current check results are pending or missing", ErrChecksUnavailable)
+		}
 	}
 	if !ready {
 		repo.ReviewChecks.greenAt = checksGreenAt(checks)

@@ -15,31 +15,40 @@ import (
 func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 	t.Parallel()
 	const (
-		repo     = "acme/repo"
-		prURL    = "https://github.com/acme/repo/pull/42"
-		state    = `"id":"PR_id","number":42,"state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current"`
-		green    = `{"id":1,"name":"CI","head_sha":"current","status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}`
-		overview = `[{"name":"CI","conclusion":"SUCCESS"}]`
-		rule     = `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI","integration_id":15368}]}}]`
+		repo          = "acme/repo"
+		prURL         = "https://github.com/acme/repo/pull/42"
+		state         = `"id":"PR_id","number":42,"state":"OPEN","baseRefName":"main","headRefName":"task","headRefOid":"current"`
+		green         = `{"id":1,"name":"CI","head_sha":"current","status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}`
+		overview      = `[{"name":"CI","conclusion":"SUCCESS"}]`
+		rule          = `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI","integration_id":15368}]}}]`
+		required      = `[{"name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`
+		failedSibling = `{"total_count":2,"check_runs":[` + green + `,{"id":2,"name":"lint","head_sha":"current","status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`
 	)
 	for _, tc := range []struct {
 		name, runs, rules, flat, paginated, finalHead string
-		protection404                                 string
-		partial                                       bool
+		protection404, fullProtection, contexts       string
+		mergeState                                    string
 		want, lowQuota                                bool
 		exactReads                                    int
 	}{
 		{name: "normal poll", flat: overview, want: true},
-		{name: "paginated PR evidence first", paginated: `[{"name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`, want: true},
+		{name: "paginated PR evidence first", paginated: required, want: true},
 		{name: "linked Actions evidence", runs: `{"total_count":1,"check_runs":[` + green + `]}`, want: true, exactReads: 2},
-		{name: "partial rollup omits a required sibling", flat: overview, partial: true,
-			paginated: `[{"name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`,
+		{name: "partial rollup omits a required sibling", flat: overview, mergeState: "BLOCKED",
+			paginated: required,
 			runs:      `{"total_count":2,"check_runs":[` + green + "," + strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`).Replace(green) + `]}`,
 			rules:     strings.Replace(rule, `"CI"`, `"lint"`, 1), exactReads: 2, want: true},
 		{name: "pending run", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, `"completed"`, `"in_progress"`, 1) + `]}`, exactReads: 2},
 		{name: "missing required context", runs: `{"total_count":1,"check_runs":[` + green + `]}`, rules: strings.Replace(rule, `"CI"`, `"lint"`, 1), exactReads: 2},
 		{name: "same context from different app", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "15368", "777", 1) + `]}`, exactReads: 2},
-		{name: "failed sibling", runs: `{"total_count":2,"check_runs":[` + green + "," + strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`, `"success"`, `"failure"`).Replace(green) + `]}`, exactReads: 2},
+		{name: "failed sibling", runs: failedSibling, exactReads: 2},
+		{name: "unstable rollups both omit failed optional sibling", flat: overview, mergeState: "UNSTABLE",
+			paginated: required, runs: failedSibling, exactReads: 2},
+		{name: "unstable rollup with complete passing inventory", flat: overview, mergeState: "UNSTABLE",
+			paginated: required, runs: `{"total_count":1,"check_runs":[` + green + `]}`, exactReads: 2, want: true},
+		{name: "name-only required policy cannot promote a known optional check", flat: overview, mergeState: "BLOCKED",
+			paginated: strings.Replace(required, `"isRequired":true`, `"isRequired":false`, 1),
+			contexts:  `{"contexts":["CI"]}`, rules: "[]", runs: `{"total_count":1,"check_runs":[` + green + `]}`},
 		{name: "incomplete pagination", runs: `{"total_count":101,"check_runs":[` + green + `]}`, exactReads: 2},
 		{name: "ambiguous duplicate context", runs: `{"total_count":2,"check_runs":[` + green + "," + strings.Replace(green, `"id":1,`, `"id":2,`, 1) + `]}`, exactReads: 2},
 		{name: "unlinked run", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "/pulls/42", "/pulls/43", 1) + `]}`, exactReads: 2},
@@ -47,6 +56,10 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		{name: "generic protection 404 on unprotected branch without CI", protection404: "false",
 			rules: "[]", runs: `{"total_count":0,"check_runs":[]}`, want: true, exactReads: 2},
 		{name: "generic protection 404 with protected branch", protection404: "true",
+			rules: "[]", runs: `{"total_count":0,"check_runs":[]}`},
+		{name: "protected branch has no CI requirements", protection404: "true", fullProtection: "false",
+			rules: "[]", runs: `{"total_count":0,"check_runs":[]}`, want: true, exactReads: 2},
+		{name: "protected branch exposes required checks after generic 404", protection404: "true", fullProtection: "true",
 			rules: "[]", runs: `{"total_count":0,"check_runs":[]}`},
 		{name: "unprotected branch still gates failed runs", protection404: "false",
 			rules: "[]", runs: `{"total_count":1,"check_runs":[` + strings.Replace(green, "success", "failure", 1) + `]}`, exactReads: 2},
@@ -67,9 +80,9 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 					if flat == "" {
 						flat = "[]"
 					}
-					mergeState := "CLEAN"
-					if tc.partial {
-						mergeState = "BLOCKED"
+					mergeState := tc.mergeState
+					if mergeState == "" {
+						mergeState = "CLEAN"
 					}
 					return reply(`{` + state + `,"statusCheckRollup":` + flat + `,"mergeStateStatus":` + fmt.Sprintf("%q}", mergeState))
 				case strings.Contains(args, "closingIssuesReferences"):
@@ -89,9 +102,17 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 					if tc.protection404 != "" {
 						return execx.Result{}, errors.New("gh: Not Found (HTTP 404)")
 					}
+					if tc.contexts != "" {
+						return reply(tc.contexts)
+					}
 					return reply(`{"contexts":[]}`)
 				case strings.Contains(args, "/branches/main --jq .protected"):
 					return reply(tc.protection404)
+				case strings.Contains(args, "/branches/main/protection --jq"):
+					if tc.fullProtection == "" {
+						return execx.Result{}, errors.New("gh: Not Found (HTTP 404)")
+					}
+					return reply(tc.fullProtection)
 				case strings.Contains(args, "/actions/workflows?per_page=1"):
 					return reply("0")
 				case strings.Contains(args, "/rules/branches/main?"):
@@ -150,7 +171,7 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 			if tc.want {
 				wantMerges = 1
 			}
-			if tc.flat != "" && !tc.partial {
+			if tc.flat != "" && tc.mergeState == "" {
 				wantGraph = 0
 			}
 			if merges != wantMerges || exactReads != tc.exactReads || graphReads != wantGraph {
