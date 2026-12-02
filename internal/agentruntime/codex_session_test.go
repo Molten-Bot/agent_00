@@ -399,6 +399,54 @@ func TestSignedInHomesKeepsPrimaryUntilExtraLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectHome(extra)
+	primaryConfig := filepath.Join(primary, "config.toml")
+	if err := os.Remove(primaryConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(primaryConfig, 0700); err != nil {
+		t.Fatal(err)
+	}
+	expectHome(extra)
+	if got := SignedInSlots(primary, 2); got != 1 {
+		t.Fatalf("SignedInSlots = %d, want 1", got)
+	}
+}
+
+func TestAcquireSignedInSessionSkipsBrokenLock(t *testing.T) {
+	t.Parallel()
+	primary := filepath.Join(t.TempDir(), "codex")
+	broken := filepath.Join(primary+"-profiles", "broken")
+	healthy := filepath.Join(primary+"-profiles", "healthy")
+	for _, home := range []string{primary, broken, healthy} {
+		if err := os.MkdirAll(home, 0700); err != nil {
+			t.Fatal(err)
+		}
+		auth := fmt.Sprintf(`{"tokens":{"refresh_token":%q}}`, filepath.Base(home))
+		if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(auth), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(broken, ".agent00-session.lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	primarySession, err := AcquireCodexSession(t.Context(), primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primarySession.Release()
+	session, err := AcquireSignedInSession(t.Context(), primary, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Release()
+	if session.Home() != healthy {
+		t.Fatalf("leased %s, want %s", session.Home(), healthy)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, err := AcquireSignedInSession(ctx, primary, cancel, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting for busy profiles with a broken lock: %v, want context cancellation", err)
+	}
 }
 
 func TestSessionWaitersRetainOrderAcrossReadmission(t *testing.T) {

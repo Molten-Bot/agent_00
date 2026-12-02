@@ -207,46 +207,20 @@ func signedInHomes(primary string) ([]string, bool, error) {
 			return []string{primary}, false, CheckCodexAuthentication(primary)
 		}
 		fileBacked, err := codexUsesFileCredentials(home)
-		if err != nil {
-			if home != primary {
-				continue
-			}
-			return nil, true, err
-		}
-		if !fileBacked {
+		if err != nil || !fileBacked {
 			continue
 		}
 		authPath := filepath.Join(home, "auth.json")
 		info, err := os.Lstat(authPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		if err != nil {
-			if home != primary {
-				continue
-			}
-			return nil, true, err
-		}
-		if !info.Mode().IsRegular() {
-			if home != primary {
-				continue
-			}
-			return nil, true, errors.New("pooled Codex homes require regular auth.json files")
-		}
-		if err := CheckCodexAuthentication(home); errors.Is(err, ErrCodexAuthRequired) {
+		if err := CheckCodexAuthentication(home); err != nil {
 			continue
-		} else if err != nil {
-			if home != primary {
-				continue
-			}
-			return nil, true, err
 		}
 		data, err := os.ReadFile(authPath)
 		if err != nil {
-			if home != primary || errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, true, err
+			continue
 		}
 		var auth struct {
 			Tokens struct {
@@ -359,12 +333,18 @@ func acquireAvailableSession(ctx context.Context, pool string, try func(string) 
 		if err != nil {
 			return nil, err
 		}
+		var lockErr error
+		busy := false
 		for _, home := range homes {
 			session, err := try(home)
 			if err != nil {
-				return nil, err
+				if lockErr == nil {
+					lockErr = err
+				}
+				continue
 			}
 			if session == nil {
+				busy = true
 				continue
 			}
 			// Other waiters may now claim other homes. Keep this lease across
@@ -377,6 +357,9 @@ func acquireAvailableSession(ctx context.Context, pool string, try func(string) 
 				}
 			}
 			return session, nil
+		}
+		if !busy && lockErr != nil {
+			return nil, lockErr
 		}
 		yieldOnce()
 		select {
