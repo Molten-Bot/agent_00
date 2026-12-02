@@ -97,20 +97,6 @@ func TestIssueClaimSetupVisibleAfterRecoveryLookupFailure(t *testing.T) {
 	if err := s.IssueClaims.Save(record); err != nil {
 		t.Fatal(err)
 	}
-	lookupErr := errors.New("temporary ownership lookup failure")
-	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
-		if strings.Contains(strings.Join(cmd.Args, " "), "/git/matching-refs/tags/") {
-			return execx.Result{}, lookupErr
-		}
-		return github.Run(ctx, cmd)
-	})
-	if err := s.ReconcileIssueWork(ctx); !errors.Is(err, lookupErr) {
-		t.Fatalf("recovery error = %v, want %v", err, lookupErr)
-	}
-	deferred := latestRecoveryRecord(t, s)
-	if deferred.State != "retry_wait" || deferred.Incident != "" || !deferred.NextAttemptAt.After(time.Now()) {
-		t.Fatalf("expected deferred reservation without an admission incident: %+v", deferred)
-	}
 
 	handler := s.Handler()
 	taskStatus := func() Task {
@@ -123,6 +109,26 @@ func TestIssueClaimSetupVisibleAfterRecoveryLookupFailure(t *testing.T) {
 		}
 		return snapshot.Tasks[0]
 	}
+	lookupErr := errors.New("temporary ownership lookup failure")
+	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		if strings.Contains(strings.Join(cmd.Args, " "), "/git/matching-refs/tags/") {
+			task := taskStatus()
+			if task.Status != "running" || task.ExecutionState != "running" || task.IssueState != "reserving" ||
+				len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running" {
+				t.Errorf("interrupted reservation during first ownership lookup = %+v", task)
+			}
+			return execx.Result{}, lookupErr
+		}
+		return github.Run(ctx, cmd)
+	})
+	if err := s.ReconcileIssueWork(ctx); !errors.Is(err, lookupErr) {
+		t.Fatalf("recovery error = %v, want %v", err, lookupErr)
+	}
+	deferred := latestRecoveryRecord(t, s)
+	if deferred.State != "retry_wait" || deferred.Incident != "" || !deferred.NextAttemptAt.After(time.Now()) {
+		t.Fatalf("expected deferred reservation without an admission incident: %+v", deferred)
+	}
+
 	expireIssueRetry(t, s, record.ID)
 	waiting := taskStatus()
 	if waiting.Status != "queued" || waiting.IssueState != "retry_wait" || waiting.RetryAt == "" {

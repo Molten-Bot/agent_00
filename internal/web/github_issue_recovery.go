@@ -581,7 +581,7 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 	}
 	// Recovery starts admission work with the ownership lookup, before
 	// resumeIssueAdmission takes over the reservation.
-	if !cooling && !workerRecorded && record.State == "retry_wait" &&
+	if !cooling && !workerRecorded && (record.State == "reserving" || record.State == "retry_wait") &&
 		record.Control == "" && record.ExecutionAgentAttempts == nil && s.setIssueClaimSetup(record.ID) {
 		defer s.setIssueClaimSetup("")
 	}
