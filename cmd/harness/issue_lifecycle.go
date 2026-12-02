@@ -19,8 +19,6 @@ import (
 
 type issueExecutionContextKey struct{}
 
-const watchedChecksRetryDelay = 15 * time.Second
-
 type issueExecution struct {
 	store    *localruntime.IssueClaimStore
 	record   localruntime.IssueClaimRecord
@@ -279,7 +277,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 				record.NextAttemptAt = rate.RetryAt
 				record.Error = fmt.Sprintf("Waiting for GitHub quota. Retry after %s.", rate.RetryAt.UTC().Format(time.RFC3339))
 			} else if state == localruntime.IssueChecksPending && watched != nil && watched.Missing == "" && watched.Cause == nil {
-				record.NextAttemptAt = stoppedAt.Add(watchedChecksRetryDelay)
+				record.NextAttemptAt = stoppedAt.Add(localruntime.WatchedChecksRetryDelay)
 				record.Error = fmt.Sprintf("Waiting for watched GitHub checks. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
 			} else {
 				record.Failures++

@@ -81,6 +81,7 @@ type checkPoll struct {
 // WatchedChecksWait retains the evidence scope after a bounded check watch.
 type WatchedChecksWait struct {
 	Scope   githubutil.WatchedChecks
+	Pending []string
 	Missing string
 	Cause   error
 }
@@ -171,7 +172,8 @@ func (h Harness) requireWorkspace(ctx context.Context) error {
 func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observation *reviewCheckTiming) (merged bool, err error) {
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
 	if h.IssueWatchedChecks != nil {
-		return h.observeWatchedChecks(ctx, prURL, *h.IssueWatchedChecks, observation)
+		scope := *h.IssueWatchedChecks
+		return h.observeWatchedChecks(ctx, prURL, &scope, observation)
 	}
 	poll := newCheckPoll("checks", prURL)
 	timeout := h.prChecksWatchTimeout()
@@ -362,9 +364,16 @@ func (h Harness) waitForResumedChecks(ctx context.Context, prURL string, observa
 	}
 }
 
+// ObserveIssueChecks checks the saved head without preparing an agent or checkout.
+// It returns the refreshed scope for the normal worker to verify again.
+func (h Harness) ObserveIssueChecks(ctx context.Context, prURL string, scope githubutil.WatchedChecks) (githubutil.WatchedChecks, bool, error) {
+	merged, err := h.observeWatchedChecks(ctx, prURL, &scope, &reviewCheckTiming{})
+	return scope, merged, err
+}
+
 // Observe the full watched scope once, before workspace admission. A healthy
 // wait returns to issue recovery so it can schedule the next observation.
-func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope githubutil.WatchedChecks, observation *reviewCheckTiming) (bool, error) {
+func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope *githubutil.WatchedChecks, observation *reviewCheckTiming) (bool, error) {
 	state, err := h.readCheckPRState(ctx, prStateViewCommand("", prURL, "id", "mergeable"))
 	if err != nil {
 		return false, err
@@ -396,7 +405,8 @@ func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope g
 		return false, err
 	}
 	visible := make(map[string]bool, len(checks))
-	var pending, failed bool
+	var pending []string
+	var failed bool
 	for _, check := range checks {
 		if check.Name == githubutil.ReviewCheckName || check.Context == githubutil.ReviewCheckName {
 			continue
@@ -404,7 +414,9 @@ func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope g
 		if name := stringsx.FirstNonEmpty(check.Name, check.Context); name != "" {
 			visible[name] = visible[name] || check.IsRequired
 			passed, failure := githubutil.CIStatus([]githubutil.StatusCheck{check.StatusCheck})
-			pending = pending || (!passed && !failure)
+			if !passed && !failure {
+				pending = append(pending, name)
+			}
 			failed = failed || failure
 		}
 	}
@@ -414,18 +426,20 @@ func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope g
 		}
 	}
 	scope.Names = slices.Sorted(maps.Keys(visible))
-	if pending {
+	if len(pending) > 0 {
 		if failed {
 			return false, fmt.Errorf("%w: watched checks are pending with failures", ErrChecksUnavailable)
 		}
-		return false, &WatchedChecksWait{Scope: scope}
+		slices.Sort(pending)
+		return false, &WatchedChecksWait{Scope: *scope, Pending: slices.Compact(pending)}
 	}
-	bucket, _, err := h.readWorkflowDispatchResult(ctx, repo, scope.Head)
+	bucket, summary, err := h.readWorkflowDispatchResult(ctx, repo, scope.Head)
 	if err != nil {
 		return false, err
 	}
 	if bucket == "pending" {
-		return false, &WatchedChecksWait{Scope: scope}
+		name, _, _ := strings.Cut(summary, "\t")
+		return false, &WatchedChecksWait{Scope: *scope, Pending: []string{name}}
 	}
 	required, err := h.requiredCIStatusChecks(ctx, repo, false)
 	if err != nil {

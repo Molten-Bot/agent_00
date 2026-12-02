@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -972,27 +975,115 @@ func TestIssueCheckRecoveryWaitsForRateResetThenResubmitsSameClaim(t *testing.T)
 	}
 }
 
+func savedWatchedIssue(t *testing.T, s Server, f *recoveryGitHub) localruntime.IssueClaimRecord {
+	t.Helper()
+	reconcileOrAdmitTestIssue(t.Context(), s)
+	record := completeRecoveryRecord(t, s, localruntime.IssueChecksPending, 1)
+	record.State, record.UnlockPending = localruntime.IssueChecksPending, false
+	record.PRURL = "https://github.com/acme/repo/pull/42"
+	record.PRVerification = "Verify CI on the current draft head."
+	record.WatchedChecks = &githubutil.WatchedChecks{Head: "existing-commits", Names: []string{"Browser", "CI"}}
+	record.NextAttemptAt = time.Now().Add(15 * time.Second)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+	return record
+}
+
+func watchedIssueRunner(f *recoveryGitHub, branch string, head, checks, required func() string) execx.Runner {
+	return githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		args := strings.Join(cmd.Args, " ")
+		switch {
+		case strings.HasPrefix(args, "pr view"):
+			return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","state":"OPEN","headRefOid":%q,"baseRefName":"main","headRefName":%q,"mergeable":"MERGEABLE"}`, head(), branch)}, nil
+		case strings.Contains(args, "id=PR_id"):
+			return execx.Result{Stdout: fmt.Sprintf(`{"data":{"node":{"state":"OPEN","baseRefName":"main","headRefName":%q,"headRefOid":%q,
+				"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{
+					"pageInfo":{"hasNextPage":false},"nodes":%s}}}}]}}}}`, branch, head(), head(), checks())}, nil
+		case strings.HasPrefix(args, "run list"), strings.Contains(args, "/rules/branches/"):
+			return execx.Result{Stdout: "[]"}, nil
+		case strings.Contains(args, "/protection/required_status_checks"):
+			return execx.Result{Stdout: `{"contexts":` + required() + `}`}, nil
+		default:
+			return f.Run(ctx, cmd)
+		}
+	})
+}
+
+const watchedIssueGreen = `[{"name":"Browser","conclusion":"SUCCESS","isRequired":true},{"name":"CI","conclusion":"SUCCESS","isRequired":true}]`
+
 func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
-	t.Parallel()
+	t.Setenv("HARNESS_CODEX_AUTH_MODE", "api-key")
+	t.Setenv("OPENAI_API_KEY", "fixture-key")
+	t.Setenv("CODEX_HOME", t.TempDir())
 	synctest.Test(t, func(t *testing.T) {
 		s, f := recoveryServer(t)
-		reconcileOrAdmitTestIssue(t.Context(), s)
-		record := completeRecoveryRecord(t, s, localruntime.IssueChecksPending, 1)
-		record.State, record.UnlockPending = localruntime.IssueChecksPending, false
-		record.PRURL = "https://github.com/acme/repo/pull/42"
-		record.WatchedChecks = &githubutil.WatchedChecks{Head: "existing-commits", Names: []string{"CI", "Browser"}}
-		record.NextAttemptAt = time.Now().Add(15 * time.Second)
-		if err := s.IssueClaims.Save(record); err != nil {
-			t.Fatal(err)
-		}
-		f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
-		submitted := make(chan config.Config, 1)
-		s.SubmitLocalPrompt = func(_ context.Context, body []byte) (string, error) {
+		record := savedWatchedIssue(t, s, f)
+		branch := record.Run.GitHubIssue.Claim.Branch
+		var mu sync.Mutex
+		var observed []time.Time
+		var submitted, admissions int
+		preflight := map[string]int{}
+		s.Logf = func(format string, args ...any) { s.Broker.IngestLog(fmt.Sprintf(format, args...)) }
+		s.Broker.IngestLog("task status=queued request_id=" + record.RequestID + " action=wait_for_github_checks")
+		runner := watchedIssueRunner(f, branch, func() string { return record.WatchedChecks.Head }, func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			if submitted == 0 {
+				observed = append(observed, time.Now())
+			}
+			if len(observed) <= 3 {
+				return strings.Replace(watchedIssueGreen, `"conclusion":"SUCCESS"`, `"state":"PENDING"`, 1)
+			}
+			return watchedIssueGreen
+		}, func() string { return `["Browser","CI"]` })
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			args := strings.Join(cmd.Args, " ")
+			switch {
+			case args == "--version", args == "auth status", args == "auth setup-git", cmd.Name == "codex":
+				mu.Lock()
+				preflight[cmd.Name+" "+args]++
+				mu.Unlock()
+				return execx.Result{}, nil
+			}
+			return runner.Run(ctx, cmd)
+		})
+		var workerLock *os.File
+		s.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+			mu.Lock()
+			submitted++
+			mu.Unlock()
+			lock, err := s.IssueClaims.TryLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+			if err != nil || lock == nil {
+				t.Errorf("continuation could not acquire the issue lock: %v", err)
+				return "", err
+			}
+			workerLock = lock
 			var run config.Config
 			if err := json.Unmarshal(body, &run); err != nil {
 				return "", err
 			}
-			submitted <- run
+			if *run.GitHubIssue.Claim != *record.Run.GitHubIssue.Claim || !reflect.DeepEqual(run.Workflow, record.Run.Workflow) {
+				t.Errorf("continuation changed the claim or workflow: %+v", run)
+			}
+			run.AgentHarness, run.AgentCommand = "codex", "codex"
+			h := app.New(s.GitHubIssueRunner)
+			h.ResumeIssueWorkspace = true
+			h.IssueChecksPRURL, h.IssueWatchedChecks = record.PRURL, record.WatchedChecks
+			h.IssuePRVerification = record.PRVerification
+			h.AcquireWorkspace = func(ctx context.Context) error {
+				mu.Lock()
+				admissions++
+				mu.Unlock()
+				if !app.IsReviewContinuation(ctx) {
+					t.Error("green head did not enter current-head review admission")
+				}
+				return errors.New("fixture stops at review workspace admission")
+			}
+			if result := h.Run(ctx, run); result.ExitCode != app.ExitWorkspace {
+				t.Errorf("continuation failed before review admission: %v", result.Err)
+			}
 			return record.RequestID, nil
 		}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -1002,26 +1093,180 @@ func TestIdleIssueRecoveryPicksUpScheduledCheckObservation(t *testing.T) {
 			s.runIssueRecovery(ctx)
 		}()
 		defer func() {
-			// Reconciliation can still write to the claim store after submission.
+			cancel()
+			<-done
+			if workerLock != nil {
+				localruntime.ReleaseUnhandedIssueLock(workerLock)
+			}
+		}()
+		synctest.Wait()
+		s.WakeIssueRecovery() // Worker teardown can wake recovery before the saved deadline.
+		for i := range 4 {
+			want := record.NextAttemptAt.Add(time.Duration(i) * 15 * time.Second)
+			time.Sleep(time.Until(want) + time.Nanosecond)
+			synctest.Wait()
+			mu.Lock()
+			times, submissions, commands, workspaceAdmissions := slices.Clone(observed), submitted, maps.Clone(preflight), admissions
+			mu.Unlock()
+			if len(times) != i+1 {
+				t.Fatalf("after deadline %d, observations = %v", i+1, times)
+			}
+			if !times[i].Equal(want) {
+				t.Fatalf("observation %d was %s past its deadline", i+1, times[i].Sub(want))
+			}
+			if i < 3 && (submissions != 0 || len(commands) != 0 || workspaceAdmissions != 0) {
+				t.Fatalf("pending observation started work: submissions=%d preflight=%v admissions=%d", submissions, commands, workspaceAdmissions)
+			}
+		}
+		cancel()
+		<-done
+		if submitted != 1 || admissions != 1 || preflight["git --version"] != 1 ||
+			preflight["codex --help"] != 1 || preflight["gh --version"] != 1 || preflight["gh auth status"] != 1 || preflight["gh auth setup-git"] != 1 {
+			t.Fatalf("green observation: submissions=%d preflight=%v admissions=%d", submitted, preflight, admissions)
+		}
+		task, ok := s.Broker.Task(record.RequestID)
+		progress := 0
+		for _, entry := range task.Logs {
+			if strings.Contains(entry.Text, `pending_checks="Browser"`) && strings.Contains(entry.Text, "last_github_refresh=") {
+				progress++
+			}
+		}
+		if !ok || progress != 3 {
+			t.Fatalf("pending observations in task progress = %d, want 3", progress)
+		}
+		records, err := s.IssueClaims.List()
+		if err != nil || len(records) != 1 || records[0].RequestID != record.RequestID || records[0].PRURL != record.PRURL ||
+			records[0].AgentAttempts != record.AgentAttempts || records[0].Failures != record.Failures ||
+			!reflect.DeepEqual(records[0].WatchedChecks, record.WatchedChecks) || f.deletes != 0 || len(f.refs) != 1 {
+			t.Fatalf("idle recovery changed task, claim, PR, or budgets: %+v, err=%v", records, err)
+		}
+	})
+}
+
+func TestWatchedIssueCheckRecoveryOutcomes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, head, checks, required, wantError string
+		wantSubmit                              bool
+	}{
+		{name: "moved head starts a new scope", head: "new-head", checks: `[{"name":"New CI","state":"PENDING"}]`, required: `["New CI"]`},
+		{name: "moved head still needs required checks", head: "new-head", checks: `[{"name":"Optional","conclusion":"SUCCESS"}]`, required: `["CI"]`, wantError: `required check "CI" is missing`},
+		{name: "missing required check", checks: watchedIssueGreen, required: `["CI","Lint"]`, wantError: `required check "Lint" is missing`},
+		{name: "failed check can proceed to repair", checks: strings.Replace(watchedIssueGreen, "SUCCESS", "FAILURE", 1), required: `["CI"]`, wantSubmit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			record := savedWatchedIssue(t, s, f)
+			expireIssueRetry(t, s, record.ID)
+			head := record.WatchedChecks.Head
+			if tc.head != "" {
+				head = tc.head
+				f.prs = strings.ReplaceAll(f.prs, record.WatchedChecks.Head, head)
+			}
+			s.GitHubIssueRunner = watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch,
+				func() string { return head }, func() string { return tc.checks }, func() string { return tc.required })
+			submitted := 0
+			s.SubmitLocalPrompt = func(context.Context, []byte) (string, error) {
+				submitted++
+				return record.RequestID, nil
+			}
+			err := s.ReconcileIssueWork(t.Context())
+			if (err != nil) != (tc.wantError != "") || (err != nil && !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("reconcile error = %v, want %q", err, tc.wantError)
+			}
+			if (submitted == 1) != tc.wantSubmit || submitted > 1 {
+				t.Fatalf("submissions = %d, want one = %t", submitted, tc.wantSubmit)
+			}
+			saved := latestRecoveryRecord(t, s)
+			if saved.AgentAttempts != record.AgentAttempts || saved.RequestID != record.RequestID || saved.PRURL != record.PRURL {
+				t.Fatalf("observation changed claim identity or repair budget: %+v", saved)
+			}
+			if tc.head != "" && tc.wantError == "" {
+				if saved.WatchedChecks.Head != head || !reflect.DeepEqual(saved.WatchedChecks.Names, []string{"New CI"}) ||
+					!saved.NextAttemptAt.After(time.Now()) || saved.Failures != record.Failures {
+					t.Fatalf("moved head did not establish a fresh pending observation: %+v", saved)
+				}
+			}
+		})
+	}
+}
+
+func TestWatchedIssueRecoveryHonorsGitHubRetryDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		record := savedWatchedIssue(t, s, f)
+		reset := record.NextAttemptAt.Add(37 * time.Second)
+		probes := make(chan time.Time, 2)
+		probeCount := 0
+		runner := watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch, func() string {
+			return record.WatchedChecks.Head
+		}, func() string {
+			return strings.Replace(watchedIssueGreen, `"conclusion":"SUCCESS"`, `"state":"PENDING"`, 1)
+		}, func() string { return `["Browser","CI"]` })
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			if len(cmd.Args) > 1 && cmd.Args[0] == "pr" && cmd.Args[1] == "view" {
+				probeCount++
+				probes <- time.Now()
+				if probeCount == 1 {
+					return execx.Result{}, s.GitHubCooldown.ClassifyFailure(http.StatusTooManyRequests,
+						http.Header{"Retry-After": {"37"}}, "", errors.New("rate limited"))
+				}
+			}
+			return runner.Run(ctx, cmd)
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.runIssueRecovery(ctx)
+		}()
+		defer func() {
 			cancel()
 			<-done
 		}()
-		select {
-		case run := <-submitted:
-			if time.Now().Before(record.NextAttemptAt) || *run.GitHubIssue.Claim != *record.Run.GitHubIssue.Claim ||
-				!reflect.DeepEqual(run.Workflow, record.Run.Workflow) {
-				t.Fatalf("idle recovery submitted early or changed task policy: %+v", run)
-			}
-		case <-time.After(75 * time.Second):
-			t.Fatal("idle recovery missed the scheduled check observation")
-		}
+		time.Sleep(time.Until(record.NextAttemptAt) + time.Nanosecond)
 		synctest.Wait()
-		records, err := s.IssueClaims.List()
-		if err != nil || len(records) != 1 || records[0].RequestID != record.RequestID || records[0].PRURL != record.PRURL ||
-			!reflect.DeepEqual(records[0].WatchedChecks, record.WatchedChecks) {
-			t.Fatalf("idle recovery did not preserve task, PR, and watched checks: %+v, err=%v", records, err)
+		waiting := latestRecoveryRecord(t, s)
+		if len(probes) != 1 || !waiting.NextAttemptAt.Equal(reset) || waiting.Failures != record.Failures {
+			t.Fatalf("GitHub retry deadline = %v, want %v. Probes: %d, failures: %d", waiting.NextAttemptAt, reset, len(probes), waiting.Failures)
+		}
+		s.WakeIssueRecovery()
+		time.Sleep(time.Until(reset) - time.Second)
+		synctest.Wait()
+		if len(probes) != 1 {
+			t.Fatalf("probed before GitHub retry deadline: %d probes", len(probes))
+		}
+		time.Sleep(time.Until(reset) + time.Nanosecond)
+		synctest.Wait()
+		cancel()
+		<-done
+		if len(probes) != 2 || len(f.submissions) != 1 {
+			t.Fatalf("GitHub retry probes = %d, want two with no new submission", len(probes))
+		}
+		<-probes
+		if got := <-probes; !got.Equal(reset) {
+			t.Fatalf("second probe at %v, want %v", got, reset)
 		}
 	})
+}
+
+func TestWatchedIssueRecoveryFencesChangedOwnership(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	expireIssueRetry(t, s, record.ID)
+	clear(f.refs)
+	err := s.ReconcileIssueWork(t.Context())
+	got := latestRecoveryRecord(t, s)
+	if !errors.Is(err, localruntime.ErrIssueOwnershipChanged) || got.State != "blocked" || len(f.submissions) != 1 {
+		t.Fatalf("changed ownership: state=%s submissions=%d err=%v", got.State, len(f.submissions), err)
+	}
+	for _, call := range f.trace {
+		if strings.HasPrefix(call, "pr view") {
+			t.Fatal("observed checks despite changed ownership")
+		}
+	}
 }
 
 func TestIssueRecoveryOnlyUnlocksClaimAfterConfirmedMerge(t *testing.T) {

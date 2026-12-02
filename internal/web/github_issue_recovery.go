@@ -62,9 +62,11 @@ const retainedIssuePRPollInterval = 5 * time.Minute
 func (s Server) runIssueRecovery(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	watchedOnly := false
 	for ctx.Err() == nil {
-		err := s.ReconcileIssueWork(ctx)
-		if s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
+		scanStarted := time.Now()
+		err := s.reconcileIssueWork(ctx, watchedOnly)
+		if !watchedOnly && s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
 			s.MaintainIssueWorkspaces(ctx)
 			s.issueAutomation.unlockAdmission()
 		}
@@ -83,13 +85,47 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 			s.issueAutomation.status = status
 		}
 		s.issueAutomation.mu.Unlock()
+		var timer *time.Timer
+		var deadline <-chan time.Time
+		if next := s.nextWatchedIssueCheck(scanStarted); !next.IsZero() {
+			timer = time.NewTimer(time.Until(next))
+			deadline = timer.C
+		}
+		watchedOnly = false
 		select {
 		case <-ctx.Done():
-			return
 		case <-ticker.C:
 		case <-s.issueRecoveryWake:
+		case <-deadline:
+			watchedOnly = true
+		}
+		if timer != nil {
+			timer.Stop()
 		}
 	}
+}
+
+func hasScheduledWatchedChecks(record localruntime.IssueClaimRecord) bool {
+	return record.Version == 2 && record.Outcome == localruntime.IssueChecksPending &&
+		record.State == localruntime.IssueChecksPending && record.WatchedChecks != nil &&
+		record.Control == "" && record.PRRecoveryBlocker == "" && !record.UnlockPending
+}
+
+func (s Server) nextWatchedIssueCheck(scanStarted time.Time) time.Time {
+	if s.IssueClaims == nil {
+		return time.Time{}
+	}
+	records, _ := s.IssueClaims.List() // ReconcileIssueWork reports scan errors.
+	var next time.Time
+	for _, record := range records {
+		// A deadline already due when the scan started may be held by a
+		// worker or a recovery gate. Leave it to the regular ticker or wake.
+		if hasScheduledWatchedChecks(record) && record.NextAttemptAt.After(scanStarted) &&
+			(next.IsZero() || record.NextAttemptAt.Before(next)) {
+			next = record.NextAttemptAt
+		}
+	}
+	return next
 }
 
 func (s Server) admitDurableIssue(ctx context.Context, run config.Config, settings ReviewSettingsState, login string, submit func(context.Context, []byte) (string, error)) (string, error) {
@@ -246,6 +282,10 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 // ReconcileIssueWork checks existing claims after startup and worker teardown. It does not rely on
 // broker terminal status, labels, or elapsed time to establish worker liveness.
 func (s Server) ReconcileIssueWork(ctx context.Context) error {
+	return s.reconcileIssueWork(ctx, false)
+}
+
+func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool) error {
 	if s.IssueRecovery == nil || s.IssueClaims == nil || s.issueAutomation == nil {
 		return nil
 	}
@@ -280,16 +320,23 @@ func (s Server) ReconcileIssueWork(ctx context.Context) error {
 		problems = append(problems, listErr)
 	}
 	keys := make([]string, 0, len(latest))
-	for key := range latest {
+	for key, record := range latest {
+		if watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt)) {
+			continue
+		}
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	if len(keys) > 0 {
 		defer s.Broker.notifyIssueTaskUpdate()
 	}
-	cursor, err := s.IssueClaims.ScanPage("@reconcile", 0)
-	if err != nil {
-		return errors.Join(listErr, err)
+	cursor := 1
+	if !watchedOnly {
+		var err error
+		cursor, err = s.IssueClaims.ScanPage("@reconcile", 0)
+		if err != nil {
+			return errors.Join(listErr, err)
+		}
 	}
 	for offset := range keys {
 		if s.MemoryPressure != nil && s.MemoryPressure() {
@@ -306,14 +353,18 @@ func (s Server) ReconcileIssueWork(ctx context.Context) error {
 		if record.Version != 2 {
 			continue
 		}
-		if err := s.syncIssuePlanning(ctx, record); err != nil {
-			problems = append(problems, fmt.Errorf("sync issue planning status: %w", err))
+		if !watchedOnly {
+			if err := s.syncIssuePlanning(ctx, record); err != nil {
+				problems = append(problems, fmt.Errorf("sync issue planning status: %w", err))
+			}
 		}
 		if err := s.reconcileIssueRecord(ctx, record); err != nil {
 			problems = append(problems, fmt.Errorf("issue attempt %s: %w", record.ID, err))
 		}
-		if _, err := s.IssueClaims.ScanPage("@reconcile", (index+1)%len(keys)+1); err != nil {
-			return errors.Join(append(problems, err)...)
+		if !watchedOnly {
+			if _, err := s.IssueClaims.ScanPage("@reconcile", (index+1)%len(keys)+1); err != nil {
+				return errors.Join(append(problems, err)...)
+			}
 		}
 	}
 	return errors.Join(problems...)
@@ -381,6 +432,9 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 	workerRecorded := record.Phase == "submitted" || record.Outcome != "" || !record.StartedAt.IsZero()
 	cleanupPending := record.UnlockPending ||
 		(record.LabelAdded && workerRecorded && record.Outcome != localruntime.IssueChecksPending)
+	if hasScheduledWatchedChecks(record) && time.Now().Before(record.NextAttemptAt) {
+		return nil
+	}
 	checkLinkedPR := true
 	if (record.Fulfilled() || record.State == "blocked") && s.issueTaskHistoryHidden(record, record.RequestID) {
 		_, checkLinkedPR = s.Broker.Task(record.RequestID)
@@ -572,9 +626,19 @@ func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.Is
 		if staleOwner || record.Control != "" || record.State == "blocked" || record.PRRecoveryBlocker != "" {
 			return nil
 		}
+		if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
+			return s.deferIssueRecord(record, err)
+		}
+		if record.WatchedChecks != nil {
+			var ready bool
+			ready, err = s.observeIssueChecks(ctx, &record, linkedPR)
+			if err != nil || !ready {
+				return err
+			}
+		}
 		lock.Close()
 		lock = nil
-		return s.resumeIssueChecks(ctx, record)
+		return s.submitIssueCheckContinuation(ctx, record)
 	}
 	issue := record.Run.GitHubIssue
 	remote, err := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
@@ -878,19 +942,79 @@ func (s Server) restoreDraftVerification(record localruntime.IssueClaimRecord) (
 	return record, nil
 }
 
-func (s Server) resumeIssueChecks(ctx context.Context, record localruntime.IssueClaimRecord) error {
+func (s Server) validateIssueCheckContinuation(ctx context.Context, record localruntime.IssueClaimRecord) error {
 	if record.Run.Workflow != nil {
 		_, enabled, err := s.workflowIssueSettings(record.Run)
 		if err != nil {
-			return s.deferIssueRecord(record, err)
+			return err
 		}
 		if !enabled {
-			return s.deferIssueRecord(record, fmt.Errorf("check verification paused until the originating workflow is enabled with its original policy"))
+			return fmt.Errorf("check verification paused until the originating workflow is enabled with its original policy")
 		}
 	}
-	if err := s.ValidateIssueOwnership(ctx, record.Run); err != nil {
-		return s.deferIssueRecord(record, err)
+	return s.ValidateIssueOwnership(ctx, record.Run)
+}
+
+func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.IssueClaimRecord, pr issuePullRequest) (bool, error) {
+	if pr.URL == "" || pr.HeadSHA == "" {
+		return false, s.deferIssueRecord(*record, fmt.Errorf("%w: linked pull request head was missing", app.ErrChecksUnavailable))
 	}
+	scope := *record.WatchedChecks
+	if scope.Head != pr.HeadSHA {
+		// Check names from the previous commit are not evidence on this head.
+		scope = githubutil.WatchedChecks{Head: pr.HeadSHA}
+	}
+	h := app.New(s.GitHubIssueRunner)
+	h.GitHubCooldown = s.GitHubCooldown
+	h.ResumeIssueWorkspace = true
+	h.CheckAccessRetryUsed = record.CheckAccessRetryUsed
+	observationCtx, cancel := context.WithTimeout(ctx, githubIssueCommandTimeout)
+	defer cancel()
+	scope, merged, err := h.ObserveIssueChecks(observationCtx, pr.URL, scope)
+	if merged {
+		// Read the merge receipt before settling the claim.
+		pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, pr.URL)
+		if err != nil {
+			return false, s.deferIssueRecord(*record, err)
+		}
+		if !pr.Merged {
+			return false, s.deferIssueRecord(*record, fmt.Errorf("%w: waiting for the pull request merge receipt", app.ErrChecksUnavailable))
+		}
+		return false, s.recordMergedIssuePR(ctx, *record, pr)
+	}
+	now := time.Now().UTC()
+	var wait *app.WatchedChecksWait
+	if errors.As(err, &wait) && wait.Cause == nil && wait.Missing == "" {
+		record.WatchedChecks = &wait.Scope
+		record.NextAttemptAt = now.Add(localruntime.WatchedChecksRetryDelay)
+		record.Error = fmt.Sprintf("Waiting for watched GitHub checks. Retry after %s.", record.NextAttemptAt.Format(time.RFC3339))
+		if err := s.IssueClaims.Save(*record); err != nil {
+			return false, err
+		}
+		s.logf("task request_id=%s stage=checks status=waiting action=wait_for_github_checks reviewed_head=%q pending_checks=%q last_github_refresh=%q next_poll_s=%d",
+			record.RequestID, scope.Head, strings.Join(wait.Pending, ", "), now.Format(time.RFC3339), int(localruntime.WatchedChecksRetryDelay/time.Second))
+		return false, nil
+	}
+	if err != nil {
+		s.logf("task request_id=%s stage=checks status=waiting action=check_observation_deferred reviewed_head=%q",
+			record.RequestID, scope.Head)
+		return false, s.deferIssueRecord(*record, err)
+	}
+	s.logf("task request_id=%s stage=checks status=waiting action=continue_after_github_checks reviewed_head=%q last_github_refresh=%q",
+		record.RequestID, scope.Head, now.Format(time.RFC3339))
+	record.WatchedChecks = &scope
+	if err := s.IssueClaims.Save(*record); err != nil {
+		return false, err
+	}
+	current, err := s.IssueClaims.Load(record.ID)
+	if err != nil {
+		return false, err
+	}
+	*record = current
+	return !current.PRMerged(), nil
+}
+
+func (s Server) submitIssueCheckContinuation(ctx context.Context, record localruntime.IssueClaimRecord) error {
 	submit := s.issueRetrySubmitter()
 	if submit == nil {
 		return s.deferIssueRecord(record, fmt.Errorf("issue submission is unavailable"))
@@ -1262,6 +1386,9 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			}
 			current.State = localruntime.IssueChecksPending
 			current.Error = cause.Error()
+			if errors.Is(cause, app.ErrCheckAccessRetry) {
+				current.CheckAccessRetryUsed = true
+			}
 			var rate *githubutil.RateLimitError
 			if errors.As(cause, &rate) {
 				current.NextAttemptAt = rate.RetryAt
