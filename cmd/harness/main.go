@@ -307,6 +307,7 @@ func runServer(args []string) int {
 	var localTaskSeq uint64
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx = agentruntime.WithCodexWorkers(ctx, cfg.Scheduler.MaxParallel)
 	defer stop()
 
 	if err := signingSettings(cfg, runner).ApplyEnvironment(ctx); err != nil {
