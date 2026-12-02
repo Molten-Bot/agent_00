@@ -5188,7 +5188,8 @@ func (h Harness) runFinalReviewCycle(
 			)
 		}
 		if err := validateReviewOutcome(outcome, len(exactFindings) > 0); err != nil {
-			if exactFileRedactor != nil {
+			// A pending verdict uses the summary, which was already redacted above.
+			if exactFileRedactor != nil && !errors.Is(err, ErrReviewPending) {
 				return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %s", pass, exactFileRedactor.Replace(err.Error()))
 			}
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
@@ -5696,7 +5697,11 @@ func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, 
 		b.WriteString("- Existing PR discussion has already been fetched for you below.\n")
 	}
 	b.WriteString("- The harness generated the diff below from the merge base to the PR head using the local range above. Use that evidence and the local checkout to inspect the changes.\n")
-	b.WriteString("- Treat this prepared context as a starting point and verify important claims yourself before concluding.\n\n")
+	if draftPatch != nil {
+		b.WriteString("- The complete prepared patch below or in the read-only artifact is the primary evidence for this draft head. If a local Git diff probe fails, use the supplied patch or run the patch read command below before deciding that evidence is missing.\n\n")
+	} else {
+		b.WriteString("- Treat this prepared context as a starting point and verify important claims yourself before concluding.\n\n")
+	}
 	if focused {
 		b.WriteString("Review the current diff. Inspect nearby code and tests only as needed to judge the changed behavior and verify supplied findings.\n\n")
 	} else {
@@ -5714,8 +5719,17 @@ func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, 
 	b.WriteString("Local git diff summary:\n```text\n")
 	b.WriteString(truncateForPrompt(stringsx.FirstNonEmpty(joinCommandOutput(diffStatRes), "No diff summary output was returned by git diff --stat --summary."), maxReviewDiffStatChars))
 	b.WriteString("\n```\n\n")
-	if draftPatch != nil && draftPatch.size > maxReviewDiffPatchChars {
-		b.WriteString("Local git diff patch:\n" + draftPatch.reference())
+	if draftPatch != nil {
+		b.WriteString("Read-only patch command:\n```sh\n")
+		fmt.Fprintf(&b, "cat -- '%s'\n", strings.ReplaceAll(draftPatch.path, "'", `'\''`))
+		b.WriteString("```\n\n")
+		if draftPatch.size > maxReviewDiffPatchChars {
+			b.WriteString("Local git diff patch:\n" + draftPatch.reference())
+		} else {
+			b.WriteString("Complete prepared patch:\n```diff\n")
+			b.WriteString(patch)
+			b.WriteString("```")
+		}
 	} else {
 		b.WriteString("Local git diff patch:\n```diff\n")
 		b.WriteString(truncateForPrompt(stringsx.FirstNonEmpty(patch, "No diff patch output was returned by git diff."), maxReviewDiffPatchChars))
@@ -5792,7 +5806,7 @@ func validateReviewOutcome(outcome reviewOutcome, hasIndependentFindings bool) e
 			return fmt.Errorf("review agent returned an inconsistent blocked outcome")
 		}
 		if !hasIndependentFindings {
-			return fmt.Errorf("review inspection blocked: %s", strings.TrimSpace(outcome.Summary))
+			return fmt.Errorf("%w: review inspection blocked: %s", ErrReviewPending, strings.TrimSpace(outcome.Summary))
 		}
 	case "clean":
 		if !outcome.MergeReady || len(outcome.Findings) != 0 {
