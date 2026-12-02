@@ -697,3 +697,34 @@ func normalizeCodexStatusMessage(raw string) string {
 		return "Codex authorization is ready."
 	}
 }
+
+// codexSlots counts independent execution credentials up to the worker limit.
+func codexSlots(workers int) int {
+	if agentruntime.CodexAPIKeyMode() {
+		if agentruntime.CheckCodexAPIKey() == nil {
+			return workers
+		}
+		return 0
+	}
+	home, err := agentruntime.CodexHome(os.Environ())
+	if err != nil {
+		return 0
+	}
+	homes, err := agentruntime.SignedInHomes(home)
+	if err != nil {
+		return 0
+	}
+	return min(workers, len(homes))
+}
+
+func codexCapacityMessage(workers int, ready bool) string {
+	slots := 0
+	if ready {
+		slots = codexSlots(workers)
+	}
+	message := fmt.Sprintf("Codex execution slots: %d. Configured workers: %d.", slots, workers)
+	if slots < workers && !agentruntime.CodexAPIKeyMode() {
+		message += " Sign in independently in one persistent Codex home per worker. Set HARNESS_CODEX_EXTRA_HOMES to the additional file-backed homes and restart the service."
+	}
+	return message
+}

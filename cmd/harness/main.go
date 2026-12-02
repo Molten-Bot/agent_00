@@ -292,15 +292,7 @@ func runServer(args []string) int {
 	logRouter := newRuntimeLogRouter(logger, monitorBroker, logLevel)
 	daemonLogger := logRouter.Printf
 	if !agentruntime.CodexAPIKeyMode() {
-		home, err := agentruntime.CodexHome(os.Environ())
-		if err == nil {
-			homes, err := agentruntime.SignedInHomes(home)
-			slots := 0
-			if err == nil {
-				slots = min(len(homes), cfg.Scheduler.MaxParallel)
-			}
-			daemonLogger("event=codex_capacity configured_workers=%d effective_codex_slots=%d", cfg.Scheduler.MaxParallel, slots)
-		}
+		daemonLogger("event=codex_capacity configured_workers=%d effective_codex_slots=%d", cfg.Scheduler.MaxParallel, codexSlots(cfg.Scheduler.MaxParallel))
 	}
 	logIssueWorkspaceStorage(filepath.Join(filepath.Dir(issueClaims.Root), "issue-workspaces"), "", daemonLogger)
 
@@ -993,7 +985,13 @@ func runServer(args []string) int {
 		}
 		configureTaskCleanup(&uiServer, persistentLogs, localTaskController, scheduler.RecheckQueue)
 		if authGate != nil {
-			uiServer.AgentAuthStatus = authGate.Status
+			uiServer.AgentAuthStatus = func(ctx context.Context) (web.AgentAuthState, error) {
+				state, err := authGate.Status(ctx)
+				if err == nil && state.Harness == agentruntime.HarnessCodex {
+					state.Capacity = codexCapacityMessage(cfg.Scheduler.MaxParallel, state.Ready)
+				}
+				return state, err
+			}
 			if diagnostics, ok := authGate.(interface {
 				Diagnostics(context.Context) (web.AgentAuthDiagnostics, error)
 			}); ok {
