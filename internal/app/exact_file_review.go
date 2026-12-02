@@ -302,15 +302,22 @@ func (r *exactFileRedactor) Replace(text string) string {
 
 func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overrides map[string]string) *exactFileRedactor {
 	var spellings []string
+	addHex := func(value string) {
+		prefixedUpper := fmt.Sprintf("%# X", value)
+		compactPrefixedUpper := fmt.Sprintf("%#X", value)
+		spellings = append(spellings, fmt.Sprintf("% x", value),
+			fmt.Sprintf("% X", value), fmt.Sprintf("%x", value), fmt.Sprintf("%X", value),
+			fmt.Sprintf("%# x", value), prefixedUpper, strings.ReplaceAll(prefixedUpper, "0X", "0x"),
+			fmt.Sprintf("%#x", value), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
+	}
 	add := func(expected string) {
 		literal := strings.TrimSuffix(strings.TrimSuffix(expected, "\n"), "\r")
 		quoted := strconv.Quote(expected)
-		prefixedUpper := fmt.Sprintf("%# X", expected)
-		compactPrefixedUpper := fmt.Sprintf("%#X", expected)
-		spellings = append(spellings, quoted, fmt.Sprintf("% x", expected),
-			fmt.Sprintf("% X", expected), fmt.Sprintf("%x", expected), fmt.Sprintf("%X", expected),
-			fmt.Sprintf("%# x", expected), prefixedUpper, strings.ReplaceAll(prefixedUpper, "0X", "0x"),
-			fmt.Sprintf("%#x", expected), compactPrefixedUpper, strings.ReplaceAll(compactPrefixedUpper, "0X", "0x"))
+		spellings = append(spellings, quoted)
+		addHex(expected)
+		if literal != "" && literal != expected {
+			addHex(literal)
+		}
 		// Bare whitespace also appears in ordinary review prose.
 		if strings.TrimSpace(literal) != "" {
 			spellings = append(spellings, strconv.Quote(literal), quoted[1:len(quoted)-1], literal)

@@ -574,6 +574,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			commaHex := strings.ReplaceAll(prefixedHex, " ", ", ")
 			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
 			privateLiteral := strings.TrimRight(repairedBytes, "\r\n")
+			literalHexEcho := fmt.Sprintf("% x followed by LF", privateLiteral)
 			verifierEcho := "draft verifier prompt echo " + verifiedPatchLine
 			const reviewerTarget = "Preserve timeout 142."
 			if tc.exactReviewerEcho {
@@ -659,6 +660,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if tc.exactReviewerEcho && strings.Contains(cmd.Stdin, commaHex) {
 						t.Error("comma-separated byte evidence leaked into GitHub review payload")
+					}
+					if tc.exactReviewerEcho && strings.Contains(cmd.Stdin, literalHexEcho) {
+						t.Error("hex literal without its line ending leaked into GitHub review payload")
 					}
 					if tc.exactReviewerEcho {
 						// The first line is the receipt marker, whose hash can contain the literal 42.
@@ -944,7 +948,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 								if tc.exactReviewerEcho && (!tc.resumeSubmittedReview || reviewerRuns == 1) {
 									outcome := reviewOutcome{Status: "findings",
-										Summary: "Compare " + privateLiteral,
+										Summary: "Compare " + privateLiteral + " (" + literalHexEcho + ")",
 										Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1,
 											Title: reviewerTarget + " Require " + strings.Replace(privateLiteral, " ", "\n", 1) + " (" + expectedHex + " or " + prefixedHex + ")"}}}
 									if tc.exactFindingCollision {
