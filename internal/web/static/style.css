@@ -2708,10 +2708,6 @@ select.prompt-control {
   font-size: 0.78rem;
   line-height: 1.5;
   overflow-wrap: anywhere;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 12px;
 }
 
 .task-issue-action {
@@ -2722,20 +2718,6 @@ select.prompt-control {
   font: inherit;
   cursor: pointer;
   text-decoration: underline;
-}
-
-.task-issue-status {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.task-issue-blocker {
-  flex-basis: 100%;
-}
-
-.task-merged .task-issue-status,
-.task-result.merged .task-issue-status {
-  color: color-mix(in srgb, var(--good) 55%, var(--text));
 }
 
 .task.task-merged {
@@ -4660,18 +4642,6 @@ select.prompt-control {
   white-space: nowrap;
 }
 
-.task-meta > .task-timing-status {
-  display: flex;
-  align-items: flex-end;
-  column-gap: 4px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.task-inline-status {
-  white-space: nowrap;
-}
-
 .task-runtime-complexity button {
   display: grid;
   place-items: center;
@@ -4792,22 +4762,16 @@ select.prompt-control {
 }
 
 .task-progress-track {
+  --task-progress-step-size: 24px;
   position: relative;
   width: max-content;
   min-width: 100%;
   height: 42px;
 }
 
-.task-progress-status {
-  color: var(--meta);
-  font-size: 0.8rem;
-  overflow-wrap: anywhere;
-}
-
 .task-progress-line {
   position: absolute;
-  left: 26px;
-  right: 26px;
+  inset-inline: calc(var(--task-progress-step-size) / 2);
   top: 50%;
   height: 3px;
   transform: translateY(-50%);
@@ -4837,8 +4801,8 @@ select.prompt-control {
 }
 
 .task-progress-step {
-  width: 24px;
-  height: 24px;
+  width: var(--task-progress-step-size);
+  height: var(--task-progress-step-size);
   display: inline-flex;
   align-items: center;
   justify-content: center;

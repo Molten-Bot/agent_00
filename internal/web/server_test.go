@@ -560,7 +560,8 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	}
 	if !strings.Contains(markup, "function renderTaskCurrentStateBadge(") ||
 		!strings.Contains(markup, "function taskCurrentStateSignature(") ||
-		!strings.Contains(markup, "appendTaskStepIcon(marker, step, task);") {
+		!strings.Contains(markup, "appendTaskStepIcon(badge,") ||
+		!strings.Contains(markup, "appendTaskStepIcon(marker,") {
 		t.Fatalf("expected index html to reuse progress step icons for compact task state badges")
 	}
 	if !strings.Contains(markup, "currentState: taskCurrentStateSignature(task),") {
@@ -3290,10 +3291,10 @@ func TestHandlerServesStaticCSS(t *testing.T) {
 		t.Fatalf("expected stylesheet to include task progress step icon styles")
 	}
 	if !strings.Contains(css, "filter: brightness(0) saturate(100%);") ||
-		!strings.Contains(css, ".task-progress-track {\n  position: relative;\n  width: max-content;\n  min-width: 100%;\n  height: 42px;\n}") ||
-		!strings.Contains(css, ".task-progress-line {\n  position: absolute;\n  left: 26px;\n  right: 26px;\n  top: 50%;") ||
+		!strings.Contains(css, ".task-progress-track {\n  --task-progress-step-size: 24px;\n  position: relative;\n  width: max-content;\n  min-width: 100%;\n  height: 42px;\n}") ||
+		!strings.Contains(css, ".task-progress-line {\n  position: absolute;\n  inset-inline: calc(var(--task-progress-step-size) / 2);\n  top: 50%;") ||
 		!strings.Contains(css, ".task-progress-steps {\n  position: relative;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  min-height: 42px;\n}") ||
-		!strings.Contains(css, ".task-progress-step {\n  width: 24px;\n  height: 24px;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  overflow: visible;") ||
+		!strings.Contains(css, ".task-progress-step {\n  width: var(--task-progress-step-size);\n  height: var(--task-progress-step-size);\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  overflow: visible;") ||
 		!strings.Contains(css, ".task-progress-step.has-icon {\n  background: color-mix(in srgb, var(--surface-progress-step) 92%, var(--surface-task-button-bg));\n  border: 1px solid rgba(113, 136, 177, 0.32);\n}") ||
 		!strings.Contains(css, ".task-progress-step-icon {\n  width: 21.33px;\n  height: 21.33px;") ||
 		!strings.Contains(css, ".task-progress-step-glyph {\n  width: 21.33px;\n  height: 21.33px;") ||

@@ -961,7 +961,7 @@
     const DASHBOARD_SHARE_IMAGE_URL = "https://app.molten.bot/logo.svg";
     const trackAnalyticsEvent = (...args) => window.trackAnalyticsEvent?.(...args);
     const COMPLETED_STATUSES = new Set(["completed", "no_changes", "merged", "error", "invalid", "duplicate", "stopped"]);
-    const TASK_PROGRESS_PREP_STAGES = new Set(["preflight", "auth", "workspace", "config", "submit", "task"]);
+    const TASK_PROGRESS_PREP_STAGES = new Set(["preflight", "auth", "workspace", "config"]);
     const TASK_PROGRESS_AGENT_STAGES = new Set(["codex", "claude", "agent"]);
     const LIBRARY_TASK_TYPE_ORDER = Object.freeze(["quality", "maintenance", "security", "review"]);
     const LIBRARY_TASK_TYPE_DEFS = Object.freeze({
@@ -1041,6 +1041,7 @@
       entry_library: "book-open",
       entry_json: "braces",
       entry_review: "git-pull-request",
+      wait: "clock-3",
       prepare: "wrench",
       clone: "git-branch-plus",
       branch: "git-branch",
@@ -1389,12 +1390,14 @@
       const hasSeparateMergedPR = Boolean(mergedPRURL && mergedPRURL !== taskCardPullRequestURL(task));
       const badge = document.createElement(hasSeparateMergedPR ? "a" : "span");
       badge.className = `badge badge-icon ${statusClass(status)}`;
-      const label = hasSeparateMergedPR ? `Merged pull request: ${mergedPRURL}` : `Status: ${taskExecutionStateLabel(task) || taskStatusLabel(status)}.`;
+      const label = hasSeparateMergedPR ? `Merged pull request: ${mergedPRURL}` : `Status: ${taskProgressStatus(task).label}.`;
       if (hasSeparateMergedPR) {
         badge.href = mergedPRURL;
         badge.target = "_blank";
         badge.rel = "noopener noreferrer";
         badge.addEventListener("click", (event) => openExternalTaskLink(event, mergedPRURL));
+      } else {
+        badge.setAttribute("role", "img");
       }
 
       badge.title = label;
@@ -1483,7 +1486,7 @@
 
     function renderTaskCurrentStateBadge(task) {
       const status = taskDisplayStatus(task);
-      if (COMPLETED_STATUSES.has(normalizedTaskStatus(task?.status)) || !TASK_PROGRESS_VISIBLE) {
+      if ((task.issue_attempts?.length && !showIssueTaskProgress(task)) || isCompletedTask(task) || !TASK_PROGRESS_VISIBLE) {
         return renderTaskStatusBadge(task);
       }
 
@@ -1495,16 +1498,15 @@
         return renderTaskStatusBadge(task);
       }
 
-      const executionLabel = taskExecutionStateLabel(task);
-      const statusLabel = executionLabel || taskStatusLabel(status);
+      const current = taskProgressStatus(task);
       const badge = document.createElement("span");
       badge.className = `task-current-state badge-icon ${statusClass(status)}`;
       badge.classList.toggle("is-running", status === "running" || status === "active");
       badge.dataset.progressStep = String(step.id || "");
-      badge.title = `${step.label}: ${step.detail}`;
-      if (executionLabel) badge.title += ` · ${executionLabel}`;
-      badge.setAttribute("aria-label", `Current task stage: ${step.label}. Status: ${statusLabel}.`);
-      appendTaskStepIcon(badge, step, task, {
+      badge.title = `${step.label}: ${step.detail} · ${current.label}`;
+      badge.setAttribute("role", "img");
+      badge.setAttribute("aria-label", badge.title);
+      appendTaskStepIcon(badge, current.icon ? { ...step, icon: current.icon } : step, task, {
         iconClass: "task-current-state-icon",
         glyphClass: "task-current-state-glyph",
       });
@@ -12167,6 +12169,9 @@
       }
 
       const stage = String(task?.stage || "").trim().toLowerCase();
+      if (!stage || stage === "task" || stage === "submit") {
+        return task.workflow_triggered ? "entry_workflow" : taskProgressEntryStepID(task);
+      }
       if (isReadOnlyReviewTask(task)) {
         if (taskAutoMergeStepEnabled(task) && signals.hasAutoMergeSeen) {
           return "auto_merge";
@@ -12320,34 +12325,56 @@
       return value;
     }
 
+    function taskProgressStatus(task) {
+      const status = normalizedTaskStatus(task.status);
+      const executionLabel = taskExecutionStateLabel(task);
+      if (taskIsWaitingForCodex(task)) {
+        return { icon: "wait", label: executionLabel };
+      }
+      if (status === "pending" && task.stage_status === "waiting_workspace") {
+        const queue = task.logs?.findLast(log => log.stream === "meta" &&
+          (parseTaskProgressField(log.text, "action") === "wait_for_workspace" ||
+            ["disk_space", "host_memory_pressure"].includes(parseTaskProgressField(log.text, "reason"))));
+        const reason = queue && parseTaskProgressField(queue.text, "reason");
+        const label = reason === "disk_space" ? "Waiting for workspace disk space" :
+          reason === "host_memory_pressure" ? "Waiting for available memory to resume workspace work" :
+          "Waiting to resume local workspace work";
+        return { icon: "wait", label };
+      }
+      if (["checks", "review_checks", "pr_verification"].includes(task.stage) && task.stage_status === "waiting" &&
+          (status === "running" || status === "pending")) {
+        const wait = task.logs?.findLast(log => {
+          if (log.stream !== "meta" || parseTaskProgressField(log.text, "stage") !== task.stage) return false;
+          return ["wait_for_github_checks", "wait_for_reviewed_head_evidence"].includes(parseTaskProgressField(log.text, "action"));
+        });
+        const pendingChecks = wait && parseTaskProgressField(wait.text, "pending_checks");
+        const head = wait && parseTaskProgressField(wait.text, "reviewed_head");
+        const refreshed = wait && parseTaskProgressField(wait.text, "last_github_refresh");
+        const verifyingDraft = task.stage === "pr_verification" && !pendingChecks;
+        const label = [
+          pendingChecks ? `Waiting for GitHub checks: ${pendingChecks}` :
+            verifyingDraft ? "Waiting for draft verification evidence" : "Waiting for GitHub checks",
+          head && `Reviewed head: ${head}`,
+          refreshed && `Last GitHub refresh: ${refreshed}`,
+        ].filter(Boolean).join(" · ");
+        return { icon: verifyingDraft ? "wait" : "github", label };
+      }
+      return { label: task.issue_attempts?.length ? issueTaskStatusLabel(task) : executionLabel || taskStatusLabel(taskDisplayStatus(task)) };
+    }
+
     function renderTaskProgress(task) {
       if (!TASK_PROGRESS_VISIBLE || !task) {
         return null;
       }
 
-      const model = taskProgressModel(task);
-      const stepsModel = Array.isArray(model?.steps) ? model.steps : [];
-      if (stepsModel.length === 0) {
-        return null;
-      }
-      const index = Number.isFinite(model?.index) ? model.index : 0;
+      const { steps: stepsModel, index } = taskProgressModel(task);
+      if (!stepsModel.length) return null;
       const progress = document.createElement("div");
       progress.className = "task-progress";
       progress.dataset.currentStepId = stepsModel[index]?.id || "";
-      const taskStatus = normalizedTaskStatus(task?.status);
+      const taskStatus = normalizedTaskStatus(task.status);
       progress.classList.toggle("is-running", taskStatus === "running" || taskStatus === "active");
-
-      const waitingForCodex = taskIsWaitingForCodex(task);
-      const waitingForWorkspace = taskStatus === "pending" && task.stage_status === "waiting_workspace" && !waitingForCodex;
-      const waitingStage = ["checks", "review_checks", "pr_verification"].includes(task.stage);
-      const waitingForGitHub = !waitingForCodex && waitingStage && task.stage_status === "waiting" &&
-        (taskStatus === "running" || taskStatus === "pending");
-      const wait = waitingForGitHub && task.logs?.findLast(log => {
-        if (log.stream !== "meta" || parseTaskProgressField(log.text, "stage") !== task.stage) return false;
-        return ["wait_for_github_checks", "wait_for_reviewed_head_evidence"].includes(parseTaskProgressField(log.text, "action"));
-      });
-      const pendingChecks = wait && parseTaskProgressField(wait.text, "pending_checks");
-      const showGitHubIcon = waitingForGitHub && (task.stage !== "pr_verification" || Boolean(pendingChecks));
+      const current = taskProgressStatus(task);
 
       const track = document.createElement("div");
       track.className = "task-progress-track";
@@ -12396,11 +12423,7 @@
           stateText = "current";
         }
 
-        if (i === index && showGitHubIcon) {
-          appendTaskStepIcon(marker, { ...step, icon: "github", label: "GitHub checks" }, task);
-        } else {
-          appendTaskStepIcon(marker, step, task);
-        }
+        appendTaskStepIcon(marker, i === index && current.icon ? { ...step, icon: current.icon } : step, task);
         if (step.pass) {
           const pass = document.createElement("span");
           pass.className = "task-progress-step-pass";
@@ -12410,39 +12433,21 @@
         }
 
         marker.title = `${step.label}: ${stateText}. ${step.detail}`;
+        if (i === index) {
+          marker.title += ` · ${current.label}`;
+          marker.setAttribute("aria-current", "step");
+          if (githubHref) {
+            marker.setAttribute("aria-description", marker.title);
+          } else {
+            marker.setAttribute("role", "img");
+            marker.setAttribute("aria-label", marker.title);
+          }
+        }
         steps.appendChild(marker);
       }
 
       track.append(line, steps);
       progress.append(track);
-      const executionLabel = waitingForCodex ? "" : taskExecutionStateLabel(task);
-      if (executionLabel || waitingForWorkspace || waitingForGitHub) {
-        const detail = document.createElement("div");
-        detail.className = "task-progress-status";
-        detail.classList.toggle("task-progress-wait", waitingForWorkspace || waitingForGitHub || taskStatus === "pending");
-        if (waitingForWorkspace) {
-          const queue = task.logs?.findLast(log => log.stream === "meta" &&
-            (parseTaskProgressField(log.text, "action") === "wait_for_workspace" ||
-              ["disk_space", "host_memory_pressure"].includes(parseTaskProgressField(log.text, "reason"))));
-          const reason = queue && parseTaskProgressField(queue.text, "reason");
-          detail.textContent = reason === "disk_space" ? "Waiting for workspace disk space" :
-            reason === "host_memory_pressure" ? "Waiting for available memory to resume workspace work" :
-            "Waiting to resume local workspace work";
-        } else if (waitingForGitHub) {
-          const head = wait && parseTaskProgressField(wait.text, "reviewed_head");
-          const refreshed = wait && parseTaskProgressField(wait.text, "last_github_refresh");
-          detail.textContent = [
-            pendingChecks ? `Waiting for GitHub checks: ${pendingChecks}` :
-              task.stage === "pr_verification" ? "Waiting for draft verification evidence" :
-              "Waiting for GitHub checks",
-            head && `Reviewed head: ${head}`,
-            refreshed && `Last GitHub refresh: ${refreshed}`,
-          ].filter(Boolean).join(" · ");
-        } else {
-          detail.textContent = executionLabel;
-        }
-        progress.append(detail);
-      }
       return progress;
     }
 
@@ -12459,7 +12464,11 @@
       if (!task) return;
       if (task.issue_attempts?.length) {
         node.className = `task-result show ${statusClass(taskDisplayStatus(task))}`;
-        node.appendChild(renderIssueTaskCurrent(task, true));
+        const icon = renderTaskCurrentStateBadge(task);
+        if (icon) node.appendChild(icon);
+        const blocker = renderIssueTaskBlocker(task);
+        if (blocker) node.appendChild(blocker);
+        replaceLucideIcons(node);
         return;
       }
 
@@ -12775,6 +12784,12 @@
       return normalizedTaskStatus(task?.status) === "pending" && task.execution_state === "waiting_for_codex_session";
     }
 
+    function showIssueTaskProgress(task) {
+      const status = normalizedTaskStatus(task.status);
+      return ["running", "active", "pending"].includes(status) ||
+        (status === "queued" && ["queued", "reserving"].includes(task.issue_state));
+    }
+
     function taskExecutionStateLabel(task) {
       const status = normalizedTaskStatus(task?.status);
       if (taskIsWaitingForCodex(task)) {
@@ -12900,24 +12915,12 @@
       return details;
     }
 
-    function renderIssueTaskCurrent(task, showStatus) {
-      if (!showStatus && !task.issue_pr_recovery_blocker) return null;
+    function renderIssueTaskBlocker(task) {
+      if (!task.issue_pr_recovery_blocker) return null;
       const current = document.createElement("div");
       current.className = "task-issue-current";
       current.addEventListener("click", (event) => event.stopPropagation());
-
-      if (showStatus) {
-        const status = document.createElement("div");
-        status.className = "task-issue-status";
-        status.textContent = issueTaskStatusLabel(task);
-        current.appendChild(status);
-      }
-      if (task.issue_pr_recovery_blocker) {
-        const blocker = document.createElement("div");
-        blocker.className = "task-issue-blocker";
-        blocker.textContent = task.issue_pr_recovery_blocker;
-        current.appendChild(blocker);
-      }
+      current.textContent = task.issue_pr_recovery_blocker;
       return current;
     }
 
@@ -13266,14 +13269,8 @@
         }
         const issueTask = Boolean(task.issue_attempts?.length);
         const showIssueRetry = issueTask && !promptOnly && canRerunTask(task) && normalizedTaskStatus(task.status) !== "merged";
-        const taskStatus = normalizedTaskStatus(task.status);
-        const showIssueProgress = issueTask && !collapsed && !promptOnly &&
-          (["running", "running_agent", "waiting_for_codex_session", "waiting_for_github", "polling_github"].includes(task.issue_state) ||
-            (task.issue_state === "queued" && task.stage && task.stage !== "task")) &&
-          (taskStatus === "running" || taskStatus === "pending");
-        const progress = !collapsed && !promptOnly && (!issueTask || showIssueProgress) ? renderTaskProgress(task) : null;
-        const inlineStatus = !collapsed && !promptOnly && taskIsWaitingForCodex(task) ? taskExecutionStateLabel(task) : "";
-        const issueCurrent = issueTask ? renderIssueTaskCurrent(task, !progress && !inlineStatus) : null;
+        const progress = !collapsed && !promptOnly && (!issueTask || showIssueTaskProgress(task)) ? renderTaskProgress(task) : null;
+        const issueBlocker = issueTask ? renderIssueTaskBlocker(task) : null;
         if (requestID) {
           node.dataset.requestId = requestID;
         }
@@ -13296,7 +13293,7 @@
           id.title = name;
         }
 
-        const badge = issueTask ? null : renderTaskStatusBadge(task);
+        const badge = !progress || isCompletedTask(task) ? renderTaskStatusBadge(task) : null;
 
         const topActions = document.createElement("div");
         topActions.className = "task-top-actions";
@@ -13357,7 +13354,7 @@
           const body = document.createElement("div");
           body.className = "task-body";
           body.appendChild(top);
-          if (issueCurrent) body.appendChild(issueCurrent);
+          if (issueBlocker) body.appendChild(issueBlocker);
           if (timing) body.appendChild(timing);
           if (compactState) {
             node.classList.add("task-compact-state-left");
@@ -13521,12 +13518,11 @@
           if (previewLink) repos.appendChild(previewLink);
           const branch = document.createElement("div");
           branch.textContent = formatTaskBranch(task);
-          const update = document.createElement(inlineStatus ? "span" : "div");
+          const update = document.createElement("div");
           update.className = "task-timing-summary";
           update.dataset.requestId = requestID;
           applyTaskTimingSummary(update, task);
-          meta.append(repos, branch);
-          if (!inlineStatus) meta.appendChild(update);
+          meta.append(repos, branch, update);
           if (task.review_policy) {
             const policy = document.createElement("div");
             const { name, fix_passes, complexity } = task.review_policy;
@@ -13582,16 +13578,6 @@
             meta.appendChild(runtime);
           }
 
-          if (inlineStatus) {
-            const timingStatus = document.createElement("div");
-            timingStatus.className = "task-timing-status";
-            const status = document.createElement("span");
-            status.className = "task-inline-status";
-            status.textContent = `| ${inlineStatus}`;
-            timingStatus.append(update, " ", status);
-            meta.appendChild(timingStatus);
-          }
-
           footer.append(meta, topActions);
           body.append(footer);
         } else {
@@ -13599,7 +13585,7 @@
         }
 
         node.classList.toggle("task-has-side-actions", showTaskSideActions);
-        if (collapsed && !issueTask) {
+        if (collapsed) {
           const compactState = renderTaskCurrentStateBadge(task);
           if (compactState) {
             node.classList.add("task-compact-state-left");
@@ -13609,7 +13595,7 @@
           node.classList.add("task-history-status-left");
           node.appendChild(badge);
         }
-        if (issueCurrent) body.appendChild(issueCurrent);
+        if (issueBlocker) body.appendChild(issueBlocker);
         if (timing) body.appendChild(timing);
         node.appendChild(body);
         if (showTaskSideActions) {
