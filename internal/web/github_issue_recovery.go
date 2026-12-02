@@ -1758,6 +1758,27 @@ func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime
 	if pr.URL == "" && record.WatchedChecks != nil {
 		return issueRetryResult{}, http.StatusConflict, fmt.Errorf("could not find the pull request for the retained checks")
 	}
+	rebuildPrompt := strings.TrimSpace(record.Run.Prompt) == ""
+	if rebuildPrompt {
+		if pr.URL == "" {
+			return issueRetryResult{}, http.StatusConflict, errIssueRetryMissingPrompt
+		}
+		fresh, err := s.fetchOpenIssueForRetry(ctx, issue.Repository, issue.Number)
+		if errors.Is(err, errIssueRetryClosed) {
+			return issueRetryResult{}, http.StatusConflict, err
+		}
+		if err != nil {
+			return issueRetryResult{}, http.StatusBadGateway, err
+		}
+		fresh, err = s.loadGitHubIssueComments(ctx, issue.Repository, fresh)
+		if err != nil {
+			return issueRetryResult{}, http.StatusBadGateway, err
+		}
+		setGitHubIssuePrompt(&record.Run, fresh)
+		if err := githubassets.Validate(record.Run.Assets); err != nil {
+			return issueRetryResult{}, http.StatusBadRequest, err
+		}
+	}
 	if err := s.validateIssueCheckContinuation(ctx, record); err != nil {
 		return issueRetryResult{}, http.StatusConflict, err
 	}
@@ -1769,6 +1790,9 @@ func (s Server) retryBlockedIssueChecks(ctx context.Context, record localruntime
 	if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if current.PRMerged() {
 			return localruntime.ErrIssuePRMerged
+		}
+		if rebuildPrompt {
+			current.Run = record.Run
 		}
 		current.State, current.Error, current.Incident = localruntime.IssueChecksPending, "", ""
 		current.PRURL, current.PRRecoveryBlocker = pr.URL, ""

@@ -1813,14 +1813,29 @@ func (s *State) retireIssueRetryFailures(merged Run) {
 	if merged.Item.Kind != "issue" || merged.RequestID == "" || merged.PRURL == "" {
 		return
 	}
+	retryAncestors := map[string]bool{}
+	for id := merged.RetryOf; id != "" && !retryAncestors[id]; {
+		prior := s.run(id)
+		if prior == nil {
+			break
+		}
+		retryAncestors[id] = true
+		id = prior.RetryOf
+	}
 	// Issue recovery can use a new event while retaining the task and PR.
 	for i := range s.Runs {
 		run := &s.Runs[i]
-		if run.Status == "failed" && run.Outcome != nil &&
-			(run.Outcome.Status == outcomeReviewRetryFailed || run.Outcome.Status == outcomeCheckObservationFailed) &&
-			run.Item.Kind == "issue" && run.Workflow.ID == merged.Workflow.ID && run.Item.Number == merged.Item.Number &&
-			strings.EqualFold(run.Item.Repository, merged.Item.Repository) && run.RequestID == merged.RequestID &&
-			strings.EqualFold(run.LinkedPRURL(), merged.PRURL) {
+		if run.Status != "failed" || run.Outcome == nil ||
+			(run.Outcome.Status != outcomeReviewRetryFailed && run.Outcome.Status != outcomeCheckObservationFailed) ||
+			run.Item.Kind != "issue" || run.Workflow.ID != merged.Workflow.ID || run.Item.Number != merged.Item.Number ||
+			!strings.EqualFold(run.Item.Repository, merged.Item.Repository) {
+			continue
+		}
+		prURL := run.LinkedPRURL()
+		sameTaskPR := run.RequestID == merged.RequestID && strings.EqualFold(prURL, merged.PRURL)
+		// A retry before PR publication can have a different task ID.
+		supersededBeforePR := retryAncestors[run.ID] && prURL == "" && run.Outcome.Status == outcomeCheckObservationFailed
+		if sameTaskPR || supersededBeforePR {
 			run.Status, run.Reason, run.UpdatedAt = "merged", merged.Reason, merged.UpdatedAt
 		}
 	}

@@ -997,12 +997,16 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		if requestedRun != nil {
 			return issueRetryResult{}, http.StatusConflict, errIssueRecoveryRequired
 		}
-		// A missing prompt needs full recovery to rebuild it from the open issue.
-		if strings.TrimSpace(previous.Run.Prompt) != "" {
+		// Draft verification has its own recovery path when the prompt is missing.
+		if strings.TrimSpace(previous.Run.Prompt) != "" || previous.PRVerification == "" {
 			if previous.Run.Workflow == nil && !settings.GitHubIssuesEnabled {
 				return issueRetryResult{}, http.StatusConflict, fmt.Errorf("GitHub Issues is disabled")
 			}
-			return s.retryBlockedIssueChecks(ctx, previous)
+			result, status, err := s.retryBlockedIssueChecks(ctx, previous)
+			if !errors.Is(err, errIssueRetryMissingPrompt) {
+				return result, status, err
+			}
+			// Before PR publication, full recovery can rebuild the prompt and start a new attempt.
 		}
 	}
 	if requestedRun != nil && latest.Version == 2 && latest.InstanceID == s.instanceID() &&
@@ -1161,6 +1165,9 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 	target, err := s.issueClaimTarget(ctx, repository, number)
 	if err != nil {
 		return issueRetryResult{}, 502, err
+	}
+	if target.PlanningClosed {
+		return issueRetryResult{}, http.StatusConflict, errIssueRetryClosed
 	}
 	if (automatic || workflowRecovery || ownedWorkflowRetry) && target.BlockedBy > 0 {
 		return issueRetryResult{}, 409, fmt.Errorf("issue is blocked by %d open issue(s)", target.BlockedBy)
