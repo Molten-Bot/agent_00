@@ -5271,6 +5271,7 @@ func (h Harness) runFinalReviewCycle(
 			reviewContext.OriginalFindings = outcome.Findings
 		}
 		runDir := filepath.Dir(repo.Dir)
+	retryReviewPublication:
 		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, runDir, pass, h.FinalReviewPasses, publishedOutcome, commentBody, inline)
 		if err != nil {
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, fmt.Errorf("publish review pass %d: %w", pass, err))
@@ -5279,6 +5280,19 @@ func (h Harness) runFinalReviewCycle(
 		var submittedOutcome reviewOutcome
 		if err := json.Unmarshal(receipt.Result, &submittedOutcome); err != nil {
 			return ExitPR, "review", fmt.Errorf("decode saved review result: %w", err)
+		}
+		if h.ResumeIssueWorkspace && !reviewContext.ReplacesGuideReview {
+			stale, err := h.staleGuideReview(ctx, *repo, patch, submittedOutcome, publishedOutcome)
+			if err != nil {
+				return ExitPR, "review", fmt.Errorf("check saved review for temporary guidance: %w", err)
+			}
+			if stale {
+				if err := h.confirmPublishedReviewHead(ctx, *repo, headBefore); err != nil {
+					return ExitPR, "review", err
+				}
+				reviewContext.ReplacesGuideReview = true
+				goto retryReviewPublication
+			}
 		}
 		if receipt.Clean() {
 			repo.ReviewReceipt = &receipt
@@ -5657,6 +5671,7 @@ type preparedReviewContext struct {
 	DraftPatch              *draftReviewPatch
 	Findings                map[string]githubutil.NativeReviewFinding
 	OriginalFindings        []reviewFinding
+	ReplacesGuideReview     bool
 	ExactFileScope          exactFileReviewScope
 	GitHubTokenEnvSanitized bool
 }

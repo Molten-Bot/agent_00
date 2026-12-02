@@ -222,6 +222,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		mergedAtReview         string
 		repair                 bool
 		guideFinding           bool
+		legacyGuideReceipt     bool
 		repeatGuideFinding     bool
 		policyRepair           bool
 		exactInitial           string
@@ -298,6 +299,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
 		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "replace saved guide-only review after restart", answer: localSuccess, change: true, delivery: true,
+			guideFinding: true, legacyGuideReceipt: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "repeated temporary guide finding keeps draft gated", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, repeatGuideFinding: true, wantExit: ExitCodex},
 		{name: "deliver implementation worktree deletion", answer: "Draft handoff: " + draftHandoffStandard, change: true, deleteFile: true, delivery: true},
@@ -509,6 +512,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			initialBase := base
 
 			api := &reviewAPIStub{t: t}
+			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits int
 			var publicationDraftWrites int
@@ -534,6 +538,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var watchedHeads []string
 			var headBeforeRepair string
 			var guideFindingHead, reportedGuide string
+			var legacyGuidePosts int
 			var merged, mergeChecksReady, refreshedDelivery bool
 			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
 				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" || (tc.exactInitial != "" && tc.repair)
@@ -990,7 +995,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									t.Fatalf("published diff lists %q, want only work.txt", got)
 								}
 							} else if !tc.repair {
-								if reviewerRuns != 2 || api.head != guideFindingHead || api.posts != 0 || repairs != 0 || ready != 0 {
+								if reviewerRuns != 2 || api.head != guideFindingHead || api.posts != legacyGuidePosts || repairs != 0 || ready != 0 {
 									t.Fatal("fresh review must run on the original draft head before writeback, repair, or readiness")
 								}
 								if _, err := os.Stat(reportedGuide); !errors.Is(err, os.ErrNotExist) {
@@ -1003,6 +1008,30 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								outcome := reviewOutcome{Status: "findings",
 									Findings: []reviewFinding{{Severity: "low", Path: "./" + filepath.Base(reportedGuide), Line: 1, Title: "Remove temporary guide"}}}
 								data, err := json.Marshal(outcome)
+								if tc.legacyGuideReceipt {
+									if err != nil {
+										t.Fatal(err)
+									}
+									patch := reviewDiffPatchCommand(cmd.Dir, base, api.head)
+									patch.Args = append(patch.Args, "--no-textconv", "--binary", "--no-color")
+									res, err := (execx.OSRunner{}).Run(ctx, patch)
+									if err != nil {
+										t.Fatal(err)
+									}
+									runDir := filepath.Dir(cmd.Dir)
+									legacy := githubutil.ReviewReceipt{PRURL: prURL, Head: api.head, Run: filepath.Base(runDir),
+										Pass: 1, Policy: capturedReviewPolicy(cfg, 1), Result: data, ReviewID: 1, URL: prURL + "#pullrequestreview-1"}
+									evidence := draftReviewPatch{commits: draftPatchCommits{Base: base, Head: api.head}, digest: sha256.Sum256([]byte(res.Stdout))}
+									key := reviewJournalKey(legacy, &evidence, exactFileReviewUnchanged)
+									legacy.Marker = "<!-- agent00-review " + key + " -->"
+									if err := saveReviewJournal(filepath.Join(runDir, "review-"+key+".receipt.json"), legacy); err != nil {
+										t.Fatal(err)
+									}
+									legacyGuidePosts, api.posts = 1, 1
+									api.review = githubutil.SubmittedReview{ID: legacy.ReviewID, Head: legacy.Head, URL: legacy.URL,
+										State: "COMMENTED", Body: legacy.Marker + "\nRemove temporary guide"}
+									return execx.Result{Stdout: `{"status":"blocked","summary":"Fixture interrupted before retry."}`}, nil
+								}
 								return execx.Result{Stdout: string(data)}, err
 							}
 						}
@@ -1828,7 +1857,6 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				return nil
 			}
-			cfg := sampleConfig()
 			reviewInstructions := ""
 			if tc.deleteFile {
 				cfg.Prompt = deletionTask
@@ -2050,6 +2078,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				wantImplementations++
 			}
 			var result Result
+			if tc.legacyGuideReceipt {
+				failed := run(t.Context())
+				if failed.ExitCode != ExitCodex || failed.PRURL != prURL || !draft || api.posts != 1 || repairs != 0 || ready != 0 {
+					t.Fatalf("interrupted review did not leave the old receipt and original draft: %+v", failed)
+				}
+				h.IssueCheckoutComplete = true
+				h.IssuePublicationReady = accepted
+				h.IssuePRVerification = savedRequirement
+				cfg.GitHubIssue.Claim.Attempt++
+			}
 			if tc.resumeSubmittedReview {
 				api.lostResponse, api.hideReview = true, true
 				failed := run(t.Context())
@@ -2548,6 +2586,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				git(remote, "update-ref", "refs/pull/42/head", api.head)
 			}
 			wantReviews := 1
+			if tc.legacyGuideReceipt {
+				wantReviews++
+			}
 			if tc.headMoved || tc.evidenceOutage || tc.repair || tc.advanceBaseOnRetry || tc.publishedBaseMoved {
 				wantReviews = 2
 			}
@@ -3010,7 +3051,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if tc.guideFinding && !tc.repair {
 					receipt := result.ReviewReceipt
-					if reviewerRuns != 2 || repairs != 0 || !receipt.Clean() || receipt.Pass != 1 ||
+					if reviewerRuns != 2 || repairs != 0 || !receipt.Clean() || receipt.Pass != 1 || receipt.ReviewID != int64(wantReviews) ||
 						receipt.Policy.FixPasses != 1 || receipt.Policy.Complexity != "easy" || receipt.Head != guideFindingHead ||
 						git(remote, "rev-parse", branch) != guideFindingHead || !strings.Contains(api.review.Body, githubutil.CleanReviewVerdict) ||
 						strings.Contains(api.review.Body, filepath.Base(reportedGuide)) ||
