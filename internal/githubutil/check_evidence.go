@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +20,7 @@ const (
 type CheckPullRequest struct {
 	ID, State, HeadRefOID, BaseRefName, HeadRefName string
 	Number                                          int
+	IsCrossRepository                               *bool
 }
 
 func (pr CheckPullRequest) matches(current CheckPullRequest) error {
@@ -186,8 +186,8 @@ type CheckInventoryMode int
 const (
 	UsePaginatedRollup CheckInventoryMode = iota
 	CheckCommitInventory
-	// CheckDeliveryInventory also requires CI workflow evidence when neither
-	// the PR rollup nor branch policy identifies checks for the merge gate.
+	// CheckDeliveryInventory requires configured CI evidence in the absence of
+	// required branch contexts, even when the paginated rollup has checks.
 	CheckDeliveryInventory
 )
 
@@ -238,6 +238,19 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 		return nil, err
 	}
 	var runs []commitCheckRun
+	var workflowSuites map[int64]bool
+	if inventory == CheckDeliveryInventory && len(required) == 0 {
+		runs, err = readCommitCheckRuns(ctx, gh, repo, pr.HeadRefOID)
+		if err != nil {
+			return nil, err
+		}
+		if len(runs) > 0 || len(visible) > 0 {
+			workflowSuites, err = verifyCIWorkflowChecks(ctx, gh, repo, pr, runs)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	if len(visible) > 0 &&
 		!slices.ContainsFunc(observed, func(name string) bool { return !visible[name] }) &&
 		!slices.ContainsFunc(required, func(check requiredCheckSource) bool {
@@ -253,9 +266,11 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return rollup, nil
 		}
 		// A check with the same name can be a different run.
-		runs, err = readCommitCheckRuns(ctx, gh, repo, pr.HeadRefOID)
-		if err != nil {
-			return nil, err
+		if runs == nil {
+			runs, err = readCommitCheckRuns(ctx, gh, repo, pr.HeadRefOID)
+			if err != nil {
+				return nil, err
+			}
 		}
 		unmatched := make(map[string]PRCheck, len(rollup))
 		for _, check := range rollup {
@@ -286,6 +301,11 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			} else if err := verifyCommitStatuses(ctx, gh, repo, pr.HeadRefOID, statusContexts); err != nil {
 				return nil, err
 			}
+			if len(workflowSuites) > 0 {
+				if err := recheckPRCheckHead(ctx, gh, repo, pr); err != nil {
+					return nil, err
+				}
+			}
 			return rollup, nil
 		}
 	}
@@ -302,7 +322,7 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 			return nil, err
 		}
 	}
-	checks, err := linkedPassingCheckRuns(runs, repo, pr)
+	checks, err := linkedPassingCheckRuns(runs, repo, pr, workflowSuites)
 	if err != nil {
 		return nil, err
 	}
@@ -339,20 +359,7 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 	if hasStatuses {
 		return nil, fmt.Errorf("cannot establish complete pull request check coverage from commit statuses")
 	}
-	if inventory == CheckDeliveryInventory && len(visible) == 0 && len(required) == 0 && len(checks) > 0 {
-		if err := verifyCIWorkflowChecks(ctx, gh, repo, pr.HeadRefOID, checks); err != nil {
-			return nil, err
-		}
-	}
-	raw, err := gh(ctx, "pr", "view", strconv.Itoa(pr.Number), "--repo", repo, "--json", "state,headRefOid,baseRefName,headRefName")
-	if err != nil {
-		return nil, err
-	}
-	var current CheckPullRequest
-	if err := json.Unmarshal([]byte(raw), &current); err != nil {
-		return nil, fmt.Errorf("decode pull request after commit check verification: %w", err)
-	}
-	if err := pr.matches(current); err != nil {
+	if err := recheckPRCheckHead(ctx, gh, repo, pr); err != nil {
 		return nil, err
 	}
 	result := make([]PRCheck, 0, len(checks))
@@ -366,38 +373,115 @@ func ReconcileCheckRollup(ctx context.Context, gh ReviewCommand, repo string, pr
 	return result, nil
 }
 
-func verifyCIWorkflowChecks(ctx context.Context, gh ReviewCommand, repo, head string, checks []commitCheckRun) error {
+func recheckPRCheckHead(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest) error {
+	raw, err := gh(ctx, "pr", "view", strconv.Itoa(pr.Number), "--repo", repo, "--json", "state,headRefOid,baseRefName,headRefName")
+	if err != nil {
+		return err
+	}
+	var current CheckPullRequest
+	if err := json.Unmarshal([]byte(raw), &current); err != nil {
+		return fmt.Errorf("decode pull request after commit check verification: %w", err)
+	}
+	return pr.matches(current)
+}
+
+func resolveCIWorkflow(ctx context.Context, gh ReviewCommand, repo string) (int64, error) {
+	raw, err := gh(ctx, "api", "repos/"+repo+"/actions/workflows?per_page=100")
+	if err != nil {
+		return 0, fmt.Errorf("read repository workflows: %w", err)
+	}
+	var result struct {
+		TotalCount *int `json:"total_count"`
+		Workflows  []struct {
+			ID          int64
+			Path, State string
+		}
+	}
+	if json.Unmarshal([]byte(raw), &result) != nil || result.TotalCount == nil ||
+		result.Workflows == nil || len(result.Workflows) != *result.TotalCount || len(result.Workflows) > 100 {
+		return 0, fmt.Errorf("incomplete repository workflow inventory")
+	}
+	if len(result.Workflows) == 0 {
+		return 0, nil
+	}
+	// Keep the harness's CI convention when present. A single active workflow
+	// also identifies CI on repositories that use a custom workflow filename.
+	var defaultID, activeID int64
+	var active int
+	for _, workflow := range result.Workflows {
+		if workflow.ID <= 0 || workflow.Path == "" || workflow.State == "" {
+			return 0, fmt.Errorf("invalid repository workflow")
+		}
+		if workflow.Path == DefaultCIWorkflowPath {
+			if workflow.State != "active" {
+				return 0, fmt.Errorf("configured CI workflow is disabled")
+			}
+			defaultID = workflow.ID
+		}
+		if workflow.State == "active" {
+			active++
+			activeID = workflow.ID
+		}
+	}
+	if defaultID > 0 {
+		return defaultID, nil
+	}
+	if active == 1 {
+		return activeID, nil
+	}
+	return 0, fmt.Errorf("cannot identify the configured CI workflow")
+}
+
+// The returned suite map records whether the Actions run can supply missing
+// PR linkage for check runs in that suite.
+func verifyCIWorkflowChecks(ctx context.Context, gh ReviewCommand, repo string, pr CheckPullRequest, checks []commitCheckRun) (map[int64]bool, error) {
+	workflowID, err := resolveCIWorkflow(ctx, gh, repo)
+	if err != nil || workflowID == 0 {
+		return nil, err
+	}
 	// A check's name and GitHub App do not identify the workflow that ran it.
-	endpoint := "repos/" + repo + "/actions/workflows/" + path.Base(DefaultCIWorkflowPath) + "/runs?head_sha=" + url.QueryEscape(head) + "&per_page=100"
+	endpoint := "repos/" + repo + "/actions/workflows/" + strconv.FormatInt(workflowID, 10) + "/runs?head_sha=" + url.QueryEscape(pr.HeadRefOID) + "&per_page=100"
 	raw, err := gh(ctx, "api", endpoint)
 	if err != nil {
-		return fmt.Errorf("read CI workflow runs: %w", err)
+		return nil, fmt.Errorf("read CI workflow runs: %w", err)
 	}
 	var result struct {
 		TotalCount *int `json:"total_count"`
 		Runs       []struct {
 			HeadSHA            string `json:"head_sha"`
+			HeadBranch         string `json:"head_branch"`
 			CheckSuiteID       int64  `json:"check_suite_id"`
 			Status, Conclusion string
+			Event              string
+			HeadRepository     struct {
+				FullName string `json:"full_name"`
+			} `json:"head_repository"`
+			PullRequests []checkRunPullRequest `json:"pull_requests"`
 		} `json:"workflow_runs"`
 	}
 	if json.Unmarshal([]byte(raw), &result) != nil || result.TotalCount == nil ||
 		result.Runs == nil || len(result.Runs) != *result.TotalCount || len(result.Runs) > 100 {
-		return fmt.Errorf("incomplete CI workflow run inventory")
+		return nil, fmt.Errorf("incomplete CI workflow run inventory")
 	}
 	suites := make(map[int64]bool, len(result.Runs))
 	for _, run := range result.Runs {
-		if run.HeadSHA != head || run.CheckSuiteID <= 0 || run.Status != "completed" || run.Conclusion != "success" {
-			return fmt.Errorf("CI workflow run has not passed on the current pull request head")
+		if run.HeadSHA != pr.HeadRefOID || run.CheckSuiteID <= 0 || run.Status != "completed" || run.Conclusion != "success" {
+			return nil, fmt.Errorf("CI workflow run has not passed on the current pull request head")
 		}
-		suites[run.CheckSuiteID] = true
+		// Push and dispatch runs can omit pull_requests. A same-repository PR
+		// can still be linked by its exact head branch and commit.
+		suites[run.CheckSuiteID] = checkRunLinkedTo(run.PullRequests, repo, pr) ||
+			(len(run.PullRequests) == 0 && (run.Event == "push" || run.Event == "workflow_dispatch") &&
+				pr.IsCrossRepository != nil && !*pr.IsCrossRepository && run.HeadBranch == pr.HeadRefName &&
+				strings.EqualFold(run.HeadRepository.FullName, repo))
 	}
 	if !slices.ContainsFunc(checks, func(check commitCheckRun) bool {
-		return check.Conclusion == "success" && suites[check.CheckSuite.ID]
+		_, belongsToWorkflow := suites[check.CheckSuite.ID]
+		return check.Name != ReviewCheckName && check.Status == "completed" && check.Conclusion == "success" && belongsToWorkflow
 	}) {
-		return fmt.Errorf("no successful pull request check belongs to the CI workflow")
+		return nil, fmt.Errorf("no successful pull request check belongs to the CI workflow")
 	}
-	return nil
+	return suites, nil
 }
 
 type requiredCheckSource struct {
@@ -662,7 +746,7 @@ func readCommitCheckRuns(ctx context.Context, gh ReviewCommand, repo, head strin
 	return nil, fmt.Errorf("commit check runs exceeded pagination limit")
 }
 
-func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequest) ([]commitCheckRun, error) {
+func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequest, workflowSuites map[int64]bool) ([]commitCheckRun, error) {
 	if pr.Number <= 0 {
 		return nil, fmt.Errorf("pull request number was missing")
 	}
@@ -675,7 +759,8 @@ func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequ
 		if !check.passed() {
 			return nil, fmt.Errorf("commit check %q has not passed", check.Name)
 		}
-		if check.App.ID <= 0 || names[check.Name] || !check.linkedTo(repo, pr) {
+		linked := check.linkedTo(repo, pr) || (len(check.PullRequests) == 0 && workflowSuites[check.CheckSuite.ID])
+		if check.App.ID <= 0 || names[check.Name] || !linked {
 			return nil, fmt.Errorf("cannot establish app and pull request linkage for check %q", check.Name)
 		}
 		names[check.Name] = true
@@ -685,8 +770,12 @@ func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequ
 }
 
 func (run commitCheckRun) linkedTo(repo string, pr CheckPullRequest) bool {
+	return checkRunLinkedTo(run.PullRequests, repo, pr)
+}
+
+func checkRunLinkedTo(links []checkRunPullRequest, repo string, pr CheckPullRequest) bool {
 	target := "https://api.github.com/repos/" + repo + "/pulls/" + strconv.Itoa(pr.Number)
-	return slices.ContainsFunc(run.PullRequests, func(link checkRunPullRequest) bool {
+	return slices.ContainsFunc(links, func(link checkRunPullRequest) bool {
 		return link.Number == pr.Number && strings.EqualFold(link.URL, target) && link.Head.SHA == pr.HeadRefOID
 	})
 }

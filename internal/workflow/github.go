@@ -421,7 +421,7 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 	}
 	if needs.Checks {
 		if needs.verifyDeliveryChecks {
-			fields += ",id"
+			fields += ",id,isCrossRepository"
 		}
 		fields += ",statusCheckRollup,mergeStateStatus"
 	}
@@ -435,6 +435,7 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 		Title, Body, URL, BaseRefName, HeadRefName, HeadRefOid, ReviewDecision, State string
 		MergeStateStatus                                                              string
 		MergedAt                                                                      time.Time
+		IsCrossRepository                                                             *bool
 		IsDraft                                                                       bool
 		Author                                                                        struct {
 			Login string
@@ -492,6 +493,7 @@ func (g GitHub) inspect(ctx context.Context, repo, selector string, needs ScanNe
 		pr := githubutil.CheckPullRequest{
 			ID: p.ID, Number: p.Number, HeadRefOID: p.HeadRefOid,
 			BaseRefName: p.BaseRefName, HeadRefName: p.HeadRefName,
+			IsCrossRepository: p.IsCrossRepository,
 		}
 		i.ChecksPassed = false
 		readEvidence := func(ctx context.Context, args ...string) (string, error) {
