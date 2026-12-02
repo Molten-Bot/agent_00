@@ -4979,6 +4979,10 @@ func (h Harness) runFinalReviewCycle(
 	if cfg.Workflow != nil {
 		reviewAgent = cfg.Workflow.ReviewAgent
 	}
+	exactRequirements := parseExactFileDirectives(exactFileTaskPrompt(cfg), cfg.TargetSubdir)
+	exactPolicy := parseExactFileRequirements(reviewAgent.Instructions, cfg.TargetSubdir, true)
+	exactOverrides := exactFilePolicyOverrides(exactPolicy, exactRequirements)
+	exactFileRedactor := exactFileReviewRedactor(exactRequirements, exactPolicy, exactOverrides)
 	reviewHarness := h
 	focusedReview := capturedReviewPolicy(cfg, h.FinalReviewPasses).Complexity == "easy"
 	reviewHarness.focusedReview = focusedReview
@@ -5085,7 +5089,7 @@ func (h Harness) runFinalReviewCycle(
 		}
 		var exactFindings []exactFileMismatch
 		if !multiRepo {
-			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactFileTaskPrompt(cfg), reviewAgent.Instructions, cfg.TargetSubdir)
+			exactFindings, reviewContext.ExactFileScope, err = h.exactFileFindings(ctx, *repo, headBefore, exactRequirements, exactOverrides)
 			if err != nil {
 				return ExitGit, "review", err
 			}
@@ -5108,6 +5112,9 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
+		if exactFileRedactor != nil {
+			reviewPrompt += "\n\nKeep exact-file literals and byte sequences out of the structured outcome, which is used for GitHub writeback. Describe any mismatch by path, line, and the requirement it violates."
+		}
 		reviewPrompt = withFindingVerification(reviewPrompt, reviewContext.Findings)
 		reviewPrompt, err = withReviewSkillPrompt(reviewPrompt)
 		if err != nil {
@@ -5127,6 +5134,7 @@ func (h Harness) runFinalReviewCycle(
 			reviewHarness.resolveTaskModel = h.lazyTaskModel(runtime, repo.Dir, reviewOpts, reviewAgent.Complexity, "review", "resolve_review_model")
 		}
 		invocation := newAgentInvocationLogMetadata(runtime, "review", pass, repo.RelDir, repo.RelDir, repo.RelDir)
+		invocation.privateOutput = exactFileRedactor != nil
 		reviewRes, err := reviewHarness.runCodexCapture(
 			reviewCtx,
 			runtime,
@@ -5163,6 +5171,10 @@ func (h Harness) runFinalReviewCycle(
 		if !ok {
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d returned no valid structured outcome", pass)
 		}
+		if exactFileRedactor != nil {
+			redactExactFileReview(&outcome, exactFileRedactor)
+		}
+		outcome.Positives = normalizeReviewCommentPoints(outcome.Positives, 3)
 		outcome, ignoredHistoryFindings := normalizeFinalReviewOutcome(outcome)
 		if ignoredHistoryFindings > 0 {
 			h.logf(
@@ -5176,6 +5188,9 @@ func (h Harness) runFinalReviewCycle(
 			)
 		}
 		if err := validateReviewOutcome(outcome, len(exactFindings) > 0); err != nil {
+			if exactFileRedactor != nil {
+				return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %s", pass, exactFileRedactor.Replace(err.Error()))
+			}
 			return ExitCodex, "review", fmt.Errorf("post-task review pass %d: %w", pass, err)
 		}
 		if len(exactFindings) > 0 {
@@ -5253,7 +5268,7 @@ func (h Harness) runFinalReviewCycle(
 		}
 		fixPrompt := finalReviewFixPrompt(cfg.Prompt, fixInstructions, *repo, outcome.Findings, exactFindings, pass, h.FinalReviewPasses)
 		fixInvocation := newAgentInvocationLogMetadata(runtime, "review_fix", pass, repo.RelDir, repo.RelDir, repo.RelDir)
-		fixInvocation.privateOutput = len(exactFindings) > 0
+		fixInvocation.privateOutput = exactFileRedactor != nil
 		if _, err := h.runCodexCapture(
 			ctx,
 			runtime,
@@ -5880,6 +5895,7 @@ func (h Harness) completeReviewRun(
 	if !ok {
 		return fmt.Errorf("review agent returned no valid structured outcome")
 	}
+	outcome.Positives = normalizeReviewCommentPoints(outcome.Positives, 3)
 	clean := reviewOutcomeAllowsAutoMerge(outcome)
 	if clean {
 		outcome.Status = "clean"
@@ -6269,7 +6285,6 @@ func parseReviewOutcomeJSON(raw string) (reviewOutcome, bool) {
 		return reviewOutcome{}, false
 	}
 	outcome.Status = strings.ToLower(strings.TrimSpace(outcome.Status))
-	outcome.Positives = normalizeReviewCommentPoints(outcome.Positives, 3)
 	return outcome, true
 }
 
@@ -7797,7 +7812,7 @@ func (h Harness) runCodexWithHeartbeat(
 	}
 	diagnostic := func(detail string) string {
 		if invocation.privateOutput {
-			return "agent output withheld for exact-file repair"
+			return "agent output withheld for exact-file review"
 		}
 		return detail
 	}

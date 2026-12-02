@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
@@ -216,10 +217,10 @@ func parseExactFileRequirements(prompt, targetSubdir string, allowRelativeRepair
 	return requirements
 }
 
-func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactFileRequirement) map[string]string {
+func exactFilePolicyOverrides(directives, requirements []exactFileRequirement) map[string]string {
 	overrides := make(map[string]string)
 	// Workflow instructions follow the defaults in a composed policy.
-	for _, directive := range parseExactFileRequirements(policy, targetSubdir, true) {
+	for _, directive := range directives {
 		if directive.deleted {
 			continue
 		}
@@ -247,12 +248,7 @@ func exactFilePolicyOverrides(policy, targetSubdir string, requirements []exactF
 	return overrides
 }
 
-func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head, prompt, policy, targetSubdir string) ([]exactFileMismatch, exactFileReviewScope, error) {
-	requirements := parseExactFileDirectives(prompt, targetSubdir)
-	if len(requirements) == 0 {
-		return nil, exactFileReviewUnchanged, nil
-	}
-	overrides := exactFilePolicyOverrides(policy, targetSubdir, requirements)
+func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head string, requirements []exactFileRequirement, overrides map[string]string) ([]exactFileMismatch, exactFileReviewScope, error) {
 	var findings []exactFileMismatch
 	var overridden bool
 	for _, requirement := range requirements {
@@ -283,6 +279,53 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 		return findings, exactFileReviewMismatch, nil
 	default:
 		return nil, exactFileReviewUnchanged, nil
+	}
+}
+
+func exactFileReviewRedactor(requirements, policy []exactFileRequirement, overrides map[string]string) *strings.Replacer {
+	var spellings []string
+	add := func(expected string) {
+		literal := strings.TrimSuffix(strings.TrimSuffix(expected, "\n"), "\r")
+		quoted := strconv.Quote(expected)
+		spellings = append(spellings, quoted, fmt.Sprintf("% x", expected),
+			fmt.Sprintf("% X", expected), fmt.Sprintf("%x", expected), fmt.Sprintf("%X", expected))
+		// Bare whitespace also appears in ordinary review prose.
+		if strings.TrimSpace(literal) != "" {
+			spellings = append(spellings, strconv.Quote(literal), quoted[1:len(quoted)-1], literal)
+		}
+	}
+	for _, requirement := range requirements {
+		add(requirement.expected)
+	}
+	for _, directive := range policy {
+		if !directive.deleted {
+			add(directive.expected)
+		}
+	}
+	for _, override := range overrides {
+		add(override)
+	}
+	if len(spellings) == 0 {
+		return nil
+	}
+	// Match full byte representations before any shorter literal they contain.
+	slices.SortStableFunc(spellings, func(a, b string) int { return len(b) - len(a) })
+	var replacements []string
+	for _, spelling := range spellings {
+		replacements = append(replacements, spelling, "[exact-file value]")
+	}
+	return strings.NewReplacer(replacements...)
+}
+
+func redactExactFileReview(outcome *reviewOutcome, redact *strings.Replacer) {
+	outcome.Summary = redact.Replace(outcome.Summary)
+	for i, positive := range outcome.Positives {
+		outcome.Positives[i] = redact.Replace(positive)
+	}
+	for i := range outcome.Findings {
+		finding := &outcome.Findings[i]
+		finding.Title = redact.Replace(finding.Title)
+		finding.Severity = redact.Replace(finding.Severity)
 	}
 }
 

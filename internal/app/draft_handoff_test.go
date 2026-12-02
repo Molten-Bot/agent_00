@@ -229,6 +229,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactPolicy            string
 		exactLater             bool
 		exactReviewBlocked     bool
+		exactReviewerEcho      bool
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
@@ -312,7 +313,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "repair exact bytes when reviewer inspection is blocked", answer: localSuccess, change: true,
 			repair: true, exactInitial: "wrong\n", exactReviewBlocked: true, delivery: true},
 		{name: "repair original bytes that conflict with composed review policy", answer: localSuccess, change: true,
-			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, delivery: true},
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: scopedOverride, exactReviewerEcho: true, delivery: true},
 		{name: "repair bytes matching neither original task nor composed review policy", answer: localSuccess, change: true,
 			repair: true, exactInitial: "OTHER\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "repair exact bytes including CRLF from captured review policy", answer: localSuccess, change: true,
@@ -546,6 +547,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			resolvedThreads := map[string]bool{}
 			expectedHex := fmt.Sprintf("% x", repairedBytes)
 			byteEvidence := "work.txt expected bytes (hex): " + expectedHex
+			privateLiteral := strings.TrimRight(repairedBytes, "\r\n")
+			if tc.exactReviewerEcho {
+				threadIDs = append(threadIDs, "reviewer-thread")
+			}
 			advanceBase := func() {
 				path := "concurrent.txt"
 				if tc.staleConflict == "conflicting" || tc.staleMergeableConflict {
@@ -618,7 +623,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
-					if tc.exactInitial != "" && strings.Contains(cmd.Stdin, expectedHex) {
+					if tc.exactInitial != "" && (strings.Contains(cmd.Stdin, expectedHex) ||
+						(tc.exactReviewerEcho && strings.Contains(cmd.Stdin, privateLiteral))) {
 						t.Fatal("local byte evidence leaked into GitHub review payload")
 					}
 					if verifyThread && api.posts == 1 && originalReview.ID == 0 {
@@ -802,6 +808,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						var promptEcho string
+						if tc.exactReviewerEcho {
+							// Codex can echo the prompt before printing its structured result.
+							promptEcho = cmd.Stdin
+						}
 						if tc.retry && tc.exactPolicy != "" && reviewerRuns > 1 {
 							return execx.Result{}, errors.New("reviewer unavailable during verification retry")
 						}
@@ -862,6 +873,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								if tc.exactReviewBlocked {
 									return execx.Result{Stdout: `{"status":"blocked","mergeReady":false,"summary":"Unable to complete inspection."}`}, nil
 								}
+								if tc.exactReviewerEcho {
+									outcome := reviewOutcome{Status: "findings",
+										Summary: "Compare " + privateLiteral,
+										Findings: []reviewFinding{{Severity: "high", Path: "work.txt", Line: 1,
+											Title: "Require " + privateLiteral + " (" + expectedHex + ")"}}}
+									data, err := json.Marshal(outcome)
+									return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
+								}
 								outcome := struct {
 									reviewOutcome
 									Override string `json:"exactFilePolicyOverride,omitempty"`
@@ -888,8 +907,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								}
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
+							if tc.exactReviewerEcho {
+								outcome.Positives = []string{"Confirmed " + privateLiteral}
+							}
 							data, err := json.Marshal(outcome)
-							return execx.Result{Stdout: string(data)}, err
+							return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
 						}
 						return execx.Result{Stdout: cleanReviewOutput}, nil
 					default:
@@ -1480,6 +1502,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					decoded, _ := base64.StdEncoding.DecodeString(encoded)
 					if strings.Contains(line, expectedHex) || strings.Contains(string(decoded), expectedHex) {
 						t.Error("local byte evidence leaked into activity logs")
+					}
+					if tc.exactReviewerEcho && strings.Contains(string(decoded), tc.exactPolicy) {
+						t.Error("captured review override leaked into activity logs")
 					}
 				}
 				if strings.Contains(line, "action=record_review_latency") {
