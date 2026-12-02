@@ -13,6 +13,8 @@ Prioritize actionable correctness, regression, security/privacy, data-loss, comp
 
 Order findings by Critical, High, Medium, then Low. Every finding must identify a changed file and line, explain a concrete problem the author can fix, and be concise enough to drive a repair pass.
 
+Use the complete prepared patch to inspect the current diff when supplied. If a Git probe fails, read the supplied patch or its artifact using the provided command. Continue the review when that evidence is sufficient. Keep inline findings actionable by the PR author. If essential inspection still cannot be completed, report a blocked outcome and name the missing evidence in the summary.
+
 Return only one JSON object in your final response. Include at most three positive points and six findings. The harness renders the review from these fields.
 
 ```json
