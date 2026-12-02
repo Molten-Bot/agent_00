@@ -2,11 +2,13 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 )
 
@@ -244,11 +246,179 @@ func TestWorkflowTotalIncludesWaitBeforePullRequestCloses(t *testing.T) {
 
 func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 	t.Parallel()
+	for _, sequence := range []struct {
+		name        string
+		tickOffset  time.Duration
+		reloadFirst bool
+		legacy      bool
+		saveFails   bool
+		quota       bool
+		savedQuota  bool
+	}{
+		{name: "tick before acceptance", tickOffset: -7 * time.Second},
+		{name: "quota poll between acceptance timestamp and journal update", tickOffset: -7 * time.Second, reloadFirst: true, quota: true},
+		{name: "renewed quota with saved GitHub wait", reloadFirst: true, quota: true, savedQuota: true},
+		{name: "acceptance before tick"},
+		{name: "reload before acceptance", reloadFirst: true},
+		{name: "legacy outcome observed before acceptance", tickOffset: -7 * time.Second, reloadFirst: true, legacy: true},
+		{name: "legacy outcome observed after acceptance timestamp", tickOffset: 17 * time.Second, reloadFirst: true, legacy: true},
+		{name: "legacy acceptance save fails before tick", legacy: true, saveFails: true},
+	} {
+		t.Run(sequence.name, func(t *testing.T) {
+			w := definition("delivery")
+			e, _, _ := testEngine(t, w)
+			const id, requestID, priorAttempt, retryAttempt = "activation", "task", "prior", "retry"
+			acceptedAt := time.Date(2026, 12, 1, 14, 21, 52, 0, time.UTC)
+			handoff := acceptedAt.Add(-12 * time.Second)
+			now := handoff
+			waitStart := handoff
+			waitStage := tasktiming.Checks
+			e.Now = func() time.Time { return now }
+			var log strings.Builder
+			e.TimingLog = func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) }
+			state, err := e.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.Runs = []Run{{ID: id, RequestID: requestID, Status: "running", Workflow: w}}
+			pending := Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt, PRURL: "https://github.com/acme/repo/pull/7"}
+			if sequence.legacy {
+				// Older workers persisted the pending outcome without CompletedAt.
+				state.Runs[0].Outcome = &pending
+			}
+			if sequence.savedQuota {
+				// Older coordinators recorded GitHub quota as a separate wait.
+				waitStage = tasktiming.GitHub
+				wait := tasktiming.Start(priorAttempt, "quota-wait", waitStage, waitStart)
+				r := &state.Runs[0]
+				pending.CompletedAt = handoff
+				r.Status, r.PRURL, r.Outcome = OutcomeChecksPending, pending.PRURL, &pending
+				r.TimingWait, r.GitHubRetryAt = &wait, acceptedAt
+				wait.Write(e.TimingLog, requestID)
+			}
+			if err := e.save(state); err != nil {
+				t.Fatal(err)
+			}
+			if !sequence.legacy && !sequence.savedQuota {
+				if err := e.Complete(id, pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if sequence.tickOffset != 0 {
+				now = acceptedAt.Add(sequence.tickOffset)
+				tick(t, e)
+			}
+			if sequence.legacy {
+				waitStart = time.Time{}
+				if sequence.tickOffset < 0 {
+					waitStart = now
+				}
+			}
+			if sequence.reloadFirst {
+				e = &Engine{Store: e.Store, StatePath: e.StatePath, Enabled: e.Enabled, Allowed: e.Allowed,
+					Now: e.Now, Fetch: e.Fetch, Status: e.Status, TimingLog: e.TimingLog}
+			}
+
+			now = acceptedAt.Add(max(0, sequence.tickOffset))
+			if sequence.quota {
+				now = acceptedAt.Add(10 * time.Second)
+				quota := &githubutil.RateLimitError{RetryAt: acceptedAt.Add(20 * time.Second)}
+				e.InspectPRState = func(context.Context, string, string) (Item, error) {
+					return Item{}, quota
+				}
+				if err := e.Tick(t.Context()); !errors.Is(err, quota) {
+					t.Fatalf("expected quota error, got %v", err)
+				}
+				state, err := e.load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if run := state.run(id); run == nil || !run.GitHubRetryAt.Equal(quota.RetryAt) {
+					t.Fatalf("quota retry deadline not persisted: %+v", run)
+				}
+			}
+			ctx := tasktiming.WithRecorder(t.Context(), requestID, retryAttempt, e.now, e.TimingLog)
+			if sequence.saveFails {
+				statePath, blockedPath := e.StatePath, t.TempDir()
+				logTiming := e.TimingLog
+				e.TimingLog = func(format string, args ...any) {
+					logTiming(format, args...)
+					// Fail the save after the finish has reached the timing log.
+					e.StatePath = blockedPath
+				}
+				err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt)
+				e.StatePath, e.TimingLog = statePath, logTiming
+				if err == nil || !strings.Contains(err.Error(), "replace workflow file") {
+					t.Fatalf("expected journal save failure, got %v", err)
+				}
+			} else {
+				for range 2 {
+					if err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			tasktiming.Accepted(ctx, acceptedAt, time.Time{})
+			now = acceptedAt.Add(17 * time.Second)
+			tick(t, e)
+			checkHandoff := func(wantSpans, wantFinishes int) []tasktiming.Span {
+				t.Helper()
+				spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
+				if err != nil || len(spans) != wantSpans || spans[0].Attempt != priorAttempt || spans[0].Stage != waitStage ||
+					spans[0].EndedAt == nil || !spans[0].EndedAt.Equal(acceptedAt) ||
+					spans[1].Stage != tasktiming.Queue || spans[1].Attempt != retryAttempt ||
+					spans[1].StartedAt == nil || !spans[1].StartedAt.Equal(*spans[0].EndedAt) {
+					t.Fatalf("retry did not join prior wait: %+v, err = %v\n%s", spans, err, log.String())
+				}
+				startField := "unknown"
+				if waitStart.IsZero() {
+					if spans[0].StartedAt != nil || spans[0].WallMS != nil {
+						t.Fatalf("late observation should leave the legacy start and duration unknown:\n%s", log.String())
+					}
+				} else {
+					startField = waitStart.Format(time.RFC3339)
+					if spans[0].StartedAt == nil || !spans[0].StartedAt.Equal(waitStart) ||
+						spans[0].WallMS == nil || *spans[0].WallMS != acceptedAt.Sub(waitStart).Milliseconds() {
+						t.Fatalf("wait start or duration mismatch:\n%s", log.String())
+					}
+				}
+				if strings.Count(log.String(), "attempt=prior span="+spans[0].ID+" stage="+string(waitStage)+" started_at="+
+					startField+" ended_at="+acceptedAt.Format(time.RFC3339)) != wantFinishes {
+					t.Fatalf("expected %d prior wait finish records:\n%s", wantFinishes, log.String())
+				}
+				return spans
+			}
+			checkHandoff(2, 1)
+
+			now = now.Add(3 * time.Second)
+			tasktiming.Set(ctx, "")
+			if err := e.Complete(id, Outcome{Status: OutcomeChecksPending, TimingAttempt: retryAttempt, TimingAcceptedAt: acceptedAt}); err != nil {
+				t.Fatal(err)
+			}
+			tick(t, e)
+			tick(t, e)
+			wantFinishes := 1
+			if sequence.saveFails {
+				wantFinishes = 2 // Replay logs another finish for the same span.
+			}
+			wait := checkHandoff(3, wantFinishes)[2]
+			if wait.Attempt != retryAttempt || wait.Stage != tasktiming.Checks ||
+				wait.StartedAt == nil || !wait.StartedAt.Equal(now) || wait.EndedAt != nil {
+				t.Fatalf("new wait did not join retry timeline: %+v\n%s", wait, log.String())
+			}
+		})
+	}
+}
+
+func TestWorkflowOperatorMergeKeepsCheckWaitFinish(t *testing.T) {
+	t.Parallel()
 	w := definition("delivery")
 	e, _, _ := testEngine(t, w)
-	const id, requestID = "activation", "task"
-	start := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	now := start
+	const id, requestID, priorAttempt, retryAttempt = "activation", "task", "prior", "retry"
+	handoff := time.Date(2026, 12, 1, 14, 21, 40, 0, time.UTC)
+	mergedAt := handoff.Add(5 * time.Second)
+	acceptedAt := handoff.Add(12 * time.Second)
+	now := handoff
 	e.Now = func() time.Time { return now }
 	var log strings.Builder
 	e.TimingLog = func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) }
@@ -256,38 +426,104 @@ func TestWorkflowRetryClosesWaitAtQueueAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wait := tasktiming.Start(id, "wait", tasktiming.Checks, start)
-	wait.Write(e.TimingLog, requestID)
-	state.Runs = []Run{{ID: id, RequestID: requestID, Status: OutcomeChecksPending, Workflow: w,
-		Outcome: &Outcome{Status: OutcomeChecksPending}, TimingWait: &wait}}
+	state.Runs = []Run{{ID: id, RequestID: requestID, Status: "running", Workflow: w,
+		Item: Item{Kind: "issue", Repository: w.Repository, Number: 7}}}
 	if err := e.save(state); err != nil {
 		t.Fatal(err)
 	}
-
-	now = start.Add(time.Minute)
-	acceptedAt := now
-	ctx := tasktiming.WithRecorder(t.Context(), requestID, "retry", e.now, e.TimingLog)
-	if err := e.AcceptTimingAttempt(id, requestID, "retry", acceptedAt); err != nil {
+	const prURL = "https://github.com/acme/repo/pull/7"
+	if err := e.Complete(id, Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt, PRURL: prURL}); err != nil {
 		t.Fatal(err)
 	}
-	tasktiming.Accepted(ctx, acceptedAt, time.Time{})
+	tick(t, e)
+
+	now = acceptedAt.Add(time.Second)
+	e.InspectPRState = func(context.Context, string, string) (Item, error) {
+		return Item{Merged: true, MergedAt: mergedAt}, nil
+	}
+	// Retain the observed merge checkpoint while writing the issue claim fails.
+	claimErr := errors.New("issue claim unavailable")
+	e.RecordIssueMerge = func(Run, Item, bool) error { return claimErr }
+	if err := e.Tick(t.Context()); !errors.Is(err, claimErr) {
+		t.Fatalf("expected issue claim write error, got %v", err)
+	}
+	if err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Complete(id, Outcome{Status: OutcomeAlreadyMerged, TimingAttempt: retryAttempt, TimingAcceptedAt: acceptedAt, PRURL: prURL}); err != nil {
+		t.Fatal(err)
+	}
+	e.RecordIssueMerge = nil
 	tick(t, e)
 	spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
-	if err != nil || len(spans) != 2 || spans[0].Attempt != id || spans[0].EndedAt == nil ||
-		!spans[0].EndedAt.Equal(acceptedAt) || spans[1].Stage != tasktiming.Queue || spans[1].Attempt != "retry" {
-		t.Fatalf("retry acceptance did not close previous wait: %+v, err = %v\n%s", spans, err, log.String())
+	if err != nil || len(spans) == 0 || spans[0].Stage != tasktiming.Checks || spans[0].Attempt != priorAttempt ||
+		spans[0].EndedAt == nil || !spans[0].EndedAt.Equal(mergedAt) || spans[0].WallMS == nil || *spans[0].WallMS != 5000 ||
+		strings.Count(log.String(), " stage=ci_wait ") != 2 {
+		t.Fatalf("late retry rewrote the wait closed at merge: %+v, err = %v\n%s", spans, err, log.String())
 	}
+}
 
-	now = now.Add(3 * time.Second)
-	tasktiming.Set(ctx, "")
-	if err := e.Complete(id, Outcome{Status: OutcomeChecksPending, TimingAttempt: "retry", TimingAcceptedAt: acceptedAt}); err != nil {
+func TestWorkflowLateRetryKeepsFinalizedMergeWait(t *testing.T) {
+	t.Parallel()
+	w := definition("delivery")
+	e, _, _ := testEngine(t, w)
+	const id, requestID, priorAttempt, retryAttempt = "activation", "task", "prior", "retry"
+	const prURL = "https://github.com/acme/repo/pull/7"
+	handoff := time.Date(2026, 12, 1, 14, 21, 40, 0, time.UTC)
+	mergedAt := handoff.Add(5 * time.Second)
+	acceptedAt := handoff.Add(12 * time.Second)
+	now := handoff
+	e.Now = func() time.Time { return now }
+	var log strings.Builder
+	e.TimingLog = func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) }
+	state, err := e.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Runs = []Run{{ID: id, RequestID: requestID, Status: "running", Workflow: w,
+		Item: Item{Kind: "issue", Repository: w.Repository, Number: 7}}}
+	if err := e.save(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Complete(id, Outcome{Status: OutcomeChecksPending, TimingAttempt: priorAttempt, PRURL: prURL}); err != nil {
 		t.Fatal(err)
 	}
 	tick(t, e)
-	spans, err = tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
-	if err != nil || len(spans) != 3 || spans[2].Attempt != "retry" || spans[2].Stage != tasktiming.Checks ||
-		spans[2].StartedAt == nil || !spans[2].StartedAt.Equal(now) || spans[2].EndedAt != nil {
-		t.Fatalf("new wait did not join retry timeline: %+v, err = %v\n%s", spans, err, log.String())
+	e.InspectPRState = func(context.Context, string, string) (Item, error) {
+		return Item{Merged: true, MergedAt: mergedAt}, nil
+	}
+	var finalized Run
+	e.RecordMerge = func(r Run, _ time.Time) error {
+		finalized = r
+		return nil
+	}
+	now = acceptedAt.Add(time.Second)
+	tick(t, e)
+	if finalized.Status != "merged" || finalized.ObservedMerge != nil || finalized.TimingWait != nil ||
+		finalized.Outcome == nil || finalized.Outcome.Status != OutcomeChecksPending {
+		t.Fatalf("unexpected final reconciliation: %+v", finalized)
+	}
+	// Current journals retire merged runs. Exercise acceptance against a
+	// journal that still contains the finalized run and its prior outcome.
+	state.Runs = []Run{finalized}
+	if err := writeAtomic(e.StatePath, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.AcceptTimingAttempt(id, requestID, retryAttempt, acceptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Complete(id, Outcome{Status: OutcomeAlreadyMerged, TimingAttempt: retryAttempt, TimingAcceptedAt: acceptedAt, PRURL: prURL}); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := e.Runs()
+	if err != nil || len(runs) != 1 || runs[0].Status != "merged" {
+		t.Fatalf("late completion changed finalized merge: %+v, err = %v", runs, err)
+	}
+	spans, err := tasktiming.Read(t.Context(), strings.NewReader(log.String()), requestID)
+	if err != nil || len(spans) == 0 || spans[0].Stage != tasktiming.Checks || spans[0].Attempt != priorAttempt ||
+		spans[0].EndedAt == nil || !spans[0].EndedAt.Equal(mergedAt) || spans[0].WallMS == nil || *spans[0].WallMS != 5000 ||
+		strings.Count(log.String(), " stage=ci_wait ") != 2 {
+		t.Fatalf("late retry rewrote the finalized wait: %+v, err = %v\n%s", spans, err, log.String())
 	}
 }
 

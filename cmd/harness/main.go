@@ -552,6 +552,20 @@ func runServer(args []string) int {
 			taskHandle *localTaskHandle,
 		) {
 			finalState := ""
+			completeWorkflow := func(outcome workflow.Outcome) {
+				if runCfg.Workflow != nil && !runCfg.Workflow.IsDefaultExecution() && !runCfg.Workflow.DetachedReview && workflowEngine != nil {
+					if err := workflowEngine.Complete(runCfg.Workflow.EventID, outcome); err != nil && !(source == rerunSource && errors.Is(err, workflow.ErrActivationNotFound)) {
+						daemonLogger("workflow status=error action=complete err=%q", err)
+					}
+				}
+			}
+			checksPendingOutcome := func(prURL string, completedAt time.Time) workflow.Outcome {
+				return workflow.Outcome{
+					Status: workflow.OutcomeChecksPending, PRURL: prURL,
+					Reason: "Waiting for GitHub check verification", CompletedAt: completedAt,
+					TimingAttempt: attempt, TimingAcceptedAt: acceptedAt.UTC(),
+				}
+			}
 			defer cancelRun(nil)
 			var issueResult app.Result
 			if repairWork != nil {
@@ -751,6 +765,10 @@ func runServer(args []string) int {
 					ownership := checkLocalIssueOwnership(runCtx, runCfg, requestID, taskHandle, verify, daemonLogger)
 					if ownership.Result.Err != nil {
 						finalState, issueResult = ownership.State, ownership.Result
+						if remoteResume && finalState == localruntime.IssueChecksPending {
+							tasktiming.Set(runCtx, "")
+							completeWorkflow(checksPendingOutcome(issueWork.record.PRURL, time.Now().UTC()))
+						}
 						release()
 						return
 					}
@@ -802,6 +820,8 @@ func runServer(args []string) int {
 					ReviewReceipt: outcome.Result.ReviewReceipt, ReviewInterrupted: outcome.Result.ReviewInterrupted,
 					PendingReviewGate: outcome.Result.PendingReviewGate,
 					ReviewRequired:    outcome.Result.ReviewRequired,
+					TimingAttempt:     attempt,
+					TimingAcceptedAt:  acceptedAt.UTC(),
 				}
 				if outcome.Result.Err != nil || outcome.State == "error" || outcome.State == "stopped" {
 					reviewOutcome.Status = "failed"
@@ -819,23 +839,14 @@ func runServer(args []string) int {
 				checksInterrupted := issueWork != nil && issueWork.record.Outcome == localruntime.IssueChecksPending &&
 					outcome.State == "error" && runCtx.Err() != nil
 				if outcome.State == localruntime.IssueChecksPending || checksInterrupted {
-					reviewOutcome = workflow.Outcome{
-						Status: workflow.OutcomeChecksPending, PRURL: stringsx.FirstNonEmpty(outcome.Result.PRURL, issueWork.record.PRURL),
-						Reason: "Waiting for GitHub check verification",
-					}
+					reviewOutcome = checksPendingOutcome(stringsx.FirstNonEmpty(outcome.Result.PRURL, issueWork.record.PRURL), reviewOutcome.CompletedAt)
 				}
 
-				reviewOutcome.TimingAttempt = attempt
-				reviewOutcome.TimingAcceptedAt = acceptedAt.UTC()
 				reviewArchiveErr := archiveTaskReviewOutcome(filepath.Dir(cfg.RuntimeConfigPath), requestID, runCfg.Review != nil, reviewOutcome)
 				if reviewArchiveErr != nil {
 					daemonLogger("task status=warn action=save_review_outcome request_id=%s err=%q", requestID, reviewArchiveErr)
 				}
-				if runCfg.Workflow != nil && !runCfg.Workflow.IsDefaultExecution() && !runCfg.Workflow.DetachedReview && workflowEngine != nil {
-					if err := workflowEngine.Complete(runCfg.Workflow.EventID, reviewOutcome); err != nil && !(source == rerunSource && errors.Is(err, workflow.ErrActivationNotFound)) {
-						daemonLogger("workflow status=error action=complete err=%q", err)
-					}
-				}
+				completeWorkflow(reviewOutcome)
 				issueResult = outcome.Result
 				finalState = outcome.State
 				switch outcome.State {

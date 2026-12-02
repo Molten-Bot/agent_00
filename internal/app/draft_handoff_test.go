@@ -188,6 +188,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		watchOutages           int
 		checkAuthOutage        string
 		resumeCheckConclusion  string
+		retryBeforeCheckTick   bool
 		timeoutSnapshot        string
 		watchedWake            bool
 		wantCIRemediation      bool
@@ -344,7 +345,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "refresh a legacy receipt without base fields", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "legacy"},
 		{name: "refresh when GitHub rejects a merge on the moved base", answer: localSuccess, change: true, delivery: true, deliveryRefresh: "rejected merge"},
 		{name: "refresh when the base moves during merge write pacing", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "paced merge"},
-		{name: "deliver repair after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR},
+		{name: "deliver repair after check retry", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR, retryBeforeCheckTick: true},
 		{name: "repair retained draft despite stale base metadata", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR, staleConflict: "conflicting"},
 		{name: "wait on stale conflict hint for clean retained draft", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR, staleConflict: "clean"},
 		{name: "wait on stale conflict hint after draft base metadata catches up", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, delivery: true, wantExit: ExitPR, staleConflict: "clean", conflictBaseCurrent: true},
@@ -1671,7 +1672,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 				}
 			}
+			const preflightAttempt = "preflight-retry"
 			timingAttempt := "attempt"
+			var checksHandoff, retryAcceptedAt time.Time
+			var preflightAcceptedAt, preflightHandoff time.Time
 			probe := func(state, outcome, status, failure string) *config.Config {
 				t.Helper()
 				if !tc.recoverBaseMetadata || *draftHandoffSnapshotProbe == "" {
@@ -1695,7 +1699,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			run := func(ctx context.Context) Result {
 				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now }, logTiming)
-				tasktiming.Accepted(timingCtx, now, now.Add(-time.Second))
+				if retryAcceptedAt.IsZero() {
+					tasktiming.Accepted(timingCtx, now, now.Add(-time.Second))
+				} else {
+					if err := delivery.AcceptTimingAttempt(activation.ID, taskID, timingAttempt, retryAcceptedAt); err != nil {
+						t.Fatal(err)
+					}
+					tasktiming.Accepted(timingCtx, retryAcceptedAt, time.Time{})
+					now = now.Add(17 * time.Second)
+					if err := delivery.Tick(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
 				tasktiming.Set(timingCtx, tasktiming.App)
 				defer tasktiming.Set(timingCtx, "")
 				if tc.reviewContention {
@@ -2047,15 +2062,44 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if repairs != 1 || reviewerRuns != 1 || watchReads != 1 {
 						t.Fatalf("stale repair metadata triggered extra work: review=%d repair=%d check=%d", reviewerRuns, repairs, watchReads)
 					}
-					if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: result.PRURL}); err != nil {
+					outcome := workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: result.PRURL}
+					if tc.retryBeforeCheckTick {
+						delivery.Now = func() time.Time { return now }
+						checksHandoff = now
+						outcome.TimingAttempt, outcome.CompletedAt = timingAttempt, checksHandoff
+					}
+					if err := delivery.Complete(activation.ID, outcome); err != nil {
 						t.Fatal(err)
 					}
-					if err := delivery.Tick(t.Context()); err != nil {
-						t.Fatal(err)
-					}
-					runs, err := delivery.Runs()
-					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].Status != workflow.OutcomeChecksPending || merges != 0 {
-						t.Fatalf("check wait lost activation or merged: runs=%+v, err=%v", runs, err)
+					if tc.retryBeforeCheckTick {
+						now = now.Add(12 * time.Second)
+						preflightAcceptedAt = now
+						if err := delivery.AcceptTimingAttempt(activation.ID, taskID, preflightAttempt, preflightAcceptedAt); err != nil {
+							t.Fatal(err)
+						}
+						preflightCtx := tasktiming.WithRecorder(t.Context(), taskID, preflightAttempt, func() time.Time { return now }, logTiming)
+						tasktiming.Accepted(preflightCtx, preflightAcceptedAt, time.Time{})
+						tasktiming.Set(preflightCtx, tasktiming.App)
+						now = now.Add(2 * time.Second)
+						tasktiming.Set(preflightCtx, "")
+						// Ownership verification handed the same draft back for another check retry.
+						preflightHandoff = now
+						if err := delivery.Complete(activation.ID, workflow.Outcome{
+							Status: workflow.OutcomeChecksPending, PRURL: result.PRURL, CompletedAt: preflightHandoff,
+							TimingAttempt: preflightAttempt, TimingAcceptedAt: preflightAcceptedAt,
+						}); err != nil {
+							t.Fatal(err)
+						}
+						now = now.Add(10 * time.Second)
+						retryAcceptedAt, timingAttempt = now, "check-retry"
+					} else {
+						if err := delivery.Tick(t.Context()); err != nil {
+							t.Fatal(err)
+						}
+						runs, err := delivery.Runs()
+						if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].Status != workflow.OutcomeChecksPending || merges != 0 {
+							t.Fatalf("check wait lost activation or merged: runs=%+v, err=%v", runs, err)
+						}
 					}
 				}
 				if !errors.Is(result.Err, ErrChecksUnavailable) || result.PRURL != prURL || waits != wantWaits || api.posts != wantPosts || verifications != 0 {
@@ -2334,6 +2378,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				outcome := workflow.Outcome{Status: "succeeded", PRURL: result.PRURL,
 					ReviewReceipt: result.ReviewReceipt, ReviewRequired: result.ReviewRequired, PendingReviewGate: result.PendingReviewGate}
+				if tc.retryBeforeCheckTick {
+					outcome.TimingAttempt, outcome.TimingAcceptedAt = timingAttempt, retryAcceptedAt
+				}
 				if tc.separatePRWorkflow {
 					doc, err := delivery.Store.Load()
 					if err != nil {
@@ -2586,6 +2633,30 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.retryBeforeCheckTick {
+					spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
+					firstWait := slices.IndexFunc(spans, func(span tasktiming.Span) bool {
+						return span.Attempt == "attempt" && span.Stage == tasktiming.Checks &&
+							span.StartedAt != nil && span.StartedAt.Equal(checksHandoff) &&
+							span.EndedAt != nil && span.EndedAt.Equal(preflightAcceptedAt) &&
+							span.WallMS != nil && *span.WallMS == 12000
+					})
+					wait := slices.IndexFunc(spans, func(span tasktiming.Span) bool {
+						return span.Attempt == preflightAttempt && span.Stage == tasktiming.Checks &&
+							span.StartedAt != nil && span.StartedAt.Equal(preflightHandoff) &&
+							span.EndedAt != nil && span.EndedAt.Equal(retryAcceptedAt) &&
+							span.WallMS != nil && *span.WallMS == 10000
+					})
+					if err != nil || firstWait < 0 || firstWait+1 >= len(spans) ||
+						spans[firstWait+1].Stage != tasktiming.Queue || spans[firstWait+1].Attempt != preflightAttempt ||
+						spans[firstWait+1].StartedAt == nil || !spans[firstWait+1].StartedAt.Equal(preflightAcceptedAt) ||
+						wait < 0 || wait+1 >= len(spans) || spans[wait+1].Stage != tasktiming.Queue ||
+						spans[wait+1].Attempt != timingAttempt || spans[wait+1].StartedAt == nil || !spans[wait+1].StartedAt.Equal(retryAcceptedAt) ||
+						result.ReviewReceipt.Policy.FixPasses != 1 || confirmedMerge.Run.MergeHead != api.head ||
+						!confirmedMerge.ByApp || !confirmedMerge.PR.Merged || ready != 1 || draft {
+						t.Fatalf("check retry lost timing or delivery evidence: err=%v, merge=%+v\n%s", err, confirmedMerge, timing.String())
+					}
 				}
 				if tc.exactInitial != "" && (!confirmedMerge.ByApp || !confirmedMerge.PR.Merged ||
 					confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil ||
