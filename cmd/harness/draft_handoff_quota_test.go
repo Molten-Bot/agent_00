@@ -65,7 +65,8 @@ func TestDraftHandoffQuotaRecovery(t *testing.T) {
 		}
 		result := app.Result{PRURL: input.PRURL, ExitCode: input.ExitCode,
 			Err: &app.WatchedChecksWait{Scope: input.Scope, Cause: fmt.Errorf("%s%w", prefix, rate)}}
-		if err := worker.finish(t.Context(), localruntime.IssueChecksPending, result, nil); err != nil {
+		outcome := classifyLocalTaskResult(t.Context(), worker, original.RequestID, result, t.Logf)
+		if err := worker.finish(t.Context(), outcome.State, outcome.Result, nil); err != nil {
 			t.Fatal(err)
 		}
 

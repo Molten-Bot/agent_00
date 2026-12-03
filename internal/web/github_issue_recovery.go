@@ -754,14 +754,15 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if staleOwner || record.Outcome == "merged" {
 			return err
 		}
-		if invalidRetry {
+		if invalidRetry || record.Control == "stopped" || record.Outcome == "stopped" {
 			return nil
 		}
-		record.State = "waiting_for_worker"
-		record.Error = "worker descendants may still be running; issue remains locked"
-		if err != nil {
-			record.Error = err.Error()
+		if err == nil {
+			err = errors.New("worker descendants may still be running; issue remains locked")
 		}
+		record.State = "waiting_for_worker"
+		record.Error = err.Error()
+		record.RecordRecoveryFailure(err, time.Now().UTC(), time.Time{})
 		return s.IssueClaims.Save(record)
 	}
 	record.ProcessGroups = nil
@@ -1638,7 +1639,11 @@ func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause 
 		record.NextAttemptAt = rate.RetryAt
 	} else {
 		record.Failures++
-		record.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(now, record.ID, issueRetryFailures(*record), cause)
+		deadline := s.IssueRecovery.Defaults().RetryDeadline(now, record.ID, issueRetryFailures(*record), cause)
+		// A local recovery failure cannot shorten a retained review's quota wait.
+		if record.Outcome != workflow.OutcomeReviewPending || deadline.After(record.NextAttemptAt) {
+			record.NextAttemptAt = deadline
+		}
 	}
 	record.RecordRecoveryFailure(cause, now, record.NextAttemptAt)
 }

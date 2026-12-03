@@ -1716,18 +1716,23 @@ func TestWatchedIssueRecoveryRecordsLocalOwnershipBlockAfterQuotaWait(t *testing
 	}
 }
 
-func TestWatchedIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T) {
+func TestIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name   string
-		detail string
+		name, outcome, phase, detail string
+		unreadable                   bool
 	}{
-		{"decode", "invalid persistent instance identity"},
-		{"read", "read "},
+		{name: "checks pending with malformed owner", outcome: localruntime.IssueChecksPending, phase: localruntime.IssueChecksPending, detail: "invalid persistent instance identity"},
+		{name: "checks pending with unreadable owner", outcome: localruntime.IssueChecksPending, phase: localruntime.IssueChecksPending, detail: "read ", unreadable: true},
+		{name: "review pending with malformed owner", outcome: workflow.OutcomeReviewPending, phase: "retry_wait", detail: "invalid persistent instance identity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := recoveryServer(t)
 			record := savedWatchedIssue(t, s, f)
+			if tc.outcome == workflow.OutcomeReviewPending {
+				record.State, record.Outcome = "retry_wait", tc.outcome
+				record.WatchedChecks = nil
+			}
 			record.NextAttemptAt = time.Now().Add(2 * time.Hour)
 			quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
 			record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
@@ -1735,7 +1740,7 @@ func TestWatchedIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T)
 				t.Fatal(err)
 			}
 			path := filepath.Join(s.IssueClaims.Root, "instance")
-			if tc.name == "read" {
+			if tc.unreadable {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
@@ -1768,15 +1773,64 @@ func TestWatchedIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T)
 			claim := body.Claims[0]
 			failure := claim.LastRecoveryFailure
 			got := latestRecoveryRecord(t, s)
-			if claim.Phase != localruntime.IssueChecksPending || failure == nil ||
+			if claim.Phase != tc.phase || failure == nil ||
 				!strings.HasPrefix(failure.Error, "load issue owner: ") || !strings.Contains(failure.Error, tc.detail) ||
 				failure.Disposition != "retry_scheduled" || failure.At.Before(before) || failure.At.After(time.Now()) ||
 				!failure.RetryAt.Equal(claim.NextAttemptAt) || !claim.NextAttemptAt.Equal(quota.RetryAt) ||
-				got.Failures != record.Failures+1 || got.AgentAttempts != record.AgentAttempts ||
+				got.Outcome != tc.outcome || got.Failures != record.Failures+1 || got.AgentAttempts != record.AgentAttempts ||
 				got.RequestID != record.RequestID || len(f.submissions) != 1 || f.deletes != 0 {
 				t.Fatalf("automation status lost the owner file failure: %s", response.Body.String())
 			}
 		})
+	}
+}
+
+func TestIssueRecoveryPreservesWorkerLivenessFailureAfterStop(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	record.ProcessUncertain = true
+	quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	waiting := latestRecoveryRecord(t, s)
+	_, livenessErr := localruntime.IssueProcessesStopped(record)
+	failure := waiting.LastRecoveryFailure
+	if waiting.State != "waiting_for_worker" || !waiting.NextAttemptAt.Equal(record.NextAttemptAt) ||
+		failure == nil || failure.Error != livenessErr.Error() || failure.Disposition != "blocked" ||
+		!failure.RetryAt.IsZero() || failure.At.Before(before) || failure.At.After(time.Now()) {
+		t.Fatalf("worker liveness failure was not recorded: %+v", waiting)
+	}
+	handler := s.Handler()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/tasks/"+record.RequestID+"/stop", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("stop = %d %s", response.Code, response.Body.String())
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+	var body struct {
+		Claims []struct {
+			Error               string
+			LastRecoveryFailure *localruntime.IssueRecoveryFailure
+		}
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+		t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+	}
+	claim := body.Claims[0]
+	if claim.Error != "task was stopped by operator" || !reflect.DeepEqual(claim.LastRecoveryFailure, failure) ||
+		len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("stop lost worker liveness evidence: %s", response.Body.String())
 	}
 }
 
