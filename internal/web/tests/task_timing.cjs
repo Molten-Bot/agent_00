@@ -14,7 +14,7 @@ test('Studio history displays timing from both attempts', async t => {
     if (msg.type() === 'error') errors.push(`${msg.location().url} ${msg.text()}`);
   });
   await page.addInitScript(() => localStorage.setItem('hubui.taskStatusFilter', 'completed'));
-  await page.route('**/*', route => {
+  await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.origin !== new URL(baseURL).origin) return route.fulfill({ status: 204 });
     if (url.pathname === '/api/tasks/delivery/timing') {
