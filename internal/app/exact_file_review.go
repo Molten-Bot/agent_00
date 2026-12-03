@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"io/fs"
@@ -56,6 +57,10 @@ const (
 )
 
 const exactFilePolicyFindingTitle = "Restore the exact file content specified in the captured review instructions, including its required line ending"
+
+func exactFileDigest(expected string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(expected)))
+}
 
 func exactFileTaskPrompt(cfg config.Config) string {
 	if w := cfg.Workflow; w != nil {
@@ -280,7 +285,7 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 			verified = append(verified, exactFileRequirement{name: name, expected: expected})
 		} else {
 			findings = append(findings, exactFileMismatch{
-				finding:  reviewFinding{Severity: "High", Path: name, Line: 1, Title: title},
+				finding:  reviewFinding{Severity: "High", Path: name, Line: 1, Title: title, exactFileDigest: exactFileDigest(expected)},
 				expected: expected,
 			})
 		}
@@ -641,6 +646,7 @@ func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, req
 		}
 		finding.Severity = redactText(finding.Severity)
 		finding.ExactFileContentMismatch = false
+		finding.exactFileDigest = ""
 	}
 	return outcome
 }

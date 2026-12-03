@@ -448,11 +448,6 @@
               <strong id="dashboard-time-saved">0m</strong>
               <span id="dashboard-time-saved-meta" class="dashboard-stat-meta">Total elapsed time from start to successful workflow completion, including retries, plus standalone task and review time</span>
             </div>
-            <div class="dashboard-stat-card" tabindex="0" aria-describedby="dashboard-throughput-meta">
-              <span class="dashboard-stat-label">Throughput</span>
-              <strong id="dashboard-throughput">0/h</strong>
-              <span id="dashboard-throughput-meta" class="dashboard-stat-meta">Successful completions per hour</span>
-            </div>
             <div class="dashboard-stat-card" tabindex="0" aria-describedby="dashboard-velocity-meta">
               <span class="dashboard-stat-label">Velocity</span>
               <strong id="dashboard-velocity">0/h</strong>
@@ -2126,7 +2121,6 @@
     const dashboardTotalTasks = document.getElementById("dashboard-total-tasks");
     const dashboardTotalPRs = document.getElementById("dashboard-total-prs");
     const dashboardSessionRuntime = document.getElementById("dashboard-session-runtime");
-    const dashboardThroughput = document.getElementById("dashboard-throughput");
     const dashboardVelocity = document.getElementById("dashboard-velocity");
     const dashboardTimeSaved = document.getElementById("dashboard-time-saved");
     const dashboardAverageRuntime = document.getElementById("dashboard-average-runtime");
@@ -4823,7 +4817,6 @@
       const totalSavedSeconds = Number(stats.total_saved_seconds || 0);
       const combinedSavedSeconds = totalSavedSeconds;
       const sessionRuntimeSeconds = Number(stats.session_runtime_seconds || 0);
-      const throughputPerHour = Number(stats.throughput_per_hour || 0);
       const velocityPerHour = Number(stats.velocity_per_hour || 0);
       const averageDurationSeconds = Number(stats.average_duration_seconds || 0);
       syncDashboardRuntimeTaskActivity(dashboardActiveTaskCount(snapshot));
@@ -4851,13 +4844,9 @@
         refreshDashboardSessionRuntime();
         setDashboardStatMeter(dashboardSessionRuntime, sessionRuntimeSeconds, Math.max(sessionRuntimeSeconds, combinedSavedSeconds, 1));
       }
-      if (dashboardThroughput) {
-        dashboardThroughput.textContent = dashboardRate(throughputPerHour);
-        setDashboardStatMeter(dashboardThroughput, throughputPerHour, Math.max(throughputPerHour, velocityPerHour, 1));
-      }
       if (dashboardVelocity) {
         dashboardVelocity.textContent = dashboardRate(velocityPerHour);
-        setDashboardStatMeter(dashboardVelocity, velocityPerHour, Math.max(throughputPerHour, velocityPerHour, 1));
+        setDashboardStatMeter(dashboardVelocity, velocityPerHour, Math.max(velocityPerHour, 1));
       }
       if (dashboardTimeSaved) {
         dashboardTimeSaved.textContent = dashboardDuration(combinedSavedSeconds);

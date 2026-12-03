@@ -274,6 +274,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactRepairConflict    bool
 		exactCIRemediation     bool
 		exactFindingCollision  bool
+		exactDuplicateThreads  bool
+		unverifiedSameLine     bool
 		resumeSubmittedReview  bool
 		recoverReviewEvidence  bool
 		missingReviewEvidence  bool
@@ -415,6 +417,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			repair: true, exactInitial: "wrong\n", guideFinding: true, delivery: true},
 		{name: "recover repaired head review from a mistyped Git range", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true, recoverReviewEvidence: true},
+		{name: "merge after model verifies only its duplicate exact file finding", answer: localSuccess, change: true,
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
+			exactDuplicateThreads: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "keep unrelated same line thread open after exact file repair", answer: localSuccess, change: true,
+			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
+			exactDuplicateThreads: true, unverifiedSameLine: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "unavailable review evidence preserves fix budget", answer: localSuccess, change: true, repair: true,
 			delivery: true, largePatch: true, missingReviewEvidence: true, wantExit: ExitCodex},
 		{name: "unavailable review evidence preserves fix budget when exact bytes match", answer: localSuccess, change: true, repair: true,
@@ -734,8 +742,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const unicodeBytes = `\u0056ERIFIE\u0044\u000a`
 			const mixedHexBytes = `\x56ERIFIED\n`
 			const octalBytes = `\126ERIFIED\n`
-			if tc.exactReviewerEcho || tc.exactRefresh != "" {
+			if tc.exactReviewerEcho || tc.exactRefresh != "" || tc.exactDuplicateThreads {
 				threadIDs = append(threadIDs, "reviewer-thread")
+			}
+			if tc.unverifiedSameLine {
+				threadIDs = append(threadIDs, "unverified-thread")
 			}
 			if tc.exactFindingCollision {
 				threadIDs = append(threadIDs, "second-reviewer-thread")
@@ -815,6 +826,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				case verifyThread && cmd.Name == "gh" && strings.Contains(args, "resolveReviewThread(input:"):
 					for _, id := range threadIDs {
 						if api.posts == wantPostsAtResolution && draft && passedVerifications > 0 && !resolvedThreads[id] && slices.Contains(cmd.Args, "id="+id) {
+							if id == "unverified-thread" {
+								t.Fatal("clean review and matching bytes cannot resolve an unrelated finding")
+							}
 							resolvedThreads[id] = true
 							return execx.Result{Stdout: fmt.Sprintf(`{"data":{"resolveReviewThread":{"thread":{"id":%q,"isResolved":true}}}}`, id)}, nil
 						}
@@ -822,6 +836,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
+					if tc.exactDuplicateThreads && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
+						strings.Contains(cmd.Stdin, exactFileDigest(repairedBytes))) {
+						t.Fatal("exact-file proof leaked into GitHub review writeback")
+					}
 					if tc.exactRefresh != "" && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
 						strings.Contains(cmd.Stdin, encodedBytes) || strings.Contains(cmd.Stdin, percentBytes) ||
 						strings.Contains(cmd.Stdin, mixedPercentBytes) || strings.Contains(cmd.Stdin, `\u0056ERIFIE`) || strings.Contains(cmd.Stdin, `\x56ERIFIE`) ||
@@ -1265,6 +1283,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
 							if workBytes(api.head) != repairedBytes {
+								if tc.exactDuplicateThreads {
+									outcome := reviewOutcome{Status: "findings", Findings: []reviewFinding{
+										{Severity: "high", Path: "work.txt", Line: 1, Title: "Replace PENDING with VERIFIED"},
+									}}
+									if tc.unverifiedSameLine {
+										outcome.Findings = append(outcome.Findings, reviewFinding{
+											Severity: "high", Path: "work.txt", Line: 1, Title: unrelatedFinding,
+										})
+									}
+									data, err := json.Marshal(outcome)
+									return execx.Result{Stdout: string(data)}, err
+								}
 								if tc.exactRefresh != "" {
 									return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Replace PENDING with VERIFIED"}]}`}, nil
 								}
@@ -1358,6 +1388,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, errors.New("confirmation review lost the original reviewer finding")
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
+							if tc.exactDuplicateThreads {
+								outcome.VerifiedThreadIDs = []string{"reviewer-thread"}
+							}
 							if tc.exactReviewerEcho {
 								outcome.Positives = []string{"Confirmed " + privateLiteral}
 							}
@@ -1891,7 +1924,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{Stderr: "HTTP 401: Bad credentials"}, errors.New("exit status 1")
 							}
 						}
-						if tc.staleConflict != "" || tc.exactRefresh != "" || tc.pullHeadFallback != "" {
+						if tc.staleConflict != "" || tc.exactRefresh != "" || tc.pullHeadFallback != "" || tc.exactDuplicateThreads {
 							watchedHeads = append(watchedHeads, api.head)
 						}
 						if resumeCheckReads > 0 && !resumedCheckPending {
@@ -3657,6 +3690,33 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				for range 2 {
 					if err := delivery.Tick(t.Context()); err != nil {
 						t.Fatal(err)
+					}
+				}
+				if tc.exactDuplicateThreads {
+					receipt := result.ReviewReceipt
+					if dispatches != 1 || !receipt.Clean() || len(receipt.VerifiedThreads) != 2 || !resolvedThreads["thread"] ||
+						!resolvedThreads["reviewer-thread"] || receipt.VerifiedThreads["thread"] == "" ||
+						receipt.VerifiedThreads["reviewer-thread"] == "" ||
+						!slices.Equal(watchedHeads, []string{originalReview.Head, api.head}) {
+						t.Fatalf("confirmation lost repaired-head proof: receipt=%+v, resolved=%v, check heads=%v", receipt, resolvedThreads, watchedHeads)
+					}
+					var submitted reviewOutcome
+					if err := json.Unmarshal(receipt.Result, &submitted); err != nil ||
+						!slices.Equal(submitted.VerifiedThreadIDs, []string{"reviewer-thread"}) {
+						t.Fatalf("model must verify only its own finding: ids=%v, err=%v", submitted.VerifiedThreadIDs, err)
+					}
+					if tc.unverifiedSameLine {
+						runs, err := delivery.Runs()
+						if err != nil || len(runs) != 1 || runs[0].RequestID != taskID || runs[0].PRURL != prURL ||
+							runs[0].Reason != "Waiting for unresolved review threads" ||
+							!draft || ready != 0 || merges != 0 || mergeReceipts != 0 || resolvedThreads["unverified-thread"] {
+							t.Fatalf("unverified finding must gate the same draft: runs=%+v, resolved=%v, ready=%d, merges=%d, err=%v",
+								runs, resolvedThreads, ready, merges, err)
+						}
+						return
+					}
+					if confirmedMerge.Run.RequestID != taskID {
+						t.Fatalf("merge receipt changed task identity: %+v", confirmedMerge)
 					}
 				}
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {

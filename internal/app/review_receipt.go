@@ -50,12 +50,14 @@ type inlineReviewFinding struct {
 	Side string `json:"side"`
 	Body string `json:"body"`
 
-	originalBody string
+	originalBody    string
+	exactFileDigest string
 }
 
 type localReviewFinding struct {
-	Published inlineReviewFinding
-	Original  string
+	Published       inlineReviewFinding
+	Original        string
+	ExactFileDigest string `json:",omitempty"`
 }
 
 type reviewWriteIntent struct {
@@ -187,7 +189,9 @@ func inlineReviewFindings(patch string, findings []reviewFinding) []inlineReview
 			}
 		case line > 0 && len(entry) > 0 && (entry[0] == ' ' || entry[0] == '+'):
 			for _, finding := range byPath[path][line] {
-				comments = append(comments, inlineReviewFinding{Path: path, Line: line, Side: "RIGHT", Body: reviewFindingPoint(finding)})
+				comments = append(comments, inlineReviewFinding{
+					Path: path, Line: line, Side: "RIGHT", Body: reviewFindingPoint(finding), exactFileDigest: finding.exactFileDigest,
+				})
 			}
 			line++
 		}
@@ -210,7 +214,7 @@ func (h Harness) publishSubmittedReview(
 	if err != nil {
 		return githubutil.ReviewReceipt{}, err
 	}
-	for _, id := range outcome.VerifiedThreadIDs {
+	for _, id := range slices.Concat(outcome.VerifiedThreadIDs, review.VerifiedExactFileThreads) {
 		finding, ok := review.Findings[id]
 		if ok && finding.Head != head {
 			if receipt.VerifiedThreads == nil {
@@ -256,18 +260,20 @@ func (h Harness) publishSubmittedReview(
 	var writeErr error
 	if created {
 		var localFindings []localReviewFinding
-		var redacted bool
+		var retainFindings bool
 		for i, comment := range inline {
-			if comment.originalBody != "" && comment.originalBody != comment.Body {
+			if comment.exactFileDigest != "" || (comment.originalBody != "" && comment.originalBody != comment.Body) {
 				// The review marker scopes this ordinal to one submitted review.
 				// Distinct findings can have identical text after redaction.
 				comment.Body += fmt.Sprintf("\n\n<!-- agent00-finding %d -->", i+1)
 				inline[i].Body = comment.Body
-				redacted = true
+				retainFindings = true
 			}
-			localFindings = append(localFindings, localReviewFinding{Published: comment, Original: comment.originalBody})
+			localFindings = append(localFindings, localReviewFinding{
+				Published: comment, Original: comment.originalBody, ExactFileDigest: comment.exactFileDigest,
+			})
 		}
-		if redacted {
+		if retainFindings {
 			path := filepath.Join(runDir, "review-"+key+".findings.json")
 			if err := saveReviewJournal(path, localFindings); err != nil {
 				return receipt, fmt.Errorf("save local review findings: %w", errors.Join(err, os.Remove(journal)))
@@ -577,9 +583,15 @@ func (h Harness) priorReviewFindings(ctx context.Context, repo repoWorkspace, re
 }
 
 // Keep the GitHub bodies in the review context for receipt fingerprints.
-// Restore local text only in the copy sent to the confirmation reviewer.
-func localReviewFindings(runDir string, findings map[string]githubutil.NativeReviewFinding) map[string]githubutil.NativeReviewFinding {
+// Restore local text in the reviewer copy and collect byte proof for the
+// specific harness-generated comments whose requirements still match.
+func localReviewFindings(runDir string, findings map[string]githubutil.NativeReviewFinding, verified []exactFileRequirement) (map[string]githubutil.NativeReviewFinding, []string) {
 	local := maps.Clone(findings)
+	verifiedDigests := make(map[string]string, len(verified))
+	for _, file := range verified {
+		verifiedDigests[file.name] = exactFileDigest(file.expected)
+	}
+	var verifiedThreads []string
 	evidence := map[string][]localReviewFinding{}
 	for id, finding := range findings {
 		comments, loaded := evidence[finding.ReviewKey]
@@ -591,23 +603,26 @@ func localReviewFindings(runDir string, findings map[string]githubutil.NativeRev
 			}
 			evidence[finding.ReviewKey] = comments
 		}
-		var original string
+		var original, digest string
 		for _, comment := range comments {
 			if public := comment.Published; public.Path == finding.Path && public.Line == finding.Line && public.Body == finding.Body {
-				if original != "" && original != comment.Original {
+				if original != "" && (original != comment.Original || digest != comment.ExactFileDigest) {
 					// Older journals did not distinguish identical redacted comments.
-					original = ""
+					original, digest = "", ""
 					break
 				}
-				original = comment.Original
+				original, digest = comment.Original, comment.ExactFileDigest
 			}
 		}
 		if original != "" {
 			finding.Body = original
 			local[id] = finding
 		}
+		if digest != "" && digest == verifiedDigests[finding.Path] {
+			verifiedThreads = append(verifiedThreads, id)
+		}
 	}
-	return local
+	return local, verifiedThreads
 }
 
 func withFindingVerification(prompt string, findings map[string]githubutil.NativeReviewFinding) string {

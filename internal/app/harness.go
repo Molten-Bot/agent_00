@@ -5189,7 +5189,7 @@ func (h Harness) runFinalReviewCycle(
 		if exactFileRedactor != nil {
 			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates."
 			reviewPrompt += verifiedExactFilePrompt(headBefore, verifiedExactFiles)
-			threadFindings = localReviewFindings(filepath.Dir(repo.Dir), threadFindings)
+			threadFindings, reviewContext.VerifiedExactFileThreads = localReviewFindings(filepath.Dir(repo.Dir), threadFindings, verifiedExactFiles)
 		}
 		reviewPrompt = withFindingVerification(reviewPrompt, threadFindings)
 		reviewPrompt, err = withReviewSkillPrompt(reviewPrompt)
@@ -5347,6 +5347,7 @@ func (h Harness) runFinalReviewCycle(
 			for i := range inline {
 				inline[i].Body = exactFileRedactor.Replace(inline[i].Body)
 				inline[i].originalBody = originalInline[i].Body
+				inline[i].exactFileDigest = originalInline[i].exactFileDigest
 			}
 		}
 		if exactFileRedactor != nil {
@@ -5752,6 +5753,8 @@ type preparedReviewContext struct {
 	ReplacesGuideReview     bool
 	ExactFileScope          exactFileReviewScope
 	GitHubTokenEnvSanitized bool
+
+	VerifiedExactFileThreads []string
 }
 
 func (h Harness) buildReviewPromptContext(
@@ -6037,6 +6040,8 @@ type reviewFinding struct {
 	Title                       string `json:"title"`
 	RequiresBranchHistoryChange bool   `json:"requiresBranchHistoryChange,omitempty"`
 	ExactFileContentMismatch    bool   `json:"exactFileContentMismatch,omitempty"`
+
+	exactFileDigest string
 }
 
 type reviewOutcome struct {
