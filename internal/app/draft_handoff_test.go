@@ -222,6 +222,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		keepDraft              bool
 		watchOutages           int
 		checkAuthOutage        string
+		mergeabilityRateLimit  int
 		resumeCheckConclusion  string
 		retryBeforeCheckTick   bool
 		timeoutSnapshot        string
@@ -333,6 +334,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			repair: true, delivery: true, checkAuthOutage: "isolated", requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR},
 		{name: "block repaired draft after persistent check 401", answer: localSuccess, change: true,
 			repair: true, delivery: true, checkAuthOutage: "persistent", requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR},
+		{name: "resume repaired draft after first pending check mergeability rate limit", answer: localSuccess, change: true,
+			repair: true, delivery: true, mergeabilityRateLimit: 1, wantExit: ExitPR},
+		{name: "resume repaired draft after between-polls mergeability rate limit", answer: localSuccess, change: true,
+			repair: true, delivery: true, mergeabilityRateLimit: 2, wantExit: ExitPR},
 		{name: "green resumed checks earn review admission", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "SUCCESS"},
 		{name: "merge after an implementation retry and restart", answer: localSuccess, change: true, delivery: true, implementationRetry: true},
@@ -651,6 +656,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var publicationReported bool
 			var watchReads, timeoutSnapshots, ciRemediations, evidenceOutages int
 			var checkAuthProbes int
+			var repairWatchProbes int
+			var mergeabilityQuota *githubutil.RateLimitError
 			var staleAuthRecoveryChecks bool
 			var greenWatchedHead string
 			var partialWatchedRollup, watchedTimeoutSleeping bool
@@ -675,7 +682,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const missingGuideTitle = "Add the required missing file"
 			var merged, mergeChecksReady, refreshedDelivery bool
 			verifyThread := (tc.appRestart != "" && tc.repair) || tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
-				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" || (tc.exactInitial != "" && tc.repair)
+				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" ||
+				tc.mergeabilityRateLimit > 0 || (tc.exactInitial != "" && tc.repair)
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
 			var lastWait string
@@ -700,7 +708,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.deleteFile {
 				verifiedPatchLine = "+++ /dev/null\n@@ -1 +0,0 @@\n-base"
 			}
-			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" || tc.appRestart != "" {
+			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" || tc.mergeabilityRateLimit > 0 || tc.appRestart != "" {
 				wantPostsAtResolution = 2
 			}
 			if tc.policyRepair {
@@ -1932,6 +1940,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: "CI\tpass\nBrowser\tpending\n"}, pendingCheckExit{}
 						}
 						watchReads++
+						if tc.mergeabilityRateLimit > 0 && watchReads == 2 {
+							return execx.Result{Stdout: "CI\tpending\n"}, pendingCheckExit{}
+						}
 						if tc.exactCIRemediation && repairs == 1 && ciRemediations == 0 {
 							return execx.Result{Stdout: "CI\tfail\n"}, errors.New("exit status 1")
 						}
@@ -1975,6 +1986,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "CI\tpass\n"}, nil
 					case strings.HasPrefix(args, "pr view "):
+						if tc.mergeabilityRateLimit > 0 && watchReads == 2 && mergeabilityQuota == nil &&
+							commandsEqual(cmd, prMergeabilityCommand(cmd.Dir, prURL)) {
+							repairWatchProbes++
+							if repairWatchProbes == tc.mergeabilityRateLimit {
+								mergeabilityQuota = &githubutil.RateLimitError{RetryAt: now.Add(4 * time.Minute)}
+								return execx.Result{}, mergeabilityQuota
+							}
+						}
 						if tc.timeoutSnapshot != "" && commandsEqual(cmd, prMergeabilityCommand(cmd.Dir, prURL)) {
 							timeoutMergeabilityRead = timeoutSnapshots > 0
 						}
@@ -2977,6 +2996,32 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("recovery lost the repaired head or captured review policy: %+v", result)
 				}
 			}
+			if tc.mergeabilityRateLimit > 0 {
+				var wait *WatchedChecksWait
+				var rate *githubutil.RateLimitError
+				if !errors.As(result.Err, &rate) || rate != mergeabilityQuota || !errors.As(result.Err, &wait) ||
+					wait.Scope.Head != api.head || !slices.Equal(wait.Scope.Names, []string{"CI"}) ||
+					watchReads != 2 || repairs != 1 || reviewerRuns != 1 || api.posts != 1 ||
+					!draft || result.PRURL != prURL || ready != 0 || verifications != 0 || merges != 0 ||
+					api.head == originalReview.Head || git(remote, "rev-parse", branch) != api.head {
+					t.Fatalf("quota exit lost repaired PR or check scope: %+v, wait=%+v", result, wait)
+				}
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: prURL}); err != nil {
+					t.Fatal(err)
+				}
+				now = rate.RetryAt
+				scope, merged, err := h.ObserveIssueChecks(t.Context(), prURL, wait.Scope)
+				if err != nil || merged || scope.Head != wait.Scope.Head || !slices.Equal(scope.Names, wait.Scope.Names) {
+					t.Fatalf("post-reset observation lost repaired head: scope=%+v merged=%t err=%v", scope, merged, err)
+				}
+				h.IssueChecksPRURL, h.IssueWatchedChecks = prURL, &scope
+				h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = true, accepted, savedRequirement
+				result = run(t.Context())
+				if result.Err != nil || result.ReviewReceipt == nil || result.ReviewReceipt.Head != scope.Head ||
+					result.ReviewReceipt.Pass != 2 || result.ReviewReceipt.Policy.FixPasses != 1 || !result.PRVerificationPassed {
+					t.Fatalf("recovery lost repaired head, review, or remaining budget: %+v", result)
+				}
+			}
 			if tc.recoverBaseMetadata {
 				if !errors.Is(result.Err, ErrDraftBaseMetadataPending) || result.PRURL != prURL || !draft || ready != 0 ||
 					repairs != 1 || api.posts != 2 || verifications != 0 {
@@ -3173,7 +3218,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				return
 			}
 			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
-			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && tc.checkAuthOutage == "" && (!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
+			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && tc.checkAuthOutage == "" && tc.mergeabilityRateLimit == 0 &&
+				(!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
 			}
 			repairRetry := tc.repairHeadLag == 6
@@ -3891,7 +3937,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
-				if tc.heldVerificationSlot || tc.name == "deliver captured policy repair with worktree deletion" {
+				if tc.heldVerificationSlot || tc.mergeabilityRateLimit > 0 || tc.name == "deliver captured policy repair with worktree deletion" {
 					r := confirmedMerge.Run
 					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || r.AppMerge == nil || r.AppMerge.PendingVerification ||
 						r.RequestID != taskID || r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||

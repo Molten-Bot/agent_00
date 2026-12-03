@@ -83,6 +83,8 @@ type IssueClaimRecord struct {
 
 	PRRecoveryBlocker string `json:"prRecoveryBlocker,omitempty"`
 
+	LastRecoveryFailure *IssueRecoveryFailure `json:"lastRecoveryFailure,omitempty"`
+
 	WatchedChecks        *githubutil.WatchedChecks `json:"watchedChecks,omitempty"`
 	CheckAccessRetryUsed bool                      `json:"checkAccessRetryUsed,omitempty"`
 
@@ -91,6 +93,28 @@ type IssueClaimRecord struct {
 
 	// ExecutionAgentAttempts records the retry count before the active worker.
 	ExecutionAgentAttempts *int `json:"executionAgentAttempts,omitempty"`
+}
+
+// IssueRecoveryFailure preserves the latest recovery decision for this claim.
+type IssueRecoveryFailure struct {
+	Error       string    `json:"error"`
+	At          time.Time `json:"at"`
+	Disposition string    `json:"disposition"`
+	RetryAt     time.Time `json:"retryAt,omitzero"`
+}
+
+func (r *IssueClaimRecord) RecordRecoveryFailure(cause error, at, retryAt time.Time) {
+	disposition := "retry_scheduled"
+	var rate *githubutil.RateLimitError
+	switch {
+	case retryAt.IsZero():
+		disposition = "blocked"
+	case errors.As(cause, &rate):
+		disposition = "waiting_for_quota"
+	}
+	r.LastRecoveryFailure = &IssueRecoveryFailure{
+		Error: cause.Error(), At: at, Disposition: disposition, RetryAt: retryAt,
+	}
 }
 
 const WatchedChecksRetryDelay = 15 * time.Second

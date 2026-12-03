@@ -6942,12 +6942,25 @@ func (h Harness) watchPRChecks(ctx context.Context, cmd execx.Command, poll chec
 		return res, waitErr
 	}
 	if errors.Is(context.Cause(watchCtx), errPRChecksWatchTimeout) {
-		return res, errPRChecksWatchTimeout
+		var rate *githubutil.RateLimitError
+		if !errors.As(err, &rate) {
+			return res, errPRChecksWatchTimeout
+		}
 	}
 	return res, err
 }
 
-func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll checkPoll) (execx.Result, error) {
+func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll checkPoll) (_ execx.Result, pollErr error) {
+	defer func() {
+		var rate *githubutil.RateLimitError
+		if poll.head != "" && len(poll.watched) > 0 &&
+			(errors.Is(pollErr, errCheckQueryUnauthorized) || errors.As(pollErr, &rate)) {
+			pollErr = &WatchedChecksWait{
+				Scope: githubutil.WatchedChecks{Head: poll.head, Names: slices.Sorted(maps.Keys(poll.watched))},
+				Cause: pollErr,
+			}
+		}
+	}()
 	sleep := h.Sleep
 	if sleep == nil {
 		sleep = sleepWithContext
@@ -6964,12 +6977,6 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 			}
 			return res, waitErr
 		}
-		if errors.Is(err, errCheckQueryUnauthorized) && poll.head != "" && len(poll.watched) > 0 {
-			return res, &WatchedChecksWait{
-				Scope: githubutil.WatchedChecks{Head: poll.head, Names: slices.Sorted(maps.Keys(poll.watched))},
-				Cause: err,
-			}
-		}
 		snapshot, _ := latestCheckSnapshotFromText(res.Stdout)
 		// gh pr checks exits 8 while checks are still pending.
 		if !checkWatchPending(err) {
@@ -6978,17 +6985,17 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 			}
 			return res, err
 		}
+		lastPending = res
+		if poll.watched != nil {
+			for _, name := range snapshot.names {
+				poll.watched[name] = true
+			}
+		}
 		// The base or head can change between the preflight probe and the
 		// first check result. Recheck before yielding to the polling delay.
 		if firstPoll && poll.refreshMergeability != nil {
 			if err := poll.refreshMergeability(ctx); err != nil {
 				return res, err
-			}
-		}
-		lastPending = res
-		if poll.watched != nil {
-			for _, name := range snapshot.names {
-				poll.watched[name] = true
 			}
 		}
 		poll.waited = true

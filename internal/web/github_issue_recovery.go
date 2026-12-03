@@ -1593,13 +1593,15 @@ func issueRetryFailures(record localruntime.IssueClaimRecord) int {
 }
 
 func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause error) {
+	now := time.Now().UTC()
 	var rate *githubutil.RateLimitError
 	if errors.As(cause, &rate) {
 		record.NextAttemptAt = rate.RetryAt
-		return
+	} else {
+		record.Failures++
+		record.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(now, record.ID, issueRetryFailures(*record), cause)
 	}
-	record.Failures++
-	record.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(time.Now(), record.ID, issueRetryFailures(*record), cause)
+	record.RecordRecoveryFailure(cause, now, record.NextAttemptAt)
 }
 
 func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause error) error {
@@ -1608,12 +1610,13 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 	var blocked localruntime.IssueClaimRecord
 	invalidRetry := errors.Is(cause, errIssueRetryMissingPrompt) || errors.Is(cause, errIssueRetryClosed)
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
-		if current.PRMerged() {
+		if current.PRMerged() || current.Control == "stopped" || current.Outcome == "stopped" {
 			return nil
 		}
 		if current.StartedAt.After(record.StartedAt) || current.StoppedAt.After(record.StoppedAt) {
 			return nil
 		}
+		now := time.Now().UTC()
 		if invalidRetry {
 			if current.Outcome != "" && current.RunError == "" {
 				current.RunError = current.Error
@@ -1623,16 +1626,19 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			current.Error = cause.Error()
 			current.NextAttemptAt = time.Time{}
 			current.UnlockPending = current.LabelAdded
+			current.RecordRecoveryFailure(cause, now, time.Time{})
 			blocked = *current
 			return nil
 		}
 		if errors.Is(cause, localruntime.ErrIssueOwnershipChanged) {
 			blockStaleIssueClaim(current)
+			current.RecordRecoveryFailure(cause, now, time.Time{})
 			return nil
 		}
 		var blocker issuePRRecoveryBlocker
 		if errors.As(cause, &blocker) && s.knownIssuePR(*current) != "" {
 			current.PRRecoveryBlocker = blocker.Error()
+			current.RecordRecoveryFailure(cause, now, time.Time{})
 			return nil
 		}
 		if current.Outcome == localruntime.IssueChecksPending {
@@ -1653,6 +1659,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 				current.Incident = issueCheckObservationIncident
 				current.Error = fmt.Sprintf("%s: %v", action, cause)
 				current.NextAttemptAt = time.Time{}
+				current.RecordRecoveryFailure(cause, now, time.Time{})
 				blocked = *current
 				return nil
 			}
@@ -1665,8 +1672,9 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 				current.NextAttemptAt = rate.RetryAt
 			} else {
 				current.Failures++
-				current.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(time.Now(), current.ID, current.Failures, cause)
+				current.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(now, current.ID, current.Failures, cause)
 			}
+			current.RecordRecoveryFailure(cause, now, current.NextAttemptAt)
 			return nil
 		}
 		if errors.Is(cause, errWorkflowIssueRecovery) {

@@ -17,6 +17,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/app"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/githubassets"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
@@ -793,6 +794,11 @@ func (s Server) handleIssueAutomationStatus(w http.ResponseWriter, r *http.Reque
 			entry["runFailures"] = issueRunFailures(record)
 			entry["recoveryFailures"] = record.Failures
 			entry["nextAttemptAt"] = record.NextAttemptAt
+			if failure := record.LastRecoveryFailure; failure != nil {
+				detail := *failure
+				detail.Error = failurefollowup.RedactFailureDetail(detail.Error)
+				entry["lastRecoveryFailure"] = detail
+			}
 			entry["nextUnlockAt"] = record.NextUnlockAt
 			entry["unlockPending"] = record.UnlockPending
 			entry["unlockError"] = record.UnlockError

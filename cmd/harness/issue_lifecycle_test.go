@@ -326,14 +326,21 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	prURL := "https://github.com/acme/repo/pull/42"
 	reset := time.Now().UTC().Add(10 * time.Minute)
 	rate := &githubutil.RateLimitError{RetryAt: reset}
-	if err := work.finish(t.Context(), localruntime.IssueChecksPending, app.Result{PRURL: prURL, Err: errors.Join(app.ErrChecksUnavailable, rate)}, nil); err != nil {
+	scope := githubutil.WatchedChecks{Head: "repaired-head", Names: []string{"Browser", "CI"}}
+	quota := &app.WatchedChecksWait{Scope: scope, Cause: fmt.Errorf("check pull request mergeability: %w", rate)}
+	if err := work.finish(t.Context(), localruntime.IssueChecksPending, app.Result{PRURL: prURL, Err: quota}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Load(record.ID)
 	if err != nil || got.Outcome != localruntime.IssueChecksPending || got.UnlockPending || !got.LabelAdded ||
 		got.PRURL != prURL || !got.NextAttemptAt.Equal(reset) || got.Failures != record.Failures ||
-		got.AgentAttempts != record.AgentAttempts || got.PRVerification != record.PRVerification {
+		got.AgentAttempts != record.AgentAttempts || got.PRVerification != record.PRVerification ||
+		!reflect.DeepEqual(got.WatchedChecks, &scope) || got.RunError != quota.Error() || got.ExecutionAgentAttempts != nil {
 		t.Fatalf("waiting issue receipt = %+v, %v", got, err)
+	}
+	if failure := got.LastRecoveryFailure; failure == nil || failure.Error != quota.Error() ||
+		!failure.At.Equal(got.StoppedAt) || !failure.RetryAt.Equal(reset) || failure.Disposition != "waiting_for_quota" {
+		t.Fatalf("waiting issue recovery failure = %+v", failure)
 	}
 	if next, request, err := prepareIssueExecution(store, record.Run, policy); err != nil || next != nil || request != record.RequestID {
 		t.Fatalf("early retry = %v, %q, %v", next, request, err)
@@ -349,7 +356,8 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	h := app.Harness{}
 	ctx, done := next.configure(t.Context(), &h)
 	defer done()
-	if h.IssueChecksPRURL != prURL || !h.IssueCheckoutComplete || h.IssueWorkspaceDir != record.WorkspaceDir ||
+	if h.IssueChecksPRURL != prURL || !reflect.DeepEqual(h.IssueWatchedChecks, &scope) ||
+		!h.IssueCheckoutComplete || h.IssueWorkspaceDir != record.WorkspaceDir ||
 		!reflect.DeepEqual(next.record.Run.Workflow, record.Run.Workflow) ||
 		next.record.RequestID != record.RequestID || next.record.ID != record.ID || next.record.WorkspaceDir != record.WorkspaceDir ||
 		!next.record.LabelAdded || next.record.Run.GitHubIssue.Priority != "P0" ||
