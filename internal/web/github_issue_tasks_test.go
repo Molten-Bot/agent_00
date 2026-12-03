@@ -454,12 +454,15 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 				},
 			},
 		}
-		if request == "unstarted" {
-			record.StartedAt = time.Time{}
-		}
 		if isCompletedTaskStatus(outcome) {
 			// Saving the claim updates UpdatedAt after the worker stopped.
 			record.StoppedAt = record.StartedAt.Add(terminalDuration)
+		}
+		if request == "unstarted" || request == "stopped-before-start" {
+			record.StartedAt = time.Time{}
+		}
+		if request == "stopped-before-start" {
+			record.StoppedAt = now.Add(10 * time.Second)
 		}
 		if err := s.IssueClaims.Save(record); err != nil {
 			t.Fatal(err)
@@ -473,7 +476,9 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	save(4, 1, "retained-error", "delivery-a", "", "blocked", "error")
 	save(5, 1, "retained-completion", "delivery-b", "", "fulfilled", "completed")
 	save(6, 1, "unstarted", "delivery-a", "", "queued", "")
+	save(7, 1, "stopped-before-start", "delivery-a", "", "queued", "stopped")
 	s.Broker.IngestLog("task status=queued request_id=unstarted")
+	s.Broker.IngestLog("task status=queued request_id=stopped-before-start")
 	s.Broker.IngestLog("task status=start request_id=first-attempt")
 	s.Broker.IngestLog("task status=error request_id=retry-attempt")
 	s.Broker.IngestLog("task status=start request_id=active-worker skill=code-review")
@@ -484,6 +489,7 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	s.Broker.IngestLog("workflow event=transition workflow_id=delivery-b request_id=retained-completion status=succeeded duration_ms=70000 started_at=" +
 		activationStartedAt.Format(time.RFC3339Nano))
 	now = now.Add(10 * time.Second)
+	s.Broker.IngestLog("task status=stopped request_id=stopped-before-start")
 
 	restarted := NewServer("", newBroker())
 	restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
@@ -504,10 +510,11 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 		server                           Server
 		expired                          bool
 		tasks, total, completed, stopped int
+		unstartedStops                   int
 	}{
-		{name: "with workers", server: s, tasks: 6, total: 6, completed: 1, stopped: 1},
-		{name: "after restart", server: restarted, tasks: 6, total: 6, completed: 1, stopped: 1},
-		{name: "session history after retention", server: s, expired: true, tasks: 4, total: 5, completed: 1},
+		{name: "with workers", server: s, tasks: 7, total: 7, completed: 1, stopped: 1, unstartedStops: 1},
+		{name: "after restart", server: restarted, tasks: 7, total: 7, completed: 1, stopped: 1, unstartedStops: 1},
+		{name: "session history after retention", server: s, expired: true, tasks: 4, total: 6, completed: 1, unstartedStops: 1},
 		{name: "fresh session after retention", server: restarted, expired: true, tasks: 4, total: 4},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -529,11 +536,12 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 				activeReviewSeconds := now.Sub(claimStartedAt).Seconds()
 				for _, task := range got.Tasks {
 					statuses[task.RequestID] = task.Status
-					if isCompletedTaskStatus(task.Status) && task.DurationSeconds != terminalDuration.Seconds() {
+					if task.RequestID == "unstarted" || task.RequestID == "stopped-before-start" {
+						if task.StartedAt != "" || task.DurationSeconds != 0 {
+							t.Fatalf("%s %s has start %q and duration %v", endpoint, task.RequestID, task.StartedAt, task.DurationSeconds)
+						}
+					} else if isCompletedTaskStatus(task.Status) && task.DurationSeconds != terminalDuration.Seconds() {
 						t.Fatalf("%s %s duration = %v, want %v", endpoint, task.RequestID, task.DurationSeconds, terminalDuration.Seconds())
-					}
-					if task.RequestID == "unstarted" && (task.StartedAt != "" || task.DurationSeconds != 0) {
-						t.Fatalf("%s unstarted task has start %q and duration %v", endpoint, task.StartedAt, task.DurationSeconds)
 					}
 					if task.RequestID == "active-worker" && (task.StartedAt != startedAt || task.DurationSeconds != activeReviewSeconds) {
 						t.Fatalf("%s active worker start and duration = %s, %v, want %s, %v", endpoint,
@@ -543,14 +551,16 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" ||
 					statuses["unstarted"] != unstartedStatus ||
 					statuses["retained-error"] != "error" || (!scenario.expired &&
-					(statuses["retained-stop"] != "stopped" || statuses["retained-completion"] != "completed")) {
+					(statuses["retained-stop"] != "stopped" || statuses["stopped-before-start"] != "stopped" ||
+						statuses["retained-completion"] != "completed")) {
 					t.Fatalf("%s task statuses = %v", endpoint, statuses)
 				}
 
 				stats := got.Stats
-				successRate := float64(scenario.completed) / float64(scenario.completed+scenario.stopped+1)
+				stopped := scenario.stopped + scenario.unstartedStops
+				successRate := float64(scenario.completed) / float64(scenario.completed+stopped+1)
 				if stats.TotalTasks != scenario.total || stats.CompletedTasks != scenario.completed ||
-					stats.FailedTasks != 1 || stats.StoppedTasks != scenario.stopped || stats.ActiveTasks != 3 ||
+					stats.FailedTasks != 1 || stats.StoppedTasks != stopped || stats.ActiveTasks != 3 ||
 					stats.RunningTasks != 1 || stats.PendingTasks != 2 || stats.PausedTasks != 0 || stats.SuccessRate != successRate {
 					t.Fatalf("%s dashboard stats = %+v", endpoint, stats)
 				}
@@ -569,7 +579,7 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 				}
 				if a, b := groups["delivery-a"], groups["delivery-b"]; len(stats.WorkflowTimes) != 2 ||
 					a.Name != "Delivery" || b.Name != "Delivery" || a.TotalSavedSeconds != stoppedReviewSeconds ||
-					a.ActiveTasks != 2 || a.Tasks != 3+scenario.stopped ||
+					a.ActiveTasks != 2 || a.Tasks != 3+stopped ||
 					a.TotalDurationSeconds != activeReviewSeconds+terminalDuration.Seconds()+stoppedReviewSeconds ||
 					b.ActiveTasks != 1 || b.Tasks != 1+scenario.completed || b.CompletedTasks != scenario.completed ||
 					b.TotalSavedSeconds != wantSaved {
