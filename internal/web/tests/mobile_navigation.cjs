@@ -71,6 +71,79 @@ function hasD3(t) {
   }
 }
 
+for (const [name, viewport, mobile] of [
+  ['desktop', { width: 1280, height: 900 }, false],
+  ['phone', { width: 320, height: 844 }, true],
+]) {
+  test(`${name}: the latest system warning adjusts Studio spacing and stays dismissed`, async t => {
+    let rate = { core: { remaining: 100, limit: 5000, resetAt: '2027-01-01T12:00:00Z' } };
+    const { page } = await openPage(t, 'studio-library', viewport, mobile, () => ({ tasks: [], github_rate: rate }));
+    const studio = page.locator('.app.dashboard-app');
+    const drawer = page.getByRole('complementary', { name: 'System notification' });
+    const warning = page.locator('#system-notification-message');
+    const toggle = page.getByRole('button', { name: 'System warning', exact: true });
+    const dock = page.locator('.page-bottom-dock');
+    const publish = () => page.evaluate(github_rate => render({ ...state.snapshot, github_rate }), rate);
+    const bottomPadding = () => studio.evaluate(node => parseFloat(getComputedStyle(node).paddingBottom));
+    const expectReservedSpace = async baseline => {
+      await expect.poll(async () => {
+        const bounds = await drawer.boundingBox();
+        return Math.abs(await bottomPadding() - baseline - bounds.height);
+      }).toBeLessThan(1);
+    };
+    await page.waitForFunction(() => state.snapshot?.github_rate?.core);
+    const baseline = await bottomPadding();
+    const baselineWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+    await expect(drawer).toBeHidden();
+
+    rate = { ...rate, retryAt: '2027-01-01T11:30:00Z', discoveryPaused: true };
+    await publish();
+    await expect(warning).toContainText('GitHub rate limited');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expectReservedSpace(baseline);
+    const expandedPadding = await bottomPadding();
+    const drawerBounds = await drawer.boundingBox();
+    const dockBounds = await dock.boundingBox();
+    assert.ok(drawerBounds.y + drawerBounds.height <= dockBounds.y + 1, 'warning sits above navigation');
+    assert.ok(drawerBounds.x >= 0 && drawerBounds.x + drawerBounds.width <= viewport.width, 'warning fits horizontally');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), baselineWidth, 'warning adds no horizontal overflow');
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(warning).not.toBeInViewport();
+    await expectReservedSpace(baseline);
+    const collapsedPadding = await bottomPadding();
+    assert.ok(collapsedPadding > baseline && collapsedPadding < expandedPadding);
+    if (mobile) {
+      const stickyBottom = await page.locator('.prompt-actions').evaluate(node => parseFloat(getComputedStyle(node).bottom));
+      assert.ok(Math.abs(stickyBottom - (collapsedPadding - 16)) < 1, 'sticky Library actions clear the collapsed drawer');
+    }
+    await publish();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await page.getByRole('button', { name: 'Dismiss system warning' }).click();
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+    rate = { ...rate, core: { ...rate.core, remaining: 99 } };
+    await publish();
+    await expect(drawer).toBeHidden();
+    await page.reload();
+    await page.waitForFunction(() => state.snapshot?.github_rate?.retryAt);
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+
+    delete rate.retryAt;
+    await publish();
+    await expect(warning).toHaveText('New issue, review, and workflow scans are paused to reserve requests for work already in progress.');
+    await expect(drawer).toBeVisible();
+    rate = {};
+    await publish();
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+  });
+}
+
 test('320px: legends fit inside both charts and leave room for the focused share', async t => {
   if (!hasD3(t)) return;
   const sourceMix = ['Chat', 'Prompt', 'Library', 'GitHub Issues', 'JSON']

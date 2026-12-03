@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=26">
+  <link rel="stylesheet" href="/static/style.css?v=27">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -85,7 +85,6 @@
             </div>
           </div>
           <div class="scroll task-scroll">
-            <p id="task-github-rate" role="status" hidden></p>
             <div id="task-list" class="task-list"></div>
           </div>
         </section>
@@ -904,6 +903,26 @@
       </div>
     </section>
   </div>
+
+  <aside id="system-notification" class="system-notification" aria-label="System notification" hidden>
+    <div class="system-notification-drawer">
+      <div class="system-notification-header">
+        <button id="system-notification-toggle" type="button" aria-expanded="false" aria-controls="system-notification-details">
+          <i data-lucide="triangle-alert" aria-hidden="true"></i>
+          <span>System warning</span>
+          <i data-lucide="chevron-up" class="system-notification-chevron" aria-hidden="true"></i>
+        </button>
+        <button id="system-notification-dismiss" type="button" aria-label="Dismiss system warning" title="Dismiss system warning">
+          <i data-lucide="x" aria-hidden="true"></i>
+        </button>
+      </div>
+      <div id="system-notification-details" class="system-notification-details" inert>
+        <div>
+          <p id="system-notification-message" role="status"></p>
+        </div>
+      </div>
+    </div>
+  </aside>
 
   <!-- bottom-dock -->
 
@@ -14534,23 +14553,95 @@
       return true;
     }
 
+    const systemNotification = document.getElementById("system-notification");
+    const systemNotificationToggle = document.getElementById("system-notification-toggle");
+    const systemNotificationDetails = document.getElementById("system-notification-details");
+    const systemNotificationMessage = document.getElementById("system-notification-message");
+    const dismissedSystemNotifications = new Map();
+    let currentSystemNotification = null;
+
+    function setSystemNotificationExpanded(expanded) {
+      systemNotificationToggle.setAttribute("aria-expanded", String(expanded));
+      systemNotificationDetails.inert = !expanded;
+      systemNotification.classList.toggle("is-expanded", expanded);
+    }
+
+    function systemNotificationStorageKey(kind) {
+      return `hubui.dismissedSystemNotification.${kind}`;
+    }
+
+    function syncSystemNotification() {
+      const { kind, id, message } = currentSystemNotification || {};
+      let dismissed = dismissedSystemNotifications.get(kind) === id;
+      if (kind && !dismissed) {
+        try {
+          dismissed = localStorage.getItem(systemNotificationStorageKey(kind)) === id;
+        } catch {
+          // Dismissals still work in this page when browser storage is blocked.
+        }
+      }
+      if (!message || dismissed) {
+        if (systemNotification.contains(document.activeElement)) {
+          document.querySelector(".page-bottom-dock .prompt-mode-link.active")?.focus();
+        }
+        systemNotification.hidden = true;
+        systemNotificationMessage.textContent = "";
+        setSystemNotificationExpanded(false);
+        return;
+      }
+      if (systemNotification.hidden) {
+        setSystemNotificationExpanded(true);
+        systemNotification.hidden = false;
+      }
+      if (systemNotificationMessage.textContent !== message) {
+        systemNotificationMessage.textContent = message;
+      }
+    }
+
+    systemNotificationToggle.addEventListener("click", () => {
+      setSystemNotificationExpanded(systemNotificationToggle.getAttribute("aria-expanded") !== "true");
+    });
+    document.getElementById("system-notification-dismiss").addEventListener("click", () => {
+      if (!currentSystemNotification) return;
+      const { kind, id } = currentSystemNotification;
+      dismissedSystemNotifications.set(kind, id);
+      try {
+        localStorage.setItem(systemNotificationStorageKey(kind), id);
+      } catch {
+        // The in-page dismissal remains in effect.
+      }
+      syncSystemNotification();
+    });
+    window.addEventListener("storage", event => {
+      if (currentSystemNotification && (event.key === null || event.key === systemNotificationStorageKey(currentSystemNotification.kind))) {
+        syncSystemNotification();
+      }
+    });
+    new ResizeObserver(([entry]) => {
+      document.documentElement.style.setProperty("--hub-notification-height", `${entry.contentRect.height}px`);
+    }).observe(systemNotification);
+
     function renderGitHubRate(rate) {
       const budget = rate?.core;
       const quota = budget ? `GitHub REST quota: ${budget.remaining} of ${budget.limit} requests left until ${new Date(budget.resetAt).toLocaleTimeString()}.` : "";
-      let pause = "";
+      currentSystemNotification = null;
       if (rate?.retryAt) {
-        pause = `GitHub rate limited issue, review, and workflow requests. Queued issue work will retry after ${new Date(rate.retryAt).toLocaleTimeString()}.`;
+        currentSystemNotification = {
+          kind: "github-rate-limit",
+          id: rate.retryAt,
+          message: `GitHub rate limited issue, review, and workflow requests. Queued issue work will retry after ${new Date(rate.retryAt).toLocaleTimeString()}.`,
+        };
       } else if (rate?.discoveryPaused) {
-        pause = "New issue, review, and workflow scans are paused to reserve requests for work already in progress.";
+        currentSystemNotification = {
+          kind: "github-discovery-paused",
+          id: budget?.resetAt || "",
+          message: "New issue, review, and workflow scans are paused to reserve requests for work already in progress.",
+        };
       }
-      for (const [id, message] of [
-        ["task-github-rate", pause ? [pause, quota].filter(Boolean).join(" ") : ""],
-        ["settings-github-rate", [pause, quota].filter(Boolean).join(" ")],
-      ]) {
-        const element = document.getElementById(id);
-        element.textContent = message;
-        element.hidden = !message;
-      }
+      syncSystemNotification();
+      const settingsRate = document.getElementById("settings-github-rate");
+      settingsRate.textContent = quota;
+      settingsRate.hidden = !quota;
     }
 
     function render(snapshot, immediate = false) {
