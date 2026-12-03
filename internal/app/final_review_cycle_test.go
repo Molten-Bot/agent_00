@@ -586,7 +586,7 @@ func (r *finalFindingReviewCycleRunner) Run(_ context.Context, cmd execx.Command
 			if r.pushedRepair && r.remoteMoved {
 				head = "repaired-sha"
 			}
-			if r.pushedRepair && cmd.Args[len(cmd.Args)-1] == "number,title,body,url,state,isDraft,baseRefName,headRefName,headRefOid,author" && r.repairLagReads > 0 {
+			if r.pushedRepair && len(cmd.Args) > 2 && commandsEqual(cmd, prReviewMetadataCommand(cmd.Dir, cmd.Args[2])) && r.repairLagReads > 0 {
 				r.repairLagReads--
 				head = "head-sha"
 			}

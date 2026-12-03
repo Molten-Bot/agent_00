@@ -91,7 +91,7 @@ const (
 	prChecksNoReportRetryDelay       = 10 * time.Second
 	prTitleUpdatePropagationDelay    = 10 * time.Second
 	maxCheckSummaryChars             = 4000
-	defaultCIWorkflowPath            = ".github/workflows/ci.yml"
+	defaultCIWorkflowPath            = githubutil.DefaultCIWorkflowPath
 	ciFixLibraryTaskName             = "fix-pr-ci-tests"
 	mergeMainLibraryTaskName         = "fix-merge-main"
 	codeReviewLibraryTaskName        = "code-review"
@@ -5725,16 +5725,17 @@ func withAgentsPrompt(prompt, standardAgentsPath string, repositoryAgentsPaths .
 }
 
 type reviewPRMetadata struct {
-	Number      int    `json:"number"`
-	Title       string `json:"title"`
-	Body        string `json:"body"`
-	URL         string `json:"url"`
-	State       string `json:"state"`
-	IsDraft     bool   `json:"isDraft"`
-	BaseRefName string `json:"baseRefName"`
-	HeadRefName string `json:"headRefName"`
-	HeadRefOID  string `json:"headRefOid"`
-	Author      struct {
+	Number            int    `json:"number"`
+	Title             string `json:"title"`
+	Body              string `json:"body"`
+	URL               string `json:"url"`
+	State             string `json:"state"`
+	IsDraft           bool   `json:"isDraft"`
+	BaseRefName       string `json:"baseRefName"`
+	HeadRefName       string `json:"headRefName"`
+	HeadRefOID        string `json:"headRefOid"`
+	IsCrossRepository *bool  `json:"isCrossRepository"`
+	Author            struct {
 		Login string `json:"login"`
 	} `json:"author"`
 }
@@ -5803,12 +5804,88 @@ func (h Harness) loadReviewMetadata(ctx context.Context, repo repoWorkspace, sel
 	return metadata, gitHubTokenEnvSanitized, nil
 }
 
+func (h Harness) fetchReviewHead(ctx context.Context, repoDir string, metadata reviewPRMetadata) error {
+	result, err := h.runCommand(ctx, "review", fetchPullRequestHeadCommand(repoDir, metadata.Number))
+	if err == nil {
+		return nil
+	}
+	fetchErr := fmt.Errorf("fetch pull request head for #%d: %w", metadata.Number, err)
+	if !isMissingRemoteBranchCloneError(err, result) {
+		return fetchErr
+	}
+	if metadata.IsCrossRepository == nil || *metadata.IsCrossRepository {
+		return fmt.Errorf("source branch fallback requires a same-repository pull request: %w", fetchErr)
+	}
+	if metadata.HeadRefOID == "" || metadata.HeadRefName == "" || strings.ContainsAny(metadata.HeadRefName, ":*") {
+		return fmt.Errorf("source branch fallback requires a valid branch and head commit: %w", fetchErr)
+	}
+	originCmd := gitCommand(repoDir, "remote", "get-url", publishRemoteOrigin)
+	originCmd.OmitOutputLogs = true
+	originCmd.OmitFailureDetails = true
+	origin, err := h.runCommand(ctx, "review", originCmd)
+	if err != nil {
+		return fmt.Errorf("read origin for pull request head fallback: %w", err)
+	}
+	if !reviewOriginMatches(origin.Stdout, githubutil.PullRequestRepository(metadata.URL)) {
+		return fmt.Errorf("source branch fallback requires origin to match the pull request repository: %w", fetchErr)
+	}
+	if _, err := h.runCommand(ctx, "review", fetchBranchFromRemoteCommand(repoDir, publishRemoteOrigin, "refs/heads/"+metadata.HeadRefName)); err != nil {
+		return fmt.Errorf("fetch pull request source branch for #%d: %w", metadata.Number, err)
+	}
+	// The expected commit can already exist locally even if the fetched branch moved.
+	head, err := h.runCommand(ctx, "review", gitCommand(repoDir, "rev-parse", "--verify", "FETCH_HEAD^{commit}"))
+	if err != nil {
+		return fmt.Errorf("resolve fetched pull request source branch for #%d: %w", metadata.Number, err)
+	}
+	if strings.TrimSpace(head.Stdout) != metadata.HeadRefOID {
+		return fmt.Errorf("fetched source branch does not match the pull request head for #%d: %w", metadata.Number, ErrReviewHeadChanged)
+	}
+	h.logf("stage=review status=ok action=fetch_pull_request_source_branch pr=%d", metadata.Number)
+	return nil
+}
+
+func reviewOriginMatches(origin, repository string) bool {
+	if strings.ContainsAny(origin, "?#") {
+		return false
+	}
+	ref, ok := parseGitHubRepoRef(origin)
+	if !ok {
+		return false
+	}
+	identity := ref.owner + "/" + ref.name
+	if !config.ValidGitHubRepository(identity) || !strings.EqualFold(identity, repository) {
+		return false
+	}
+	if !ref.urlStyle {
+		return true // The SCP-style parser matches the entire remote.
+	}
+	remote := ref.urlValue
+	var defaultPort string
+	switch remote.Scheme {
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	case "ssh":
+		defaultPort = "22"
+	default:
+		return false
+	}
+	port := remote.Port()
+	// Compare the full, encoded path so extra or escaped segments cannot
+	// change which repository Git contacts.
+	path := strings.TrimSuffix(remote.EscapedPath(), "/")
+	return strings.EqualFold(remote.Hostname(), "github.com") &&
+		(port == "" || port == defaultPort) &&
+		strings.EqualFold(strings.TrimSuffix(path, ".git"), "/"+identity)
+}
+
 func (h Harness) prepareReviewEvidence(ctx context.Context, repo repoWorkspace, reviewCfg config.ReviewConfig, metadata reviewPRMetadata, gitHubTokenEnvSanitized, focused bool) (*preparedReviewContext, error) {
 	if _, err := h.runCommand(ctx, "review", fetchRemoteBranchCommand(repo.Dir, metadata.BaseRefName)); err != nil {
 		return nil, fmt.Errorf("fetch pull request base branch %q: %w", metadata.BaseRefName, err)
 	}
-	if _, err := h.runCommand(ctx, "review", fetchPullRequestHeadCommand(repo.Dir, metadata.Number)); err != nil {
-		return nil, fmt.Errorf("fetch pull request head for #%d: %w", metadata.Number, err)
+	if err := h.fetchReviewHead(ctx, repo.Dir, metadata); err != nil {
+		return nil, err
 	}
 
 	var discussionText string
@@ -6570,7 +6647,7 @@ func ghCommand(dir string, args ...string) execx.Command {
 func prReviewMetadataCommand(repoDir, selector string) execx.Command {
 	return ghCommand(repoDir,
 		"pr", "view", selector,
-		"--json", "number,title,body,url,state,isDraft,baseRefName,headRefName,headRefOid,author",
+		"--json", "number,title,body,url,state,isDraft,baseRefName,headRefName,headRefOid,author,isCrossRepository",
 	)
 }
 
@@ -6607,7 +6684,7 @@ func fetchRemoteBranchCommand(repoDir, branch string) execx.Command {
 }
 
 func fetchPullRequestHeadCommand(repoDir string, prNumber int) execx.Command {
-	return gitCommand(repoDir, "fetch", "origin", fmt.Sprintf("pull/%d/head:%s", prNumber, pullRequestTrackingRef(prNumber)))
+	return gitCommand(repoDir, "fetch", "origin", fmt.Sprintf("refs/pull/%d/head:%s", prNumber, pullRequestTrackingRef(prNumber)))
 }
 
 func remoteTrackingRef(branch string) string {

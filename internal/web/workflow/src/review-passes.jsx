@@ -7,7 +7,6 @@ const presets = [
   { count: 2, Icon: SignalMedium },
   { count: 4, Icon: SignalHigh },
   { count: 8, Icon: Signal },
-  { count: 10, Icon: Signal },
 ];
 
 export function ReviewPasses({ value, onChange }) {
