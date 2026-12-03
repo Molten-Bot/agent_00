@@ -367,6 +367,7 @@ func TestPartialIssueScanDoesNotFinishBaseline(t *testing.T) {
 	e, _, _ := testEngine(t, w)
 	discoveryErr := errors.New("GraphQL unavailable")
 	var nodes []string
+	rest := `[{"number":3,"state":"open"},{"number":4,"state":"open","labels":[{"name":"ready"}]}]`
 	e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
 		if cmd.Args[1] == "graphql" {
 			if nodes == nil {
@@ -374,7 +375,7 @@ func TestPartialIssueScanDoesNotFinishBaseline(t *testing.T) {
 			}
 			return execx.Result{Stdout: openIssuePage(nodes...)}, nil
 		}
-		return execx.Result{Stdout: "[]"}, nil
+		return execx.Result{Stdout: rest}, nil
 	})}).Fetch
 	var submitted []int
 	e.Submit = func(_ context.Context, run Run) (string, error) {
@@ -385,14 +386,28 @@ func TestPartialIssueScanDoesNotFinishBaseline(t *testing.T) {
 		t.Fatalf("initial tick error = %v", err)
 	}
 	if decisions, err := e.Preview(t.Context(), w); !errors.Is(err, discoveryErr) || len(decisions) != 0 {
-		t.Fatalf("empty partial preview = %+v, err = %v", decisions, err)
+		t.Fatalf("partial preview = %+v, err = %v", decisions, err)
+	}
+	if len(submitted) != 0 {
+		t.Fatalf("first partial scan submitted backlog: %v", submitted)
+	}
+	rest = `[
+		{"number":3,"state":"open","labels":[{"name":"ready"}]},
+		{"number":4,"state":"open","labels":[{"name":"ready"}]},
+		{"number":5,"state":"open","labels":[{"name":"ready"}]}
+	]`
+	if err := e.Tick(t.Context()); !errors.Is(err, discoveryErr) {
+		t.Fatalf("second tick error = %v", err)
+	}
+	if fmt.Sprint(submitted) != "[3]" {
+		t.Fatalf("partial scan submissions = %v, want only the newly labeled issue", submitted)
 	}
 	nodes = []string{graphqlIssue(1, "OPEN", "ready", `{"name":"Todo"}`)}
 	tick(t, e)
 	nodes = append(nodes, graphqlIssue(2, "OPEN", "ready", `{"name":"Todo"}`))
 	tick(t, e)
-	if fmt.Sprint(submitted) != "[2]" {
-		t.Fatalf("submissions = %v, want only the issue added after the baseline", submitted)
+	if fmt.Sprint(submitted) != "[3 2]" {
+		t.Fatalf("submissions = %v, want the label transition and the issue added after the baseline", submitted)
 	}
 }
 

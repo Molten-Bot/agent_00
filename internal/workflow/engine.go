@@ -728,7 +728,9 @@ func (e *Engine) Tick(ctx context.Context) error {
 		}
 		// Configuration edits establish a fresh baseline; layout/name edits do not.
 		baselineKey := w.ID + ":" + w.ExecutionPolicyHash()
-		hadBaseline := s.Baselines[baselineKey]
+		skipBacklog := !s.Baselines[baselineKey] && !w.IncludeBacklog
+		var partial *issueSnapshotError
+		partialIssueSnapshot := kind == "issue" && errors.As(fetched.err, &partial)
 		items := fetched.items
 		if kind == "issue" {
 			// Issue submissions reserve remotely before reaching the worker queue.
@@ -751,7 +753,7 @@ func (e *Engine) Tick(ctx context.Context) error {
 			}
 			obsKey := baselineKey + ":" + entity
 			seen[obsKey] = true
-			old := s.Observations[obsKey]
+			old, observed := s.Observations[obsKey]
 			match, reason := Match(w, i)
 			fingerprint := ""
 			if match {
@@ -767,6 +769,11 @@ func (e *Engine) Tick(ctx context.Context) error {
 				fingerprint = strconv.Itoa(i.ActionRunAttempt)
 			}
 			if old.Fingerprint == fingerprint {
+				// An explicit non-match lets later polls distinguish a confirmed
+				// transition from backlog first seen before the baseline completes.
+				if partialIssueSnapshot && skipBacklog && !observed {
+					s.Observations[obsKey] = old
+				}
 				continue
 			}
 			// Keep observing a match becoming false while work is active. Only
@@ -774,7 +781,8 @@ func (e *Engine) Tick(ctx context.Context) error {
 			// transition is lost permanently when the current task finishes.
 			old.Fingerprint = fingerprint
 			old.Generation++
-			if !match || (!hadBaseline && !w.IncludeBacklog) {
+			knownIssue := kind == "issue" && observed
+			if !match || (skipBacklog && !knownIssue) {
 				s.Observations[obsKey] = old
 				continue
 			}
@@ -819,8 +827,7 @@ func (e *Engine) Tick(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 		}
-		var partial *issueSnapshotError
-		if kind == "issue" && errors.As(fetched.err, &partial) {
+		if partialIssueSnapshot {
 			// Finish the initial baseline only after seeing a complete snapshot.
 			continue
 		}
