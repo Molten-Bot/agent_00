@@ -3165,7 +3165,9 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 	}{
 		{"dev runtime", devSummary, devBlocker, true},
 		{"dev runtime missing authorization", devSummary, "Registry authorization is missing in the assigned runtime. Container tooling is unavailable. All repository checks passed.", true},
+		{"bulleted dev runtime", devSummary, "- The assigned runtime lacks registry authorization. | - Container tooling is unavailable. | - All repository checks passed.", true},
 		{"production onboarding", prodSummary, "Local checks passed. External provider onboarding and deployment permissions are outstanding.", true},
+		{"deployment permissions alone", prodSummary, "Deployment permissions are pending. All repository checks passed.", false},
 		{"repository failure", devSummary, devBlocker + " | Deployment integration tests failed.", false},
 		{"transient registry failure", devSummary, "All repository checks passed. Registry push returned HTTP 503.", false},
 	} {
@@ -3358,6 +3360,7 @@ func TestIssueRecoveryRechecksStoredRolloutIncident(t *testing.T) {
 		recoveryStatusOnly   bool
 	}{
 		{name: "ambiguous preserved report", evidence: ambiguous, retry: true},
+		{name: "permissions without external evidence", evidence: prefix + "Deployment permissions are pending. All repository checks passed.", retry: true},
 		{name: "legacy error field", evidence: ambiguous, retry: true, legacyErrorFieldOnly: true},
 		{name: "legacy recovery status", evidence: "temporary GitHub verification failure", legacyErrorFieldOnly: true, recoveryStatusOnly: true},
 		{name: "confirmed preserved report", evidence: confirmed},

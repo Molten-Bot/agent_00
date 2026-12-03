@@ -144,7 +144,8 @@ var managedServicePrerequisite = regexp.MustCompile(`^(?:production )?(?:ecs|clo
 const registryAccessPrerequisite = `(?:container )?registry (?:access|authorization|credentials)`
 const assignedRuntime = `(?:the |this )?(?:assigned |current )?runtime`
 
-var deploymentAccessPrerequisite = regexp.MustCompile(`^(?:(?:external |cloud )?provider onboarding|(?:` + rolloutEnvironment + ` )?deployment permissions?|` + registryAccessPrerequisite + `)$`)
+var deploymentAccessPrerequisite = regexp.MustCompile(`^(?:(?:external |cloud )?provider onboarding|` + registryAccessPrerequisite + `)$`)
+var deploymentPermissions = regexp.MustCompile(`^(?:` + rolloutEnvironment + ` )?deployment permissions?$`)
 var runtimeRegistryAccessMissing = regexp.MustCompile(`^(?:` + assignedRuntime + ` (?:lacks?|has no|does not have) ` + registryAccessPrerequisite +
 	`(?: (?:and|or) (?:container tooling|a container runtime|docker))?|(?:the )?` + registryAccessPrerequisite + ` (?:is|are) missing in ` + assignedRuntime + `)$`)
 var pendingRolloutVerification = regexp.MustCompile(`^(?:(?:the )?` + rolloutOperationStatus + ` and )?(?:container )?image verification` + pendingRolloutStatus + `$`)
@@ -675,7 +676,7 @@ func IsExternalRolloutFailure(summary, details string) bool {
 		return false
 	}
 	lines := strings.Split(details, "\n")
-	statements := rolloutStatements(lines[0])
+	statements := rolloutStatements(trimRolloutBullet(lines[0]))
 	legacy := legacyRolloutPrerequisites.MatchString(strings.TrimSpace(statements[0]))
 	// A legacy status line can describe pending repository work. Corroborate
 	// both prerequisites before treating it as an external handoff.
@@ -697,8 +698,11 @@ func IsExternalRolloutFailure(summary, details string) bool {
 				}
 				continue
 			}
-			prerequisiteConfirmed = true
 			for _, item := range items {
+				// Pending deployment permissions can describe repository work.
+				if !deploymentPermissions.MatchString(item) || externalProvisioningRequired.MatchString(statement) {
+					prerequisiteConfirmed = true
+				}
 				infrastructureConfirmed = infrastructureConfirmed || strings.TrimPrefix(item, "production ") == "infrastructure changes"
 				secretConfirmed = secretConfirmed || secretProvisioning.MatchString(item) || secretConfiguration.MatchString(item)
 			}
@@ -727,6 +731,8 @@ func IsExternalRolloutFailure(summary, details string) bool {
 		}
 		if inValidation {
 			line = rolloutValidationCheckLine(line)
+		} else {
+			line = trimRolloutBullet(line)
 		}
 		switch {
 		case isRolloutProgressLine(line):
@@ -758,7 +764,8 @@ func externalRolloutPrerequisites(statement string) []string {
 			item = name
 		}
 		switch {
-		case iamProvisioning.MatchString(item), secretProvisioning.MatchString(item), deploymentAccessPrerequisite.MatchString(item):
+		case iamProvisioning.MatchString(item), secretProvisioning.MatchString(item),
+			deploymentAccessPrerequisite.MatchString(item), deploymentPermissions.MatchString(item):
 			prerequisites = append(prerequisites, item)
 		case explicitExternal && (iamConfiguration.MatchString(item) || secretConfiguration.MatchString(item) ||
 			infrastructureResource.MatchString(item) || managedServicePrerequisite.MatchString(item)):
@@ -789,11 +796,15 @@ func IsPassingRolloutValidationCheck(line string) bool {
 }
 
 func rolloutValidationCheckLine(line string) string {
+	return strings.Trim(trimRolloutBullet(line), "*_ \t")
+}
+
+func trimRolloutBullet(line string) string {
 	line = strings.TrimSpace(line)
 	if len(line) > 1 && strings.ContainsRune("-*+", rune(line[0])) && strings.ContainsRune(" \t", rune(line[1])) {
-		line = line[2:]
+		return strings.TrimSpace(line[2:])
 	}
-	return strings.Trim(line, "*_ \t")
+	return line
 }
 
 func isPassingRolloutValidation(line string, inSection bool) bool {
