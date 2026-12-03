@@ -14625,15 +14625,19 @@
         return;
       }
       if (!snapshot || !Array.isArray(snapshot.tasks)) return;
-      // Carry forward dashboard data from this connection's last full frame.
+      // Carry forward dashboard data omitted by this frame.
       if (snapshot.stats) {
         streamDashboard = {
+          ...streamDashboard,
           stats: snapshot.stats,
-          repositories: snapshot.repositories,
           releases: snapshot.releases,
           events: snapshot.events,
         };
-      } else if (streamDashboard) {
+        if (Object.hasOwn(snapshot, "repositories")) {
+          streamDashboard.repositories = snapshot.repositories;
+        }
+      }
+      if (streamDashboard) {
         snapshot = { ...streamDashboard, ...snapshot };
       }
       // Observe every delivered snapshot, even when the UI renders only the latest one.

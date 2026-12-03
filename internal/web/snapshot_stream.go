@@ -3,6 +3,8 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -23,29 +25,38 @@ type snapshotStream struct {
 
 // All session fields are protected by snapshotStream.mu.
 type streamSession struct {
-	readers          int
-	done             chan struct{}
-	changed          chan struct{}
-	latest           *streamFrame
-	refreshAt        time.Time
-	refreshRequested bool
+	readers           int
+	done              chan struct{}
+	changed           chan struct{}
+	updates           <-chan struct{}
+	latest            *streamFrame
+	refreshAt         time.Time
+	projectedRevision uint64
+	dashboardPending  bool
+	refreshRequested  bool
 }
 
 type streamFrame struct {
-	update    []byte
-	dashboard *streamDashboardPayload
-	full      func() []byte
+	update        []byte
+	dashboard     *streamDashboardPayload
+	withDashboard func() []byte
+	full          func() []byte
 }
 
 type streamDashboardPayload struct {
-	json []byte
+	json    []byte
+	catalog *streamCatalog
+}
+
+type streamCatalog struct {
+	json         []byte
+	repositories []Repository
 }
 
 type streamDashboard struct {
-	Stats        DashboardStats `json:"stats"`
-	Repositories []Repository   `json:"repositories,omitempty"`
-	Releases     []Release      `json:"releases"`
-	Events       []Event        `json:"events"`
+	Stats    DashboardStats `json:"stats"`
+	Releases []Release      `json:"releases"`
+	Events   []Event        `json:"events"`
 }
 
 type streamUpdate struct {
@@ -59,6 +70,10 @@ type streamUpdate struct {
 }
 
 func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	s.serveStream(w, r, func() issueTaskProjector { return s.issueTaskProjector(nil) })
+}
+
+func (s Server) serveStream(w http.ResponseWriter, r *http.Request, loadIssueTasks func() issueTaskProjector) {
 	if s.Broker == nil {
 		http.Error(w, "monitor broker is unavailable", http.StatusServiceUnavailable)
 		return
@@ -73,7 +88,7 @@ func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if stream == nil {
 		stream = &snapshotStream{}
 	}
-	session, ready, unsubscribe := stream.subscribe(s)
+	session, ready, unsubscribe := stream.subscribe(s, loadIssueTasks)
 	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -99,8 +114,11 @@ func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		stream.mu.Unlock()
 		if frame != last {
 			payload := frame.update
-			if last == nil || frame.dashboard != last.dashboard {
+			switch {
+			case last == nil || frame.dashboard.catalog != last.dashboard.catalog:
 				payload = frame.full()
+			case frame.dashboard != last.dashboard:
+				payload = frame.withDashboard()
 			}
 			if _, err := w.Write(payload); err != nil {
 				return
@@ -121,19 +139,24 @@ func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *snapshotStream) subscribe(s Server) (*streamSession, <-chan struct{}, func()) {
+func (h *snapshotStream) subscribe(s Server, loadIssueTasks func() issueTaskProjector) (*streamSession, <-chan struct{}, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.session == nil {
-		h.session = &streamSession{done: make(chan struct{}), changed: make(chan struct{})}
-		go h.run(s, h.session)
+		updates, unsubscribe := s.Broker.Subscribe()
+		h.session = &streamSession{done: make(chan struct{}), changed: make(chan struct{}), updates: updates}
+		go func(session *streamSession) {
+			defer unsubscribe()
+			h.run(s, session, loadIssueTasks)
+		}(h.session)
 	}
 	session := h.session
 	session.readers++
-	// A connection joining an idle stream needs a fresh baseline. All
-	// connections arriving before that refresh share the same frame.
+	// Wait for pending broker changes before sending a baseline. Connections
+	// arriving before the next refresh share it.
 	var ready <-chan struct{}
-	if !time.Now().Before(session.refreshAt) {
+	if len(session.updates) > 0 || session.dashboardPending || session.projectedRevision != s.Broker.issueProjectionRevision.Load() ||
+		!time.Now().Before(session.refreshAt) {
 		session.refreshRequested = true
 		ready = session.changed
 	}
@@ -148,18 +171,14 @@ func (h *snapshotStream) subscribe(s Server) (*streamSession, <-chan struct{}, f
 	}
 }
 
-func (h *snapshotStream) run(s Server, session *streamSession) {
-	updates, unsubscribe := s.Broker.Subscribe()
-	defer unsubscribe()
+func (h *snapshotStream) run(s Server, session *streamSession, loadIssueTasks func() issueTaskProjector) {
 	ticker := time.NewTicker(streamSnapshotInterval)
 	defer ticker.Stop()
 
 	var dashboard *streamDashboardPayload
 	var projector issueTaskProjector
-	var projectedRevision uint64
-	dashboardPending := false
 
-	for dirty := true; ; {
+	for {
 		h.mu.Lock()
 		if h.session != session {
 			h.mu.Unlock()
@@ -167,14 +186,20 @@ func (h *snapshotStream) run(s Server, session *streamSession) {
 		}
 		now := time.Now()
 		revision := s.Broker.issueProjectionRevision.Load()
+		dirty := false
+		select {
+		case <-session.updates:
+			dirty = true
+		default:
+		}
 		// Durable issue actions invalidate the projector immediately. During
 		// log bursts, the trailing refresh also picks up journal changes
 		// written by workers out of process.
-		refresh := dashboard == nil || revision != projectedRevision ||
-			((dirty || dashboardPending || session.refreshRequested) && !now.Before(session.refreshAt))
+		refresh := dashboard == nil || revision != session.projectedRevision || session.refreshRequested ||
+			((dirty || session.dashboardPending) && !now.Before(session.refreshAt))
 		if dirty || refresh {
 			if refresh {
-				projector = s.issueTaskProjector(nil)
+				projector = loadIssueTasks()
 			}
 			snapshot := s.withTaskControls(s.Broker.snapshot(snapshotOptions{
 				logs: snapshotLogsStream, aggregates: refresh, issueTasks: projector,
@@ -185,7 +210,7 @@ func (h *snapshotStream) run(s Server, session *streamSession) {
 			} else {
 				dashboard = frame.dashboard
 				if refresh {
-					projectedRevision = revision
+					session.projectedRevision = revision
 					session.refreshAt = now.Add(streamDashboardInterval)
 					session.refreshRequested = false
 				}
@@ -193,7 +218,7 @@ func (h *snapshotStream) run(s Server, session *streamSession) {
 				close(session.changed)
 				session.changed = make(chan struct{})
 			}
-			dashboardPending = !refresh
+			session.dashboardPending = !refresh
 		}
 		h.mu.Unlock()
 
@@ -201,12 +226,6 @@ func (h *snapshotStream) run(s Server, session *streamSession) {
 		case <-session.done:
 			return
 		case <-ticker.C:
-			select {
-			case <-updates:
-				dirty = true
-			default:
-				dirty = false
-			}
 		}
 	}
 }
@@ -214,12 +233,27 @@ func (h *snapshotStream) run(s Server, session *streamSession) {
 func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, refresh bool) (*streamFrame, error) {
 	if refresh {
 		body, err := json.Marshal(streamDashboard{
-			Stats: snapshot.Stats, Repositories: snapshot.Repositories, Releases: snapshot.Releases,
+			Stats: snapshot.Stats, Releases: snapshot.Releases,
 		})
 		if err != nil {
 			return nil, err
 		}
-		dashboard = &streamDashboardPayload{json: body}
+		var catalog *streamCatalog
+		for i := range snapshot.Repositories {
+			slices.Sort(snapshot.Repositories[i].PullRequests)
+		}
+		if dashboard != nil && slices.EqualFunc(snapshot.Repositories, dashboard.catalog.repositories, sameStreamRepository) {
+			catalog = dashboard.catalog
+		} else {
+			body, err := json.Marshal(struct {
+				Repositories []Repository `json:"repositories"`
+			}{snapshot.Repositories})
+			if err != nil {
+				return nil, err
+			}
+			catalog = &streamCatalog{repositories: snapshot.Repositories, json: body}
+		}
+		dashboard = &streamDashboardPayload{json: body, catalog: catalog}
 	}
 	body, err := json.Marshal(streamUpdate{
 		GeneratedAt: snapshot.GeneratedAt, Resources: snapshot.Resources, Tasks: snapshot.Tasks,
@@ -233,14 +267,37 @@ func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, ref
 	return &streamFrame{
 		update:    update,
 		dashboard: dashboard,
+		withDashboard: sync.OnceValue(func() []byte {
+			return joinStreamObjects(update, dashboard.json)
+		}),
 		full: sync.OnceValue(func() []byte {
-			// Join the already encoded JSON objects without re-encoding either.
-			prefix := update[:len(update)-3]
-			full := make([]byte, 0, len(prefix)+len(dashboard.json)+2)
-			full = append(full, prefix...)
-			full = append(full, ',')
-			full = append(full, dashboard.json[1:]...)
-			return append(full, '\n', '\n')
+			return joinStreamObjects(update, dashboard.json, dashboard.catalog.json)
 		}),
 	}, nil
+}
+
+func sameStreamRepository(a, b Repository) bool {
+	// Elapsed time for active tasks advances even when their only change is
+	// a log line. Keep dashboard timers live without resending the catalog.
+	if a.Stats.ActiveTasks > 0 && b.Stats.ActiveTasks > 0 {
+		a.Stats.TotalDurationSeconds, b.Stats.TotalDurationSeconds = 0, 0
+		a.Stats.AverageDurationSeconds, b.Stats.AverageDurationSeconds = 0, 0
+		a.Stats.TotalSavedSeconds, b.Stats.TotalSavedSeconds = 0, 0
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func joinStreamObjects(update []byte, objects ...[]byte) []byte {
+	// Join the already encoded JSON objects without re-encoding them.
+	size := len(update)
+	for _, object := range objects {
+		size += len(object) - 1
+	}
+	frame := make([]byte, 0, size)
+	frame = append(frame, update[:len(update)-3]...)
+	for _, object := range objects {
+		frame = append(frame, ',')
+		frame = append(frame, object[1:len(object)-1]...)
+	}
+	return append(frame, '}', '\n', '\n')
 }
