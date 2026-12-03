@@ -577,12 +577,23 @@ test('simple task cards show the current step at full height before the title', 
     issue_state: 'running_agent', controls: { stop: true },
     issue_attempts: [{ number: 1, request_id: 'simple-issue', status: 'running' }],
   };
-  const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, [prompt, issue]);
+  const blocked = {
+    ...issue, request_id: 'blocked-issue', task_id: 'issue-43', issue_title: 'Blocked issue',
+    status: 'error', issue_state: 'blocked',
+    issue_attempts: [{ number: 1, request_id: 'blocked-issue', status: 'error' }],
+  };
+  const { page } = await openPage(t, 'current-work', { width: 1280, height: 900 }, false, [prompt, issue, blocked]);
   const toggle = page.locator('#task-view-toggle');
   const card = id => page.locator(`#task-list .task[data-request-id="${id}"]`);
   const issueCard = card(issue.request_id);
   await issueCard.locator('.task-progress[data-current-step-id="agent"]').waitFor();
   await toggle.click();
+  const errorIcon = card(blocked.request_id).locator('.badge-icon svg.lucide-circle-alert');
+  const agentIcon = card(prompt.request_id).locator('.task-current-state img.is-agent-logo');
+  const iconSize = icon => icon.evaluate(node => {
+    const { width, height } = getComputedStyle(node);
+    return { width, height };
+  });
 
   for (const width of [1280, 320]) {
     await page.setViewportSize({ width, height: 900 });
@@ -597,6 +608,7 @@ test('simple task cards show the current step at full height before the title', 
           bounds.right < title.getBoundingClientRect().left && card.scrollWidth === card.clientWidth;
       }), true, `${task.request_id} at ${width}px`);
     }
+    assert.deepEqual(await iconSize(errorIcon), await iconSize(agentIcon), `status icons at ${width}px`);
   }
   await issueCard.getByRole('button', { name: 'Stop task' }).waitFor();
 
