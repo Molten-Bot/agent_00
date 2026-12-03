@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/app"
@@ -282,6 +284,45 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	return nil
 }
 
+// Restore only retained draft failures. Capacity-queued tasks still use InputQueued.
+func restoreFailedInputDrafts(engine *workflow.Engine, broker *web.Broker) error {
+	runs, err := engine.Runs()
+	if err != nil {
+		return err
+	}
+	for _, run := range runs {
+		target := run.LinkedPRURL()
+		if run.Item.Kind != "app" || run.Input == nil || run.RequestID == "" || run.PRMergeConfirmed() || target == "" ||
+			!strings.EqualFold(githubutil.PullRequestRepository(target), run.Item.Repository) {
+			continue
+		}
+		reason := run.Reason
+		switch {
+		case run.Outcome != nil && run.Outcome.Status == "failed":
+			reason = run.Outcome.Reason
+		case run.Status == "failed":
+		case run.Outcome == nil && (run.Status == "dispatching" || run.Status == "running"):
+			reason = "Workflow worker interrupted by service restart"
+		default:
+			continue
+		}
+		c := run.InputConfig(*run.Input)
+		c.Workflow.ResumePRURL = target
+		data, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		broker.RecordTaskRunConfigWithSource(run.RequestID, data, strings.TrimPrefix(run.Workflow.Trigger.Event, "app."))
+		broker.IngestLog(fmt.Sprintf("task status=error request_id=%s pr_url=%s err=%q", run.RequestID, target, reason))
+	}
+	return nil
+}
+
+func isAppWorkflowInput(c config.Config) bool {
+	return c.Workflow != nil && c.Workflow.DefaultApplied && !c.Workflow.IsDefaultExecution() &&
+		c.GitHubIssue == nil && c.Review == nil && c.Workflow.RepairPRURL == ""
+}
+
 type workflowInputSubmission struct {
 	requestID string
 	source    string
@@ -417,4 +458,50 @@ func retryWorkflowTask(ctx context.Context, engine *workflow.Engine, task web.Ta
 		cfg.Workflow = &policy
 		return submit(cfg)
 	})
+}
+
+func taskRerunSubmitter(monitorBroker *web.Broker, localTaskController *localTaskController, workflowEngine *workflow.Engine,
+	recordLibraryUsage func(config.Config), enqueueLocalRun func(context.Context, config.Config, string, bool) (string, error),
+) func(context.Context, string, []byte, bool) (string, error) {
+	var reviewResumeMu sync.Mutex
+	return func(reqCtx context.Context, requestID string, body []byte, force bool) (string, error) {
+		runCfg, err := parseWorkflowOrSelection(body)
+		if err != nil {
+			return "", fmt.Errorf("invalid run config: %w", err)
+		}
+		recordLibraryUsage(runCfg)
+		task, _ := monitorBroker.Task(requestID)
+		if workflow.IsQueuedInputRequest(requestID) && task.Status == "pending" {
+			return "", fmt.Errorf("workflow submission is already queued")
+		}
+		resumePR := resumePublishedTask(task, &runCfg)
+		retryCapturedTask := runCfg.Workflow != nil && runCfg.GitHubIssue == nil &&
+			(task.Status == "error" || task.Status == "stopped")
+		if resumePR || retryCapturedTask || isAppWorkflowInput(runCfg) {
+			reviewResumeMu.Lock()
+			defer reviewResumeMu.Unlock()
+			if _, err := localTaskController.handleFor(requestID); err == nil {
+				return "", fmt.Errorf("task already has an active worker")
+			}
+			current, ok := monitorBroker.Task(requestID)
+			if !ok || current.StatusRevision != task.StatusRevision {
+				return "", fmt.Errorf("task changed before retry; refresh its status")
+			}
+			if isAppWorkflowInput(runCfg) {
+				currentConfig, ok := monitorBroker.TaskRunConfig(requestID)
+				if !ok || !bytes.Equal(currentConfig, body) {
+					return "", fmt.Errorf("task changed before retry; refresh its status")
+				}
+				if runCfg.Workflow.ResumePRURL != "" && !resumePR {
+					return "", fmt.Errorf("draft retry is unavailable for this task status")
+				}
+			}
+			if resumePR || retryCapturedTask {
+				reqCtx = context.WithValue(reqCtx, sameTaskRetryKey{}, sameTaskRetry{requestID: requestID, resumePR: resumePR})
+			}
+		}
+		return retryWorkflowTask(reqCtx, workflowEngine, task, runCfg, func(retryCfg config.Config) (string, error) {
+			return enqueueLocalRun(reqCtx, retryCfg, rerunSource, force)
+		})
+	}
 }

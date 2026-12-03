@@ -890,6 +890,9 @@ func (e *Engine) checkTaskCap(s *State, workflowID string) error {
 			if run.Workflow.ID != workflowID || terminal(run.Status) || run.Status == "pending_action" || run.Status == pendingInput {
 				continue
 			}
+			if run.Item.Kind == "app" && run.Outcome != nil && run.Outcome.Status == "failed" {
+				continue
+			}
 			// Parked review runs that need a new worker release their slot so
 			// a retry can reserve it. Pending automatic writeback still owns it.
 			if run.Status == awaitingReview && (run.Outcome == nil || run.Outcome.PendingReviewGate == nil) {
@@ -953,7 +956,6 @@ func (e *Engine) finishSubmission(id, request string, submitErr error) error {
 			return ErrActivationNotFound
 		}
 		r.RequestID = request
-		r.Input = nil
 		r.UpdatedAt = e.now()
 		r.Status = "running"
 		if errors.Is(submitErr, ErrIssueAdmissionPending) {
@@ -962,6 +964,7 @@ func (e *Engine) finishSubmission(id, request string, submitErr error) error {
 		} else if submitErr != nil && r.Outcome == nil {
 			// A worker may already have recorded completion before submit returns.
 			r.Status = "failed"
+			r.PRURL = ""
 			r.Reason = "Submission failed: " + submitErr.Error()
 		}
 		if submitErr == nil && request != "" && r.RetryOf != "" {
@@ -1005,7 +1008,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				stale = true
 				return errJournalUnchanged
 			}
-			current.PRURL = r.PRURL
+			current.PRURL, expected.PRURL = r.PRURL, r.PRURL
 			if r.Outcome != nil && r.Outcome.ReviewInterrupted && sameOutcome(current.Outcome, expected.Outcome) {
 				current.Outcome = r.Outcome
 				expected.Outcome = r.Outcome
@@ -1032,8 +1035,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		return e.transaction(func(s *State) error {
 			current := s.run(r.ID)
 			if current == nil || !sameOutcome(current.Outcome, expected.Outcome) || current.Status != expected.Status ||
-				current.RequestID != expected.RequestID || !reflect.DeepEqual(current.TimingWait, expected.TimingWait) ||
-				current.TimingChecksResumed != expected.TimingChecksResumed {
+				current.RequestID != expected.RequestID || current.PRURL != expected.PRURL || !reflect.DeepEqual(current.TimingWait, expected.TimingWait) ||
+				current.TimingChecksResumed != expected.TimingChecksResumed || (current.Input == nil) != (expected.Input == nil) {
 				stale = true
 				return errJournalUnchanged
 			}
@@ -1067,11 +1070,14 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				mergedAt = mergedPR.MergedAt
 			}
 			r.GitHubRetryAt = time.Time{}
-			if recordIssueReceipt() && original.ObservedMerge == nil &&
+			if (recordIssueReceipt() || (r.Item.Kind == "app" && mergedByApp)) && original.ObservedMerge == nil &&
 				(original.AppMerge == nil || original.AppMerge.PendingVerification) {
 				receipt := &mergeReceipt{Title: mergedPR.Title, MergedAt: mergedPR.MergedAt}
 				if err := checkpointMerge(receipt, mergedByApp); err != nil || stale {
 					return err
+				}
+				if mergedByApp && r.Item.Kind == "app" {
+					r.AppMerge = receipt
 				}
 			}
 		}
@@ -1291,7 +1297,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		return nil
 	}
 	if r.Status == "dispatching" || r.Status == "pending_issue" {
-		if r.RequestID == "" && r.Input == nil && e.Reconcile != nil {
+		if r.RequestID == "" && (r.Input == nil || r.RetryOf != "") && e.Reconcile != nil {
 			requestID, err := e.Reconcile(r.ID)
 			if errors.Is(err, ErrIssueAdmissionPending) {
 				if r.Outcome == nil {
@@ -1306,7 +1312,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		if r.RequestID == "" && r.Outcome == nil {
 			if r.Status == "dispatching" || r.Status == "pending_issue" {
 				switch {
-				case r.Input != nil:
+				case r.Input != nil && r.RetryOf == "":
 					r.Status, r.Reason = pendingInput, waitingForTaskCapacity
 					if err := finish(); err != nil {
 						return err
@@ -1316,7 +1322,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				case e.Reconcile != nil:
 					// Keep the observed event consumed. With no worker or claim,
 					// the abandoned reservation must release its slot.
-					r.Status, r.Reason = "failed", "Submission interrupted before worker admission"
+					r.Status, r.Reason, r.PRURL = "failed", "Submission interrupted before worker admission", ""
 				}
 			}
 			return finish()
@@ -1325,7 +1331,6 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Reason = "Issue claim recovered"
 		}
 		r.Status = "running"
-		r.Input = nil
 	}
 	if r.Status == "running" || r.hasFailedPendingReview() {
 		var o Outcome
@@ -1760,7 +1765,7 @@ func (r Run) requiresReview() bool {
 
 func (r Run) isDraftHandoff(receipt *githubutil.ReviewReceipt) bool {
 	// Claimed draft handoffs set ReviewRequired even with zero configured fix passes.
-	return r.Item.Kind == "issue" && receipt != nil &&
+	return (r.Item.Kind == "issue" || r.Item.Kind == "app") && receipt != nil &&
 		(r.Outcome.ReviewRequired || receipt.Base != "" || receipt.BaseBranch != "")
 }
 

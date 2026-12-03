@@ -469,13 +469,19 @@ type reviewRepairProgress struct {
 }
 
 func (h Harness) reviewRepairProgressPath(repo repoWorkspace) string {
-	dir := stringsx.FirstNonEmpty(h.IssueWorkspaceDir, filepath.Dir(repo.Dir))
+	dir := stringsx.FirstNonEmpty(h.IssueWorkspaceDir, h.AppReviewStateDir, filepath.Dir(repo.Dir))
 	return filepath.Join(dir, "review-repair.json")
 }
 
 func (h Harness) savePublishedReviewRepair(repo repoWorkspace, head string, policy githubutil.ReviewPolicy) error {
 	progress := reviewRepairProgress{PRURL: repo.PRURL, Head: head, Pass: repo.ReviewRepairPass, Policy: policy}
-	if err := saveReviewJournal(h.reviewRepairProgressPath(repo), progress); err != nil {
+	path := h.reviewRepairProgressPath(repo)
+	if h.AppReviewStateDir != "" {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return fmt.Errorf("create app review state directory: %w", err)
+		}
+	}
+	if err := saveReviewJournal(path, progress); err != nil {
 		return fmt.Errorf("save published review repair: %w", err)
 	}
 	return nil

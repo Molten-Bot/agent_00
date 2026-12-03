@@ -198,6 +198,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, answer           string
+		appRestart             string
 		change                 bool
 		deleteFile             bool
 		agentErr               error
@@ -303,6 +304,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		wantExit               int
 		wantEvidenceError      string
 	}{
+		{name: "retry app draft after review fetch failure", appRestart: "before review", answer: localSuccess, change: true, delivery: true},
+		{name: "retry repaired app draft after review fetch failure", appRestart: "after repair", answer: localSuccess, change: true, repair: true, delivery: true},
 		{name: "verify private draft from supplied evidence", answer: localSuccess, change: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "verify standard handoff from supplied evidence", answer: "Draft handoff: " + draftHandoffStandard, change: true},
 		{name: "unprotected checks pass at watch timeout on the same draft", answer: localSuccess, change: true,
@@ -563,6 +566,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "handoff without changes", answer: localSuccess},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			branch := branch
+			appRestarted := false
+
 			root := t.TempDir()
 			remote := filepath.Join(root, "remote.git")
 			seed := filepath.Join(root, "seed")
@@ -638,7 +644,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const missingGuidePath = ".agent00-agents-123.md"
 			const missingGuideTitle = "Add the required missing file"
 			var merged, mergeChecksReady, refreshedDelivery bool
-			verifyThread := tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
+			verifyThread := (tc.appRestart != "" && tc.repair) || tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
 				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" || (tc.exactInitial != "" && tc.repair)
 			workspaceHeld := true
 			mergeSeenDuringRepair := false
@@ -664,7 +670,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.deleteFile {
 				verifiedPatchLine = "+++ /dev/null\n@@ -1 +0,0 @@\n-base"
 			}
-			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" {
+			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" || tc.appRestart != "" {
 				wantPostsAtResolution = 2
 			}
 			if tc.policyRepair {
@@ -855,6 +861,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				switch cmd.Name {
 				case "git":
+					if tc.appRestart != "" && !appRestarted && (tc.appRestart == "before review" || repairs > 0) &&
+						commandsEqual(cmd, fetchPullRequestHeadCommand(cmd.Dir, 42)) {
+						return execx.Result{}, errors.New("fixture pull ref fetch outage")
+					}
 					if tc.pullHeadFallback == "moved branch" && commandsEqual(cmd, fetchPullRequestHeadCommand(cmd.Dir, 42)) {
 						// Keep the metadata head locally available when the remote branch moves.
 						git(remote, "update-ref", "refs/heads/"+branch, base)
@@ -1127,6 +1137,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Error("review ran before draft publication")
 						}
 						wantRange := fmt.Sprintf("- Local merge-base diff range: %q", base+"..."+api.head)
+						if tc.appRestart != "" && !appRestarted {
+							wantRange = fmt.Sprintf("- Local merge-base diff range: %q", "refs/remotes/origin/main"+"..."+api.head)
+						}
 						if !strings.Contains(cmd.Stdin, `- Local base branch ref: "refs/remotes/origin/main"`) || !strings.Contains(cmd.Stdin, wantRange) {
 							t.Errorf("draft reviewer did not receive the fetched base ref and commit range %s", wantRange)
 						}
@@ -1342,7 +1355,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.implementationRetry && implementations == 1 {
 							return execx.Result{}, errors.New("implementation failed before publication")
 						}
-						if !strings.Contains(cmd.Stdin, draftHandoffInstructions) {
+						if tc.appRestart == "" && !strings.Contains(cmd.Stdin, draftHandoffInstructions) {
 							t.Error("implementation prompt omitted draft handoff contract")
 						}
 						if tc.deleteFile {
@@ -1496,8 +1509,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case strings.HasPrefix(args, "pr create "):
 						creates++
 						createStarted = now
-						if !slices.Contains(cmd.Args, "--draft") || !accepted || savedRequirement != wantRequirement {
+						if !slices.Contains(cmd.Args, "--draft") || (tc.appRestart == "" && (!accepted || savedRequirement != wantRequirement)) {
 							t.Error("harness published before accepting the verification checkpoint as a draft")
+						}
+						if tc.appRestart != "" {
+							headFlag := slices.Index(cmd.Args, "--head")
+							if headFlag < 0 {
+								t.Fatal("app draft has no head branch")
+							}
+							branch = cmd.Args[headFlag+1]
 						}
 						pushedHead := git(remote, "rev-parse", branch)
 						if pushedHead == base {
@@ -2303,6 +2323,105 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			var dispatches, mergeReceipts int
 			receiptWriteErr := errors.New("temporary issue claim write failure")
+			if tc.appRestart != "" {
+				newEngine := func() *workflow.Engine {
+					return newIssueDeliveryTestEngine(t, root, runner, 1, "", "", func(workflow.Run) {
+						t.Fatal("retry must use the original task")
+					})
+				}
+				delivery = newEngine()
+				doc, err := delivery.Store.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				doc.Workflows[0].Trigger.Event = "app.prompt"
+				doc.Workflows[0].IncludeBacklog = false
+				doc, err = delivery.Store.Save(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.GitHubIssue, cfg.AssignCreator = nil, new(false)
+				h.AppReviewStateDir = filepath.Join(root, "app-review")
+				wantRequirement = h.resumedPRVerification()
+				const requestID = "app-draft-task"
+				first, err := delivery.DispatchInput(t.Context(), doc.Workflows[0], cfg, func(run workflow.Run) (string, error) {
+					activation = run
+					return requestID, delivery.BindInput(run.ID, requestID)
+				})
+				if err != nil || first != requestID {
+					t.Fatalf("submit app workflow: %q, %v", first, err)
+				}
+				h.OnAppPRPublished = func(url string) error {
+					return delivery.RecordInputPR(activation.ID, requestID, url)
+				}
+				failed := h.Run(t.Context(), activation.InputConfig(cfg))
+				spent := 0
+				if tc.repair {
+					spent = 1
+				}
+				if failed.Err == nil || !strings.Contains(failed.Err.Error(), "fetch pull request head") ||
+					failed.PRURL != prURL || failed.ReviewReceipt != nil || !draft || ready != 0 || api.posts != spent || repairs != spent {
+					t.Fatalf("expected retained draft after fetch outage: %+v, reviews=%d, repairs=%d", failed, api.posts, repairs)
+				}
+				published, err := delivery.Runs()
+				if err != nil || len(published) != 1 || published[0].LinkedPRURL() != prURL || published[0].Outcome != nil {
+					t.Fatalf("publication must retain the draft before a worker outcome: %+v, %v", published, err)
+				}
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: "failed", PRURL: prURL, Reason: failed.Err.Error()}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(failed.WorkspaceDir); err != nil {
+					t.Fatal(err)
+				}
+				appRestarted = true
+				delivery = newEngine()
+				runs, err := delivery.Runs()
+				if err != nil || len(runs) != 1 || runs[0].RequestID != requestID || runs[0].LinkedPRURL() != prURL || runs[0].Input == nil {
+					t.Fatalf("restart lost draft or its input: %+v, %v", runs, err)
+				}
+				retained := runs[0]
+				repairedHead := api.head
+				retryCfg := retained.InputConfig(*retained.Input)
+				id, err := delivery.DispatchRetry(t.Context(), retained.Workflow.ID, retryCfg.Workflow.PolicyHash, retained.ID,
+					workflow.Item{Repository: "acme/repo", Number: 42, URL: prURL}, retained.Execution, func(run workflow.Run) (string, error) {
+						activation = run
+						return requestID, delivery.BindInput(run.ID, requestID)
+					})
+				if err != nil || id != requestID {
+					t.Fatalf("retry app workflow: %q, %v", id, err)
+				}
+				retryCfg.Workflow.EventID, retryCfg.Workflow.ResumePRURL = activation.ID, prURL
+				h.Workspace.NewGUID = func() string { return "restarted-app-workspace" }
+				result := h.Run(t.Context(), retryCfg)
+				if result.Err != nil || !result.PRVerificationPassed || result.PRURL != prURL || result.ReviewReceipt == nil ||
+					!result.ReviewReceipt.Clean() || result.ReviewReceipt.Head != repairedHead || result.ReviewReceipt.Base != base ||
+					result.ReviewReceipt.Pass != spent+1 || result.ReviewReceipt.Policy.FixPasses != 1 || result.ReviewReceipt.Policy.Complexity != "easy" ||
+					implementations != 1 || creates != 1 || repairs != spent || reviewerRuns != spent+1 || api.posts != spent+1 ||
+					verifications != 1 || git(remote, "rev-parse", branch) != repairedHead {
+					t.Fatalf("retry lost draft evidence: %+v, implementations=%d creates=%d repairs=%d reviews=%d verifications=%d ready=%d threads=%v",
+						result, implementations, creates, repairs, api.posts, verifications, ready, resolvedThreads)
+				}
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: "succeeded", PRURL: prURL,
+					ReviewRequired: result.ReviewRequired, ReviewReceipt: result.ReviewReceipt, PendingReviewGate: result.PendingReviewGate}); err != nil {
+					t.Fatal(err)
+				}
+				delivery.RecordMerge = func(run workflow.Run, _ time.Time) error {
+					terminalDelivery = run
+					return nil
+				}
+				mergeChecksReady = true
+				for range 2 {
+					if err := delivery.Tick(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if merges != 1 || ready != 1 || draft || len(resolvedThreads) != spent ||
+					terminalDelivery.Status != "merged" || terminalDelivery.AppMerge == nil ||
+					terminalDelivery.RequestID != requestID || terminalDelivery.MergeHead != repairedHead {
+					t.Fatalf("missing terminal app merge receipt: merges=%d receipt=%+v", merges, terminalDelivery)
+				}
+				return
+			}
 			if tc.delivery {
 				h.ResumeIssueWorkspace = true
 				h.IssueWorkspaceDir = filepath.Join(root, draftHandoffWorkspaceID)

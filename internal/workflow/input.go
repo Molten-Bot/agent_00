@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 )
 
 func IsInputEvent(event string) bool {
@@ -74,15 +75,63 @@ func (r Run) InputRequestID() string { return inputRequestPrefix + r.ID }
 
 func IsQueuedInputRequest(id string) bool { return strings.HasPrefix(id, inputRequestPrefix) }
 
-// BindQueuedInput records worker admission before the worker can make changes.
-// Restart reconciliation can retry an unbound queued payload safely.
-func (e *Engine) BindQueuedInput(eventID, requestID string) error {
+// BindInput records worker admission before the worker can make changes.
+func (e *Engine) BindInput(eventID, requestID string) error {
 	return e.transaction(func(s *State) error {
 		r := s.run(eventID)
-		if r == nil || r.Status != "dispatching" || r.Input == nil || requestID != r.InputRequestID() {
+		if r == nil {
+			if IsQueuedInputRequest(requestID) {
+				return ErrActivationNotFound
+			}
+			return errJournalUnchanged
+		}
+		if r.Item.Kind != "app" || r.Input == nil {
+			return errJournalUnchanged
+		}
+		if r.Status != "dispatching" || r.RequestID != "" {
 			return ErrActivationNotFound
 		}
+		if prior := s.run(r.RetryOf); prior != nil && prior.RequestID == requestID {
+			r.TimingWait = prior.TimingWait
+			prior.Status, prior.Reason = "completed", "Superseded by same-task retry"
+		}
 		r.RequestID = requestID
+		return nil
+	})
+}
+
+// RecordInputPR checkpoints publication before checks or review can fail.
+func (e *Engine) RecordInputPR(eventID, requestID, prURL string) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(eventID)
+		if r == nil || r.Item.Kind != "app" || r.Input == nil {
+			return errJournalUnchanged
+		}
+		if r.RequestID != requestID || !strings.EqualFold(githubutil.PullRequestRepository(prURL), r.Item.Repository) {
+			return fmt.Errorf("pull request does not match the app workflow activation")
+		}
+		if r.PRURL == prURL {
+			return errJournalUnchanged
+		}
+		r.PRURL = prURL
+		return nil
+	})
+}
+
+// ForgetInput removes the retry input for a task explicitly removed by the operator.
+func (e *Engine) ForgetInput(requestID string) error {
+	return e.transaction(func(s *State) error {
+		changed := false
+		for i := range s.Runs {
+			r := &s.Runs[i]
+			if r.Item.Kind == "app" && r.RequestID == requestID && r.Input != nil {
+				r.Input = nil
+				changed = true
+			}
+		}
+		if !changed {
+			return errJournalUnchanged
+		}
 		return nil
 	})
 }
@@ -113,6 +162,16 @@ func (e *Engine) DispatchRetry(ctx context.Context, id, policy, priorEvent strin
 			return e.dispatch(w, execution, item, "Workflow retry", priorEvent, nil, submit)
 		}
 	}
+	// A retained draft needs its journal binding for restart recovery and merge.
+	runs, err := e.Runs()
+	if err != nil {
+		return "", err
+	}
+	for _, r := range runs {
+		if r.ID == priorEvent && r.Item.Kind == "app" && r.Input != nil && r.LinkedPRURL() != "" {
+			return "", fmt.Errorf("draft retry requires the originating workflow to be enabled with its original policy")
+		}
+	}
 	return submit(Run{})
 }
 
@@ -135,6 +194,7 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 			return capErr
 		}
 		if input != nil {
+			run.Input = input
 			wait := capErr == ErrTaskCapReached
 			for _, existing := range state.Runs {
 				if existing.Workflow.ID == w.ID && existing.Status == pendingInput {
@@ -143,7 +203,7 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 				}
 			}
 			if wait {
-				run.Status, run.Reason, run.Input = pendingInput, waitingForTaskCapacity, input
+				run.Status, run.Reason = pendingInput, waitingForTaskCapacity
 			}
 		}
 		if retryOf != "" {
@@ -151,6 +211,11 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 				if existing.RetryOf == retryOf && existing.Status != awaitingReview && !terminal(existing.Status) {
 					return fmt.Errorf("workflow retry already active")
 				}
+			}
+			if prior := state.run(retryOf); prior != nil && prior.Item.Kind == "app" && prior.Input != nil && item.URL != "" && item.URL == prior.LinkedPRURL() {
+				run.Input = prior.Input
+				run.Item.Kind = "app"
+				run.PRURL = prior.LinkedPRURL()
 			}
 			startedAt := state.retryStart(retryOf, now)
 			run.StartedAt = &startedAt
