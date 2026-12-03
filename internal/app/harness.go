@@ -259,6 +259,10 @@ type Harness struct {
 	ResumeIssueWorkspace bool
 	// IssueWorkspaceDir is the retained issue workspace for retry checkpoints.
 	IssueWorkspaceDir string
+	// AppReviewStateDir retains repair progress for app-input workflow retries.
+	AppReviewStateDir string
+	// OnAppPRPublished records the draft before checks and review start.
+	OnAppPRPublished func(string) error
 	// IssueCheckoutComplete records that the preserved checkout finished.
 	IssueCheckoutComplete bool
 	// IssuePublicationReady records that a prior attempt accepted the agent result.
@@ -789,6 +793,13 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 			repo.Changed = true
 			if repo.PRURL == h.IssueChecksPRURL {
 				repo.ReviewChecks = resumedChecks
+			}
+			if h.AppReviewStateDir != "" && !repo.PRAlreadyMerged {
+				pass, err := h.loadReviewRepairPass(ctx, *repo, capturedReviewPolicy(runCfg, h.FinalReviewPasses))
+				if err != nil {
+					return h.failWithRepos(ExitPR, "review", err, runDir, repos)
+				}
+				repo.ReviewRepairPass = pass
 			}
 			if code, stage, err := h.checkPublishedPullRequest(ctx, runCfg, repo, runtime, codexDir, codexOpts, codexBasePrompt, agentsPath, codexTargetLabel, agentStage, len(repos) > 1); err != nil {
 				return h.failWithRepos(code, stage, err, runDir, repos)
@@ -1417,7 +1428,7 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 	}
 	// Charge the completed repair before the push. A restart after GitHub
 	// accepts it must not grant another repair on the new head.
-	if repo.IssueClaimBranch && repo.ReviewRepairPass > 0 && repo.PRURL != "" {
+	if (repo.IssueClaimBranch || h.AppReviewStateDir != "") && repo.ReviewRepairPass > 0 && repo.PRURL != "" {
 		head, err := h.currentHead(ctx, *repo)
 		if err != nil {
 			return ExitGit, "git", err
@@ -1499,6 +1510,11 @@ func (h Harness) processChangedRepoWithoutFinalReviews(
 			if err := h.ensurePullRequestDraft(ctx, *repo, "review", ""); err != nil {
 				return ExitPR, "pr", err
 			}
+		}
+	}
+	if h.OnAppPRPublished != nil && repo.PRURL != "" {
+		if err := h.OnAppPRPublished(repo.PRURL); err != nil {
+			return ExitPR, "pr", fmt.Errorf("persist published app pull request: %w", err)
 		}
 	}
 	if cfg.AssignCreatorEnabled() {

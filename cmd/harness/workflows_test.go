@@ -49,7 +49,7 @@ func TestWorkflowInputHTTPQueuesAtCapacity(t *testing.T) {
 		if input.requestID == "" {
 			return "first-task", nil
 		}
-		return input.requestID, engine.BindQueuedInput(c.Workflow.EventID, input.requestID)
+		return input.requestID, engine.BindInput(c.Workflow.EventID, input.requestID, "first-attempt")
 	}
 	handler := server.Handler()
 	submit := func(prompt string) string {
@@ -466,5 +466,210 @@ func TestStoppedWorkflowMetadataRetryKeepsPersistedPullRequest(t *testing.T) {
 	})
 	if err != nil || id != "retry-request" || cfg.Workflow.ResumePRURL != task.PRURL {
 		t.Fatalf("retry = %q, %v, original policy = %+v", id, err, cfg.Workflow)
+	}
+}
+
+func TestFailedAppDraftRetryHTTPAfterRestart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, source string
+	}{
+		{"prompt", "prompt"}, {"json", "json"}, {"library", "library"},
+		{"legacy", "prompt"}, {"first draft on retry", "prompt"},
+		{"archived success", "prompt"}, {"stale archive", "prompt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := tc.source
+			const id = "original-task"
+			const prURL = "https://github.com/acme/repo/pull/42"
+			const failure = "fetch pull request head for #42: temporary outage"
+			init := localruntime.InitConfig{RuntimeConfigPath: filepath.Join(t.TempDir(), "config.json")}
+			if err := os.WriteFile(init.RuntimeConfigPath, []byte(`{"workflow_enabled":true}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			newServer := func() (web.Server, *web.Broker) {
+				broker := web.NewBroker()
+				server := web.NewServer("", broker)
+				server.ReviewSettingsStatus = func(context.Context) (web.ReviewSettingsState, error) {
+					return web.ReviewSettingsState{JSONEnabled: true}, nil
+				}
+				if err := configureWorkflows(t.Context(), init, nil, &server, broker, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				return server, broker
+			}
+			server, initialBroker := newServer()
+			policy := workflow.ExecutionPolicy{ReviewCycles: 1, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy", Instructions: "Verify fixture bytes."}}
+			def := workflow.Definition{ID: "fixture", Name: "Fixture", Repository: "acme/repo", Enabled: true, TaskCap: new(1),
+				Trigger: workflow.Trigger{Event: "app." + source}, Filters: workflow.Filters{Mode: "all"},
+				Task: workflow.Task{Kind: "implement", IssueLinkMode: "reference"}, Merge: workflow.Merge{Enabled: true, Method: "squash"}}
+			if _, err := server.Workflows.Store.Save(workflow.Document{Version: workflow.Version, DefaultExecution: &policy, Workflows: []workflow.Definition{def}}); err != nil {
+				t.Fatal(err)
+			}
+			var captured config.Config
+			const eventArchiveAttempt = "archived-attempt"
+			attempt := eventArchiveAttempt
+			if tc.name == "stale archive" {
+				attempt = "new-attempt"
+			}
+			server.SubmitLocalPrompt = func(_ context.Context, body []byte) (string, error) {
+				var err error
+				captured, err = parseWorkflowOrSelection(body)
+				if err != nil {
+					return "", err
+				}
+				return id, server.Workflows.BindInput(captured.Workflow.EventID, id, attempt)
+			}
+			path, body := "/api/local-prompt", `{"repoUrl":"https://github.com/acme/repo","prompt":"Update fixture."}`
+			if source == "library" {
+				path, body = "/api/library/run", `{"repoUrl":"https://github.com/acme/repo","libraryTaskName":"unit-test-coverage"}`
+			}
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("X-Agent-Task-Source", source)
+			resp := httptest.NewRecorder()
+			server.Handler().ServeHTTP(resp, req)
+			if resp.Code != http.StatusAccepted {
+				t.Fatalf("input HTTP %d: %s", resp.Code, resp.Body)
+			}
+			switch tc.name {
+			case "archived success", "stale archive":
+				if err := server.Workflows.RecordInputPR(captured.Workflow.EventID, id, prURL); err != nil {
+					t.Fatal(err)
+				}
+				if err := workflow.SaveReviewOutcome(filepath.Dir(init.RuntimeConfigPath), id, workflow.Outcome{
+					Status: "succeeded", PRURL: prURL, TimingAttempt: eventArchiveAttempt, ReviewRequired: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "first draft on retry":
+				data, err := json.Marshal(captured)
+				if err != nil {
+					t.Fatal(err)
+				}
+				initialBroker.RecordTaskRunConfigWithSource(id, data, source)
+				initialBroker.IngestLog("task status=error request_id=" + id)
+				if err := server.Workflows.Complete(captured.Workflow.EventID, workflow.Outcome{Status: "failed"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := server.Workflows.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				submit := taskRerunSubmitter(initialBroker, newLocalTaskController(), server.Workflows, func(config.Config) {},
+					func(ctx context.Context, cfg config.Config, _ string, _ bool) (string, error) {
+						retry, _ := ctx.Value(sameTaskRetryKey{}).(sameTaskRetry)
+						if retry.requestID != id || retry.resumePR || cfg.Workflow.EventID == captured.Workflow.EventID {
+							t.Fatalf("pre-publication retry lost original task: %+v, %+v", retry, cfg.Workflow)
+						}
+						captured = cfg
+						return id, server.Workflows.BindInput(cfg.Workflow.EventID, id, "pre-publication-retry")
+					})
+				if got, err := submit(t.Context(), id, data, true); err != nil || got != id {
+					t.Fatalf("pre-publication retry = %q, %v", got, err)
+				}
+				if err := server.Workflows.RecordInputPR(captured.Workflow.EventID, id, prURL); err != nil {
+					t.Fatal(err)
+				}
+				if err := server.Workflows.Complete(captured.Workflow.EventID, workflow.Outcome{Status: "failed", Reason: failure}); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := server.Workflows.Complete(captured.Workflow.EventID, workflow.Outcome{Status: "failed", PRURL: prURL, Reason: failure}); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "legacy" {
+					data, err := os.ReadFile(server.Workflows.StatePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var journal workflow.State
+					if err := json.Unmarshal(data, &journal); err != nil {
+						t.Fatal(err)
+					}
+					journal.Runs[0].Input = nil
+					data, err = json.Marshal(journal)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(server.Workflows.StatePath, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			restarted, broker := newServer()
+			doc, err := restarted.Workflows.Store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc.DefaultExecution.ReviewCycles, doc.DefaultExecution.ReviewAgent.Complexity = 4, "advanced"
+			if _, err := restarted.Workflows.Store.Save(doc); err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreFailedInputDrafts(restarted.Workflows, broker); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "archived success" {
+				runs, err := restarted.Workflows.Runs()
+				if err != nil || len(runs) != 1 || runs[0].Outcome == nil ||
+					runs[0].Outcome.Status != "succeeded" || runs[0].Outcome.TimingAttempt != eventArchiveAttempt {
+					t.Fatalf("restart lost successful archive: %+v, %v", runs, err)
+				}
+				if task, exists := broker.Task(id); exists && task.Status == "error" {
+					t.Fatalf("restart downgraded successful worker: %+v", task)
+				}
+				return
+			}
+			wantPrompt, wantError := captured.Prompt, failure
+			if tc.name == "legacy" {
+				wantPrompt = "Review the changes already published on this pull request."
+			}
+			if tc.name == "stale archive" {
+				wantError = "Workflow worker interrupted by service restart"
+			}
+			controller := newLocalTaskController()
+			defer controller.Complete(id)
+			retries := 0
+			restarted.SubmitTaskRerun = taskRerunSubmitter(broker, controller, restarted.Workflows, func(config.Config) {},
+				func(ctx context.Context, cfg config.Config, _ string, _ bool) (string, error) {
+					retry, _ := ctx.Value(sameTaskRetryKey{}).(sameTaskRetry)
+					if retry.requestID != id || !retry.resumePR || cfg.Workflow.ResumePRURL != prURL ||
+						cfg.Workflow.ReviewCycles != 1 || cfg.Workflow.ReviewAgent != captured.Workflow.ReviewAgent ||
+						cfg.Workflow.PolicyHash != captured.Workflow.PolicyHash || cfg.Prompt != wantPrompt ||
+						cfg.LibraryTaskName != captured.LibraryTaskName {
+						t.Fatalf("retry dropped saved task input or policy: %+v, %+v", retry, cfg)
+					}
+					if err := restarted.Workflows.BindInput(cfg.Workflow.EventID, id, "draft-retry"); err != nil {
+						return "", err
+					}
+					retries++
+					controller.Register(id, func(error) {})
+					broker.IngestLog("task status=queued request_id=" + id + " action=resume_draft_verification")
+					return id, nil
+				})
+			handler := restarted.Handler()
+			resp = httptest.NewRecorder()
+			handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+			var snapshot struct{ Tasks []web.Task }
+			if err := json.Unmarshal(resp.Body.Bytes(), &snapshot); err != nil || len(snapshot.Tasks) != 1 {
+				t.Fatalf("restart status: %s, %v", resp.Body, err)
+			}
+			task := snapshot.Tasks[0]
+			if task.RequestID != id || task.Source != source || task.PRURL != prURL || task.Status != "error" ||
+				task.Error != wantError || !task.CanRerun {
+				t.Fatalf("restored task has no retry: %+v", task)
+			}
+			for _, want := range []int{http.StatusAccepted, http.StatusBadRequest} {
+				resp = httptest.NewRecorder()
+				handler.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/api/tasks/"+id+"/rerun?force=true", nil))
+				if resp.Code != want || retries != 1 {
+					t.Fatalf("retry HTTP %d, want %d, workers=%d: %s", resp.Code, want, retries, resp.Body)
+				}
+			}
+			runs, err := restarted.Workflows.Runs()
+			if err != nil || len(runs) != 1 || runs[0].RequestID != id || runs[0].LinkedPRURL() != prURL ||
+				runs[0].Input == nil || runs[0].RetryOf != captured.Workflow.EventID || runs[0].Workflow.Merge != def.Merge {
+				t.Fatalf("retry journal lost draft or merge policy: %+v, %v", runs, err)
+			}
+		})
 	}
 }

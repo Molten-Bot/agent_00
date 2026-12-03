@@ -369,7 +369,6 @@ func runServer(args []string) int {
 	checkTimings := &app.CheckTimings{}
 	var workflowEngine *workflow.Engine
 	var enqueueLocalRun func(reqCtx context.Context, runCfg config.Config, source string, force bool) (string, error)
-	var reviewResumeMu sync.Mutex
 	enqueueLocalRun = func(reqCtx context.Context, runCfg config.Config, source string, force bool) (string, error) {
 		if runCfg.Workflow == nil {
 			if workflowEngine == nil {
@@ -511,17 +510,17 @@ func runServer(args []string) int {
 				return "", newDuplicateSubmissionError(duplicateOf, state)
 			}
 		}
-		if input.requestID != "" {
-			if err := workflowEngine.BindQueuedInput(runCfg.Workflow.EventID, requestID); err != nil {
+		attempt := rand.Text()
+		if isAppWorkflowInput(runCfg) && !runCfg.Workflow.DetachedReview {
+			if err := workflowEngine.BindInput(runCfg.Workflow.EventID, requestID, attempt); err != nil {
 				if dedupeKey != "" {
 					localSubmitDeduper.Done(dedupeKey, requestID, "error")
 				}
-				return "", fmt.Errorf("record queued workflow admission: %w", err)
+				return "", fmt.Errorf("record app workflow admission: %w", err)
 			}
 		}
 		runCtx, cancelRun := context.WithCancelCause(ctx)
 		taskHandle := localTaskController.Register(requestID, cancelRun)
-		attempt := rand.Text()
 		acceptedAt := time.Now()
 		runCtx = tasktiming.WithRecorder(runCtx, requestID, attempt, time.Now, daemonLogger)
 		if retry.resumePR || (issueWork != nil && (issueWork.record.Outcome == localruntime.IssueChecksPending ||
@@ -793,6 +792,15 @@ func runServer(args []string) int {
 				}
 				taskCtx := context.WithValue(runCtx, githubCooldownContextKey{}, githubCooldown)
 				taskCtx = context.WithValue(taskCtx, taskWorkspaceLeaseKey{}, lease)
+				if isAppWorkflowInput(runCfg) && taskReviewPasses(runCfg) > 0 {
+					dir, _ := taskLogDir(logRoot, requestID)
+					taskCtx = context.WithValue(taskCtx, appReviewStateKey{}, appReviewState{
+						dir: dir,
+						recordPR: func(url string) error {
+							return workflowEngine.RecordInputPR(runCfg.Workflow.EventID, requestID, url)
+						},
+					})
+				}
 				outcome := runLocalTask(taskCtx, taskRunner, daemonLogger, "local", requestID, runCfg, taskReviewPasses(runCfg), taskHandle, signingSnapshot, monitorBroker, taskWorkspace, func(runDir string) {
 					recordLocalTaskDiskUsage(diskHistory, diskKey, requestID, runDir, daemonLogger)
 				}, canRetryWorkspace)
@@ -996,6 +1004,10 @@ func runServer(args []string) int {
 			return library.OrderSummariesByUsage(catalog.Summaries(), usage), nil
 		}
 		configureTaskCleanup(&uiServer, persistentLogs, localTaskController, scheduler.RecheckQueue)
+		closeTask := uiServer.CloseTask
+		uiServer.CloseTask = func(ctx context.Context, requestID string) error {
+			return errors.Join(workflowEngine.ForgetInput(requestID), closeTask(ctx, requestID))
+		}
 		if authGate != nil {
 			uiServer.AgentAuthStatus = func(ctx context.Context) (web.AgentAuthState, error) {
 				state, err := authGate.Status(ctx)
@@ -1052,35 +1064,7 @@ func runServer(args []string) int {
 			recordLibraryUsage(runCfg)
 			return enqueueLocalRun(reqCtx, runCfg, localSubmitSource, false)
 		}
-		uiServer.SubmitTaskRerun = func(reqCtx context.Context, requestID string, body []byte, force bool) (string, error) {
-			runCfg, err := parseWorkflowOrSelection(body)
-			if err != nil {
-				return "", fmt.Errorf("invalid run config: %w", err)
-			}
-			recordLibraryUsage(runCfg)
-			task, _ := monitorBroker.Task(requestID)
-			if workflow.IsQueuedInputRequest(requestID) && task.Status == "pending" {
-				return "", fmt.Errorf("workflow submission is already queued")
-			}
-			resumePR := resumePublishedTask(task, &runCfg)
-			retryCapturedTask := runCfg.Workflow != nil && runCfg.GitHubIssue == nil &&
-				(task.Status == "error" || task.Status == "stopped")
-			if resumePR || retryCapturedTask {
-				reviewResumeMu.Lock()
-				defer reviewResumeMu.Unlock()
-				if _, err := localTaskController.handleFor(requestID); err == nil {
-					return "", fmt.Errorf("task already has an active worker")
-				}
-				current, ok := monitorBroker.Task(requestID)
-				if !ok || current.StatusRevision != task.StatusRevision {
-					return "", fmt.Errorf("task changed before retry; refresh its status")
-				}
-				reqCtx = context.WithValue(reqCtx, sameTaskRetryKey{}, sameTaskRetry{requestID: requestID, resumePR: resumePR})
-			}
-			return retryWorkflowTask(reqCtx, workflowEngine, task, runCfg, func(retryCfg config.Config) (string, error) {
-				return enqueueLocalRun(reqCtx, retryCfg, rerunSource, force)
-			})
-		}
+		uiServer.SubmitTaskRerun = taskRerunSubmitter(monitorBroker, localTaskController, workflowEngine, recordLibraryUsage, enqueueLocalRun)
 		uiServer.ResolveTaskControls = localTaskController.Controls
 		uiServer.PauseTask = func(_ context.Context, requestID string) error {
 			if localTaskController.Controls(requestID).Pause {
@@ -1123,6 +1107,9 @@ func runServer(args []string) int {
 			return localTaskController.Stop(requestID)
 		}
 		uiServer.CancelMergedTask = localTaskController.CancelMergedTask
+		if err := restoreFailedInputDrafts(workflowEngine, monitorBroker); err != nil {
+			daemonLogger("workflow status=warn action=restore_input_drafts err=%q", err)
+		}
 		go func() {
 			if err := uiServer.Run(ctx); err != nil {
 				daemonLogger("localruntime.ui status=error err=%q", err)
@@ -1560,6 +1547,13 @@ func waitForLocalTaskAdmission(ctx context.Context, handle *localTaskHandle, coo
 
 type githubCooldownContextKey struct{}
 
+type appReviewStateKey struct{}
+
+type appReviewState struct {
+	dir      string
+	recordPR func(string) error
+}
+
 func runLocalTask(
 	ctx context.Context,
 	runner execx.Runner,
@@ -1586,6 +1580,10 @@ func runLocalTask(
 
 	h := app.New(runner)
 	h.Workspace = taskWorkspace
+	if reviewState, ok := ctx.Value(appReviewStateKey{}).(appReviewState); ok {
+		h.AppReviewStateDir = reviewState.dir
+		h.OnAppPRPublished = reviewState.recordPR
+	}
 	if taskHandle != nil {
 		h.WaitForGitHubPoll = taskHandle.WaitUntilRunnable
 		h.TaskPaused = taskHandle.IsPaused
