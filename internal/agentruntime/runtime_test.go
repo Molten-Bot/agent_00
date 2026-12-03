@@ -535,7 +535,7 @@ func TestBuildCommandCodex(t *testing.T) {
 		t.Fatalf("Stdin = %q, want %q", got, want)
 	}
 	wantArgs := []string{
-		"exec", "--sandbox", "workspace-write", "-c", `approval_policy="never"`,
+		"exec", "--sandbox", "workspace-write", "--ephemeral", "-c", `approval_policy="never"`,
 		"-c", `sandbox_workspace_write.writable_roots=["/tmp/run"]`,
 		"-c", "sandbox_workspace_write.exclude_slash_tmp=true",
 		"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",

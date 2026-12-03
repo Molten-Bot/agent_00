@@ -491,7 +491,7 @@ func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command
 	// A review must retain read access to the prepared checkout without
 	// granting the implicit cwd write access of workspace-write.
 	readOnly := len(nonEmptyStrings(opts.DisallowedTools)) > 0
-	args := []string{"exec", "-c", `approval_policy="never"`}
+	args := []string{"exec", "--ephemeral", "-c", `approval_policy="never"`}
 	if readOnly {
 		// exec does not expose sandbox's -P flag; select the same named
 		// permissions through its supported configuration override instead.
@@ -507,7 +507,7 @@ func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command
 	if opts.codexAPIKey {
 		// Keep the provider key out of shell commands and disable extensions
 		// that can launch commands outside the workspace sandbox.
-		args = append(args, "--ephemeral", "-c", `model_provider="openai"`,
+		args = append(args, "-c", `model_provider="openai"`,
 			"-c", `cli_auth_credentials_store="file"`,
 			"-c", `shell_environment_policy.exclude=["CODEX_API_KEY","CODEX_ACCESS_TOKEN","OPENAI_API_KEY"]`)
 		if !readOnly {
