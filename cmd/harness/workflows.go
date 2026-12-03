@@ -245,10 +245,10 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 				if useArchive {
 					return archived
 				}
-				return workflow.Outcome{Status: "succeeded", PRURL: t.PRURL, CompletedAt: completedAt, TimingAttempt: t.TimingAttempt}
+				return workflow.Outcome{Status: "succeeded", PRURL: t.PRURL, NoChanges: t.Status == "no_changes", CompletedAt: completedAt, TimingAttempt: t.TimingAttempt}
 			case "error", "invalid", "stopped", "duplicate":
 				if useArchive {
-					if archived.Status == workflow.OutcomeReviewPending {
+					if archived.Status == workflow.OutcomeReviewPending || archived.FailedNoOp() {
 						return archived
 					}
 					archived.Status, archived.Reason = "failed", t.Error
@@ -257,14 +257,16 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 					}
 					return archived
 				}
-				return workflow.Outcome{Status: "failed", PRURL: t.PRURL, Reason: t.Error, CompletedAt: completedAt, TimingAttempt: t.TimingAttempt}
+				return workflow.Outcome{Status: "failed", PRURL: t.PRURL, Reason: t.Error, NoChanges: t.Status == "error" && t.NoChanges, ExitCode: t.ExitCode, CompletedAt: completedAt, TimingAttempt: t.TimingAttempt}
 			}
 			return workflow.Outcome{Status: "running"}
 		}
-		if archiveErr == nil {
+		// Startup restores a broker task for a no-op archive only when its
+		// attempt matches the workflow. A retry can reuse the same request ID.
+		if archiveErr == nil && !archived.FailedNoOp() {
 			return archived
 		}
-		if errors.Is(archiveErr, os.ErrNotExist) {
+		if archiveErr == nil || errors.Is(archiveErr, os.ErrNotExist) {
 			return workflow.Outcome{Status: "failed", Reason: "Workflow worker interrupted by service restart"}
 		}
 		return workflow.Outcome{Status: "running", Reason: "Task history unavailable"}
@@ -293,13 +295,22 @@ func restoreFailedInputTasks(engine *workflow.Engine, broker *web.Broker) error 
 		return err
 	}
 	for _, run := range runs {
+		if run.Outcome == nil && run.Item.Kind == "app" && run.Input != nil && !run.InputForgotten &&
+			run.RequestID != "" && run.LinkedPRURL() == "" && (run.Status == "dispatching" || run.Status == "running") {
+			// A restart can precede the scan that recovers a failed journal write.
+			archived, err := workflow.LoadReviewOutcome(filepath.Dir(engine.StatePath), run.RequestID)
+			if err == nil && archived.FailedNoOp() &&
+				(run.InputAttempt == "" || run.InputAttempt == archived.TimingAttempt) {
+				run.Outcome = &archived
+			}
+		}
 		if run.FailedInputNoOp() {
 			data, err := json.Marshal(run.InputConfig(*run.Input))
 			if err != nil {
 				return err
 			}
 			broker.RecordTaskRunConfigWithSource(run.RequestID, data, strings.TrimPrefix(run.Workflow.Trigger.Event, "app."))
-			broker.IngestLog(fmt.Sprintf("task status=error request_id=%s exit_code=%d err=%q", run.RequestID, run.Outcome.ExitCode, run.Outcome.Reason))
+			broker.IngestLog(fmt.Sprintf("task status=error request_id=%s exit_code=%d no_changes=true err=%q", run.RequestID, run.Outcome.ExitCode, run.Outcome.Reason))
 			continue
 		}
 		if _, ok := run.DraftInputConfig(); !ok {
@@ -370,7 +381,7 @@ type workflowInputSubmission struct {
 func archiveTaskReviewOutcome(root, requestID string, reviewOnly bool, outcome workflow.Outcome) error {
 	if outcome.ReviewReceipt != nil || outcome.ReviewInterrupted || outcome.ReviewRequired ||
 		outcome.PendingReviewGate != nil || outcome.Status == workflow.OutcomeReviewPending ||
-		(reviewOnly && outcome.Status == "failed") {
+		outcome.FailedNoOp() || (reviewOnly && outcome.Status == "failed") {
 		return workflow.SaveReviewOutcome(root, requestID, outcome)
 	}
 	return nil

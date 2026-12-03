@@ -133,6 +133,7 @@ type Task struct {
 	Logs              []TaskLog              `json:"logs"`
 
 	TimingAttempt        string   `json:"-"`
+	NoChanges            bool     `json:"-"`
 	PublishedPRURLs      []string `json:"-"`
 	ReviewFindingsRemain bool     `json:"-"`
 	ReviewStarted        bool     `json:"-"`
@@ -384,6 +385,7 @@ type taskState struct {
 	AutoMerge         bool
 	Status            string
 	TimingAttempt     string
+	NoChanges         bool
 	TimingRevision    uint64
 	StatusRevision    uint64
 	StatusTransitions []TaskStatusTransition
@@ -748,6 +750,7 @@ func (b *Broker) snapshot(opts snapshotOptions) Snapshot {
 			StatusRevision:    t.StatusRevision,
 			TimingRevision:    t.TimingRevision,
 			TimingAttempt:     t.TimingAttempt,
+			NoChanges:         t.NoChanges,
 			StatusTransitions: slices.Clone(t.StatusTransitions),
 			Stage:             t.Stage,
 			StageStatus:       t.StageStatus,
@@ -878,6 +881,7 @@ func (b *Broker) Task(requestID string) (Task, bool) {
 		StatusRevision:    t.StatusRevision,
 		TimingRevision:    t.TimingRevision,
 		TimingAttempt:     t.TimingAttempt,
+		NoChanges:         t.NoChanges,
 		StatusTransitions: slices.Clone(t.StatusTransitions),
 		Stage:             t.Stage,
 		StageStatus:       t.StageStatus,
@@ -2691,6 +2695,7 @@ func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[
 		t.ExecutionState = "queued"
 		t.Error, t.Warning, t.ReviewURL, t.ReviewGate = "", "", "", ""
 		t.ExitCode = 0
+		t.NoChanges = false
 		t.TerminalAt = time.Time{}
 	}
 	if strings.HasPrefix(line, "task status=queued ") && fields["action"] == "wait_for_github_checks" {
@@ -2818,6 +2823,7 @@ func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[
 
 	if isFinalTaskLifecycleLine(fields) && strings.HasPrefix(line, "task status=error") {
 		t.Status = "error"
+		t.NoChanges = fields["no_changes"] == "true"
 		if code, ok := parseIntField(fields["exit_code"]); ok {
 			t.ExitCode = code
 		}

@@ -20,7 +20,11 @@ func ReviewOutcomePath(root, requestID string) string {
 // SaveReviewOutcome keeps review evidence after the task workspace is cleaned
 // and the workflow activation is retired.
 func SaveReviewOutcome(root, requestID string, outcome Outcome) error {
-	outcome.Reason = ""
+	// A failed no-op without a PR carries the worker's fixed diagnostic.
+	// Other errors can include repository details and are omitted here.
+	if !outcome.FailedNoOp() {
+		outcome.Reason = ""
+	}
 	return writeAtomic(ReviewOutcomePath(root, requestID), outcome)
 }
 

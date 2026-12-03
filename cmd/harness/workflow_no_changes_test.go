@@ -51,6 +51,7 @@ func TestPromptWorkflowNoChanges(t *testing.T) {
 		"GITHUB_TOKEN=fixture-token", "OPENAI_API_KEY=fixture-key", "HARNESS_CODEX_AUTH_MODE=api-key",
 		"HARNESS_WORKSPACE_RAM_BASE=" + root, "HARNESS_WORKSPACE_DISK_BASE=" + root,
 		"HARNESS_AGENTS_SEED_PATH=" + seed,
+		"NO_CHANGES_FIXTURE_DIR=" + root,
 	}
 	git := func(args ...string) {
 		t.Helper()
@@ -83,6 +84,10 @@ case "$1" in
     case "$prompt" in
       *'Create missing.txt'*)
         test ! -e missing.txt || exit 1
+        echo 'Which bytes should the file contain?'
+        ;;
+      *'Create missing-after-'*)
+        while test ! -f "$NO_CHANGES_FIXTURE_DIR/release-agent"; do sleep 0.02; done
         echo 'Which bytes should the file contain?'
         ;;
       *'Create existing.txt'*)
@@ -214,7 +219,7 @@ esac
 	}
 	failedID := submit("missing.txt")
 	wantReason := noChangesFailureDetail(localSubmitSource)
-	assertFailure := func() {
+	assertFailure := func(failedID string) {
 		t.Helper()
 		task := readTask(failedID)
 		if task.Status != "error" || task.ExitCode != app.ExitCodex || task.Error != wantReason || task.PRURL != "" {
@@ -232,20 +237,24 @@ esac
 		}
 	}
 	waitFor("required-change dashboard error", func() bool { return readTask(failedID).Status == "error" })
-	assertFailure()
+	assertFailure(failedID)
 
 	validID := submit("existing.txt")
-	waitFor("evidence-backed workflow receipt", func() bool { return readReceipt(validID).Outcome != nil })
-	validTask, validRun := readTask(validID), readReceipt(validID)
-	if validTask.Status != "no_changes" || validTask.ExitCode != 0 || validTask.Error != "" || validTask.PRURL != "" ||
-		validRun.Outcome == nil || validRun.Outcome.Status != "succeeded" || !validRun.Outcome.NoChanges || validRun.LinkedPRURL() != "" {
-		t.Fatalf("evidence-backed no-op task = %s (exit %d, error %q), workflow = %+v", validTask.Status, validTask.ExitCode, validTask.Error, validRun.Outcome)
+	waitFor("evidence-backed dashboard no-op", func() bool { return readTask(validID).Status == "no_changes" })
+	validTask := readTask(validID)
+	if validTask.ExitCode != 0 || validTask.Error != "" || validTask.PRURL != "" {
+		t.Fatalf("evidence-backed no-op task = %s (exit %d, error %q, PR %q)", validTask.Status, validTask.ExitCode, validTask.Error, validTask.PRURL)
 	}
-	if err := request(url, http.MethodPost, "/api/workflows/scan", "", &map[string]bool{}); err != nil {
-		t.Fatal(err)
+	scan := func() {
+		t.Helper()
+		if err := request(url, http.MethodPost, "/api/workflows/scan", "", &map[string]bool{}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	scan()
 	waitFor("terminal failed workflow", func() bool { return readReceipt(failedID).Status == "failed" })
 	waitFor("terminal succeeded workflow for evidence-backed no-op", func() bool {
+		scan()
 		output, err := os.ReadFile(logPath)
 		if err != nil {
 			t.Fatal(err)
@@ -258,10 +267,61 @@ esac
 		}
 		return false
 	})
-	stop()
+	blockJournalUpdate := func(name string, blockArchive bool) (string, func()) {
+		t.Helper()
+		id := submit(name)
+		original, err := os.ReadFile(journal.StatePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupt := write("invalid-journal.json", "invalid journal", 0o600)
+		if err := os.Rename(corrupt, journal.StatePath); err != nil {
+			t.Fatal(err)
+		}
+		archive := workflow.ReviewOutcomePath(root, id)
+		if blockArchive {
+			if err := os.MkdirAll(archive, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		release := write("release-agent", "", 0o600)
+		waitFor("worker error after journal failure", func() bool { return readTask(id).Status == "error" })
+		if blockArchive {
+			if err := os.Remove(archive); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Remove(release); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := journal.Runs(); err == nil {
+			t.Fatal("journal remained readable during completion")
+		}
+		return id, func() {
+			t.Helper()
+			backup := write("restore-journal.json", string(original), 0o600)
+			if err := os.Rename(backup, journal.StatePath); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 
+	scannedID, restore := blockJournalUpdate("missing-after-scan.txt", true)
+	restore()
+	waitFor("scan recovery of required-change failure", func() bool {
+		scan()
+		return readReceipt(scannedID).Status == "failed"
+	})
+	assertFailure(scannedID)
+
+	restartedID, restore := blockJournalUpdate("missing-after-restart.txt", false)
+	stop()
+	restore()
 	url, _ = start()
-	assertFailure()
+	waitFor("required-change failure recovered after restart", func() bool { return readReceipt(restartedID).Status == "failed" })
+	assertFailure(restartedID)
+	assertFailure(scannedID)
+	assertFailure(failedID)
 	if run := readReceipt(failedID); run.Status != "failed" || run.Reason != wantReason {
 		t.Fatalf("restarted workflow = %q, reason %q", run.Status, run.Reason)
 	}
