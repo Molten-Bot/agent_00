@@ -654,5 +654,6 @@ func (b *Broker) notifyIssueTaskUpdate() {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.issueProjectionRevision.Add(1)
 	b.notifySubscribersLocked()
 }

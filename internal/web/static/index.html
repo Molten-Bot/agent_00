@@ -2036,6 +2036,7 @@
     let claudePostSubmitVerifyAttempts = 0;
     let streamRenderTimer = null;
     let streamRenderFrame = null;
+    let streamDashboard = null;
     let pendingStreamSnapshot = null;
     let lastObservedTaskSnapshot = null;
     let taskHistoryPruneTimer = null;
@@ -14624,6 +14625,17 @@
         return;
       }
       if (!snapshot || !Array.isArray(snapshot.tasks)) return;
+      // Carry forward dashboard data from this connection's last full frame.
+      if (snapshot.stats) {
+        streamDashboard = {
+          stats: snapshot.stats,
+          repositories: snapshot.repositories,
+          releases: snapshot.releases,
+          events: snapshot.events,
+        };
+      } else if (streamDashboard) {
+        snapshot = { ...streamDashboard, ...snapshot };
+      }
       // Observe every delivered snapshot, even when the UI renders only the latest one.
       if (!observeTaskSnapshot(snapshot)) return;
       pendingStreamSnapshot = snapshot;
@@ -14671,6 +14683,7 @@
       };
 
       stream.onerror = () => {
+        streamDashboard = null;
         discardPendingStreamSnapshots();
         syncLocalPromptSubmitDisabled();
         setLocalConnection(false, "Reconnecting...");

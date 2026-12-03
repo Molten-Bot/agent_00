@@ -38,7 +38,6 @@ var staticFiles embed.FS
 const maxLocalPromptBodyBytes = 16 << 20
 const maxAgentAuthConfigureBodyBytes = 1 << 20
 const maxSettingsConfigureBodyBytes = 1 << 20
-const streamSnapshotInterval = 120 * time.Millisecond
 const maxStreamTaskLogs = 500
 const bottomDockPlaceholder = "<!-- bottom-dock -->"
 const taskSourceHeader = "X-Agent-Task-Source"
@@ -137,6 +136,7 @@ type Server struct {
 	gitHubRepos                       *gitHubRepoCache
 	issueRecoveryWake                 chan struct{}
 	issueStarts                       *issueStarts
+	stream                            *snapshotStream
 	Ready                             chan<- error
 }
 
@@ -326,6 +326,7 @@ func (s Server) Handler() http.Handler {
 }
 
 func (s Server) handler(ctx context.Context) http.Handler {
+	s.stream = &snapshotStream{}
 	s.assetPlaybackKey = []byte(rand.Text())
 	s.issueStarts = &issueStarts{ctx: ctx, jobs: make(map[string]issueStart)}
 	mux := http.NewServeMux()
@@ -1954,108 +1955,8 @@ func (s Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
-	if s.Broker == nil {
-		http.Error(w, "monitor broker is unavailable", http.StatusServiceUnavailable)
-		return
-	}
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming not supported", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	updates, cancel := s.Broker.Subscribe()
-	defer cancel()
-	lastSnapshotAt := time.Now()
-	var snapshotTimer *time.Timer
-	var snapshotTimerCh <-chan time.Time
-
-	writeSSESnapshot := func() bool {
-		payload, err := json.Marshal(s.streamSnapshot())
-		if err != nil {
-			s.logf("localruntime.ui status=warn event=marshal_snapshot err=%q", err)
-			return true
-		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
-			return false
-		}
-		flusher.Flush()
-		lastSnapshotAt = time.Now()
-		return true
-	}
-	stopSnapshotTimer := func() {
-		if snapshotTimer == nil {
-			return
-		}
-		if !snapshotTimer.Stop() {
-			select {
-			case <-snapshotTimer.C:
-			default:
-			}
-		}
-		snapshotTimer = nil
-		snapshotTimerCh = nil
-	}
-	scheduleSnapshot := func() {
-		if snapshotTimer != nil {
-			return
-		}
-		wait := streamSnapshotInterval - time.Since(lastSnapshotAt)
-		if wait < 0 {
-			wait = 0
-		}
-		snapshotTimer = time.NewTimer(wait)
-		snapshotTimerCh = snapshotTimer.C
-	}
-	defer stopSnapshotTimer()
-
-	if !writeSSESnapshot() {
-		return
-	}
-
-	keepalive := time.NewTicker(15 * time.Second)
-	defer keepalive.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-updates:
-			if time.Since(lastSnapshotAt) >= streamSnapshotInterval {
-				stopSnapshotTimer()
-				if !writeSSESnapshot() {
-					return
-				}
-				continue
-			}
-			scheduleSnapshot()
-		case <-snapshotTimerCh:
-			stopSnapshotTimer()
-			if !writeSSESnapshot() {
-				return
-			}
-		case <-keepalive.C:
-			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
-				return
-			}
-			flusher.Flush()
-		}
-	}
-}
-
 func (s Server) snapshot() Snapshot {
 	return s.projectedSnapshot(snapshotOptions{events: true, logs: snapshotLogsFull, aggregates: true})
-}
-
-func (s Server) streamSnapshot() Snapshot {
-	return s.projectedSnapshot(snapshotOptions{logs: snapshotLogsStream, aggregates: true})
 }
 
 func (s Server) projectedSnapshot(opts snapshotOptions) Snapshot {

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
@@ -353,6 +354,7 @@ type Broker struct {
 	lastSnapshotAt     time.Time
 
 	customLibraryGeneration int64
+	issueProjectionRevision atomic.Uint64
 
 	// Verified PR metadata can still update browser history after task expiry.
 	verifiedTaskPRs map[string]verifiedTaskPR
@@ -778,18 +780,18 @@ func (b *Broker) snapshot(opts snapshotOptions) Snapshot {
 			Logs:              snapshotTaskLogs(t.Logs, opts.logs),
 		})
 	}
-	if !opts.aggregates {
-		b.trackMaxConcurrentTasksLocked(tasks)
-		return snapshot
-	}
+	snapshot.CustomLibraryGeneration = b.customLibraryGeneration
 	var merges []mergedIssueTask
 	if opts.issueTasks != nil {
 		snapshot, merges = opts.issueTasks(snapshot, now)
 	}
+	if !opts.aggregates {
+		b.trackMaxConcurrentTasksLocked(tasks)
+		return snapshot
+	}
 	snapshot.Releases = b.releasesSnapshotLocked()
 	snapshot.Stats = b.dashboardStatsLocked(now, tasks, merges)
 	snapshot.Repositories = b.repositoriesSnapshotLocked()
-	snapshot.CustomLibraryGeneration = b.customLibraryGeneration
 
 	return snapshot
 }
