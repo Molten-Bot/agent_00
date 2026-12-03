@@ -767,6 +767,12 @@ human approval from an owner, member, or collaborator on the current head, then 
 checks remain waiting. Review writeback success alone never authorizes merging:
 a review must explicitly report a clean result. GitHub branch protection applies.
 
+When the PR check summary is empty and the base branch has no required checks,
+the merge gate identifies CI by `.github/workflows/ci.yml` or by a unique active
+workflow named `CI`. For a repository using another name, set its GitHub Actions
+repository variable `HARNESS_CI_WORKFLOW_PATH` to the full workflow path, such as
+`.github/workflows/build.yml`. The harness needs read access to that variable.
+
 Scheduled definitions use `trigger: {"event":"schedule","intervalHours":24}`
 and optionally a `startAt` RFC 3339 timestamp. Agent steps reference a prompt with
 `task.libraryTaskName`; `task.instructions` then supplies additional context.

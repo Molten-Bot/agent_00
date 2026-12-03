@@ -137,6 +137,29 @@ func TestPrepareDraftReviewPatchBoundsArtifact(t *testing.T) {
 
 const draftHandoffWorkspaceID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
+func TestReviewOriginMatchesPorts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		origin string
+		want   bool
+	}{
+		{"https://github.com/acme/repo.git", true},
+		{"https://GitHub.com:443/acme/repo.git", true},
+		{"http://github.com:80/acme/repo.git", true},
+		{"ssh://git@github.com:22/acme/repo.git", true},
+		{"https://github.com:80/acme/repo.git", false},
+		{"http://github.com:443/acme/repo.git", false},
+		{"ssh://git@github.com:443/acme/repo.git", false},
+		{"https://other.example:443/acme/repo.git", false},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			if got := reviewOriginMatches(tc.origin, "acme/repo"); got != tc.want {
+				t.Errorf("reviewOriginMatches(%q, %q) = %t, want %t", tc.origin, "acme/repo", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClaimedIssueDraftHandoff(t *testing.T) {
 	t.Run("labeled issue batch reaches workers in priority order", testLabeledIssueBatchAdmission)
 
@@ -255,6 +278,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
+		pullHeadFallback       string
 		issueOmittedFromREST   bool
 		implementationRetry    bool
 		prePRCheckFailure      bool
@@ -316,7 +340,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantEvidenceError: `required check "CI" is missing`},
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
-		{name: "deliver repaired head with missing check rollups", answer: localSuccess, change: true, repair: true, delivery: true,
+		{name: "deliver repaired head with clean mergeability and missing check rollups", answer: localSuccess, change: true, repair: true, delivery: true,
 			missingRollup: true, policyRepair: true, requiredChecks: `{"checks":[{"context":"CI","app_id":15368}]}`},
 		{name: "removed requirement never reported on the reviewed head", answer: localSuccess, change: true, removedCheck: true,
 			checkRollups: []string{"[]", "[]"}},
@@ -334,6 +358,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantExit: ExitPR, wantChecksPending: true, wantEvidenceError: `required check "CI" is missing or from a different GitHub App`},
 		{name: "deliver repaired issue omitted from REST collection", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, issueOmittedFromREST: true},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
+		{name: "deliver repaired draft without pull head ref on HTTPS default port", answer: localSuccess, change: true, delivery: true,
+			repair: true, policyRepair: true, pullHeadFallback: "exact branch"},
+		{name: "gate missing pull head ref when source branch moves", answer: localSuccess, change: true, delivery: true,
+			pullHeadFallback: "moved branch", wantExit: ExitPR},
+		{name: "gate missing pull head ref for fork with matching origin branch", answer: localSuccess, change: true, delivery: true,
+			pullHeadFallback: "fork", wantExit: ExitPR},
+		{name: "gate missing pull head ref for wrong origin", answer: localSuccess, change: true, delivery: true,
+			pullHeadFallback: "wrong origin", wantExit: ExitPR},
+		{name: "gate missing pull head ref for origin with extra path", answer: localSuccess, change: true, delivery: true,
+			pullHeadFallback: "extra origin path", wantExit: ExitPR},
 		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "replace saved guide-only review repeated after restart", answer: localSuccess, change: true, delivery: true,
@@ -352,7 +386,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "native checks appear during fallback write pacing", answer: localSuccess, change: true, delivery: true, fallbackCI: "native"},
 		{name: "hidden pending run continues the checks watch", answer: localSuccess, change: true, delivery: true, fallbackCI: "pending"},
 		{name: "dispatch fallback once when current head has no checks", answer: localSuccess, change: true, delivery: true, fallbackCI: "empty"},
-		{name: "wait for CI registration after clean review", answer: localSuccess, change: true, delivery: true, lateCI: true},
+		{name: "wait for custom CI when a missing rollup hides an unrelated check", answer: localSuccess, change: true, delivery: true, lateCI: true},
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
@@ -575,6 +609,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
 			var implementations, creates, verifications, ready, evidenceReads, waits, issueDetailReads int
 			var alternateReads, initialEmptyWatches, missingRollupDispatches int
+			var deliveryCIRunReads int
 			var publicationDraftWrites int
 			var createStarted time.Time
 			var publicationReported bool
@@ -594,6 +629,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			var timeoutPolicyRead, timeoutHeadRead, timeoutMergeabilityRead bool
 			var draftRestorations, reviewerRuns, verificationPolicyReads int
 			var repairs, repairHeadReads, merges int
+			var reviewBranchFetches int
 			var conflictProbes, conflictRepairs int
 			var watchedHeads []string
 			var headBeforeRepair string
@@ -819,6 +855,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				switch cmd.Name {
 				case "git":
+					if tc.pullHeadFallback == "moved branch" && commandsEqual(cmd, fetchPullRequestHeadCommand(cmd.Dir, 42)) {
+						// Keep the metadata head locally available when the remote branch moves.
+						git(remote, "update-ref", "refs/heads/"+branch, base)
+					}
+					if tc.pullHeadFallback != "" && args == "fetch origin refs/heads/"+branch {
+						reviewBranchFetches++
+					}
 					if tc.staleConflict != "" && strings.HasPrefix(args, "merge-tree ") {
 						conflictProbes++
 						if !workspaceHeld || !draft || liveBase == base || api.head != retainedHead ||
@@ -830,6 +873,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatal("checkout-backed Git command ran without workspace admission")
 					}
 					if args == "remote get-url origin" {
+						switch tc.pullHeadFallback {
+						case "exact branch":
+							return execx.Result{Stdout: "https://github.com:443/acme/repo.git"}, nil
+						case "wrong origin":
+							return execx.Result{Stdout: "git@github.com:other/repo.git"}, nil
+						case "extra origin path":
+							return execx.Result{Stdout: "https://github.com/acme/repo/extra"}, nil
+						}
 						return execx.Result{Stdout: repoURL}, nil
 					}
 					if i := slices.Index(cmd.Args, repoURL); i >= 0 {
@@ -853,7 +904,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if head != api.head {
 							headBeforeRepair, api.head = api.head, head
 						}
-						git(remote, "update-ref", "refs/pull/42/head", api.head)
+						if tc.pullHeadFallback == "" {
+							git(remote, "update-ref", "refs/pull/42/head", api.head)
+						}
 						if openReadyPR {
 							draft = false
 						}
@@ -1458,7 +1511,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						draft = slices.Contains(cmd.Args, "--draft")
 						api.head = pushedHead
-						git(remote, "update-ref", "refs/pull/42/head", api.head)
+						if tc.pullHeadFallback != "" {
+							mergeHead := git(remote, "commit-tree", api.head+"^{tree}", "-p", base, "-p", api.head, "-m", "Synthetic merge")
+							git(remote, "update-ref", "refs/pull/42/merge", mergeHead)
+						} else {
+							git(remote, "update-ref", "refs/pull/42/head", api.head)
+						}
 						return execx.Result{Stdout: prURL}, nil
 					case strings.HasPrefix(args, "api --method POST repos/acme/repo/issues/42/"):
 						if !draft || creates != 1 {
@@ -1516,12 +1574,28 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{}, nil
 					case args == "api repos/acme/repo/actions/workflows?per_page=1 --jq .total_count":
 						if tc.lateCI {
+							return execx.Result{Stdout: "2"}, nil
+						}
+						if tc.missingRollup {
 							return execx.Result{Stdout: "1"}, nil
 						}
 						return execx.Result{Stdout: "0"}, nil
+					case tc.lateCI && args == "api repos/acme/repo/actions/workflows?per_page=100":
+						return execx.Result{Stdout: `{"total_count":2,"workflows":[{"id":16,"name":"Lint","path":".github/workflows/lint.yml","state":"active"},{"id":17,"name":"CI","path":".github/workflows/build.yml","state":"active"}]}`}, nil
+					case tc.lateCI && args == "api repos/acme/repo/actions/workflows/16/runs?head_sha="+api.head+"&per_page=100":
+						return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"workflow_runs":[{"head_sha":%q,"head_branch":%q,"head_repository":{"full_name":"acme/repo"},"event":"push","check_suite_id":41,"status":"completed","conclusion":"success","pull_requests":[]}]}`, api.head, branch)}, nil
+					case tc.lateCI && args == "api repos/acme/repo/actions/workflows/17/runs?head_sha="+api.head+"&per_page=100":
+						deliveryCIRunReads++
+						if !mergeChecksReady {
+							return execx.Result{Stdout: `{"total_count":0,"workflow_runs":[]}`}, nil
+						}
+						return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"workflow_runs":[{"head_sha":%q,"head_branch":%q,"head_repository":{"full_name":"acme/repo"},"event":"push","check_suite_id":42,"status":"completed","conclusion":"success","pull_requests":[]}]}`, api.head, branch)}, nil
 					case args == "api repos/acme/repo/branches/main --jq .protected":
 						return execx.Result{Stdout: "false"}, nil
 					case args == "api repos/acme/repo/branches/main/protection/required_status_checks":
+						if tc.lateCI {
+							return execx.Result{Stderr: "Branch not protected"}, errors.New("gh: Not Found (HTTP 404)")
+						}
 						if tc.removedCheck && evidenceReads == 1 {
 							return execx.Result{Stdout: `{"contexts":["CI","lint"]}`}, nil
 						}
@@ -1583,8 +1657,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head,
 								`[{"id":"CR_old","name":"lint","conclusion":"SUCCESS"}]`, false, "")}, nil
 						}
-						if tc.lateCI && api.posts > 0 && !mergeChecksReady && cmd.Dir == "" {
-							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
+						if tc.lateCI && api.posts > 0 && cmd.Dir == "" {
+							checks := "[]"
+							if !mergeChecksReady {
+								checks = `[{"id":"CR_green","name":"CI","conclusion":"SUCCESS"}]`
+							}
+							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, checks, false, "")}, nil
 						}
 						if tc.checkAuthOutage != "" && cmd.Dir == "" && staleAuthRecoveryChecks {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, headBeforeRepair,
@@ -1662,6 +1740,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]},
 								{"id":2,"node_id":"CR_failed","name":%q,"head_sha":%q,"status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}]}`,
 								api.head, api.head, name, api.head, api.head)}, nil
+						}
+						if tc.lateCI && api.posts > 0 && cmd.Dir == "" {
+							checks := []string{fmt.Sprintf(`{"id":1,"node_id":"CR_green","name":"CI","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"check_suite":{"id":41},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":%q}}]}`, api.head, api.head)}
+							if mergeChecksReady {
+								checks = append(checks, fmt.Sprintf(`{"id":2,"node_id":"CR_build","name":"Build and test","head_sha":%q,"status":"completed","conclusion":"success","app":{"id":15368},"check_suite":{"id":42},"pull_requests":[]}`, api.head))
+							}
+							return execx.Result{Stdout: fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, len(checks), strings.Join(checks, ","))}, nil
 						}
 						if tc.missingRollup && (api.posts == 0 || draft || mergeChecksReady) ||
 							api.posts > 0 && !tc.noCI && tc.wantEvidenceError != `required check "CI" is missing` {
@@ -1775,7 +1860,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{Stderr: "HTTP 401: Bad credentials"}, errors.New("exit status 1")
 							}
 						}
-						if tc.staleConflict != "" || tc.exactRefresh != "" {
+						if tc.staleConflict != "" || tc.exactRefresh != "" || tc.pullHeadFallback != "" {
 							watchedHeads = append(watchedHeads, api.head)
 						}
 						if resumeCheckReads > 0 && !resumedCheckPending {
@@ -1912,16 +1997,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						mergeState := "CLEAN"
 						if tc.delivery && strings.Contains(args, "statusCheckRollup,mergeStateStatus") && !mergeChecksReady {
-							if tc.lateCI {
-								rollup = "[]"
-							} else if tc.noCI {
+							if tc.noCI {
 								mergeState = "BLOCKED"
 							} else {
 								rollup = `[{"name":"CI","status":"IN_PROGRESS"}]`
 							}
 						}
-						if tc.missingRollup && strings.Contains(args, "statusCheckRollup,mergeStateStatus") {
-							rollup, mergeState = "[]", "BLOCKED"
+						if (tc.missingRollup || tc.lateCI) && strings.Contains(args, "statusCheckRollup,mergeStateStatus") {
+							rollup = "[]"
 						}
 						mergeable := "MERGEABLE"
 						if tc.staleConflict != "" && liveBase != base && head == retainedHead && commandsEqual(cmd, prMergeabilityCommand(cmd.Dir, prURL)) {
@@ -1939,7 +2022,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.moveHeadDuringPause && draftPollingResumes == 2 {
 							head = "new-head"
 						}
-						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, rollup, fileEvidence)}, nil
+						return execx.Result{Stdout: fmt.Sprintf(`{"id":"PR_id","number":42,"url":%q,"state":%q,"mergeable":%q,"mergeStateStatus":%q,"baseRefName":"main","headRefName":%q,"headRefOid":%q,"isDraft":%t,"isCrossRepository":%t,"statusCheckRollup":%s%s}`, prURL, state, mergeable, mergeState, branch, head, draft, tc.pullHeadFallback == "fork", rollup, fileEvidence)}, nil
 					case strings.Contains(args, "api repos/acme/repo/pulls?") && api.head != "":
 						return execx.Result{Stdout: fmt.Sprintf(`[{"html_url":%q,"title":"Issue","state":"open","head":{"ref":%q,"repo":{"full_name":"acme/repo"}},"base":{"ref":"main"}}]`, prURL, branch)}, nil
 					case strings.HasPrefix(args, "api "):
@@ -2547,6 +2630,44 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			if result.ExitCode != tc.wantExit {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
+			}
+			if tc.pullHeadFallback != "" && tc.wantExit != ExitSuccess {
+				var wantError string
+				wantFetches := 0
+				switch tc.pullHeadFallback {
+				case "fork":
+					wantError = "source branch fallback requires a same-repository pull request"
+				case "wrong origin", "extra origin path":
+					wantError = "source branch fallback requires origin to match the pull request repository"
+				case "moved branch":
+					wantError, wantFetches = "fetched source branch does not match the pull request head", 1
+					if !errors.Is(result.Err, ErrReviewHeadChanged) {
+						t.Fatalf("moved source branch must require a fresh review: %v", result.Err)
+					}
+				}
+				if !strings.Contains(fmt.Sprint(result.Err), wantError) || reviewBranchFetches != wantFetches ||
+					!slices.Equal(watchedHeads, []string{api.head}) || implementations != 1 || creates != 1 ||
+					result.PRURL != prURL || result.ReviewReceipt != nil || reviewerRuns != 0 || api.posts != 0 ||
+					repairs != 0 || verifications != 0 || ready != 0 || merges != 0 || !draft {
+					t.Fatalf("unverified fallback advanced draft: source branch fetches=%d, checks=%v, result=%+v", reviewBranchFetches, watchedHeads, result)
+				}
+				if tc.pullHeadFallback != "moved branch" {
+					return
+				}
+				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeReviewPending, PRURL: prURL, ReviewRequired: true}); err != nil {
+					t.Fatal(err)
+				}
+				mergeChecksReady = true
+				if err := delivery.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				runs, err := delivery.Runs()
+				if err != nil || len(runs) != 1 || runs[0].Status != "awaiting_review" ||
+					runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
+					runs[0].PRURL != prURL || dispatches != 1 || merges != 0 || mergeReceipts != 0 || !draft {
+					t.Fatalf("unverified fallback lost the original task or draft: runs=%+v, err=%v", runs, err)
+				}
+				return
 			}
 			if tc.missingGuideLookalike {
 				if result.PRURL != prURL || api.head != guideFindingHead || reviewerRuns != 2 || api.posts != 1 ||
@@ -3235,6 +3356,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Tick(t.Context()); err != nil || merges != 0 {
 					t.Fatalf("merge ran before GitHub reported passing checks: merges=%d, err=%v", merges, err)
 				}
+				if tc.lateCI && (deliveryCIRunReads == 0 || ready != 1 || draft || mergeReceipts != 0) {
+					t.Fatalf("unrelated check passed the configured CI gate: reads=%d, ready=%d, draft=%t, receipts=%d", deliveryCIRunReads, ready, draft, mergeReceipts)
+				}
 				if (tc.concurrentDelivery || tc.policyRepair || tc.staleConflict != "" || (tc.watchedWake && tc.repair) || tc.staleMergeableBase || tc.checkAuthOutage != "") &&
 					(ready != 1 || draft || len(resolvedThreads) != len(threadIDs)) {
 					t.Fatal("refreshed draft did not become ready after resolving its original review thread")
@@ -3473,6 +3597,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
+				if tc.pullHeadFallback == "exact branch" &&
+					(reviewBranchFetches != 2 || !slices.Equal(watchedHeads, []string{originalReview.Head, api.head}) ||
+						!confirmedMerge.ByApp || !confirmedMerge.PR.Merged ||
+						confirmedMerge.Run.RequestID != taskID || confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil) {
+					t.Fatalf("fallback did not deliver the repaired head: source branch fetches=%d, merge=%+v", reviewBranchFetches, confirmedMerge)
+				}
 				if tc.deliveryRefresh == "readiness" || (tc.watchedWake && tc.repair) {
 					runs, err := delivery.Runs()
 					if err != nil || len(runs) != 0 || !confirmedMerge.ByApp || confirmedMerge.Run.MergeHead != api.head ||
@@ -3502,6 +3632,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						confirmedMerge.Run.RequestID != taskID || confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil {
 						t.Fatalf("alternate delivery evidence: reads=%d, verifications=%d, ready=%d, draft=%t, reviews=%d, repairs=%d, resolved=%v, receipt=%+v, merge=%+v",
 							alternateReads, verifications, ready, draft, api.posts, repairs, resolvedThreads, receipt, confirmedMerge)
+					}
+				}
+				if tc.lateCI {
+					receipt := result.ReviewReceipt
+					if deliveryCIRunReads < 3 || verifications != 1 || api.posts != 1 || ready != 1 || draft ||
+						receipt == nil || receipt.Head != api.head || !confirmedMerge.ByApp || !confirmedMerge.PR.Merged ||
+						confirmedMerge.Run.AppMerge == nil || confirmedMerge.Run.RequestID != taskID || confirmedMerge.Run.MergeHead != api.head {
+						t.Fatalf("configured CI did not deliver the reviewed head: reads=%d, verifications=%d, reviews=%d, ready=%d, draft=%t, receipt=%+v, task=%s, merge=%+v",
+							deliveryCIRunReads, verifications, api.posts, ready, draft, receipt, taskID, confirmedMerge)
 					}
 				}
 				if tc.retryBeforeCheckTick {
