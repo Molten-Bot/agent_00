@@ -473,6 +473,7 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	save(4, 1, "retained-error", "delivery-a", "", "blocked", "error")
 	save(5, 1, "retained-completion", "delivery-b", "", "fulfilled", "completed")
 	save(6, 1, "unstarted", "delivery-a", "", "queued", "")
+	s.Broker.IngestLog("task status=queued request_id=unstarted")
 	s.Broker.IngestLog("task status=start request_id=first-attempt")
 	s.Broker.IngestLog("task status=error request_id=retry-attempt")
 	s.Broker.IngestLog("task status=start request_id=active-worker skill=code-review")
@@ -515,6 +516,10 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 			}
 			ts := httptest.NewServer(scenario.server.Handler())
 			defer ts.Close()
+			unstartedStatus := "queued"
+			if scenario.server.Broker == s.Broker {
+				unstartedStatus = "pending"
+			}
 			for _, endpoint := range []string{"/api/status", "/api/stream"} {
 				got := readTaskSnapshot(t, ts, endpoint)
 				if len(got.Tasks) != scenario.tasks {
@@ -535,7 +540,8 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 							task.StartedAt, task.DurationSeconds, startedAt, activeReviewSeconds)
 					}
 				}
-				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" || statuses["unstarted"] != "queued" ||
+				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" ||
+					statuses["unstarted"] != unstartedStatus ||
 					statuses["retained-error"] != "error" || (!scenario.expired &&
 					(statuses["retained-stop"] != "stopped" || statuses["retained-completion"] != "completed")) {
 					t.Fatalf("%s task statuses = %v", endpoint, statuses)

@@ -317,7 +317,6 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 				}
 			}
 		}
-		task.StartedAt = stringsx.FirstNonEmpty(formatTimeOrEmpty(latest.StartedAt), task.StartedAt)
 		if latest.UpdatedAt.After(parseTimeOrZero(task.UpdatedAt)) {
 			task.UpdatedAt = formatTimeOrEmpty(latest.UpdatedAt)
 		}
@@ -361,6 +360,10 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 			task.Stage, task.StageStatus, task.ExecutionState = "task", "queued", "queued"
 			task.CanRerun = false
 			task.DeleteScope = nil
+		}
+		// A pending worker's broker timestamp can be its enqueue time.
+		if !latest.StartedAt.IsZero() || isPendingTaskStatus(task.Status) {
+			task.StartedAt = formatTimeOrEmpty(latest.StartedAt)
 		}
 		// Check the projected lifecycle, including a workflow merge receipt,
 		// before retaining the task. Worker outcomes can outlive the worker.
