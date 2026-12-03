@@ -7084,10 +7084,14 @@
     };
     let repositoryVisibilitySnapshot = "";
     function notifyRepositoryVisibility() {
+      // Activity can reorder the catalog. Keep open issues in place unless
+      // the visible repositories or the fields used by GitHub Issues change.
+      const visibleRepositories = window.RepositoryVisibility.repositories()
+        ?.sort((a, b) => a.full_name.localeCompare(b.full_name))
+        .map(repo => [repo.full_name, repo.name, repo.html_url, repo.default_branch, repo.private]);
       const snapshot = JSON.stringify([
         state.settingsLoaded,
-        state.reviewSettings.disabledRepositories,
-        state.githubReposReady ? state.githubRepos : null,
+        visibleRepositories ?? null,
         !state.githubReposReady && Boolean(state.githubReposLoadError),
       ]);
       if (snapshot === repositoryVisibilitySnapshot) return;
