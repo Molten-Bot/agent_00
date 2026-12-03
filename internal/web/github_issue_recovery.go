@@ -1743,6 +1743,11 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			return nil
 		}
 		if !isStaleIssueClaim(*current) {
+			// Legacy claims may store the branch rename rejection only in Error.
+			if current.Outcome == "error" && current.RunError == "" &&
+				strings.HasSuffix(current.Error, legacyIssueBranchRenameFailure) {
+				current.RunError = current.Error
+			}
 			current.State = "retry_wait"
 			current.Error = cause.Error()
 		}

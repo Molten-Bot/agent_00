@@ -1861,6 +1861,42 @@ func TestIssueRecoveryPreservesBranchHoldWhenOwnerFileIsUnreadable(t *testing.T)
 	}
 }
 
+func TestIssueRecoveryPreservesLegacyBranchRenameErrorAcrossOwnerFileFailure(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	reconcileOrAdmitTestIssue(t.Context(), s)
+	record := completeRecoveryRecord(t, s, "error", 1)
+	record.Error = "workflow: " + legacyIssueBranchRenameFailure
+	f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.IssueClaims.Root, "instance")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), "load issue owner: ") {
+		t.Fatalf("reconcile owner file error = %v", err)
+	}
+	waiting := latestRecoveryRecord(t, s)
+	if waiting.RunError != record.Error || waiting.LastRecoveryFailure == nil ||
+		!strings.Contains(waiting.LastRecoveryFailure.Error, "load issue owner: ") {
+		t.Fatalf("owner file failure lost run or recovery evidence: %+v", waiting)
+	}
+	if err := os.WriteFile(path, fmt.Appendf(nil, "%q", record.InstanceID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := latestRecoveryRecord(t, s)
+	if got.ID != record.ID || got.State != "blocked" || got.Incident != localruntime.IssueIncidentBranchRecovery ||
+		got.RunError != record.Error || !got.NextAttemptAt.IsZero() || !strings.Contains(got.Error, "Recover / retry") ||
+		got.UnlockPending || len(f.submissions) != 1 || f.deletes != 1 {
+		t.Fatalf("legacy branch error did not require explicit recovery: %+v, submissions=%d deletes=%d", got, len(f.submissions), f.deletes)
+	}
+}
+
 func TestWatchedIssueRecoveryRecordsSettingsLoadFailureAfterQuotaWait(t *testing.T) {
 	t.Parallel()
 	s, f := recoveryServer(t)
