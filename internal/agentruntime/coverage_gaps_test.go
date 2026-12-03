@@ -542,8 +542,9 @@ func TestCodexReviewReadsSymlinkedExecutable(t *testing.T) {
 	root := t.TempDir()
 	launcherDir := filepath.Join(root, "launchers", "bin")
 	releaseDir := filepath.Join(root, "releases", "bin")
+	releaseChild := filepath.Join(releaseDir, "child")
 	repo := filepath.Join(root, "task", "repo")
-	for _, dir := range []string{launcherDir, releaseDir, repo} {
+	for _, dir := range []string{launcherDir, releaseChild, repo} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -560,12 +561,16 @@ func TestCodexReviewReadsSymlinkedExecutable(t *testing.T) {
 	if err := os.Symlink(executable, launcher); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(releaseChild, filepath.Join(repo, "link")); err != nil {
+		t.Fatal(err)
+	}
 	relativeLauncher, err := filepath.Rel(repo, launcher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", launcherDir)
-	for _, command := range []string{"codex", launcher, relativeLauncher} {
+	throughSymlink := strings.Join([]string{"link", "..", "codex"}, string(filepath.Separator))
+	for _, command := range []string{"codex", launcher, relativeLauncher, throughSymlink} {
 		rt, err := Resolve(HarnessCodex, command)
 		if err != nil {
 			t.Fatal(err)

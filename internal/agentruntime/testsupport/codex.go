@@ -12,8 +12,8 @@ import (
 
 // InstallSymlinkedCodex sets PATH to a symlinked standalone Linux Codex and
 // system tools. It returns the canonical executable outside those mounts.
-// HARNESS_TEST_CODEX_BINARY
-// can point to the native binary when the installed launcher is a script.
+// HARNESS_TEST_CODEX_BINARY can point to the native binary when the installed
+// launcher is a script.
 func InstallSymlinkedCodex(t *testing.T) string {
 	t.Helper()
 	source := os.Getenv("HARNESS_TEST_CODEX_BINARY")
@@ -23,6 +23,10 @@ func InstallSymlinkedCodex(t *testing.T) string {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	source, err := filepath.EvalSymlinks(source)
+	if err != nil {
+		t.Fatal(err)
 	}
 	elfFile, err := elf.Open(source)
 	if err != nil {
@@ -45,6 +49,28 @@ func InstallSymlinkedCodex(t *testing.T) string {
 	}
 	if err := copyExecutable(source, executable); err != nil {
 		t.Fatal(err)
+	}
+	// Keep bundled Bubblewrap in its original position relative to Codex.
+	resource := filepath.Join("codex-resources", "bwrap")
+	for _, relativePath := range []string{resource, filepath.Join("..", resource), "bwrap"} {
+		helper := filepath.Join(filepath.Dir(source), relativePath)
+		info, err := os.Stat(helper)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		target := filepath.Join(filepath.Dir(executable), relativePath)
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyExecutable(helper, target); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Symlink(executable, filepath.Join(launcherDir, "codex")); err != nil {
 		t.Fatal(err)

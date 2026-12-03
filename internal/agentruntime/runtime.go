@@ -499,7 +499,8 @@ func symlinkedCodexExecutable(command, targetDir string) string {
 		if err != nil {
 			return ""
 		}
-		command = filepath.Join(dir, command)
+		// Preserve symlink traversal before any subsequent .. component.
+		command = dir + string(filepath.Separator) + command
 	}
 	// execx resolves bare command names using the parent process's PATH.
 	path, err := exec.LookPath(command)
