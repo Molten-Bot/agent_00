@@ -7080,7 +7080,15 @@ func truncateForPrompt(text string, max int) string {
 	if max <= 0 || len(text) <= max {
 		return text
 	}
-	return strings.TrimSpace(text[:max]) + "\n...(truncated)"
+	return trimPromptPrefix(text, max) + "\n...(truncated)"
+}
+
+// trimPromptPrefix backs up from a byte cutoff inside a UTF-8 rune.
+func trimPromptPrefix(text string, cutoff int) string {
+	for cutoff > 0 && !utf8.RuneStart(text[cutoff]) {
+		cutoff--
+	}
+	return strings.TrimSpace(text[:cutoff])
 }
 
 func encodeLogLine(line string) string {
@@ -10989,7 +10997,7 @@ func summarizeCheckOutput(res execx.Result) string {
 	if len(text) <= maxCheckSummaryChars {
 		return text
 	}
-	return strings.TrimSpace(text[:maxCheckSummaryChars]) + "...(truncated)"
+	return trimPromptPrefix(text, maxCheckSummaryChars) + "...(truncated)"
 }
 
 type ghPRCheck struct {

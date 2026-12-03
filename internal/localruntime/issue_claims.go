@@ -81,7 +81,9 @@ type IssueClaimRecord struct {
 	// CompletedPRVerification retains the accepted instructions for a base refresh.
 	CompletedPRVerification string `json:"completedPrVerification,omitempty"`
 
-	PRRecoveryBlocker string `json:"prRecoveryBlocker,omitempty"`
+	LastRecoveryError string    `json:"lastRecoveryError,omitempty"`
+	LastRecoveryAt    time.Time `json:"lastRecoveryAt,omitzero"`
+	PRRecoveryBlocker string    `json:"prRecoveryBlocker,omitempty"`
 
 	LastRecoveryFailure *IssueRecoveryFailure `json:"lastRecoveryFailure,omitempty"`
 
