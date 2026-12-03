@@ -792,8 +792,11 @@ func linkedPassingCheckRuns(runs []commitCheckRun, repo string, pr CheckPullRequ
 		if !check.passed() {
 			return nil, fmt.Errorf("commit check %q has not passed", check.Name)
 		}
-		if check.App.ID <= 0 || names[check.Name] || !check.linkedThroughWorkflow(repo, pr, workflowSuites) {
+		if check.App.ID <= 0 || !check.linkedThroughWorkflow(repo, pr, workflowSuites) {
 			return nil, fmt.Errorf("cannot establish app and pull request linkage for check %q", check.Name)
+		}
+		if names[check.Name] {
+			return nil, fmt.Errorf("ambiguous commit check evidence for duplicate check name %q", check.Name)
 		}
 		names[check.Name] = true
 		checks = append(checks, check)
