@@ -206,7 +206,8 @@ func TestCodexReadOnlyReviewCanReadDiskWorkspace(t *testing.T) {
 		t.Fatalf("Codex exec rejected review arguments: %v\n%s\n%s", err, res.Stdout, res.Stderr)
 	}
 	// Exercise the generated review policy without running a model or needing auth.
-	cmd.Args[0] = "sandbox"
+	// --ephemeral belongs to exec, which is checked separately above.
+	cmd.Args = append([]string{"sandbox"}, cmd.Args[2:]...)
 	cmd.Args = append(cmd.Args, "--", "/bin/sh", "-c", `set -eu
  test "$(cat marker)" = "prepared checkout"
  if (printf changed > marker) 2>/dev/null; then exit 1; fi
