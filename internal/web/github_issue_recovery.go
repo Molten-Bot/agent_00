@@ -1593,6 +1593,8 @@ func issueRetryFailures(record localruntime.IssueClaimRecord) int {
 }
 
 func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause error) {
+	record.LastRecoveryError = cause.Error()
+	record.LastRecoveryAt = time.Now().UTC()
 	var rate *githubutil.RateLimitError
 	if errors.As(cause, &rate) {
 		record.NextAttemptAt = rate.RetryAt
@@ -1639,6 +1641,8 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			if current.State == "blocked" || current.UpdatedAt.After(record.UpdatedAt) {
 				return nil
 			}
+			current.LastRecoveryError = cause.Error()
+			current.LastRecoveryAt = time.Now().UTC()
 			var rate *githubutil.RateLimitError
 			errors.As(cause, &rate)
 			action := ""

@@ -792,6 +792,10 @@ func (s Server) handleIssueAutomationStatus(w http.ResponseWriter, r *http.Reque
 			entry["agentAttempts"] = record.AgentAttempts
 			entry["runFailures"] = issueRunFailures(record)
 			entry["recoveryFailures"] = record.Failures
+			if !record.LastRecoveryAt.IsZero() {
+				entry["lastRecoveryAt"] = record.LastRecoveryAt
+				entry["lastRecoveryError"] = record.LastRecoveryError
+			}
 			entry["nextAttemptAt"] = record.NextAttemptAt
 			entry["nextUnlockAt"] = record.NextUnlockAt
 			entry["unlockPending"] = record.UnlockPending
