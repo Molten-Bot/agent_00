@@ -71,6 +71,8 @@ func parseSpan(line, requestID string) (Span, bool) {
 			span.WallMS = parseMilliseconds(value)
 		case "agent_ms":
 			span.AgentMS = parseMilliseconds(value)
+		case "verification_method":
+			span.VerificationMethod = value
 		}
 	}
 	if span.StartedAt == nil || span.EndedAt == nil {

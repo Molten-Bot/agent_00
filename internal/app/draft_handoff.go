@@ -44,8 +44,28 @@ func draftHandoffRequest(stdout string) (string, bool) {
 	return "", false
 }
 
-func (h Harness) verifyDraftHandoff(ctx context.Context, repo repoWorkspace, runtime agentruntime.Runtime, opts codexRunOptions, evidence *draftVerificationEvidence) error {
-	prompt, err := draftVerificationPrompt(repo, evidence)
+func (h Harness) verifyDraftHandoff(ctx context.Context, repo repoWorkspace, runtime agentruntime.Runtime, opts codexRunOptions, evidence *draftVerificationEvidence) (string, error) {
+	method := "agent"
+	if repo.PRVerification == draftHandoffStandard {
+		method = "deterministic"
+	}
+	tasktiming.SetVerificationMethod(ctx, method)
+	h.logf("stage=pr_verification status=start action=verify_handoff method=%s", method)
+	if evidence == nil {
+		return method, fmt.Errorf("%w: missing draft verification evidence", ErrReviewPending)
+	}
+	if evidence.commits.Head != evidence.metadata.HeadRefOID {
+		return method, fmt.Errorf("draft head changed while collecting patch evidence: %w", ErrReviewHeadChanged)
+	}
+	patch, err := repo.ReviewedPatch.verify(evidence.commits)
+	if err != nil || method == "deterministic" {
+		return method, err
+	}
+	return method, h.verifyCustomDraftHandoff(ctx, repo, runtime, opts, evidence, patch)
+}
+
+func (h Harness) verifyCustomDraftHandoff(ctx context.Context, repo repoWorkspace, runtime agentruntime.Runtime, opts codexRunOptions, evidence *draftVerificationEvidence, patch string) error {
+	prompt, err := draftVerificationPrompt(repo, evidence, patch)
 	if err != nil {
 		return err
 	}
@@ -118,8 +138,7 @@ type draftVerificationWait struct {
 	lastRefresh       time.Time
 }
 
-// The coordinator gathers the reviewed head's evidence before starting the
-// credential-isolated verifier.
+// The coordinator gathers the reviewed head's evidence for both verification methods.
 func (h Harness) waitForDraftVerificationEvidence(ctx context.Context, repo repoWorkspace) (*draftVerificationEvidence, error) {
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
 	h.logf("stage=pr_verification status=start")
@@ -434,10 +453,7 @@ func (h Harness) collectDraftVerificationEvidence(ctx context.Context, repo repo
 	return &evidence, nil
 }
 
-func draftVerificationPrompt(repo repoWorkspace, evidence *draftVerificationEvidence) (string, error) {
-	if evidence == nil {
-		return "", fmt.Errorf("%w: missing draft verification evidence", ErrReviewPending)
-	}
+func draftVerificationPrompt(repo repoWorkspace, evidence *draftVerificationEvidence, patch string) (string, error) {
 	state, review := evidence.metadata, evidence.review
 	if len(review.Body) > maxReviewCommentsChars {
 		return "", fmt.Errorf("submitted review %d body exceeds the draft verification evidence limit (%d bytes). Use a shorter submitted review and retry verification", review.ID, maxReviewCommentsChars)
@@ -446,13 +462,6 @@ func draftVerificationPrompt(repo repoWorkspace, evidence *draftVerificationEvid
 	filesJSON, _ := json.Marshal(state.Files)
 	if len(filesJSON) > maxReviewDiffStatChars {
 		return "", fmt.Errorf("live changed-file inventory exceeds the draft verification evidence limit (%d bytes). Reduce the size of the pull request and retry verification", maxReviewDiffStatChars)
-	}
-	if evidence.commits.Head != state.HeadRefOID {
-		return "", fmt.Errorf("draft head changed while collecting patch evidence: %w", ErrReviewHeadChanged)
-	}
-	patch, err := repo.ReviewedPatch.verify(evidence.commits)
-	if err != nil {
-		return "", err
 	}
 	if len(patch) > maxReviewDiffPatchChars {
 		patch = repo.ReviewedPatch.reference()

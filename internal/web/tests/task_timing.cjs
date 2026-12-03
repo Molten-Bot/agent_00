@@ -40,6 +40,7 @@ test('Studio history displays timing from both attempts', async t => {
   await expect(priorWait.locator('time').nth(1)).toHaveAttribute('datetime', '2026-11-27T12:00:10Z');
   await expect(retryQueue.locator('time').nth(0)).toHaveAttribute('datetime', '2026-11-27T12:00:10Z');
   await expect(timing.getByText('CI wait · 20,000 ms')).toBeVisible();
+  await expect(timing.getByText('Draft verification · 1,000 ms · Deterministic')).toBeVisible();
   await expect(timing.getByText('Mark ready · Unknown')).toBeVisible();
   await expect(timing.getByText('Workflow total · 60,000 ms')).toBeVisible();
   await expect(timing.locator('time[datetime="2026-11-27T12:01:00Z"]')).toBeVisible();

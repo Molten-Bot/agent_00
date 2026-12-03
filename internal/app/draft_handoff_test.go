@@ -37,7 +37,7 @@ func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 	t.Parallel()
 	const prURL = "https://github.com/acme/repo/pull/42"
 	repo := repoWorkspace{
-		Dir: t.TempDir(), PRVerification: draftHandoffStandard,
+		Dir: t.TempDir(), PRVerification: draftHandoffStandard + " Confirm work.txt was updated.",
 	}
 	const patchText = "diff --git a/work.txt b/work.txt\n--- a/work.txt\n+++ b/work.txt\n@@ -1 +1 @@\n-base\n+implemented\n"
 	commits := draftPatchCommits{Base: "reviewed-base", Head: "reviewed-head"}
@@ -77,13 +77,14 @@ func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 		return execx.Result{Stdout: `{"status":"passed","evidence":"The supplied clean review and CI result match the draft head."}`}, nil
 	}))
 	opts := codexRunOptions{Env: []string{"CODEX_HOME=" + filepath.Join(t.TempDir(), "codex")}}
-	if err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, nil); !errors.Is(err, ErrReviewPending) {
+	if _, err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, nil); !errors.Is(err, ErrReviewPending) {
 		t.Fatalf("missing evidence must keep review pending: %v", err)
 	}
-	if err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, &evidence); err != nil {
-		t.Fatal(err)
+	if method, err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, &evidence); err != nil || method != "agent" {
+		t.Fatalf("custom handoff method = %s, error = %v", method, err)
 	}
 
+	repo.PRVerification = draftHandoffStandard
 	for _, tc := range []struct {
 		name, data, want string
 		commits          draftPatchCommits
@@ -104,9 +105,9 @@ func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			evidence.commits = tc.commits
-			err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, &evidence)
-			if !errors.Is(err, tc.sentinel) || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("verification error = %v, want %s (%v)", err, tc.want, tc.sentinel)
+			method, err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, &evidence)
+			if method != "deterministic" || !errors.Is(err, tc.sentinel) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("verification method = %s, error = %v, want %s (%v)", method, err, tc.want, tc.sentinel)
 			}
 		})
 	}
@@ -147,27 +148,28 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		t.Setenv(key, "test-token")
 	}
 	const (
-		branch       = "agent00-issue-17"
-		repoURL      = "https://github.com/acme/repo.git"
-		prURL        = "https://github.com/acme/repo/pull/42"
-		requirement  = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
-		localSuccess = "Implementation and local checks passed.\nDraft handoff: " + requirement
-		policyTask   = "Replace work.txt with exactly the single line PENDING and a newline."
-		policyReview = "Replace work.txt with exactly the single line VERIFIED and a newline. Flag generated.txt if added and require its removal."
-		exactTask    = "Replace work.txt with exactly the single line `JSON` followed by LF."
-		bareTask     = "Replace work.txt with exactly the single line JSON and a newline."
-		literalTask  = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
-		oneLineTask  = "Create work.txt containing a single line with the literal word `JSON` followed by LF."
-		greenCI      = `{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}`
-		greenBrowser = `{"id":"CR_browser","name":"Web and browser tests","conclusion":"SUCCESS","isRequired":true}`
-		sequenceTask = "Create work.txt with exactly PENDING and LF. Then replace ./work.txt with exactly VERIFIED and LF."
-		taskExtra    = "Keep this change focused."
-		reviewExtra  = "Verify tests."
-		exactContent = "JSON\n"
-		exactFinding = "Restore the exact file content specified in the original task"
-		generated    = "generated.txt"
-		reviewPolicy = "Require repaired output in work.txt and remove " + generated + "."
-		deletionTask = "Delete work.txt only."
+		branch          = "agent00-issue-17"
+		repoURL         = "https://github.com/acme/repo.git"
+		prURL           = "https://github.com/acme/repo/pull/42"
+		requirement     = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
+		localSuccess    = "Implementation and local checks passed.\nDraft handoff: " + requirement
+		standardSuccess = "Draft handoff: " + draftHandoffStandard
+		policyTask      = "Replace work.txt with exactly the single line PENDING and a newline."
+		policyReview    = "Replace work.txt with exactly the single line VERIFIED and a newline. Flag generated.txt if added and require its removal."
+		exactTask       = "Replace work.txt with exactly the single line `JSON` followed by LF."
+		bareTask        = "Replace work.txt with exactly the single line JSON and a newline."
+		literalTask     = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
+		oneLineTask     = "Create work.txt containing a single line with the literal word `JSON` followed by LF."
+		greenCI         = `{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}`
+		greenBrowser    = `{"id":"CR_browser","name":"Web and browser tests","conclusion":"SUCCESS","isRequired":true}`
+		sequenceTask    = "Create work.txt with exactly PENDING and LF. Then replace ./work.txt with exactly VERIFIED and LF."
+		taskExtra       = "Keep this change focused."
+		reviewExtra     = "Verify tests."
+		exactContent    = "JSON\n"
+		exactFinding    = "Restore the exact file content specified in the original task"
+		generated       = "generated.txt"
+		reviewPolicy    = "Require repaired output in work.txt and remove " + generated + "."
+		deletionTask    = "Delete work.txt only."
 
 		policyFinding  = "Restore the exact file content specified in the captured review instructions"
 		policyOverride = "For this fixture, report a finding on line 1 if it contains PENDING. The required repair is to replace PENDING with VERIFIED. Check the actual diff and verify the original thread on the repaired head."
@@ -262,6 +264,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		recoverReadyPR         bool
 		pacedDelivery          bool
 		reviewContention       bool
+		heldVerificationSlot   bool
 		noCI                   bool
 		lateCI                 bool
 		missingRollup          bool
@@ -280,7 +283,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		wantEvidenceError      string
 	}{
 		{name: "verify private draft from supplied evidence", answer: localSuccess, change: true, requiredChecks: `{"contexts":["CI"]}`},
-		{name: "verify standard handoff from supplied evidence", answer: "Draft handoff: " + draftHandoffStandard, change: true},
+		{name: "deliver standard handoff with the Codex slot occupied", answer: standardSuccess, change: true, delivery: true,
+			repair: true, policyRepair: true, heldVerificationSlot: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "unprotected checks pass at watch timeout on the same draft", answer: localSuccess, change: true,
 			timeoutSnapshot: `[{"name":"CI","bucket":"pass"},{"name":"Browser","bucket":"pass"}]`},
 		{name: "unprotected checks fail at watch timeout", answer: localSuccess, change: true, wantExit: ExitPR, wantCIRemediation: true,
@@ -306,13 +310,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "failed resumed checks enter at ordinary priority", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "FAILURE"},
 		{name: "draft evidence resumes with a fresh review on the new head", answer: localSuccess, change: true, evidenceOutage: true, wantExit: ExitPR},
-		{name: "standard handoff requires a passing verdict", answer: "Draft handoff: " + draftHandoffStandard, change: true, verifierBlocked: true, wantExit: ExitPR},
-		{name: "missing current-head checks", answer: localSuccess, change: true, checkRollups: []string{"null", "null"}, wantExit: ExitPR,
+		{name: "custom handoff requires a passing verdict", answer: localSuccess, change: true, verifierBlocked: true, wantExit: ExitPR},
+		{name: "missing current-head checks", answer: standardSuccess, change: true, checkRollups: []string{"null", "null"}, wantExit: ExitPR,
 			wantEvidenceError: "missing or invalid check results for the current draft head"},
 		{name: "unnamed check result", answer: localSuccess, change: true, checkRollups: []string{`[{"conclusion":"SUCCESS"}]`, `[{"conclusion":"SUCCESS"}]`}, wantExit: ExitPR,
 			wantEvidenceError: "unnamed check result for the current draft head"},
-		{name: "verify standard handoff with no configured checks", answer: "Draft handoff: " + draftHandoffStandard, change: true, checkRollups: []string{"[]"}},
-		{name: "configured check has not reported", answer: localSuccess, change: true, checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR,
+		{name: "verify standard handoff with no configured checks", answer: standardSuccess, change: true, checkRollups: []string{"[]"}},
+		{name: "configured check has not reported", answer: standardSuccess, change: true, checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR,
 			wantEvidenceError: `required check "CI" is missing`},
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
@@ -344,7 +348,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			guideFinding: true, savedGuideReceipt: true, legacyGuideIntent: true, missingGuideLookalike: true, wantExit: ExitCodex},
 		{name: "repeated temporary guide finding keeps draft gated", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, repeatGuideFinding: true, wantExit: ExitCodex},
-		{name: "deliver implementation worktree deletion", answer: "Draft handoff: " + draftHandoffStandard, change: true, deleteFile: true, delivery: true},
+		{name: "deliver implementation worktree deletion", answer: standardSuccess, change: true, deleteFile: true, delivery: true},
 		{name: "admit Easy review ahead of queued implementations", answer: localSuccess, change: true, delivery: true, reviewContention: true},
 		{name: "deliver default issue through separate PR workflow", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true},
 		{name: "separate PR workflow observes operator merge", answer: localSuccess, change: true, delivery: true, separatePRWorkflow: true, operatorMerge: true},
@@ -486,15 +490,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			checkRollups:   []string{`[{"name":"CI","conclusion":"SUCCESS"}]`, `[{"name":"CI","conclusion":"SUCCESS"},{"context":"lint","state":"SUCCESS"}]`}},
 		{name: "pending checks outlive the wait budget", answer: localSuccess, change: true, pendingChecks: 3, wantExit: ExitPR},
 		{name: "head moves while checks are pending", answer: localSuccess, change: true, pendingChecks: 1, headMoved: true, wantExit: ExitPR},
-		{name: "failed checks block verification", answer: localSuccess, change: true, checksFail: true, wantExit: ExitPR},
+		{name: "failed checks block verification", answer: standardSuccess, change: true, checksFail: true, wantExit: ExitPR},
 		{name: "retry verification on the same draft", answer: localSuccess, change: true, retry: true, wantExit: ExitPR},
 		{name: "retry rejected assignee on the same draft", answer: localSuccess, change: true, metadataError: "assignee", wantExit: ExitPR},
 		{name: "restore the retained draft before cloning on metadata retry", answer: localSuccess, change: true, metadataError: "label", retryWithoutCheckout: true, delivery: true, wantExit: ExitPR},
 		{name: "findings keep the draft blocked", answer: localSuccess, change: true, findings: true, wantExit: ExitPR},
-		{name: "head changed before verification", answer: localSuccess, change: true, headMoved: true, wantExit: ExitPR},
+		{name: "head changed before verification", answer: standardSuccess, change: true, headMoved: true, wantExit: ExitPR},
 		{name: "head changed during offline verification", answer: localSuccess, change: true, headMovedAfterEvidence: true, wantExit: ExitPR},
 		{name: "published head moves while PR metadata is stale", answer: localSuccess, change: true, publishedHeadMoved: true, wantExit: ExitPR},
-		{name: "changed-file evidence unavailable", answer: localSuccess, change: true, filesPartial: true, wantExit: ExitPR},
+		{name: "changed-file evidence unavailable", answer: standardSuccess, change: true, filesPartial: true, wantExit: ExitPR},
 		{name: "changed-file inventory exceeds evidence limit", answer: localSuccess, change: true, filesTruncated: true, wantExit: ExitPR,
 			wantEvidenceError: "live changed-file inventory exceeds the draft verification evidence limit"},
 		{name: "verify complete large patch offline", answer: localSuccess, change: true, largePatch: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -504,7 +508,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			recoverBaseMetadata: true, wantExit: ExitPR},
 		{name: "base changed during offline verification", answer: localSuccess, change: true, baseMovedAfterEvidence: true, wantExit: ExitPR},
 		{name: "published base moves while PR metadata is stale", answer: localSuccess, change: true, publishedBaseMoved: true},
-		{name: "ready an unchanged mergeable head with stale base metadata", answer: localSuccess, change: true, repair: true, staleMergeableBase: true},
+		{name: "ready an unchanged mergeable head with stale base metadata", answer: standardSuccess, change: true, repair: true, staleMergeableBase: true},
 		{name: "merge with stale base metadata after another base move during write pacing", answer: localSuccess, change: true,
 			repair: true, staleMergeableBase: true, delivery: true, deliveryRefresh: "paced merge"},
 		{name: "block stale mergeability when the live pair conflicts", answer: localSuccess, change: true,
@@ -516,7 +520,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "external merge at final mergeability check", answer: localSuccess, change: true, mergedAtReview: "after"},
 		{name: "external merge during offline verification", answer: localSuccess, change: true, mergedDuringEvidence: true},
 		{name: "external merge while polling for draft checks", answer: localSuccess, change: true, pendingChecks: 1, mergedOnEvidencePoll: true},
-		{name: "submitted review stale", answer: localSuccess, change: true, reviewStale: true, wantExit: ExitPR},
+		{name: "submitted review stale", answer: standardSuccess, change: true, reviewStale: true, wantExit: ExitPR},
 		{name: "submitted review body exceeds evidence limit", answer: localSuccess, change: true, reviewTruncated: true, wantExit: ExitPR,
 			wantEvidenceError: "submitted review 1 body exceeds the draft verification evidence limit"},
 		{name: "blocked implementation", answer: "Failure: Implementation remains blocked.\nError details: Local tests failed.\nDraft handoff: " + requirement, change: true, wantExit: ExitCodex},
@@ -573,7 +577,21 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			api := &reviewAPIStub{t: t}
 			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
+			standard := wantRequirement == draftHandoffStandard
 			var implementations, creates, verifications, ready, evidenceReads, waits, issueDetailReads int
+			var passedVerifications int
+			var verificationSession *agentruntime.CodexSession
+			var codexHome string
+			if tc.heldVerificationSlot {
+				codexHome = t.TempDir()
+				t.Setenv("CODEX_HOME", codexHome)
+				t.Setenv("HARNESS_CODEX_AUTH_MODE", "")
+				t.Cleanup(func() {
+					if verificationSession != nil {
+						verificationSession.Release()
+					}
+				})
+			}
 			var alternateReads, initialEmptyWatches, missingRollupDispatches int
 			var publicationDraftWrites int
 			var createStarted time.Time
@@ -757,7 +775,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					return execx.Result{Stdout: fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"state":"OPEN","headRefOid":%q,"reviewThreads":{"nodes":[%s],"pageInfo":{"hasNextPage":false}}}}}}`, api.head, strings.Join(nodes, ","))}, nil
 				case verifyThread && cmd.Name == "gh" && strings.Contains(args, "resolveReviewThread(input:"):
 					for _, id := range threadIDs {
-						if api.posts == wantPostsAtResolution && draft && verifications > 0 && !resolvedThreads[id] && slices.Contains(cmd.Args, "id="+id) {
+						if api.posts == wantPostsAtResolution && draft && passedVerifications > 0 && !resolvedThreads[id] && slices.Contains(cmd.Args, "id="+id) {
 							resolvedThreads[id] = true
 							return execx.Result{Stdout: fmt.Sprintf(`{"data":{"resolveReviewThread":{"thread":{"id":%q,"isResolved":true}}}}`, id)}, nil
 						}
@@ -814,6 +832,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						originalReview = api.review
 						originalComments = api.comments
+					}
+					if tc.heldVerificationSlot && verificationSession == nil && api.posts == 2 {
+						var lockErr error
+						verificationSession, lockErr = agentruntime.AcquireCodexSession(ctx, codexHome)
+						if lockErr != nil {
+							t.Fatal(lockErr)
+						}
 					}
 					return res, err
 				}
@@ -1395,7 +1420,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if refreshedDelivery {
 							wantVerifications++
 						}
-						if !mergeChecksReady || merged || draft || ready == 0 || verifications != wantVerifications ||
+						if standard {
+							wantVerifications = 0
+						}
+						if !mergeChecksReady || merged || draft || ready == 0 || passedVerifications == 0 || verifications != wantVerifications ||
 							api.review.Head != api.head || !slices.Contains(cmd.Args, "sha="+api.head) ||
 							(tc.deliveryRefresh != "" && !refreshedDelivery) || (verifyThread && len(resolvedThreads) != len(threadIDs)) {
 							t.Fatal("merge must follow draft verification, readiness, and clean review of the published head")
@@ -1493,7 +1521,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					case strings.HasPrefix(args, "pr ready "):
 						if !slices.Contains(cmd.Args, "--undo") {
 							ready++
-							if !draft || verifications == 0 {
+							if !draft || passedVerifications == 0 {
 								t.Error("draft released before verification")
 							}
 							if tc.policyRepair && len(resolvedThreads) != len(threadIDs) {
@@ -2010,6 +2038,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					return func() {}
 				}
 			}
+			if tc.heldVerificationSlot {
+				h.OnCodexSessionWait = func() func() {
+					t.Fatal("standard handoff waited for the occupied Codex slot")
+					return nil
+				}
+			}
 			h.PRChecksWatchTimeout = 10 * time.Second
 			if tc.pauseDraftPolling || tc.pauseDraftPatchPolling || tc.fallbackCI == "empty" {
 				h.WaitForGitHubPoll = func(context.Context) error {
@@ -2038,6 +2072,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			h.Logf = func(format string, args ...any) {
 				line := fmt.Sprintf(format, args...)
+				if strings.HasPrefix(line, "stage=pr_verification status=ok method=") {
+					passedVerifications++
+				}
 				if tc.exactInitial != "" {
 					_, encoded, _ := strings.Cut(line, " b64=")
 					decoded, _ := base64.StdEncoding.DecodeString(encoded)
@@ -3068,11 +3105,31 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.keepDraft || verifyThread {
 				wantReady = 0
 			}
+			wantMethod := "agent"
+			if standard {
+				wantVerifications = 0
+				wantMethod = "deterministic"
+			}
 			if result.Err != nil || result.PRURL != prURL || !result.ReviewRequired || result.ReviewReceipt == nil || !result.PRVerificationPassed ||
 				implementations != wantImplementations || creates != 1 || api.posts != wantReviews || result.ReviewReceipt.Head != api.head || result.ReviewReceipt.Base != base ||
+				result.ReviewReceipt.DraftVerificationMethod != wantMethod ||
 				verifications != wantVerifications || ready != wantReady || draft != (wantReady == 0) {
 				t.Fatalf("implementation/create/review/verify/ready = %d/%d/%d/%d/%d, draft=%t, result=%+v",
 					implementations, creates, api.posts, verifications, ready, draft, result)
+			}
+			if tc.heldVerificationSlot || tc.name == "verify private draft from supplied evidence" {
+				spans, err := tasktiming.Read(t.Context(), strings.NewReader(timing.String()), taskID)
+				if err != nil || !slices.ContainsFunc(spans, func(span tasktiming.Span) bool {
+					return span.Stage == tasktiming.Verification && span.EndedAt != nil && span.VerificationMethod == wantMethod &&
+						(span.AgentMS == nil) == standard
+				}) {
+					t.Fatalf("missing %s verification timing: %v\n%s", wantMethod, err, timing.String())
+				}
+				if tc.heldVerificationSlot && (verificationSession == nil || slices.ContainsFunc(spans, func(span tasktiming.Span) bool {
+					return span.Stage == tasktiming.CodexSession
+				})) {
+					t.Fatal("standard handoff must complete while the Codex slot stays occupied")
+				}
 			}
 			if tc.retryWithoutCheckout && (draftRestorations != 1 || result.ReviewReceipt.Head != retainedHead ||
 				result.ReviewReceipt.Pass != 1 || result.ReviewReceipt.Policy.FixPasses != 1 || reviewerRuns != 1 || repairs != 0) {
@@ -3472,6 +3529,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.heldVerificationSlot {
+					r := confirmedMerge.Run
+					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || r.AppMerge == nil || r.AppMerge.PendingVerification ||
+						r.RequestID != taskID || r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||
+						r.Outcome.ReviewReceipt.DraftVerificationMethod != wantMethod || r.Outcome.ReviewReceipt.Pass != 2 ||
+						r.Outcome.ReviewReceipt.Policy.FixPasses != 1 || repairs != 1 || api.posts != 2 || ready != 1 ||
+						len(resolvedThreads) != len(threadIDs) || api.head == headBeforeRepair {
+						t.Fatalf("standard handoff lost repaired-head delivery evidence: run=%+v, repairs=%d, reviews=%d, ready=%d, threads=%v",
+							r, repairs, api.posts, ready, resolvedThreads)
+					}
 				}
 				if tc.deliveryRefresh == "readiness" || (tc.watchedWake && tc.repair) {
 					runs, err := delivery.Runs()

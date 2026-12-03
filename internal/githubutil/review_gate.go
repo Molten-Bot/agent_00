@@ -50,6 +50,8 @@ type ReviewReceipt struct {
 
 	// DraftCheckNames records CI contexts verified on Head before readiness.
 	DraftCheckNames []string `json:"draftCheckNames,omitempty"`
+	// DraftVerificationMethod records how the handoff was verified on this base and head.
+	DraftVerificationMethod string `json:"draftVerificationMethod,omitempty"`
 
 	// VerifiedThreads maps each approved thread ID to its original finding fingerprint.
 	VerifiedThreads map[string]string `json:"verifiedThreads,omitempty"`
