@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -172,7 +172,7 @@ func TestDashboardStreamSharesUpdatesAndRestoresCompleteSnapshots(t *testing.T) 
 
 func openDashboardStream(ctx context.Context, t *testing.T, ts *httptest.Server) func() (Snapshot, string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/stream", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/stream?catalog=initial", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestDashboardStreamJoiningReadersReuseJournalProjection(t *testing.T) {
 	b := NewBroker()
 	b.IngestLog("task status=start request_id=active repo=git@github.com:example/work.git")
 	s := NewServer("", b)
-	s.stream = &snapshotStream{}
+	s.stream = &streamFrames{}
 	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
 	s.Workflows = &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "runtime.json")}
 	var scans atomic.Int64
@@ -230,7 +230,7 @@ func TestDashboardStreamJoiningReadersReuseJournalProjection(t *testing.T) {
 	// Hold off the periodic refresh so only the new connections can cause
 	// a reload, even if the producer's next tick takes longer than expected.
 	s.stream.mu.Lock()
-	s.stream.session.refreshAt = time.Now().Add(time.Minute)
+	s.stream.projectedAt = time.Now().Add(time.Minute)
 	s.stream.mu.Unlock()
 
 	for _, marker := range []string{"before-update", "after-update"} {
@@ -270,7 +270,7 @@ func TestDashboardStreamOmitsCatalogOnSpacedWorkerLogs(t *testing.T) {
 		t.Fatalf("expected catalog with an active task, got %v", snapshot.Repositories)
 	}
 	for i, marker := range []string{"first-spaced-log", "second-spaced-log"} {
-		time.Sleep(streamDashboardInterval + streamSnapshotInterval)
+		time.Sleep(time.Second + streamSnapshotInterval)
 		elapsed.Store(int64(time.Duration(i+1) * time.Minute))
 		b.IngestLog("task request_id=active cmd phase=codex stream=stdout text=" + marker)
 		_, frame := read()
@@ -285,25 +285,7 @@ func TestDashboardStreamOmitsCatalogOnSpacedWorkerLogs(t *testing.T) {
 	}
 
 	b.SetGitHubRepositories([]GitHubRepo{{Name: "another", FullName: "example/another"}})
-	for {
-		snapshot, frame := read()
-		if strings.Contains(frame, `"repositories":`) {
-			if len(snapshot.Repositories) != 2 || snapshot.Repositories[0].FullName != "example/another" {
-				t.Fatalf("catalog change missing from frame: %s", frame)
-			}
-			break
-		}
-	}
 	b.IngestLog("task status=completed request_id=active")
-	for {
-		snapshot, frame := read()
-		if snapshot.Tasks[0].Status == "completed" {
-			if strings.Contains(frame, `"stats":`) {
-				t.Fatalf("expected compact completion before the trailing refresh: %s", frame)
-			}
-			break
-		}
-	}
 	reconnected, frame = openDashboardStream(ctx, t, ts)()
 	if len(reconnected.Repositories) != 2 || len(reconnected.Tasks) != 1 ||
 		reconnected.Tasks[0].Status != "completed" || reconnected.Stats.CompletedTasks != 1 {
@@ -355,48 +337,13 @@ func TestDashboardStreamReconnectReadsNewWorkflowReceipt(t *testing.T) {
 	}
 }
 
-func TestDashboardStreamKeepsCatalogWithFractionalCompletedDurations(t *testing.T) {
-	t.Parallel()
-
-	b := NewBroker()
-	started := time.Now()
-	attempts := make(map[string]taskAttemptState)
-	for i := range 8 {
-		id := fmt.Sprintf("completed-%d", i)
-		attempts[id] = taskAttemptState{
-			RequestID: id, Status: "completed", Repos: []string{"https://github.com/example/work"},
-			StartedAt: started, UpdatedAt: started.Add(time.Duration(i+1) * 100 * time.Millisecond),
-		}
-	}
-	encode := func(dashboard *streamDashboardPayload) *streamFrame {
-		t.Helper()
-		b.updateRepositoryStatsLocked(started, attempts)
-		frame, err := encodeStreamFrame(Snapshot{Repositories: b.repositoriesSnapshotLocked()}, dashboard, true, json.Marshal)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return frame
-	}
-	initial := encode(nil).dashboard
-	for range 64 {
-		if frame := encode(initial); frame.dashboard.catalog != initial.catalog {
-			t.Fatal("unchanged completed attempts invalidated the catalog")
-		}
-	}
-}
-
 // Compare the shared producer with the previous per-reader full projection
 // and encoding path using the same broker, on-disk journals, and SSE readers.
-// One local run (before → after, 200 claim writes per sample):
-//   - One reader: 1,044,722 → 281,292 SSE bytes, 1.823 → 1.787 ms mean claim update.
-//   - Two readers: [1,044,742, 1,044,752] → [281,365, 281,365] SSE bytes by
-//     client, 2.102 → 1.854 ms mean claim update.
-//
 // Reproduce with go test -count=1 -v ./internal/web -run '^TestDashboardStreamOfflineComparison$'.
 func TestDashboardStreamOfflineComparison(t *testing.T) {
 	const repoCount, claimCount, logCount = 408, 80, 4
 	const requestID = "active-worker"
-	type encodes struct{ full, updates, dashboard, catalog int64 }
+	type encodes struct{ full, updates int64 }
 	type result struct {
 		bytes          []int
 		scans          int64
@@ -418,7 +365,7 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		b.IngestLog("task status=start request_id=" + requestID + " repo=git@github.com:example/fixture-000.git")
 
 		s := NewServer("", b)
-		s.stream = &snapshotStream{}
+		s.stream = &streamFrames{}
 		s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
 		s.Workflows = &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "runtime.json")}
 		if err := os.WriteFile(s.Workflows.StatePath, []byte(`{"version":2,"observations":{},"baselines":{},"runs":[]}`), 0o600); err != nil {
@@ -437,26 +384,20 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 			}
 		}
 
-		var scans, full, updates, dashboard, catalog atomic.Int64
+		var scans, full, updates atomic.Int64
 		encodeCounts := func() encodes {
-			return encodes{full.Load(), updates.Load(), dashboard.Load(), catalog.Load()}
+			return encodes{full.Load(), updates.Load()}
 		}
 		load := func() issueTaskProjector {
 			scans.Add(1) // Each projection scans both journals.
 			return s.issueTaskProjector(nil)
 		}
 		marshal := func(value any) ([]byte, error) {
-			switch value.(type) {
-			case Snapshot:
-				full.Add(1)
-			case streamUpdate:
+			snapshot := value.(Snapshot)
+			if snapshot.Repositories == nil {
 				updates.Add(1)
-			case streamDashboard:
-				dashboard.Add(1)
-			case streamRepositories:
-				catalog.Add(1)
-			default:
-				return nil, errors.New("unexpected stream payload type")
+			} else {
+				full.Add(1)
 			}
 			return json.Marshal(value)
 		}
@@ -506,7 +447,7 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		initialScans, initialEncodes := scans.Load(), encodeCounts()
 		wantInitial := encodes{full: int64(readers)}
 		if shared {
-			wantInitial = encodes{updates: 1, dashboard: 1, catalog: 1}
+			wantInitial = encodes{full: 1}
 		}
 		if initialEncodes != wantInitial {
 			t.Fatalf("initial encodes = %+v, want %+v", initialEncodes, wantInitial)
@@ -520,9 +461,8 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		writes := make(chan claimWrites, 1)
 		writeCtx, stopWrites := context.WithCancel(ctx)
 		defer stopWrites()
-		// Use the same sampling window in both runs, with time for the shared
-		// producer's trailing scan while claim updates are still in progress.
-		writeWindow := time.NewTimer(2 * streamDashboardInterval)
+		// Sample the claim writer over the same wall-clock window in both runs.
+		writeWindow := time.NewTimer(2 * time.Second)
 		defer writeWindow.Stop()
 		go func() {
 			ticker := time.NewTicker(10 * time.Millisecond)
@@ -546,7 +486,6 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		}()
 
 		measured := result{bytes: make([]int, readers)}
-		refreshed := make([]bool, readers)
 		ticker := time.NewTicker(150 * time.Millisecond)
 		defer ticker.Stop()
 		for i := range logCount {
@@ -557,19 +496,10 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 				for {
 					_, frame := read()
 					measured.bytes[j] += len(frame)
-					refreshed[j] = refreshed[j] || strings.Contains(frame, `"stats":`)
 					if strings.Contains(frame, marker) {
 						break
 					}
 				}
-			}
-		}
-		// Include the shared producer's trailing refresh in all measurements.
-		for i, read := range streams {
-			for !refreshed[i] {
-				_, frame := read()
-				measured.bytes[i] += len(frame)
-				refreshed[i] = strings.Contains(frame, `"stats":`)
 			}
 		}
 		select {
@@ -588,7 +518,6 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		finalEncodes := encodeCounts()
 		measured.encodes = encodes{
 			full: finalEncodes.full - initialEncodes.full, updates: finalEncodes.updates - initialEncodes.updates,
-			dashboard: finalEncodes.dashboard - initialEncodes.dashboard, catalog: finalEncodes.catalog - initialEncodes.catalog,
 		}
 		return measured
 	}
@@ -605,13 +534,58 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 					t.Errorf("reader %d: expected fewer SSE bytes, got %d vs %d", i, size, before.bytes[i])
 				}
 			}
-			if before.scans != int64(readers*logCount) || after.scans != 1 {
-				t.Errorf("expected one full scan per old reader per update and one shared refresh, got %d -> %d", before.scans, after.scans)
+			if before.scans != int64(readers*logCount) || after.scans != logCount {
+				t.Errorf("expected one full scan per old reader per update and one shared scan per journal update, got %d -> %d", before.scans, after.scans)
 			}
 			if before.encodes != (encodes{full: int64(readers * logCount)}) ||
-				after.encodes != (encodes{updates: logCount + 1, dashboard: 1}) {
-				t.Errorf("expected shared update encodes and one dashboard encode with no catalog encode, got %+v -> %+v", before.encodes, after.encodes)
+				after.encodes != (encodes{updates: logCount}) {
+				t.Errorf("expected shared update encodes without repeated catalog encoding, got %+v -> %+v", before.encodes, after.encodes)
 			}
 		})
+	}
+}
+
+func TestFullStreamUpdatesRepositoryTimingWhenCompletedClaimMerges(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	const id = "00000000000000000000000000000001"
+	const repo = "https://github.com/example/work"
+	s := NewServer("", NewBroker())
+	s.Broker.now = func() time.Time { return now }
+	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
+	claim := localruntime.IssueClaimRecord{
+		Version: 2, ID: id, RequestID: "finished", State: "fulfilled", Outcome: "completed",
+		StartedAt: now.Add(-2 * time.Minute), StoppedAt: now.Add(-time.Minute),
+		Run: config.Config{RepoURL: repo, GitHubIssue: &config.GitHubIssueConfig{
+			Repository: "example/work", Number: 1, Claim: &config.GitHubIssueClaim{ID: id},
+		}},
+	}
+	if err := s.IssueClaims.Save(claim); err != nil {
+		t.Fatal(err)
+	}
+	s.Broker.IngestLog("task status=start request_id=active repo=" + repo)
+	server := httptest.NewServer(s.Handler())
+	t.Cleanup(server.Close)
+	read := openStreamReader(t, server.URL+"/api/stream")
+	before, _ := readStreamFrame(t, read)
+	if len(before.Repositories) != 1 {
+		t.Fatalf("baseline catalog: %+v", before.Repositories)
+	}
+	baseline := before.Repositories[0].Stats
+	if baseline.ActiveTasks != 1 || baseline.CompletedTasks != 1 || baseline.TotalDurationSeconds != 60 {
+		t.Fatalf("baseline stats: %+v", baseline)
+	}
+	claim.State, claim.PRMergedAt = localruntime.IssueStateMerged, now
+	if err := s.IssueClaims.Save(claim); err != nil {
+		t.Fatal(err)
+	}
+	s.Broker.notifyIssueTaskUpdate()
+	after, _ := readStreamFrame(t, read)
+	if len(after.Repositories) != 1 {
+		t.Fatalf("updated catalog: %+v", after.Repositories)
+	}
+	stats := after.Repositories[0].Stats
+	if stats.ActiveTasks != 1 || stats.CompletedTasks != 1 || stats.TotalDurationSeconds != 120 || stats.TotalSavedSeconds != 120 {
+		t.Fatalf("merged stats: %+v", stats)
 	}
 }

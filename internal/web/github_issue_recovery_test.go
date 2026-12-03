@@ -1464,9 +1464,20 @@ func TestWatchedIssueRecoveryHonorsGitHubRetryDeadline(t *testing.T) {
 		probeCount := 0
 		runner := watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch, func() string {
 			return record.WatchedChecks.Head
-		}, func() string {
-			return strings.Replace(watchedIssueGreen, `"conclusion":"SUCCESS"`, `"state":"PENDING"`, 1)
-		}, func() string { return `["Browser","CI"]` })
+		}, func() string { return watchedIssueGreen }, func() string { return `["Browser","CI"]` })
+		var continued localruntime.IssueClaimRecord
+		s.SubmitLocalPrompt = func(_ context.Context, body []byte) (string, error) {
+			var run config.Config
+			if err := json.Unmarshal(body, &run); err != nil {
+				return "", err
+			}
+			if !reflect.DeepEqual(run, record.Run) {
+				t.Error("quota recovery changed the claim or captured run")
+			}
+			var err error
+			continued, err = s.IssueClaims.Load(run.GitHubIssue.Claim.ID)
+			return continued.RequestID, err
+		}
 		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 			if len(cmd.Args) > 1 && cmd.Args[0] == "pr" && cmd.Args[1] == "view" {
 				probeCount++
@@ -1494,6 +1505,10 @@ func TestWatchedIssueRecoveryHonorsGitHubRetryDeadline(t *testing.T) {
 		if len(probes) != 1 || !waiting.NextAttemptAt.Equal(reset) || waiting.Failures != record.Failures {
 			t.Fatalf("GitHub retry deadline = %v, want %v. Probes: %d, failures: %d", waiting.NextAttemptAt, reset, len(probes), waiting.Failures)
 		}
+		if failure := waiting.LastRecoveryFailure; failure == nil || failure.Disposition != "waiting_for_quota" ||
+			!failure.At.Equal(record.NextAttemptAt) || !failure.RetryAt.Equal(reset) || !strings.Contains(failure.Error, "GitHub API rate limited") {
+			t.Fatalf("quota recovery evidence = %+v", failure)
+		}
 		s.WakeIssueRecovery()
 		time.Sleep(time.Until(reset) - time.Second)
 		synctest.Wait()
@@ -1504,14 +1519,65 @@ func TestWatchedIssueRecoveryHonorsGitHubRetryDeadline(t *testing.T) {
 		synctest.Wait()
 		cancel()
 		<-done
-		if len(probes) != 2 || len(f.submissions) != 1 {
-			t.Fatalf("GitHub retry probes = %d, want two with no new submission", len(probes))
+		if len(probes) != 2 || continued.ID != record.ID || continued.RequestID != record.RequestID ||
+			continued.PRURL != record.PRURL || continued.PRVerification != record.PRVerification ||
+			continued.AgentAttempts != record.AgentAttempts || !reflect.DeepEqual(continued.WatchedChecks, record.WatchedChecks) {
+			t.Fatalf("post-reset observation did not continue the same task: probes=%d, claim=%+v", len(probes), continued)
 		}
 		<-probes
 		if got := <-probes; !got.Equal(reset) {
 			t.Fatalf("second probe at %v, want %v", got, reset)
 		}
 	})
+}
+
+func TestIssueCheckRecoveryFailureSurvivesOperatorStop(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	s.GitHubIssueRunner = watchedIssueRunner(f, record.Run.GitHubIssue.Claim.Branch, func() string {
+		return record.WatchedChecks.Head
+	}, func() string { return watchedIssueGreen }, func() string { return `["Browser","CI"]` })
+	submitErr := errors.New("could not queue check continuation")
+	s.SubmitLocalPrompt = func(context.Context, []byte) (string, error) { return "", submitErr }
+	expireIssueRetry(t, s, record.ID)
+	before := time.Now()
+	if err := s.ReconcileIssueWork(t.Context()); !errors.Is(err, submitErr) {
+		t.Fatalf("reconcile error = %v, want %v", err, submitErr)
+	}
+	waiting := latestRecoveryRecord(t, s)
+	failure := waiting.LastRecoveryFailure
+	if waiting.Failures != record.Failures+1 || failure == nil || failure.Error != submitErr.Error() ||
+		failure.At.Before(before) || failure.At.After(time.Now()) || failure.Disposition != "retry_scheduled" ||
+		!failure.RetryAt.Equal(waiting.NextAttemptAt) || !failure.RetryAt.After(failure.At) {
+		t.Fatalf("missing check recovery failure or retry: %+v, failure=%+v", waiting, failure)
+	}
+	if err := s.persistRetainedIssueStop(waiting); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.IssueClaims.Root, "instance"), []byte(`"`+strings.Repeat("f", 32)+`"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	s.handleIssueAutomationStatus(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+	var body struct {
+		Claims []struct {
+			Error               string
+			NextAttemptAt       time.Time
+			LastRecoveryFailure *localruntime.IssueRecoveryFailure
+		}
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || len(body.Claims) != 1 || body.Claims[0].Error != "task was stopped by operator" ||
+		!body.Claims[0].NextAttemptAt.IsZero() || !reflect.DeepEqual(body.Claims[0].LastRecoveryFailure, failure) ||
+		len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("stop changed recovery evidence: %s", response.Body.String())
+	}
 }
 
 func TestWatchedIssueRecoveryBlocksOnRepeatedCheckAuthenticationFailure(t *testing.T) {
@@ -1551,7 +1617,9 @@ func TestWatchedIssueRecoveryBlocksOnRepeatedCheckAuthenticationFailure(t *testi
 			t.Fatal(err)
 		}
 		blocked := latestRecoveryRecord(t, s)
+		failure := blocked.LastRecoveryFailure
 		if blocked.State != "blocked" || !blocked.NextAttemptAt.IsZero() || !strings.Contains(blocked.Error, "Verify GitHub credentials and use Recover / retry") ||
+			failure == nil || failure.Disposition != "blocked" || !failure.RetryAt.IsZero() || !strings.Contains(failure.Error, "HTTP 401") ||
 			blocked.Failures != waiting.Failures || blocked.AgentAttempts != record.AgentAttempts || blocked.RequestID != record.RequestID ||
 			probes != 4 || len(f.submissions) != 1 || f.deletes != 0 {
 			t.Fatalf("auth failure did not hold the retained claim: %+v, probes=%d submissions=%d deletes=%d", blocked, probes, len(f.submissions), f.deletes)
@@ -1607,6 +1675,317 @@ func TestWatchedIssueRecoveryFencesChangedOwnership(t *testing.T) {
 		if strings.HasPrefix(call, "pr view") {
 			t.Fatal("observed checks despite changed ownership")
 		}
+	}
+}
+
+func TestWatchedIssueRecoveryRecordsLocalOwnershipBlockAfterQuotaWait(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	owner := strings.Repeat("f", 32)
+	if err := os.WriteFile(filepath.Join(s.IssueClaims.Root, "instance"), []byte(`"`+owner+`"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+	var body struct {
+		Claims []struct {
+			Phase               string
+			NextAttemptAt       time.Time
+			LastRecoveryFailure *localruntime.IssueRecoveryFailure
+		}
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+		t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+	}
+	claim := body.Claims[0]
+	failure := claim.LastRecoveryFailure
+	if claim.Phase != "blocked" || !claim.NextAttemptAt.IsZero() || len(f.submissions) != 1 ||
+		failure == nil || failure.Error != localruntime.ErrIssueOwnershipChanged.Error() ||
+		failure.Disposition != "blocked" || !failure.RetryAt.IsZero() || failure.At.Before(before) || failure.At.After(time.Now()) {
+		t.Fatalf("automation status lost the ownership block: %s", response.Body.String())
+	}
+}
+
+func TestIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, outcome, phase, detail string
+		unreadable                   bool
+	}{
+		{name: "checks pending with malformed owner", outcome: localruntime.IssueChecksPending, phase: localruntime.IssueChecksPending, detail: "invalid persistent instance identity"},
+		{name: "checks pending with unreadable owner", outcome: localruntime.IssueChecksPending, phase: localruntime.IssueChecksPending, detail: "read ", unreadable: true},
+		{name: "review pending with malformed owner", outcome: workflow.OutcomeReviewPending, phase: "retry_wait", detail: "invalid persistent instance identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			record := savedWatchedIssue(t, s, f)
+			if tc.outcome == workflow.OutcomeReviewPending {
+				record.State, record.Outcome = "retry_wait", tc.outcome
+				record.WatchedChecks = nil
+			}
+			record.NextAttemptAt = time.Now().Add(2 * time.Hour)
+			quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+			record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.IssueClaims.Root, "instance")
+			if tc.unreadable {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			before := time.Now()
+			if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), tc.detail) {
+				t.Fatalf("reconcile owner file error = %v", err)
+			}
+			if err := s.ReconcileIssueWork(t.Context()); err != nil {
+				t.Fatalf("reconcile during owner file backoff = %v", err)
+			}
+			response := httptest.NewRecorder()
+			s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+			var body struct {
+				Claims []struct {
+					Phase               string
+					NextAttemptAt       time.Time
+					LastRecoveryFailure *localruntime.IssueRecoveryFailure
+				}
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+				t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+			}
+			claim := body.Claims[0]
+			failure := claim.LastRecoveryFailure
+			got := latestRecoveryRecord(t, s)
+			if claim.Phase != tc.phase || failure == nil ||
+				!strings.HasPrefix(failure.Error, "load issue owner: ") || !strings.Contains(failure.Error, tc.detail) ||
+				failure.Disposition != "retry_scheduled" || failure.At.Before(before) || failure.At.After(time.Now()) ||
+				!failure.RetryAt.Equal(claim.NextAttemptAt) || !claim.NextAttemptAt.Equal(quota.RetryAt) ||
+				got.Outcome != tc.outcome || got.Failures != record.Failures+1 || got.AgentAttempts != record.AgentAttempts ||
+				got.RequestID != record.RequestID || len(f.submissions) != 1 || f.deletes != 0 {
+				t.Fatalf("automation status lost the owner file failure: %s", response.Body.String())
+			}
+		})
+	}
+}
+
+func TestIssueRecoveryPreservesWorkerLivenessFailureAfterStop(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	record.ProcessUncertain = true
+	quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	waiting := latestRecoveryRecord(t, s)
+	_, livenessErr := localruntime.IssueProcessesStopped(record)
+	failure := waiting.LastRecoveryFailure
+	if waiting.State != "waiting_for_worker" || !waiting.NextAttemptAt.Equal(record.NextAttemptAt) ||
+		failure == nil || failure.Error != livenessErr.Error() || failure.Disposition != "blocked" ||
+		!failure.RetryAt.IsZero() || failure.At.Before(before) || failure.At.After(time.Now()) {
+		t.Fatalf("worker liveness failure was not recorded: %+v", waiting)
+	}
+	handler := s.Handler()
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/tasks/"+record.RequestID+"/stop", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("stop = %d %s", response.Code, response.Body.String())
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+	var body struct {
+		Claims []struct {
+			Error               string
+			LastRecoveryFailure *localruntime.IssueRecoveryFailure
+		}
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+		t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+	}
+	claim := body.Claims[0]
+	if claim.Error != "task was stopped by operator" || !reflect.DeepEqual(claim.LastRecoveryFailure, failure) ||
+		len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("stop lost worker liveness evidence: %s", response.Body.String())
+	}
+}
+
+func TestIssueRecoveryPreservesBranchHoldWhenOwnerFileIsUnreadable(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	reconcileOrAdmitTestIssue(t.Context(), s)
+	record := completeRecoveryRecord(t, s, "error", 1)
+	blockIssueBranchRecovery(&record, "Repair the reserved branch, then use Recover / retry")
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.IssueClaims.Root, "instance")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), "load issue owner: ") {
+		t.Fatalf("reconcile owner file error = %v", err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatalf("reconcile during cleanup backoff = %v", err)
+	}
+	got := latestRecoveryRecord(t, s)
+	if got.State != "blocked" || got.Incident != record.Incident || got.Error != record.Error || !got.NextAttemptAt.IsZero() ||
+		!got.UnlockPending || !strings.Contains(got.UnlockError, "load issue owner: ") || !got.NextUnlockAt.After(time.Now()) ||
+		got.UnlockFailures != record.UnlockFailures+1 || len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("owner file failure changed the branch hold or lost cleanup evidence: %+v", got)
+	}
+}
+
+func TestIssueRecoveryPreservesLegacyErrorAcrossOwnerFileFailure(t *testing.T) {
+	t.Parallel()
+	const prefix = "codex: codex reported failure: Failure: "
+	for _, tc := range []struct {
+		name, report, incident, action string
+	}{
+		{
+			name:     "branch rename",
+			report:   "workflow: " + legacyIssueBranchRenameFailure,
+			incident: localruntime.IssueIncidentBranchRecovery,
+			action:   "Recover / retry",
+		},
+		{
+			name:     "open dependency",
+			report:   prefix + "Export blocked by open issue #72. Error details: Upstream changes are pending.",
+			incident: localruntime.IssueIncidentOpenDependency,
+			action:   "explicit retry required after resolution",
+		},
+		{
+			name:     "unmerged dependency",
+			report:   prefix + "Delivery blocked by unmerged #12. Error details: Required changes are pending review.",
+			incident: localruntime.IssueIncidentUnmergedDependency,
+			action:   "explicit retry required after merge",
+		},
+		{
+			name:     "human action",
+			report:   prefix + "Human action remains pending. Error details: An operator must confirm the shipment.",
+			incident: localruntime.IssueIncidentHumanAction,
+			action:   "explicit retry required after the handoff",
+		},
+		{
+			name:     "external rollout",
+			report:   prefix + "Production rollout remains pending. Error details: Secrets Manager provisioning and production IAM approval are outstanding.",
+			incident: localruntime.IssueIncidentExternalRollout,
+			action:   "explicit retry required after provisioning",
+		},
+		{
+			name:     "external evidence",
+			report:   prefix + "Equipment audit remains blocked. Error details: This runtime had no approved inspection record or authorized access to matching equipment logs.",
+			incident: localruntime.IssueIncidentExternalEvidence,
+			action:   "explicit retry required after evidence and access are available",
+		},
+		{
+			name:     "truncated external rollout",
+			report:   prefix + "Production rollout remains pending. Error details: Scoped IAM approval is outstanding." + failurefollowup.TruncatedErrorDetails,
+			incident: localruntime.IssueIncidentExternalRollout,
+			action:   "explicit retry required after provisioning",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			reconcileOrAdmitTestIssue(t.Context(), s)
+			record := completeRecoveryRecord(t, s, "error", 1)
+			record.Error = tc.report
+			if failurefollowup.HasTruncatedErrorDetails(tc.report) {
+				s.IssueExternalPrerequisiteFromLogs = func(requestID, failure string) (string, bool) {
+					if requestID != record.RequestID || failure != tc.report {
+						t.Fatalf("log lookup used request %q and failure %q", requestID, failure)
+					}
+					return failurefollowup.ExternalRolloutPrerequisitesReason, true
+				}
+			}
+			if tc.incident == localruntime.IssueIncidentBranchRecovery {
+				f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.IssueClaims.Root, "instance")
+			if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), "load issue owner: ") {
+				t.Fatalf("reconcile owner file error = %v", err)
+			}
+			waiting := latestRecoveryRecord(t, s)
+			if waiting.RunError != record.Error || waiting.LastRecoveryFailure == nil ||
+				!strings.Contains(waiting.LastRecoveryFailure.Error, "load issue owner: ") {
+				t.Fatalf("owner file failure lost run or recovery evidence: run error=%q, recovery=%+v", waiting.RunError, waiting.LastRecoveryFailure)
+			}
+			if err := os.WriteFile(path, fmt.Appendf(nil, "%q", record.InstanceID), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReconcileIssueWork(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got := latestRecoveryRecord(t, s)
+			if got.ID != record.ID || got.State != "blocked" || got.Incident != tc.incident ||
+				got.RunError != record.Error || !got.NextAttemptAt.IsZero() || !strings.Contains(got.Error, tc.action) ||
+				got.UnlockPending || len(f.submissions) != 1 || f.deletes != 1 {
+				t.Fatalf("legacy failure did not require explicit recovery: claim=%s state=%q incident=%q error=%q run error=%q retry=%v unlock pending=%t submissions=%d deletes=%d",
+					got.ID, got.State, got.Incident, got.Error, got.RunError, got.NextAttemptAt, got.UnlockPending, len(f.submissions), f.deletes)
+			}
+		})
+	}
+}
+
+func TestWatchedIssueRecoveryRecordsSettingsLoadFailureAfterQuotaWait(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	record.NextAttemptAt = time.Now().Add(-time.Second)
+	quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	settingsErr := errors.New("could not load repository settings")
+	s.ReviewSettingsStatus = func(context.Context) (ReviewSettingsState, error) {
+		return ReviewSettingsState{}, settingsErr
+	}
+	before := time.Now()
+	for range 2 {
+		if err := s.ReconcileIssueWork(t.Context()); !errors.Is(err, settingsErr) {
+			t.Fatalf("reconcile settings error = %v", err)
+		}
+	}
+	got := latestRecoveryRecord(t, s)
+	failure := got.LastRecoveryFailure
+	if got.State != localruntime.IssueChecksPending || failure == nil || failure.Error != settingsErr.Error() ||
+		failure.Disposition != "retry_scheduled" || failure.At.Before(before) || failure.At.After(time.Now()) ||
+		!failure.RetryAt.Equal(got.NextAttemptAt) || !failure.RetryAt.After(failure.At) || got.Failures != record.Failures+1 ||
+		got.RequestID != record.RequestID || got.PRURL != record.PRURL || got.AgentAttempts != record.AgentAttempts ||
+		!reflect.DeepEqual(got.WatchedChecks, record.WatchedChecks) || len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("settings load failure did not defer the retained check claim: %+v, failure=%+v", got, failure)
 	}
 }
 
@@ -4531,6 +4910,10 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 	record := completeRecoveryRecord(t, s, localruntime.IssueChecksPending, 1)
 	record.PRURL = "https://github.com/acme/repo/pull/42"
 	record.State, record.UnlockPending = localruntime.IssueChecksPending, false
+	quota := &githubutil.RateLimitError{RetryAt: time.Now().Add(-time.Second)}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	// Older claims can have the blocker without its recovery disposition.
+	record.PRRecoveryBlocker = (issuePullRequest{URL: record.PRURL, BaseBranch: "main", Closed: true}).recoveryBlocker(record.Run.GitHubIssue).Error()
 	if err := s.IssueClaims.Save(record); err != nil {
 		t.Fatal(err)
 	}
@@ -4546,8 +4929,22 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 			now = now.Add(retainedIssuePRPollInterval)
 			f.prs = recoveryPR(tc.state, "null", record.Run.GitHubIssue.Claim.Branch, tc.base)
 			before := len(f.submissions)
+			observedAfter := time.Now()
 			if err := s.ReconcileIssueWork(t.Context()); err != nil {
 				t.Fatal(err)
+			}
+			if tc.state == "closed" {
+				now = now.Add(retainedIssuePRPollInterval)
+				path := filepath.Join(s.IssueClaims.Root, "instance")
+				if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), "load issue owner: ") {
+					t.Fatalf("reconcile owner file error = %v", err)
+				}
+				if err := os.WriteFile(path, fmt.Appendf(nil, "%q", record.InstanceID), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			claim := latestRecoveryRecord(t, s)
 			delta := len(f.submissions) - before
@@ -4558,9 +4955,27 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 				return
 			}
 			tasks := s.snapshot().Tasks
+			if !claim.NextAttemptAt.Equal(record.NextAttemptAt) || claim.Failures != record.Failures {
+				t.Fatalf("blocked PR scheduled a retry: retry at=%v failures=%d", claim.NextAttemptAt, claim.Failures)
+			}
 			if delta != 0 || !strings.Contains(claim.PRRecoveryBlocker, tc.blocker) || len(tasks) != 1 ||
 				tasks[0].IssueState != "blocked" || tasks[0].CanRerun || !strings.Contains(tasks[0].Error, tc.blocker) {
 				t.Fatalf("blocked PR resumed or rendered as active: blocker=%q, submissions=%d, tasks=%+v", claim.PRRecoveryBlocker, delta, tasks)
+			}
+			response := httptest.NewRecorder()
+			s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+			var body struct {
+				Claims []struct {
+					LastRecoveryFailure *localruntime.IssueRecoveryFailure
+				}
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+				t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+			}
+			failure := body.Claims[0].LastRecoveryFailure
+			if failure == nil || failure.Disposition != "blocked" || !failure.RetryAt.IsZero() ||
+				failure.At.Before(observedAfter) || failure.At.After(time.Now()) || !strings.Contains(failure.Error, tc.blocker) {
+				t.Fatalf("automation status lost the latest PR blocker: %+v", failure)
 			}
 		})
 	}

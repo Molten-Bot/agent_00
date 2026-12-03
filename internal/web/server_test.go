@@ -299,6 +299,9 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	if strings.Contains(markup, `<span class="dashboard-stat-label">Max Concurrent Tasks</span>`) {
 		t.Fatalf("expected dashboard max concurrency label to use concise copy")
 	}
+	if !strings.Contains(markup, `<span id="dashboard-max-concurrent-meta" class="dashboard-stat-meta">Peak nonterminal broker tasks this server run, including queued and paused tasks</span>`) {
+		t.Fatalf("expected dashboard peak task description to include queued and paused broker tasks")
+	}
 	if strings.Contains(markup, `<span class="dashboard-stat-label">Throughput</span>`) {
 		t.Fatalf("expected dashboard to omit the throughput stat")
 	}
@@ -309,7 +312,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 	for _, label := range []string{
 		"Time Saved",
 		"Velocity",
-		"Max Concurrency",
+		"Peak Broker Tasks",
 		"Total Tasks",
 		"Pull Requests",
 		"Average Runtime",
@@ -3617,7 +3620,7 @@ func TestHandlerServesStaticSiteHeaderComponent(t *testing.T) {
 		`updateSpeechConnection`,
 		`startConnectionStatus`,
 		`const response = await fetch("/api/status", { cache: "no-store" });`,
-		`connectionStatusStream = new EventSource("/api/stream");`,
+		`connectionStatusStream = new EventSource("/api/stream?catalog=initial");`,
 		`const gorillaLabel = headerState.label === "Claude Code" ? "Claude" : headerState.label;`,
 		`${gorillaLabel} is now a 600LB Gorilla!`,
 	}

@@ -38,6 +38,7 @@ var staticFiles embed.FS
 const maxLocalPromptBodyBytes = 16 << 20
 const maxAgentAuthConfigureBodyBytes = 1 << 20
 const maxSettingsConfigureBodyBytes = 1 << 20
+const streamSnapshotInterval = 120 * time.Millisecond
 const maxStreamTaskLogs = 500
 const bottomDockPlaceholder = "<!-- bottom-dock -->"
 const taskSourceHeader = "X-Agent-Task-Source"
@@ -86,6 +87,7 @@ type sitePageData struct {
 
 // Server provides an HTTP UI for local task monitoring.
 type Server struct {
+	stream                  *streamFrames
 	Workflows               *workflow.Engine
 	CommitSigning           *localruntime.SigningSettings
 	Addr                    string
@@ -136,7 +138,6 @@ type Server struct {
 	gitHubRepos                       *gitHubRepoCache
 	issueRecoveryWake                 chan struct{}
 	issueStarts                       *issueStarts
-	stream                            *snapshotStream
 	Ready                             chan<- error
 }
 
@@ -251,6 +252,7 @@ type ReviewSettingsRequest struct {
 func NewServer(addr string, broker *Broker) Server {
 	return Server{
 		Addr:              strings.TrimSpace(addr),
+		stream:            &streamFrames{},
 		Broker:            broker,
 		Logf:              func(string, ...any) {},
 		gitHubRepos:       &gitHubRepoCache{},
@@ -326,7 +328,7 @@ func (s Server) Handler() http.Handler {
 }
 
 func (s Server) handler(ctx context.Context) http.Handler {
-	s.stream = &snapshotStream{}
+	s.stream = &streamFrames{}
 	s.assetPlaybackKey = []byte(rand.Text())
 	s.issueStarts = &issueStarts{ctx: ctx, jobs: make(map[string]issueStart)}
 	mux := http.NewServeMux()
@@ -1953,6 +1955,77 @@ func (s Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		"ok":    true,
 		"tasks": tasks,
 	})
+}
+
+func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	s.serveStream(w, r, func() issueTaskProjector { return s.issueTaskProjector(nil) })
+}
+
+func (s Server) serveStream(w http.ResponseWriter, r *http.Request, load func() issueTaskProjector) {
+	if s.Broker == nil {
+		http.Error(w, "monitor broker is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming not supported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	updates, cancel := s.Broker.Subscribe()
+	defer cancel()
+	initialCatalogOnly := r.URL.Query().Get("catalog") == "initial"
+	var previous *streamFrame
+	writeFrame := func() bool {
+		frame := s.stream.next(r.Context(), s, previous == nil, load)
+		if frame == nil {
+			return false
+		}
+		if frame == previous {
+			return true
+		}
+		encode := frame.full
+		if initialCatalogOnly && previous != nil {
+			encode = frame.withoutCatalog
+		}
+		payload, err := encode()
+		if err != nil {
+			s.logf("localruntime.ui status=warn event=marshal_snapshot err=%q", err)
+			return false
+		}
+		if _, err := w.Write(payload); err != nil {
+			return false
+		}
+		flusher.Flush()
+		previous = frame
+		return true
+	}
+	if !writeFrame() {
+		return
+	}
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-updates:
+			if !writeFrame() {
+				return
+			}
+		case <-keepalive.C:
+			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
 
 func (s Server) snapshot() Snapshot {

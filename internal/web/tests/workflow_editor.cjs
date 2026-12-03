@@ -540,7 +540,11 @@ test('review cycles loop through an independently configurable review agent', as
  });
  const agent=page.locator('[data-id="reviewAgent"]');
  await agent.click();
- const prompt=page.getByLabel('Review prompt (optional)',{exact:true});
+ const selector=page.getByLabel('Review prompt',{exact:true});
+ const prompt=page.getByLabel('Review instructions (optional)',{exact:true});
+ assert.equal(await selector.inputValue(),'code-review');
+ await selector.selectOption('audit');
+ assert.equal(await prompt.inputValue(),'Audit the repository.');
  const complexity=page.getByLabel('Review complexity',{exact:true});
  await prompt.fill('Check error handling and recovery.');
  await complexity.focus();
