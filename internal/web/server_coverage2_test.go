@@ -196,7 +196,7 @@ func TestSrvcovCachedGitHubReposWithNilCache(t *testing.T) {
 	t.Parallel()
 
 	srv := Server{}
-	repos, ready := srv.cachedGitHubRepos()
+	repos, ready, _ := srv.cachedGitHubRepos()
 	if ready || repos != nil {
 		t.Fatalf("cachedGitHubRepos(nil cache) = (%#v, %v), want (nil, false)", repos, ready)
 	}
@@ -242,7 +242,7 @@ func TestSrvcovGitHubRepoCacheStoreIfCurrentSkipsStaleGeneration(t *testing.T) {
 
 	cache.storeIfCurrent(generation, []GitHubRepo{{Name: "stale"}})
 
-	if repos, ready := cache.snapshot(); ready || repos != nil {
+	if repos, ready, _ := cache.snapshot(); ready || repos != nil {
 		t.Fatalf("snapshot() = (%#v, %v), want (nil, false) after stale storeIfCurrent", repos, ready)
 	}
 }

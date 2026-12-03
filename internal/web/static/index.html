@@ -1089,6 +1089,7 @@
         configuredHarness: String(config.configuredHarness || "").trim(),
         configuredAgentLabel: String(config.configuredAgentLabel || "").trim(),
         githubReposReady: Boolean(config.githubReposReady),
+        githubReposStale: Boolean(config.githubReposStale),
         githubRepos: Array.isArray(config.githubRepos) ? config.githubRepos : [],
       };
     }
@@ -2515,14 +2516,13 @@
 
     function loadGitHubReposForChat(options = {}) {
       const force = Boolean(options.force);
-      const refresh = Boolean(options.refresh || force);
+      const refresh = Boolean(options.refresh ?? force);
       const keepExisting = Boolean(options.keepExisting) && state.githubReposReady;
       if (state.githubReposReady && !force) {
         syncChatDockLinkAvailability();
         return Promise.resolve();
       }
-      const forceNewRequest = force && refresh;
-      if (githubReposLoadPromise && !forceNewRequest) {
+      if (githubReposLoadPromise && !force) {
         return githubReposLoadPromise;
       }
       const loadSequence = githubReposLoadSequence + 1;
@@ -2952,7 +2952,6 @@
 
     let issueAutomationRepositoriesEdited = false;
     let issueAutomationRepositoriesSnapshot = null;
-    let savedDisabledRepositoryKeys = "";
     function setDefaultComplexity(value) {
       let index = defaultComplexityStops.findIndex((stop) => stop.dataset.complexity === value);
       if (index === -1) index = 1;
@@ -2965,13 +2964,10 @@
         stop.setAttribute("aria-pressed", String(stop === selected));
       }
     }
-    function applyReviewSettingsState(nextState, { refreshRepositories = false } = {}) {
+    function applyReviewSettingsState(nextState, { repositoriesChanged = false } = {}) {
       const previousAutoMerge = taskAutoMergeStepEnabled();
       const previousReviewCycle = taskReviewStepEnabled();
       state.reviewSettings = normalizeReviewSettings(nextState);
-      const disabledKeys = JSON.stringify([...disabledRepositoryKeys()].sort());
-      const repositoriesChanged = savedDisabledRepositoryKeys !== disabledKeys;
-      savedDisabledRepositoryKeys = disabledKeys;
       issueAutomationRepositoriesEdited = false;
       issueAutomationRepositoriesSnapshot = JSON.parse(JSON.stringify(state.reviewSettings.githubIssueRepositories));
       if (reviewSettingsAutoMerge instanceof HTMLInputElement) {
@@ -3024,8 +3020,8 @@
         setPromptMode("builder");
       }
       notifyRepositoryVisibility();
-      if (refreshRepositories && repositoriesChanged) {
-        void loadGitHubReposForChat({ force: true, keepExisting: true });
+      if (repositoriesChanged) {
+        void loadGitHubReposForChat({ force: true, refresh: false, keepExisting: true });
       }
       renderChatRepos();
       setReviewSettingsMergeMethod(state.reviewSettings.mergeMethod);
@@ -3136,7 +3132,7 @@
         if (!response.ok) {
           throw new Error(body?.error || `review settings http ${response.status}`);
         }
-        applyReviewSettingsState(body?.settings, { refreshRepositories: true });
+        applyReviewSettingsState(body?.settings, { repositoriesChanged: body?.repositories_changed });
         setReviewSettingsStatus("ok", body?.settings?.message || "Review settings saved.");
         void loadLibraryTasks();
         trackAnalyticsEvent("review_settings_saved", {
@@ -6108,7 +6104,7 @@
           }).then(async response => {
             const body = await response.json().catch(() => null);
             if (!response.ok) throw new Error(body?.error || `review settings http ${response.status}`);
-            applyReviewSettingsState(body?.settings, { refreshRepositories: true });
+            applyReviewSettingsState(body?.settings, { repositoriesChanged: body?.repositories_changed });
           }).catch(() => {
             state.reviewSettings = { ...state.reviewSettings, disabledRepositories: previous };
             renderRepositorySettings();
@@ -14653,7 +14649,7 @@
 
     async function loadInitial() {
       try {
-        const githubReposPromise = loadGitHubReposForChat();
+        const githubReposPromise = loadGitHubReposForChat({ force: stateUI.githubReposStale, refresh: false, keepExisting: true });
         void loadGitHubProfileLink();
         void loadLibraryTasks();
         const reviewSettingsPromise = loadReviewSettings();

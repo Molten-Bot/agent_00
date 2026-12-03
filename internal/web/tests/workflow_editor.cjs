@@ -23,7 +23,15 @@ async function openEditor(t,viewport={width:1280,height:900},initialSettings={wo
  if(url.pathname==='/api/github/repos'){repositoryRequests.push(url);return route.fulfill({status:200,json:getRepos(url)})}
  if(url.pathname==='/api/status')return route.fulfill({json:{tasks:[],events:[],repositories:[],stats:{},resources:{}}});
  if(url.pathname==='/api/agent-auth')return route.fulfill({json:{ok:true,auth:await getAgentAuth()}});
- if(url.pathname==='/api/review-settings'){if(route.request().method()==='POST')settings=route.request().postDataJSON();return route.fulfill({json:{ok:true,settings}})};
+ if(url.pathname==='/api/review-settings'){
+  let repositories_changed=false;
+  if(route.request().method()==='POST'){
+   const next=route.request().postDataJSON();
+   repositories_changed=JSON.stringify(settings.disabled_repositories??[])!==JSON.stringify(next.disabled_repositories??[]);
+   settings=next;
+  }
+  return route.fulfill({json:{ok:true,settings,repositories_changed}});
+ }
  if(url.pathname.startsWith('/api/'))return route.fulfill({json:{ok:true}});
  if (url.pathname==='/' && initialRepos) {
   const response=await route.fetch();
@@ -904,7 +912,7 @@ test('Workflow uses hydrated repositories and refreshes after repository setting
  await picker.getByRole('button',{name:'person/project',exact:true}).waitFor();
  assert.equal(await picker.getByRole('button',{name:'acme/repo',exact:true}).count(),0);
  assert.equal(repositoryRequests.length,1);
- assert.equal(repositoryRequests[0].searchParams.get('refresh'),'1');
+ assert.equal(repositoryRequests[0].searchParams.has('refresh'),false);
 });
 
 test('Workflow shows the empty state after successful empty discovery', async t => {

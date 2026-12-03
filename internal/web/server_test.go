@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/library"
@@ -1613,12 +1614,12 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		!strings.Contains(markup, `let githubReposLoadPromise = null;`) ||
 		!strings.Contains(markup, `let githubReposLoadSequence = 0;`) ||
 		!strings.Contains(markup, `function loadGitHubReposForChat(options = {})`) ||
-		!strings.Contains(markup, `const forceNewRequest = force && refresh;`) ||
+		!strings.Contains(markup, `if (githubReposLoadPromise && !force)`) ||
 		!strings.Contains(markup, `if (loadSequence !== githubReposLoadSequence)`) ||
 		!strings.Contains(markup, `const response = await fetch(refresh ? "/api/github/repos?refresh=1&include_disabled=1" : "/api/github/repos?include_disabled=1", { cache: "no-store" });`) ||
 		!strings.Contains(markup, `state.githubRepos = Array.isArray(body.repos) ? body.repos : [];`) ||
 		!strings.Contains(markup, `renderRepoHistoryOptions();`) ||
-		!strings.Contains(markup, `const githubReposPromise = loadGitHubReposForChat();`) ||
+		!strings.Contains(markup, `const githubReposPromise = loadGitHubReposForChat({ force: stateUI.githubReposStale, refresh: false, keepExisting: true });`) ||
 		!strings.Contains(markup, `loadGitHubReposForChat({ force: true, refresh: true });`) ||
 		!strings.Contains(markup, `const allRepos = Array.isArray(state.githubRepos) ? state.githubRepos : [];`) ||
 		!strings.Contains(markup, `const CHAT_REPOS_MAX_PER_PAGE = 15;`) ||
@@ -2980,7 +2981,7 @@ func TestGitHubRepoCacheInvalidateSkipsInFlightStore(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for github repo cache load")
 	}
-	if repos, ready := cache.snapshot(); ready || len(repos) != 0 {
+	if repos, ready, _ := cache.snapshot(); ready || len(repos) != 0 {
 		t.Fatalf("cache snapshot after invalidate = repos %#v ready %t, want empty not-ready cache", repos, ready)
 	}
 
@@ -3021,8 +3022,81 @@ func TestHandlerIndexHydratesCachedGitHubRepos(t *testing.T) {
 	}
 	markup := resp.Body.String()
 	if !strings.Contains(markup, `"githubReposReady":true`) ||
+		!strings.Contains(markup, `"githubRepos":[{"name":"repo","full_name":"acme/repo"`) ||
+		strings.Contains(markup, `"githubReposStale":true`) {
+		t.Fatal("expected index HTML to hydrate fresh GitHub repositories")
+	}
+
+	srv.gitHubRepos.refreshedAt = time.Now().Add(-gitHubRepoCacheTTL)
+	resp = httptest.NewRecorder()
+	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/", nil))
+	markup = resp.Body.String()
+	if resp.Code != http.StatusOK ||
+		!strings.Contains(markup, `"githubReposReady":true,"githubReposStale":true`) ||
 		!strings.Contains(markup, `"githubRepos":[{"name":"repo","full_name":"acme/repo"`) {
-		t.Fatalf("expected index html to hydrate cached github repositories, got %q", markup)
+		t.Fatal("expected index HTML to hydrate expired GitHub repositories and request revalidation")
+	}
+}
+
+func TestReviewSettingsSaveRefreshesRepositoryCache(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		disabled    string
+		saveFails   bool
+		wantRefresh bool
+	}{
+		{name: "changed", disabled: `[]`, wantRefresh: true},
+		{name: "unchanged", disabled: `["https://github.com/acme/old"]`},
+		{name: "failed", disabled: `[]`, saveFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewServer("", NewBroker())
+				srv.gitHubRepos.storeIfCurrent(0, []GitHubRepo{{FullName: "acme/old"}})
+				current := ReviewSettingsState{DisabledRepositories: []string{"Acme/Old"}}
+				srv.ReviewSettingsStatus = func(context.Context) (ReviewSettingsState, error) {
+					return current, nil
+				}
+				srv.ConfigureReviewSettings = func(_ context.Context, req ReviewSettingsRequest) (ReviewSettingsState, error) {
+					if tc.saveFails {
+						return current, errors.New("save failed")
+					}
+					current.DisabledRepositories = *req.DisabledRepositories
+					return current, nil
+				}
+				release := make(chan struct{})
+				srv.ResolveGitHubRepos = func(ctx context.Context) ([]GitHubRepo, error) {
+					<-release
+					return []GitHubRepo{{FullName: "acme/new"}}, ctx.Err()
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/review-settings",
+					strings.NewReader(`{"disabled_repositories":`+tc.disabled+`}`))
+				resp := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(resp, req)
+				cancel()
+				close(release)
+				synctest.Wait()
+
+				if tc.saveFails {
+					if resp.Code != http.StatusBadRequest {
+						t.Fatalf("save status = %d, want 400", resp.Code)
+					}
+				} else if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), fmt.Sprintf(`"repositories_changed":%t`, tc.wantRefresh)) {
+					t.Fatalf("unexpected save response = %d %s", resp.Code, resp.Body.String())
+				}
+				wantRepo := "acme/old"
+				if tc.wantRefresh {
+					wantRepo = "acme/new"
+				}
+				repos, _, fresh := srv.cachedGitHubRepos()
+				if !fresh || len(repos) != 1 || repos[0].FullName != wantRepo {
+					t.Fatalf("cached repos = %v (fresh: %t), want %s", repos, fresh, wantRepo)
+				}
+			})
+		})
 	}
 }
 
@@ -3076,7 +3150,7 @@ func TestServerPreloadsGitHubReposOnStartup(t *testing.T) {
 	close(release)
 	deadline := time.After(2 * time.Second)
 	for {
-		if _, ready := srv.cachedGitHubRepos(); ready {
+		if _, ready, _ := srv.cachedGitHubRepos(); ready {
 			break
 		}
 		select {

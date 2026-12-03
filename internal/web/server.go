@@ -12,6 +12,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -434,13 +435,18 @@ func (s Server) RepositoryAllowed(ctx context.Context, repository string) (bool,
 	return true, nil
 }
 
-func filterDisabledGitHubRepos(repos []GitHubRepo, disabled []string) []GitHubRepo {
+func disabledGitHubRepositoryKeys(disabled []string) map[string]struct{} {
 	blocked := make(map[string]struct{}, len(disabled))
 	for _, value := range disabled {
 		if key := repositoryKey(value); key != "" {
 			blocked[key] = struct{}{}
 		}
 	}
+	return blocked
+}
+
+func filterDisabledGitHubRepos(repos []GitHubRepo, disabled []string) []GitHubRepo {
+	blocked := disabledGitHubRepositoryKeys(disabled)
 	if len(blocked) == 0 {
 		return repos
 	}
@@ -472,7 +478,7 @@ func (s Server) handleGitHubRepos(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var rate *githubutil.RateLimitError
 		if errors.As(err, &rate) {
-			if cached, ok := s.cachedGitHubRepos(); ok {
+			if cached, ok, _ := s.cachedGitHubRepos(); ok {
 				repos, err = cached, nil
 			}
 		}
@@ -1892,6 +1898,7 @@ func (s Server) injectIndexConfig(data []byte) []byte {
 		ConfiguredAgentLabel string       `json:"configuredAgentLabel"`
 		PromptImageHarnesses []string     `json:"promptImageHarnesses"`
 		GitHubReposReady     bool         `json:"githubReposReady"`
+		GitHubReposStale     bool         `json:"githubReposStale,omitempty"`
 		GitHubRepos          []GitHubRepo `json:"githubRepos,omitempty"`
 	}
 	configuredHarness := strings.TrimSpace(s.ConfiguredHarness)
@@ -1899,13 +1906,14 @@ func (s Server) injectIndexConfig(data []byte) []byte {
 	if configuredHarness != "" {
 		configuredAgentLabel = agentruntime.DisplayName(configuredHarness)
 	}
-	repos, reposReady := s.cachedGitHubRepos()
+	repos, reposReady, reposFresh := s.cachedGitHubRepos()
 	cfg, err := json.Marshal(indexConfig{
 		AutomaticMode:        s.AutomaticMode,
 		ConfiguredHarness:    configuredHarness,
 		ConfiguredAgentLabel: configuredAgentLabel,
 		PromptImageHarnesses: agentruntime.SupportedPromptImageHarnesses(),
 		GitHubReposReady:     reposReady,
+		GitHubReposStale:     reposReady && !reposFresh,
 		GitHubRepos:          repos,
 	})
 	if err != nil {
@@ -2122,6 +2130,12 @@ func (s Server) handleReviewSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err)
 			return
 		}
+		var previousRepositoryKeys map[string]struct{}
+		if req.DisabledRepositories != nil && s.ReviewSettingsStatus != nil {
+			if previous, err := s.ReviewSettingsStatus(r.Context()); err == nil {
+				previousRepositoryKeys = disabledGitHubRepositoryKeys(previous.DisabledRepositories)
+			}
+		}
 		state, err := s.ConfigureReviewSettings(r.Context(), req)
 		if strings.TrimSpace(state.MergeMethod) == "" {
 			state.MergeMethod = "squash"
@@ -2137,10 +2151,17 @@ func (s Server) handleReviewSettings(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		repositoriesChanged := req.DisabledRepositories != nil &&
+			(previousRepositoryKeys == nil || !maps.Equal(previousRepositoryKeys, disabledGitHubRepositoryKeys(state.DisabledRepositories)))
+		if repositoriesChanged && s.gitHubRepos != nil {
+			s.gitHubRepos.expire()
+			s.preloadGitHubRepos(context.WithoutCancel(r.Context()))
+		}
 		s.WakeIssueRecovery()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":       true,
-			"settings": normalizedIssueSettingsState(state),
+			"ok":                   true,
+			"settings":             normalizedIssueSettingsState(state),
+			"repositories_changed": repositoriesChanged,
 		})
 	}
 }
@@ -2463,15 +2484,15 @@ func (s Server) loadGitHubRepos(ctx context.Context) ([]GitHubRepo, error) {
 	return repos, nil
 }
 
-func (s Server) cachedGitHubRepos() ([]GitHubRepo, bool) {
+func (s Server) cachedGitHubRepos() (repos []GitHubRepo, loaded, fresh bool) {
 	if s.gitHubRepos == nil {
-		return nil, false
+		return nil, false, false
 	}
 	return s.gitHubRepos.snapshot()
 }
 
 func (s Server) preloadGitHubRepos(ctx context.Context) {
-	if s.gitHubRepos == nil || s.gitHubRepos.active() {
+	if s.gitHubRepos == nil {
 		return
 	}
 	go func() {
@@ -2483,24 +2504,19 @@ func (s Server) preloadGitHubRepos(ctx context.Context) {
 	}()
 }
 
-func (c *gitHubRepoCache) snapshot() ([]GitHubRepo, bool) {
+func (c *gitHubRepoCache) snapshot() (repos []GitHubRepo, loaded, fresh bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.loaded {
-		return nil, false
-	}
-	return append([]GitHubRepo(nil), c.repos...), true
+	return append([]GitHubRepo(nil), c.repos...), c.loaded, c.freshLocked()
 }
 
-func (c *gitHubRepoCache) active() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.loaded || c.loading
+func (c *gitHubRepoCache) freshLocked() bool {
+	return c.loaded && time.Since(c.refreshedAt) < gitHubRepoCacheTTL
 }
 
 func (c *gitHubRepoCache) resolve(ctx context.Context, load func(context.Context) ([]GitHubRepo, error)) ([]GitHubRepo, error) {
 	c.mu.Lock()
-	if c.loaded && time.Since(c.refreshedAt) < gitHubRepoCacheTTL {
+	if c.freshLocked() {
 		defer c.mu.Unlock()
 		return append([]GitHubRepo(nil), c.repos...), nil
 	}
@@ -2543,6 +2559,13 @@ func (c *gitHubRepoCache) invalidate() {
 	c.generation++
 	c.loaded = false
 	c.repos = nil
+}
+
+func (c *gitHubRepoCache) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+	c.refreshedAt = time.Time{}
 }
 
 func (c *gitHubRepoCache) beginRefresh() uint64 {
