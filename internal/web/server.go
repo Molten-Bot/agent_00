@@ -1958,6 +1958,10 @@ func (s Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	s.serveStream(w, r, func() issueTaskProjector { return s.issueTaskProjector(nil) })
+}
+
+func (s Server) serveStream(w http.ResponseWriter, r *http.Request, load func() issueTaskProjector) {
 	if s.Broker == nil {
 		http.Error(w, "monitor broker is unavailable", http.StatusServiceUnavailable)
 		return
@@ -1979,7 +1983,7 @@ func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	initialCatalogOnly := r.URL.Query().Get("catalog") == "initial"
 	var previous *streamFrame
 	writeFrame := func() bool {
-		frame := s.stream.next(r.Context(), s, previous == nil)
+		frame := s.stream.next(r.Context(), s, previous == nil, load)
 		if frame == nil {
 			return false
 		}
@@ -2026,10 +2030,6 @@ func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 func (s Server) snapshot() Snapshot {
 	return s.projectedSnapshot(snapshotOptions{events: true, logs: snapshotLogsFull, aggregates: true})
-}
-
-func (s Server) streamSnapshot() Snapshot {
-	return s.projectedSnapshot(snapshotOptions{logs: snapshotLogsStream, aggregates: true})
 }
 
 func (s Server) projectedSnapshot(opts snapshotOptions) Snapshot {

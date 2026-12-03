@@ -103,15 +103,13 @@ func BenchmarkDashboardStream(b *testing.B) {
 	}
 	s.Broker.SetGitHubRepositories(repos)
 	s.Broker.IngestLog("dispatch status=start request_id=worker")
-	// The sentinel task is visited once per projection, which calls List once.
-	var projections atomic.Int64
-	s.ResolveTaskControls = func(id string) TaskControls {
-		if id == "worker" {
-			projections.Add(1)
-		}
-		return TaskControls{}
-	}
-	server := httptest.NewServer(s.Handler())
+	var scans atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.serveStream(w, r, func() issueTaskProjector {
+			scans.Add(1)
+			return s.issueTaskProjector(nil)
+		})
+	}))
 	b.Cleanup(server.Close)
 	var readers []*bufio.Reader
 	for range 2 {
@@ -146,7 +144,7 @@ func BenchmarkDashboardStream(b *testing.B) {
 			}
 		}
 	}()
-	startCount := projections.Load()
+	startCount := scans.Load()
 	totalBytes := 0
 	b.ResetTimer()
 	for i := range b.N {
@@ -164,5 +162,5 @@ func BenchmarkDashboardStream(b *testing.B) {
 		b.ReportMetric(float64(samples[(len(samples)-1)*95/100].Microseconds()), "us/claim-update-p95")
 	}
 	b.ReportMetric(float64(totalBytes)/float64(2*b.N), "bytes/client-update")
-	b.ReportMetric(float64(projections.Load()-startCount)/float64(b.N), "scans/update")
+	b.ReportMetric(float64(scans.Load()-startCount)/float64(b.N), "scans/update")
 }

@@ -348,7 +348,9 @@ type Broker struct {
 	attemptSeq        uint64
 	rejectedSeq       uint64
 	subs              map[chan struct{}]struct{}
-	streamRevision    uint64
+
+	streamRevision          uint64
+	issueProjectionRevision uint64
 
 	resources          ResourceMetrics
 	maxConcurrentTasks int
@@ -608,6 +610,12 @@ func (b *Broker) IngestLog(line string) {
 		!b.isClosedTaskLocked(requestID, now) {
 		t := b.ensureTaskLocked(requestID, now)
 		b.updateTaskFromLineLocked(t, line, fields, now)
+		if strings.HasPrefix(line, "task status=") {
+			switch fields["status"] {
+			case "paused", "resumed", "forced":
+				b.issueProjectionRevision++
+			}
+		}
 	}
 	b.updateResourceMetricsFromLineLocked(line, fields, now)
 
@@ -3152,10 +3160,10 @@ func (b *Broker) updateResourceMetricsFromLineLocked(line string, fields map[str
 	b.resources.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
 }
 
-func (b *Broker) streamVersion() uint64 {
+func (b *Broker) streamVersions() (uint64, uint64) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.streamRevision
+	return b.streamRevision, b.issueProjectionRevision
 }
 
 func (b *Broker) notifySubscribersLocked() {

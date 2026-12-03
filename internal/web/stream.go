@@ -10,19 +10,24 @@ import (
 // One frame per coalescing interval, regardless of how many writers wake up.
 // Each wire representation is encoded only when a client needs it.
 type streamFrames struct {
-	mu       sync.Mutex
-	latest   *streamFrame
-	at       time.Time
-	revision uint64
+	mu                 sync.Mutex
+	latest             *streamFrame
+	at                 time.Time
+	revision           uint64
+	journals           streamJournals
+	projectionRevision uint64
+	projector          issueTaskProjector
+	projectedAt        time.Time
+	marshal            func(any) ([]byte, error)
 }
 
 type streamFrame struct {
 	full, withoutCatalog func() ([]byte, error)
 }
 
-func encodeStreamFrame(snapshot Snapshot) func() ([]byte, error) {
+func encodeStreamFrame(snapshot Snapshot, marshal func(any) ([]byte, error)) func() ([]byte, error) {
 	return sync.OnceValues(func() ([]byte, error) {
-		data, err := json.Marshal(snapshot)
+		data, err := marshal(snapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -33,26 +38,20 @@ func encodeStreamFrame(snapshot Snapshot) func() ([]byte, error) {
 	})
 }
 
-func (frames *streamFrames) next(ctx context.Context, s Server, initial bool) *streamFrame {
+func (frames *streamFrames) next(ctx context.Context, s Server, initial bool, load func() issueTaskProjector) *streamFrame {
 	// Wait for the notification this reader observed. A later log arriving
 	// during projection must not make this reader skip the shared frame.
-	required := s.Broker.streamVersion()
+	required, _ := s.Broker.streamVersions()
 	for ctx.Err() == nil {
 		frames.mu.Lock()
 		wait := streamSnapshotInterval - time.Since(frames.at)
-		if frames.latest != nil && frames.revision >= required && (!initial || wait > 0) {
+		if frames.latest != nil && frames.revision >= required && (!initial || wait > 0 && frames.journals.matches(s.streamJournals())) {
 			frame := frames.latest
 			frames.mu.Unlock()
 			return frame
 		}
 		if wait <= 0 {
-			// Sample before projection so a concurrent mutation can wake the next frame.
-			revision := s.Broker.streamVersion()
-			snapshot := s.streamSnapshot()
-			frame := &streamFrame{full: encodeStreamFrame(snapshot)}
-			snapshot.Repositories = nil
-			frame.withoutCatalog = encodeStreamFrame(snapshot)
-			frames.latest, frames.at, frames.revision = frame, time.Now(), revision
+			frame := frames.refresh(s, initial, load)
 			frames.mu.Unlock()
 			return frame
 		}
@@ -65,4 +64,32 @@ func (frames *streamFrames) next(ctx context.Context, s Server, initial bool) *s
 		}
 	}
 	return nil
+}
+
+// refresh runs under frames.mu so readers share the projection and encoded bytes.
+func (frames *streamFrames) refresh(s Server, initial bool, load func() issueTaskProjector) *streamFrame {
+	// Sample before projection so a concurrent mutation can wake the next frame.
+	journals := s.streamJournals()
+	journalsChanged := !frames.journals.matches(journals)
+	if initial && frames.latest != nil && journalsChanged {
+		// A joining client can discover a journal-only terminal transition.
+		// Wake connected clients that are still waiting for a broker event.
+		s.Broker.notifyIssueTaskUpdate()
+	}
+	revision, projectionRevision := s.Broker.streamVersions()
+	if frames.latest == nil || journalsChanged || projectionRevision != frames.projectionRevision || time.Since(frames.projectedAt) >= time.Second {
+		frames.projector = load()
+		frames.journals, frames.projectionRevision, frames.projectedAt = journals, projectionRevision, time.Now()
+	}
+	snapshot := s.withTaskControls(s.Broker.snapshot(snapshotOptions{logs: snapshotLogsStream, aggregates: true, issueTasks: frames.projector}))
+	marshal := frames.marshal
+	if marshal == nil {
+		marshal = json.Marshal
+	}
+	frame := &streamFrame{full: encodeStreamFrame(snapshot, marshal)}
+	snapshot.Repositories = nil
+	frame.withoutCatalog = encodeStreamFrame(snapshot, marshal)
+	frames.latest, frames.at, frames.revision = frame, time.Now(), revision
+
+	return frame
 }
