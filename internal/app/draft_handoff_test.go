@@ -24,6 +24,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
@@ -311,6 +312,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		queued                 bool
 		wantExit               int
 		wantEvidenceError      string
+		externalRollout        bool
 	}{
 		{name: "retry app draft after review fetch failure", appRestart: "before review", answer: localSuccess, change: true, delivery: true},
 		{name: "retry repaired app draft after review fetch failure", appRestart: "after repair", answer: localSuccess, change: true, repair: true, delivery: true},
@@ -576,6 +578,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "submitted review body exceeds evidence limit", answer: localSuccess, change: true, reviewTruncated: true, wantExit: ExitPR,
 			wantEvidenceError: "submitted review 1 body exceeds the draft verification evidence limit"},
 		{name: "blocked implementation", answer: "Failure: Implementation remains blocked.\nError details: Local tests failed.\nDraft handoff: " + requirement, change: true, wantExit: ExitCodex},
+		{name: "dev rollout waits for runtime access", change: true, wantExit: ExitCodex, externalRollout: true,
+			answer: "Failure: Dev rollout and image verification remain pending.\nError details: Registry authorization is missing in the assigned runtime, and container tooling is unavailable. All repository checks passed."},
+		{name: "production rollout waits for onboarding", change: true, wantExit: ExitCodex, externalRollout: true,
+			answer: "Failure: Production rollout remains pending.\nError details: Validation: Local checks passed.\nExternal provider onboarding is pending."},
 		{name: "agent execution failed", answer: localSuccess, change: true, agentErr: errors.New("execution failed"), wantExit: ExitCodex},
 		{name: "missing handoff", answer: "Implementation and local checks passed.", change: true, wantExit: ExitCodex},
 		{name: "missing handoff with queued verification", answer: "Implementation and local checks passed.", change: true, queued: true, wantExit: ExitCodex},
@@ -3151,6 +3157,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if !tc.change || tc.wantExit == ExitCodex {
 				if creates != 0 || accepted || git(remote, "rev-parse", branch) != base || result.NoChanges != !tc.change {
 					t.Fatalf("unaccepted work was published or no-change result lost: %+v", result)
+				}
+				if tc.externalRollout {
+					if reason := failurefollowup.NonRemediableFailureReason(result.Err); reason != failurefollowup.ExternalRolloutPrerequisitesReason {
+						t.Fatalf("rollout hold reason = %q, error = %v", reason, result.Err)
+					}
+					if implementations != 1 || reviewerRuns != 0 || api.posts != 0 || verifications != 0 || ready != 0 || merges != 0 || mergeReceipts != 0 {
+						t.Fatalf("held rollout advanced delivery: implementations=%d reviewer=%d reviews=%d verifications=%d ready=%d merges=%d receipts=%d",
+							implementations, reviewerRuns, api.posts, verifications, ready, merges, mergeReceipts)
+					}
 				}
 				return
 			}

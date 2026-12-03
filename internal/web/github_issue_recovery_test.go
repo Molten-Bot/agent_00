@@ -3164,14 +3164,20 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 		blocked                bool
 	}{
 		{"dev runtime", devSummary, devBlocker, true},
+		{"dev runtime with separate tooling clause", devSummary, "The assigned runtime lacks registry credentials, and container tooling is unavailable. All repository checks passed.", true},
 		{"dev runtime missing authorization", devSummary, "Registry authorization is missing in the assigned runtime. Container tooling is unavailable. All repository checks passed.", true},
+		{"dev runtime missing authorization and separate tooling clause", devSummary, "Registry authorization is missing in the assigned runtime, and container tooling is unavailable. All repository checks passed.", true},
 		{"dev runtime authorization and tooling unavailable", devSummary, "Registry authorization and container tooling are unavailable in the assigned runtime. All repository checks passed.", true},
 		{"bulleted dev runtime", devSummary, "- The assigned runtime lacks registry authorization. | - Container tooling is unavailable. | - All repository checks passed.", true},
 		{"production onboarding", prodSummary, "Local checks passed. External provider onboarding and deployment permissions are outstanding.", true},
+		{"production onboarding after validation label", prodSummary, "Validation: Local checks passed. | External provider onboarding is pending.", true},
+		{"production onboarding on validation line", prodSummary, "Validation: Local checks passed. External provider onboarding is pending.", true},
+		{"production onboarding after labeled validation failure", prodSummary, "Validation: Local checks failed. | External provider onboarding is pending.", false},
 		{"deployment permissions alone", prodSummary, "Deployment permissions are pending. All repository checks passed.", false},
 		{"registry access alone", devSummary, "Registry access is pending. All repository checks passed.", false},
 		{"repository failure", devSummary, devBlocker + " | Deployment integration tests failed.", false},
 		{"transient registry failure", devSummary, "All repository checks passed. Registry push returned HTTP 503.", false},
+		{"transient registry failure with tooling unavailable", devSummary, "Container tooling is unavailable. All repository checks passed. Registry push returned HTTP 503.", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := recoveryServer(t)
@@ -3181,8 +3187,11 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 			record.Incident = "missing_pr"
 			record.RunError = "codex: codex reported failure: Failure: " + tc.summary + " Error details: " + tc.details
 			if tc.blocked {
-				// These claims must be held even when the old retry is already due.
-				record.NextAttemptAt = time.Now().Add(-time.Minute)
+				// Clear an existing deadline whether it is still cooling or due.
+				record.NextAttemptAt = time.Now().Add(time.Hour)
+				if tc.summary == devSummary {
+					record.NextAttemptAt = time.Now().Add(-time.Minute)
+				}
 			}
 			if err := s.IssueClaims.Save(record); err != nil {
 				t.Fatal(err)
@@ -3243,6 +3252,10 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 				snapshot.Tasks[0].IssueState != "blocked" || snapshot.Tasks[0].RetryAt != "" ||
 				!strings.Contains(snapshot.Tasks[0].Error, "explicit retry required after provisioning") {
 				t.Fatalf("unexpected task state: %+v", snapshot.Tasks)
+			}
+			if response := retryIssue(t, restarted, record.ID, true); response.Code != http.StatusAccepted || len(f.submissions) != 2 {
+				t.Fatalf("explicit retry after restart: status=%d submissions=%d response=%s",
+					response.Code, len(f.submissions), response.Body.String())
 			}
 		})
 	}
