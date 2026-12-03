@@ -810,7 +810,7 @@ func snapshotTaskLogs(logs []TaskLog, mode snapshotLogMode) []TaskLog {
 	return append([]TaskLog(nil), logs...)
 }
 
-// trackMaxConcurrentTasksLocked tracks worker concurrency before issue projection.
+// trackMaxConcurrentTasksLocked tracks the peak number of nonterminal broker tasks before issue projection.
 func (b *Broker) trackMaxConcurrentTasksLocked(tasks []*taskState) {
 	active := 0
 	for _, t := range tasks {

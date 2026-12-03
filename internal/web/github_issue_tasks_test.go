@@ -424,6 +424,7 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now().UTC()
+	claimStartedAt := now.Add(-time.Minute)
 	newBroker := func() *Broker {
 		b := NewBroker()
 		b.now = func() time.Time { return now }
@@ -438,7 +439,7 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 		id := fmt.Sprintf("%016x%016x", issue, attempt)
 		record := localruntime.IssueClaimRecord{
 			Version: 2, ID: id, RequestID: request, State: state, Outcome: outcome,
-			StartedAt: now.Add(-time.Minute),
+			StartedAt: claimStartedAt,
 			Run: config.Config{
 				RepoURL: "https://github.com/acme/repo", AgentHarness: "codex", LibraryTaskName: template,
 				GitHubIssue: &config.GitHubIssueConfig{
@@ -469,7 +470,7 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	s.Broker.IngestLog("task status=error request_id=retry-attempt")
 	s.Broker.IngestLog("task status=start request_id=active-worker skill=code-review")
 	s.Broker.IngestLog("task status=error request_id=retained-completion")
-	startedAt := now.Add(-time.Minute).Format(time.RFC3339Nano)
+	startedAt := claimStartedAt.Format(time.RFC3339Nano)
 	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-a request_id=retained-stop status=running started_at=" + startedAt)
 	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-b request_id=active-worker status=running started_at=" + startedAt)
 	now = now.Add(10 * time.Second)
@@ -499,14 +500,15 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 					t.Fatalf("%s task count = %d, want %d", endpoint, len(got.Tasks), scenario.tasks)
 				}
 				statuses := map[string]string{}
-				var activeReviewSeconds float64
+				activeReviewSeconds := now.Sub(claimStartedAt).Seconds()
 				for _, task := range got.Tasks {
 					statuses[task.RequestID] = task.Status
 					if (task.RequestID == "retained-stop" || task.RequestID == "retained-error") && task.DurationSeconds != terminalDuration.Seconds() {
 						t.Fatalf("%s %s duration = %v, want %v", endpoint, task.RequestID, task.DurationSeconds, terminalDuration.Seconds())
 					}
-					if task.RequestID == "active-worker" {
-						activeReviewSeconds = task.DurationSeconds
+					if task.RequestID == "active-worker" && (task.StartedAt != startedAt || task.DurationSeconds != activeReviewSeconds) {
+						t.Fatalf("%s active worker start and duration = %s, %v, want %s, %v", endpoint,
+							task.StartedAt, task.DurationSeconds, startedAt, activeReviewSeconds)
 					}
 				}
 				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" ||

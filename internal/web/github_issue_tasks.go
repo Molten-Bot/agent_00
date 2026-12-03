@@ -316,8 +316,8 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 					task.ExecutionState = latest.State
 				}
 			}
-			task.StartedAt = formatTimeOrEmpty(latest.StartedAt)
 		}
+		task.StartedAt = stringsx.FirstNonEmpty(formatTimeOrEmpty(latest.StartedAt), task.StartedAt)
 		if latest.UpdatedAt.After(parseTimeOrZero(task.UpdatedAt)) {
 			task.UpdatedAt = formatTimeOrEmpty(latest.UpdatedAt)
 		}
