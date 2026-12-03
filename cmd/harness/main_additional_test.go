@@ -1601,7 +1601,11 @@ func TestRunLocalTaskReportsErrorState(t *testing.T) {
 	if outcome.Result.Err == nil {
 		t.Fatal("runLocalTask() result error = nil, want non-nil")
 	}
-	assertLogContains(t, logs, "task status=error request_id=req-1")
+	for _, line := range logs {
+		if strings.HasPrefix(line, "task status=error request_id=req-1") {
+			t.Fatalf("runLocalTask published the terminal worker error before workflow completion: %s", line)
+		}
+	}
 }
 
 func TestRunLocalTaskReportsStoppedStateWithoutCancelCause(t *testing.T) {
@@ -2107,6 +2111,10 @@ func testRunLocalTaskDiskUsageBeforeTerminalLog(t *testing.T, failedStage, promp
 	}
 	if failedStage == "clone" && !errors.Is(outcome.Result.Err, cloneErr) {
 		t.Fatalf("outcome = %+v, want clone failure", outcome)
+	}
+	if outcome.State == "error" {
+		// The worker publishes errors after runLocalTask returns the result.
+		outcome.Result.LogWorkerError("req-disk", "", logf)
 	}
 	if sawStageError != (failedStage != "") || !sawTerminal {
 		t.Fatalf("saw stage error = %t, want %t, saw terminal log = %t, want true", sawStageError, failedStage != "", sawTerminal)

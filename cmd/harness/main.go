@@ -858,6 +858,10 @@ func runServer(args []string) int {
 					daemonLogger("task status=warn action=save_review_outcome request_id=%s err=%q", requestID, reviewArchiveErr)
 				}
 				completeWorkflow(reviewOutcome)
+				if outcome.State == "error" {
+					// Publish the worker error after recording the full workflow receipt.
+					outcome.Result.LogWorkerError(requestID, joinAllPRURLs(outcome.Result.RepoResults), daemonLogger)
+				}
 				issueResult = outcome.Result
 				finalState = outcome.State
 				if outcome.State == "error" && errors.Is(outcome.Result.Err, agentruntime.ErrClaudeAuthRequired) {
@@ -1713,7 +1717,6 @@ func runLocalTask(
 		}
 	}
 	if res.Err != nil {
-		res.LogWorkerError(requestID, joinAllPRURLs(res.RepoResults), logf)
 		return localTaskOutcome{State: "error", Result: res}
 	}
 	if checkoutComplete && recordDiskUsage != nil && res.ExitCode == app.ExitSuccess && ctx.Err() == nil {

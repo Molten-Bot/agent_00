@@ -226,19 +226,19 @@ esac
 			}
 		}
 		run := readReceipt(failedID)
-		if run.Outcome == nil || run.Outcome.Status != "failed" || run.Outcome.ExitCode != app.ExitCodex ||
+		if run.Outcome == nil || run.Outcome.Status != "failed" || !run.Outcome.NoChanges || run.Outcome.ExitCode != app.ExitCodex ||
 			run.Outcome.Reason != wantReason || run.LinkedPRURL() != "" {
 			t.Fatalf("required-change workflow receipt = %+v", run.Outcome)
 		}
 	}
-	waitFor("required-change workflow receipt", func() bool { return readReceipt(failedID).Outcome != nil })
+	waitFor("required-change dashboard error", func() bool { return readTask(failedID).Status == "error" })
 	assertFailure()
 
 	validID := submit("existing.txt")
 	waitFor("evidence-backed workflow receipt", func() bool { return readReceipt(validID).Outcome != nil })
 	validTask, validRun := readTask(validID), readReceipt(validID)
 	if validTask.Status != "no_changes" || validTask.ExitCode != 0 || validTask.Error != "" || validTask.PRURL != "" ||
-		validRun.Outcome == nil || validRun.Outcome.Status != "succeeded" || validRun.LinkedPRURL() != "" {
+		validRun.Outcome == nil || validRun.Outcome.Status != "succeeded" || !validRun.Outcome.NoChanges || validRun.LinkedPRURL() != "" {
 		t.Fatalf("evidence-backed no-op task = %s (exit %d, error %q), workflow = %+v", validTask.Status, validTask.ExitCode, validTask.Error, validRun.Outcome)
 	}
 	if err := request(url, http.MethodPost, "/api/workflows/scan", "", &map[string]bool{}); err != nil {
