@@ -548,6 +548,10 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 	allowed, err := s.RepositoryAllowed(ctx, record.Run.GitHubIssue.Repository)
 	if err != nil {
+		if record.Outcome == localruntime.IssueChecksPending && record.State != "blocked" && record.Control == "" &&
+			!time.Now().Before(record.NextAttemptAt) {
+			return s.deferIssueRecord(record, err)
+		}
 		return err
 	}
 	if !allowed && !record.LabelAdded && !record.UnlockPending {
@@ -646,13 +650,36 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 
 	staleOwner := isStaleIssueClaim(record)
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
-		if !errors.Is(err, localruntime.ErrIssueOwnershipChanged) {
+		ownershipChanged := errors.Is(err, localruntime.ErrIssueOwnershipChanged)
+		if record.Control == "stopped" || record.Outcome == "stopped" {
+			if ownershipChanged {
+				return nil
+			}
 			return err
+		}
+		if !ownershipChanged {
+			if record.State == "blocked" || record.PRRecoveryBlocker != "" || requiresExplicitRecovery {
+				if !cleanupPending {
+					return err
+				}
+				if time.Now().Before(record.NextUnlockAt) {
+					return nil
+				}
+				return s.deferIssueUnlock(record.ID, err)
+			}
+			// Replace stale quota evidence as soon as this blocker appears.
+			// Repeated scans must leave the scheduled retry deadline intact.
+			if failure := record.LastRecoveryFailure; failure != nil && failure.Error == err.Error() &&
+				time.Now().Before(record.NextAttemptAt) {
+				return nil
+			}
+			return s.deferIssueRecord(record, err)
 		}
 		if staleOwner && record.NextAttemptAt.IsZero() {
 			return nil
 		}
 		blockStaleIssueClaim(&record)
+		record.RecordRecoveryFailure(err, time.Now().UTC(), time.Time{})
 		return s.IssueClaims.Save(record)
 	}
 	if !invalidRetry && record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
@@ -727,14 +754,15 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if staleOwner || record.Outcome == "merged" {
 			return err
 		}
-		if invalidRetry {
+		if invalidRetry || record.Control == "stopped" || record.Outcome == "stopped" {
 			return nil
 		}
-		record.State = "waiting_for_worker"
-		record.Error = "worker descendants may still be running; issue remains locked"
-		if err != nil {
-			record.Error = err.Error()
+		if err == nil {
+			err = errors.New("worker descendants may still be running; issue remains locked")
 		}
+		record.State = "waiting_for_worker"
+		record.Error = err.Error()
+		record.RecordRecoveryFailure(err, time.Now().UTC(), time.Time{})
 		return s.IssueClaims.Save(record)
 	}
 	record.ProcessGroups = nil
@@ -1323,12 +1351,22 @@ func (s Server) recordIssuePRBlocker(record *localruntime.IssueClaimRecord, pr i
 	if cause != nil {
 		blocker = cause.Error()
 	}
-	if record.PRRecoveryBlocker == blocker {
+	shouldRecordFailure := func(current *localruntime.IssueClaimRecord) bool {
+		if cause == nil || current.Control == "stopped" || current.Outcome == "stopped" {
+			return false
+		}
+		failure := current.LastRecoveryFailure
+		return current.PRRecoveryBlocker != blocker || failure == nil || failure.Disposition != "blocked" || failure.Error != blocker
+	}
+	if record.PRRecoveryBlocker == blocker && !shouldRecordFailure(record) {
 		return nil
 	}
 	record.PRRecoveryBlocker = blocker
 	return s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if !current.PRMerged() {
+			if shouldRecordFailure(current) {
+				current.RecordRecoveryFailure(cause, time.Now().UTC(), time.Time{})
+			}
 			current.PRRecoveryBlocker = blocker
 			if blocker != "" && current.PRURL == "" {
 				current.PRURL = pr.URL
@@ -1593,15 +1631,21 @@ func issueRetryFailures(record localruntime.IssueClaimRecord) int {
 }
 
 func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause error) {
+	now := time.Now().UTC()
 	record.LastRecoveryError = cause.Error()
-	record.LastRecoveryAt = time.Now().UTC()
+	record.LastRecoveryAt = now
 	var rate *githubutil.RateLimitError
 	if errors.As(cause, &rate) {
 		record.NextAttemptAt = rate.RetryAt
-		return
+	} else {
+		record.Failures++
+		deadline := s.IssueRecovery.Defaults().RetryDeadline(now, record.ID, issueRetryFailures(*record), cause)
+		// A local recovery failure cannot shorten a retained review's quota wait.
+		if record.Outcome != workflow.OutcomeReviewPending || deadline.After(record.NextAttemptAt) {
+			record.NextAttemptAt = deadline
+		}
 	}
-	record.Failures++
-	record.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(time.Now(), record.ID, issueRetryFailures(*record), cause)
+	record.RecordRecoveryFailure(cause, now, record.NextAttemptAt)
 }
 
 func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause error) error {
@@ -1610,12 +1654,13 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 	var blocked localruntime.IssueClaimRecord
 	invalidRetry := errors.Is(cause, errIssueRetryMissingPrompt) || errors.Is(cause, errIssueRetryClosed)
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
-		if current.PRMerged() {
+		if current.PRMerged() || current.Control == "stopped" || current.Outcome == "stopped" {
 			return nil
 		}
 		if current.StartedAt.After(record.StartedAt) || current.StoppedAt.After(record.StoppedAt) {
 			return nil
 		}
+		now := time.Now().UTC()
 		if invalidRetry {
 			if current.Outcome != "" && current.RunError == "" {
 				current.RunError = current.Error
@@ -1625,16 +1670,19 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			current.Error = cause.Error()
 			current.NextAttemptAt = time.Time{}
 			current.UnlockPending = current.LabelAdded
+			current.RecordRecoveryFailure(cause, now, time.Time{})
 			blocked = *current
 			return nil
 		}
 		if errors.Is(cause, localruntime.ErrIssueOwnershipChanged) {
 			blockStaleIssueClaim(current)
+			current.RecordRecoveryFailure(cause, now, time.Time{})
 			return nil
 		}
 		var blocker issuePRRecoveryBlocker
 		if errors.As(cause, &blocker) && s.knownIssuePR(*current) != "" {
 			current.PRRecoveryBlocker = blocker.Error()
+			current.RecordRecoveryFailure(cause, now, time.Time{})
 			return nil
 		}
 		if current.Outcome == localruntime.IssueChecksPending {
@@ -1642,7 +1690,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 				return nil
 			}
 			current.LastRecoveryError = cause.Error()
-			current.LastRecoveryAt = time.Now().UTC()
+			current.LastRecoveryAt = now
 			var rate *githubutil.RateLimitError
 			errors.As(cause, &rate)
 			action := ""
@@ -1657,6 +1705,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 				current.Incident = issueCheckObservationIncident
 				current.Error = fmt.Sprintf("%s: %v", action, cause)
 				current.NextAttemptAt = time.Time{}
+				current.RecordRecoveryFailure(cause, now, time.Time{})
 				blocked = *current
 				return nil
 			}
@@ -1669,8 +1718,13 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 				current.NextAttemptAt = rate.RetryAt
 			} else {
 				current.Failures++
-				current.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(time.Now(), current.ID, current.Failures, cause)
+				deadline := s.IssueRecovery.Defaults().RetryDeadline(now, current.ID, current.Failures, cause)
+				// A local failure can surface while a retained check is still cooling down.
+				if deadline.After(current.NextAttemptAt) {
+					current.NextAttemptAt = deadline
+				}
 			}
+			current.RecordRecoveryFailure(cause, now, current.NextAttemptAt)
 			return nil
 		}
 		if errors.Is(cause, errWorkflowIssueRecovery) {
@@ -1689,6 +1743,18 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			return nil
 		}
 		if !isStaleIssueClaim(*current) {
+			// Preserve legacy terminal reports needed to classify explicit recovery holds.
+			if current.Outcome == "error" && current.RunError == "" {
+				switch failurefollowup.NonRemediableFailureReason(errors.New(current.Error)) {
+				case failurefollowup.OpenDependencyReason, failurefollowup.UnmergedDependencyReason, failurefollowup.HumanActionRequiredReason,
+					failurefollowup.ExternalEvidencePrerequisitesReason, failurefollowup.ExternalRolloutPrerequisitesReason:
+					current.RunError = current.Error
+				default:
+					if strings.HasSuffix(current.Error, legacyIssueBranchRenameFailure) || failurefollowup.HasTruncatedErrorDetails(current.Error) {
+						current.RunError = current.Error
+					}
+				}
+			}
 			current.State = "retry_wait"
 			current.Error = cause.Error()
 		}

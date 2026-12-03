@@ -1718,8 +1718,12 @@ func runLocalTask(
 	if issue && errors.As(context.Cause(ctx), &stepTimeout) && stepTimeout.Step == "checks" {
 		res.Err = errors.Join(app.ErrChecksUnavailable, res.Err)
 	}
+	return classifyLocalTaskResult(taskCtx, issueWork, requestID, res, logf)
+}
+
+func classifyLocalTaskResult(ctx context.Context, issueWork *issueExecution, requestID string, res app.Result, logf func(string, ...any)) localTaskOutcome {
 	var rate *githubutil.RateLimitError
-	if issue && taskCtx.Err() == nil {
+	if issueWork != nil && ctx.Err() == nil {
 		prURL := stringsx.FirstNonEmpty(res.PRURL, issueWork.record.PRURL)
 		if errors.As(res.Err, &rate) || (prURL != "" && errors.Is(res.Err, app.ErrChecksUnavailable)) {
 			res.PRURL = prURL
