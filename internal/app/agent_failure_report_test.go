@@ -475,6 +475,11 @@ func TestRunCodexPreservesRolloutValidationDetails(t *testing.T) {
 			want:    failurefollowup.ExternalRolloutPrerequisitesReason,
 		},
 		{
+			name:    "onboarding after a standalone validation line",
+			details: "Validation: Local checks passed.\nExternal provider onboarding is pending.",
+			want:    failurefollowup.ExternalRolloutPrerequisitesReason,
+		},
+		{
 			name:    "onboarding with mixed validation results",
 			details: "External provider onboarding is pending.\nValidation: Deployment integration tests need fixes, unit tests passed.",
 		},

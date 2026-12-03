@@ -581,7 +581,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "dev rollout waits for runtime access", change: true, wantExit: ExitCodex, externalRollout: true,
 			answer: "Failure: Dev rollout and image verification remain pending.\nError details: Registry authorization is missing in the assigned runtime, and container tooling is unavailable. All repository checks passed."},
 		{name: "production rollout waits for onboarding", change: true, wantExit: ExitCodex, externalRollout: true,
-			answer: "Failure: Production rollout remains pending.\nError details: Validation: Local checks passed.\nExternal provider onboarding is pending."},
+			answer: "Failure: Production rollout remains pending.\nError details:\nValidation: Local checks passed.\nExternal provider onboarding is pending."},
 		{name: "agent execution failed", answer: localSuccess, change: true, agentErr: errors.New("execution failed"), wantExit: ExitCodex},
 		{name: "missing handoff", answer: "Implementation and local checks passed.", change: true, wantExit: ExitCodex},
 		{name: "missing handoff with queued verification", answer: "Implementation and local checks passed.", change: true, queued: true, wantExit: ExitCodex},
