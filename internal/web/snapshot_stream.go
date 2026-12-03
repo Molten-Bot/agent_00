@@ -45,6 +45,10 @@ type streamJournals struct {
 	claims, workflows journalFile
 }
 
+func (a streamJournals) matches(b streamJournals) bool {
+	return a.claims.matches(b.claims) && a.workflows.matches(b.workflows)
+}
+
 type journalFile struct {
 	info fs.FileInfo
 	err  error
@@ -201,7 +205,7 @@ func (h *snapshotStream) subscribe(s Server, loadIssueTasks func() issueTaskProj
 	// match it. Connections waiting for a refresh share that refresh.
 	var ready <-chan struct{}
 	if len(session.updates) > 0 || session.dashboardPending || session.projectedRevision != s.Broker.issueProjectionRevision.Load() ||
-		!time.Now().Before(session.refreshAt) || s.journalsChanged(session.projectedJournals) {
+		!time.Now().Before(session.refreshAt) || !session.projectedJournals.matches(s.streamJournals()) {
 		session.refreshRequested = true
 		ready = session.changed
 	}
@@ -214,11 +218,6 @@ func (h *snapshotStream) subscribe(s Server, loadIssueTasks func() issueTaskProj
 			h.session = nil
 		}
 	}
-}
-
-func (s Server) journalsChanged(previous streamJournals) bool {
-	current := s.streamJournals()
-	return !previous.claims.matches(current.claims) || !previous.workflows.matches(current.workflows)
 }
 
 func (h *snapshotStream) run(s Server, session *streamSession, loadIssueTasks func() issueTaskProjector) {
@@ -246,18 +245,23 @@ func (h *snapshotStream) run(s Server, session *streamSession, loadIssueTasks fu
 			dirty = true
 		default:
 		}
-		// Durable issue actions invalidate the projector immediately. During
-		// log bursts, the trailing refresh also picks up journal changes
-		// written by workers out of process.
-		refresh := dashboard == nil || revision != session.projectedRevision || session.refreshRequested ||
-			((dirty || session.dashboardPending) && !now.Before(session.refreshAt))
+		projectionInvalid := dashboard == nil || revision != session.projectedRevision
+		refreshDue := !now.Before(session.refreshAt)
+		refresh := projectionInvalid || session.refreshRequested || ((dirty || session.dashboardPending) && refreshDue)
 		if dirty || refresh {
 			var journals streamJournals
+			var reloadProjection bool
 			if refresh {
 				// Record metadata before reading so a concurrent write is
 				// picked up by the next reconnect even if the read missed it.
 				journals = s.streamJournals()
-				projector = loadIssueTasks()
+				// A joining reader may need fresh aggregates while the
+				// journal projection is current. Keep the scheduled scan
+				// to catch changes that metadata alone cannot detect.
+				reloadProjection = projectionInvalid || refreshDue || !session.projectedJournals.matches(journals)
+				if reloadProjection {
+					projector = loadIssueTasks()
+				}
 			}
 			snapshot := s.withTaskControls(s.Broker.snapshot(snapshotOptions{
 				logs: snapshotLogsStream, aggregates: refresh, issueTasks: projector,
@@ -267,10 +271,12 @@ func (h *snapshotStream) run(s Server, session *streamSession, loadIssueTasks fu
 				s.logf("localruntime.ui status=warn event=marshal_snapshot err=%q", err)
 			} else if revision == s.Broker.issueProjectionRevision.Load() {
 				dashboard = frame.dashboard
-				if refresh {
+				if reloadProjection {
 					session.projectedRevision = revision
 					session.projectedJournals = journals
 					session.refreshAt = now.Add(streamDashboardInterval)
+				}
+				if refresh {
 					session.refreshRequested = false
 				}
 				session.latest = frame

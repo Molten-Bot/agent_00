@@ -205,6 +205,54 @@ func openDashboardStream(ctx context.Context, t *testing.T, ts *httptest.Server)
 	}
 }
 
+func TestDashboardStreamJoiningReadersReuseJournalProjection(t *testing.T) {
+	t.Parallel()
+
+	b := NewBroker()
+	b.IngestLog("task status=start request_id=active repo=git@github.com:example/work.git")
+	s := NewServer("", b)
+	s.stream = &snapshotStream{}
+	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
+	s.Workflows = &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "runtime.json")}
+	var scans atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.serveStream(w, r, func() issueTaskProjector {
+			scans.Add(1)
+			return s.issueTaskProjector(nil)
+		})
+	}))
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	read := openDashboardStream(ctx, t, ts)
+	read()
+	// Hold off the periodic refresh so only the new connections can cause
+	// a reload, even if the producer's next tick takes longer than expected.
+	s.stream.mu.Lock()
+	s.stream.session.refreshAt = time.Now().Add(time.Minute)
+	s.stream.mu.Unlock()
+
+	for _, marker := range []string{"before-update", "after-update"} {
+		b.IngestLog("task request_id=active cmd phase=codex stream=stdout text=" + marker)
+		if marker == "after-update" {
+			for {
+				_, frame := read()
+				if strings.Contains(frame, marker) {
+					break
+				}
+			}
+		}
+		snapshot, frame := openDashboardStream(ctx, t, ts)()
+		if len(snapshot.Repositories) != 1 || !strings.Contains(frame, marker) {
+			t.Fatalf("joining reader missed current log or catalog: %s", frame)
+		}
+	}
+	if got := scans.Load(); got != 1 {
+		t.Fatalf("journal scans = %d, want one initial scan", got)
+	}
+}
+
 func TestDashboardStreamOmitsCatalogOnSpacedWorkerLogs(t *testing.T) {
 	t.Parallel()
 	b := NewBroker()
@@ -339,6 +387,12 @@ func TestDashboardStreamKeepsCatalogWithFractionalCompletedDurations(t *testing.
 
 // Compare the shared producer with the previous per-reader full projection
 // and encoding path using the same broker, on-disk journals, and SSE readers.
+// One local run (before → after, 200 claim writes per sample):
+//   - One reader: 1,044,722 → 281,292 SSE bytes, 1.823 → 1.787 ms mean claim update.
+//   - Two readers: [1,044,742, 1,044,752] → [281,365, 281,365] SSE bytes by
+//     client, 2.102 → 1.854 ms mean claim update.
+//
+// Reproduce with go test -count=1 -v ./internal/web -run '^TestDashboardStreamOfflineComparison$'.
 func TestDashboardStreamOfflineComparison(t *testing.T) {
 	const repoCount, claimCount, logCount = 408, 80, 4
 	const requestID = "active-worker"
