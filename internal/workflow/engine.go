@@ -279,6 +279,10 @@ type State struct {
 	AppMerges map[string]AppMergeReceipt `json:"appMerges,omitempty"`
 }
 
+// Store finishes under a reserved key in RetryStarts so older releases can
+// strictly decode the journal and still look up starts by activation ID.
+const issueSuccessTimePrefix = "issue-success:"
+
 func (s *State) retryStart(event string, fallback time.Time) time.Time {
 	if event == "" {
 		return fallback
@@ -415,24 +419,29 @@ func (e *Engine) AppMerge(requestID string) (AppMergeReceipt, bool, error) {
 	return receipt, ok, err
 }
 
-// RunsAndActivationStarts reads the workflow journal once for a status snapshot.
-func (e *Engine) RunsAndActivationStarts() ([]Run, map[string]time.Time, error) {
+// RunsAndActivationTimes reads active runs and timing retained after retirement.
+func (e *Engine) RunsAndActivationTimes() ([]Run, map[string]time.Time, map[string]time.Time, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s, err := e.load()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	starts := s.RetryStarts
-	if starts == nil {
-		starts = make(map[string]time.Time)
+	starts := make(map[string]time.Time, len(s.RetryStarts)+len(s.Runs))
+	successes := make(map[string]time.Time)
+	for key, timestamp := range s.RetryStarts {
+		if id, ok := strings.CutPrefix(key, issueSuccessTimePrefix); ok {
+			successes[id] = timestamp
+		} else {
+			starts[key] = timestamp
+		}
 	}
 	for _, run := range s.Runs {
 		if run.StartedAt != nil && !run.StartedAt.IsZero() {
 			starts[run.ID] = *run.StartedAt
 		}
 	}
-	return s.Runs, starts, nil
+	return s.Runs, starts, successes, nil
 }
 
 // ActivationStartedAt includes the saved retry start of a retired activation.
@@ -1064,7 +1073,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			return nil
 		})
 	}
-	commit := func() error {
+	commit := func(finishedAt time.Time) error {
 		return e.transaction(func(s *State) error {
 			current := s.run(r.ID)
 			if current == nil || !sameOutcome(current.Outcome, expected.Outcome) || current.Status != expected.Status ||
@@ -1086,6 +1095,14 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			*current = r
 			if r.Status == "merged" {
 				s.retireIssueRetryFailures(r)
+			}
+			if r.Status == "succeeded" && r.Item.Kind == "issue" && r.RequestID != "" && !finishedAt.IsZero() {
+				// The terminal run is retired by save. Keep its measured finish
+				// beside the activation start used by the retained issue task.
+				if s.RetryStarts == nil {
+					s.RetryStarts = make(map[string]time.Time)
+				}
+				s.RetryStarts[issueSuccessTimePrefix+r.ID] = finishedAt
 			}
 			expected = r
 			return nil
@@ -1125,7 +1142,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			waitEnd = finishedAt
 		}
 		closedWait, openedWait := e.updateTimingWait(&r, waitEnd)
-		if err := commit(); err != nil {
+		if err := commit(finishedAt); err != nil {
 			return err
 		}
 		if !stale {
@@ -1556,7 +1573,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Reason = "Review writeback paused: workflow changed or was disabled"
 			return finish()
 		}
-		if err := commit(); err != nil || stale {
+		if err := commit(time.Time{}); err != nil || stale {
 			return err
 		}
 		gate := *r.Outcome.PendingReviewGate
@@ -1659,7 +1676,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		if !reviewRequired && r.MergeHead == "" && i.HeadSHA != "" {
 			r.MergeHead = i.HeadSHA
 		}
-		if err := commit(); err != nil {
+		if err := commit(time.Time{}); err != nil {
 			return err
 		}
 		if stale {
@@ -2043,6 +2060,7 @@ func (e *Engine) PrepareIssueRecovery(workflowID, policy, eventID, retryOf strin
 			if retired {
 				previous.closeTimingWait(e.TimingLog, now)
 			}
+			delete(s.RetryStarts, issueSuccessTimePrefix+eventID)
 			s.Runs = append(s.Runs, Run{ID: eventID, RetryOf: retryOf, Workflow: w, Execution: execution, Item: item, Status: "pending_issue", Reason: "Waiting for issue claim recovery", StartedAt: &startedAt, UpdatedAt: now})
 			return nil
 		})
