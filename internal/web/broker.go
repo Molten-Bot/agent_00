@@ -462,6 +462,10 @@ type workflowTiming struct {
 	finishedAt time.Time
 }
 
+func (t workflowTiming) complete() bool {
+	return !t.startedAt.IsZero() && !t.finishedAt.IsZero() && !t.finishedAt.Before(t.startedAt)
+}
+
 func (t workflowTiming) include(other workflowTiming) workflowTiming {
 	if t.startedAt.IsZero() || other.startedAt.Before(t.startedAt) {
 		t.startedAt = other.startedAt
@@ -1363,8 +1367,10 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTa
 		}
 	}
 	seen = b.collapseAttemptsByRootLocked(seen)
+	issueSavedTimings := make(map[string]workflowTiming, len(issueTasks))
 	for _, projected := range issueTasks {
 		task := projected.task
+		issueSavedTimings[task.TaskID] = projected.savedTiming
 		repos := task.Repos
 		if len(repos) == 0 && task.Repo != "" {
 			repos = []string{task.Repo}
@@ -1410,23 +1416,23 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTa
 		}
 		workflowTimings[root] = workflowTimings[root].include(timing)
 	}
-	for _, projected := range issueTasks {
-		if projected.task.Status == "merged" {
-			workflowTimings[projected.task.TaskID] = projected.mergeTiming
-		}
-	}
 	for key, attempt := range seen {
 		requestID := attempt.RequestID
+		issueTiming, isIssueTask := issueSavedTimings[key]
 		startedAt := attempt.StartedAt
 		updatedAt := attempt.UpdatedAt
-		if startedAt.IsZero() {
+		if startedAt.IsZero() && !isIssueTask {
 			startedAt = updatedAt
 		}
 		if updatedAt.IsZero() {
 			updatedAt = startedAt
 		}
-		if !startedAt.IsZero() && (earliest.IsZero() || startedAt.Before(earliest)) {
-			earliest = startedAt
+		rateStart := startedAt
+		if rateStart.IsZero() {
+			rateStart = updatedAt
+		}
+		if !rateStart.IsZero() && (earliest.IsZero() || rateStart.Before(earliest)) {
+			earliest = rateStart
 		}
 		status := normalizeTaskTerminalStatus(attempt.Status)
 		if isActiveTaskStatus(status) {
@@ -1468,7 +1474,11 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTa
 		}
 		duration := taskDuration(startedAt, updatedAt, now, status)
 		savedDuration := savedDurationForAttempt(attempt, status, duration)
-		if timing, ok := workflowTimings[key]; ok {
+		if isIssueTask {
+			if status == "merged" || (isSuccessfulTaskStatus(status) && issueTiming.complete()) {
+				savedDuration = taskDuration(issueTiming.startedAt, issueTiming.finishedAt, now, "completed")
+			}
+		} else if timing, ok := workflowTimings[key]; ok {
 			savedDuration = taskDuration(timing.startedAt, timing.finishedAt, now, "completed")
 			delete(workflowTimings, key)
 		}

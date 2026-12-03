@@ -142,8 +142,12 @@ func TestWorkflowTerminalTransitionDuration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.Runs = []Run{{ID: "activation", Workflow: w, Item: Item{Repository: w.Repository}, Status: "running",
-				StartedAt: &start, UpdatedAt: start, Outcome: &test.outcome}}
+			run := Run{ID: "activation", Workflow: w, Item: Item{Repository: w.Repository}, Status: "running",
+				StartedAt: &start, UpdatedAt: start, Outcome: &test.outcome}
+			if test.name == "success after restart" {
+				run.Item.Kind, run.RequestID = "issue", "task"
+			}
+			s.Runs = []Run{run}
 			if err := e.save(s); err != nil {
 				t.Fatal(err)
 			}
@@ -167,6 +171,13 @@ func TestWorkflowTerminalTransitionDuration(t *testing.T) {
 			tick(t, e)
 			if len(logs) != 1 || !strings.Contains(logs[0], "event=transition") || !strings.HasSuffix(logs[0], test.want) {
 				t.Fatalf("terminal logs = %v, want one transition ending in %q", logs, test.want)
+			}
+			if run.Item.Kind == "issue" {
+				restarted := &Engine{StatePath: e.StatePath}
+				runs, starts, successes, err := restarted.RunsAndActivationTimes()
+				if err != nil || len(runs) != 0 || !starts[run.ID].Equal(start) || !successes[run.ID].Equal(start.Add(3*time.Second)) {
+					t.Fatalf("retired issue timing = %v to %v, runs = %d, error = %v", starts[run.ID], successes[run.ID], len(runs), err)
+				}
 			}
 			if test.alreadyMerged && !strings.Contains(logs[0], "merged_at="+start.Add(3*time.Second).Format(time.RFC3339Nano)) {
 				t.Fatalf("merge log omitted GitHub timestamp: %s", logs[0])

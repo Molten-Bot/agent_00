@@ -1364,7 +1364,7 @@ func (s Server) resolveIssuePR(record localruntime.IssueClaimRecord) (string, er
 func (s Server) saveObservedIssueMerge(record localruntime.IssueClaimRecord, pr issuePullRequest) error {
 	if policy := record.Run.Workflow; record.MergeCompletedAt.IsZero() && policy != nil &&
 		!policy.IsDefaultExecution() && policy.EventID != "" && s.Workflows != nil {
-		runs, starts, _ := s.Workflows.RunsAndActivationStarts()
+		runs, starts, _, _ := s.Workflows.RunsAndActivationTimes()
 		for _, run := range runs {
 			if run.ID == policy.EventID && run.RequestID == record.RequestID && run.PRMergeConfirmed() &&
 				strings.EqualFold(run.LinkedPRURL(), pr.URL) {

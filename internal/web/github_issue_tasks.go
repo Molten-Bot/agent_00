@@ -166,10 +166,10 @@ func (s Server) issueTaskProjector(records []localruntime.IssueClaimRecord) issu
 	}
 
 	delivery := map[string]workflow.Run{}
-	var activationStarts map[string]time.Time
+	var activationStarts, issueSuccesses map[string]time.Time
 	if s.Workflows != nil {
-		runs, starts, _ := s.Workflows.RunsAndActivationStarts()
-		activationStarts = starts
+		runs, starts, successes, _ := s.Workflows.RunsAndActivationTimes()
+		activationStarts, issueSuccesses = starts, successes
 		for _, run := range runs {
 			delivery[run.ID] = run
 		}
@@ -181,7 +181,7 @@ func (s Server) issueTaskProjector(records []localruntime.IssueClaimRecord) issu
 		return nil
 	}
 	return func(snapshot Snapshot, now time.Time) (Snapshot, []projectedIssueTask) {
-		return s.projectIssueTasksLocked(snapshot, records, delivery, activationStarts, settingUpClaim, now)
+		return s.projectIssueTasksLocked(snapshot, records, delivery, activationStarts, issueSuccesses, settingUpClaim, now)
 	}
 }
 
@@ -190,10 +190,10 @@ type issueTaskProjector func(Snapshot, time.Time) (Snapshot, []projectedIssueTas
 type projectedIssueTask struct {
 	task        Task
 	durationEnd time.Time
-	mergeTiming workflowTiming
+	savedTiming workflowTiming
 }
 
-func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntime.IssueClaimRecord, delivery map[string]workflow.Run, activationStarts map[string]time.Time, settingUpClaim string, now time.Time) (Snapshot, []projectedIssueTask) {
+func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntime.IssueClaimRecord, delivery map[string]workflow.Run, activationStarts, issueSuccesses map[string]time.Time, settingUpClaim string, now time.Time) (Snapshot, []projectedIssueTask) {
 	byRequest := make(map[string]Task, len(snapshot.Tasks))
 	for _, task := range snapshot.Tasks {
 		byRequest[task.RequestID] = task
@@ -462,7 +462,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 			task.PRURL = stringsx.FirstNonEmpty(attempts[i].PRURL, byRequest[attempts[i].RequestID].PRURL)
 		}
 		task.DurationSeconds = taskDuration(parseTimeOrZero(task.StartedAt), durationEnd, now, task.Status).Seconds()
-		entry := projectedIssueTask{task: task, durationEnd: durationEnd}
+		var savedTiming workflowTiming
 		if merged {
 			savedStart := parseTimeOrZero(task.StartedAt)
 			for _, attempt := range attempts {
@@ -476,9 +476,25 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 					savedStart = start
 				}
 			}
-			entry.mergeTiming = workflowTiming{startedAt: savedStart, finishedAt: mergeCompletedAt}
+			savedTiming = workflowTiming{startedAt: savedStart, finishedAt: mergeCompletedAt}
+		} else if isSuccessfulTaskStatus(task.Status) {
+			policy := latest.Run.Workflow
+			namedWorkflow := policy != nil && !policy.IsDefaultExecution()
+			if namedWorkflow {
+				savedTiming = workflowTiming{startedAt: activationStarts[policy.EventID], finishedAt: issueSuccesses[policy.EventID]}
+			}
+			if !savedTiming.complete() {
+				// A retry can reuse the request ID from an earlier activation.
+				if timing := s.Broker.workflowTaskTimes[requestID]; !timing.finishedAt.Before(latest.StartedAt) {
+					savedTiming = timing
+				}
+			}
+			if !savedTiming.complete() && namedWorkflow && delivery[policy.EventID].ID == "" {
+				// Older journals kept only the start of a retired activation.
+				savedTiming = workflowTiming{startedAt: activationStarts[policy.EventID], finishedAt: latest.StoppedAt}
+			}
 		}
-		projected = append(projected, entry)
+		projected = append(projected, projectedIssueTask{task: task, durationEnd: durationEnd, savedTiming: savedTiming})
 		if !expired && !hidden {
 			tasks = append(tasks, task)
 		}

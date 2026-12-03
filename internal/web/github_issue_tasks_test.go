@@ -425,6 +425,9 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 
 	now := time.Now().UTC()
 	claimStartedAt := now.Add(-time.Minute)
+	activationStartedAt := claimStartedAt.Add(-30 * time.Second)
+	workflowCompletedAt := claimStartedAt.Add(40 * time.Second)
+	workflowSavedSeconds := workflowCompletedAt.Sub(activationStartedAt).Seconds()
 	newBroker := func() *Broker {
 		b := NewBroker()
 		b.now = func() time.Time { return now }
@@ -447,11 +450,14 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 					Claim: &config.GitHubIssueClaim{ID: id, Attempt: attempt},
 				},
 				Workflow: &config.WorkflowRunConfig{
-					ID: workflowID, Name: "Delivery",
+					ID: workflowID, Name: "Delivery", EventID: request,
 				},
 			},
 		}
-		if outcome == "stopped" || outcome == "error" {
+		if request == "unstarted" {
+			record.StartedAt = time.Time{}
+		}
+		if isCompletedTaskStatus(outcome) {
 			// Saving the claim updates UpdatedAt after the worker stopped.
 			record.StoppedAt = record.StartedAt.Add(terminalDuration)
 		}
@@ -466,6 +472,7 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	save(3, 1, "retained-stop", "delivery-a", "code-review", "verifying", "stopped")
 	save(4, 1, "retained-error", "delivery-a", "", "blocked", "error")
 	save(5, 1, "retained-completion", "delivery-b", "", "fulfilled", "completed")
+	save(6, 1, "unstarted", "delivery-a", "", "queued", "")
 	s.Broker.IngestLog("task status=start request_id=first-attempt")
 	s.Broker.IngestLog("task status=error request_id=retry-attempt")
 	s.Broker.IngestLog("task status=start request_id=active-worker skill=code-review")
@@ -473,20 +480,34 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	startedAt := claimStartedAt.Format(time.RFC3339Nano)
 	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-a request_id=retained-stop status=running started_at=" + startedAt)
 	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-b request_id=active-worker status=running started_at=" + startedAt)
+	s.Broker.IngestLog("workflow event=transition workflow_id=delivery-b request_id=retained-completion status=succeeded duration_ms=70000 started_at=" +
+		activationStartedAt.Format(time.RFC3339Nano))
 	now = now.Add(10 * time.Second)
 
 	restarted := NewServer("", newBroker())
 	restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
+	restarted.Workflows = &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "workflow-state.json")}
+	body, err := json.Marshal(map[string]any{
+		"version": 2, "observations": map[string]any{}, "baselines": map[string]bool{},
+		"retryStarts":    map[string]time.Time{"retained-completion": activationStartedAt},
+		"issueSuccesses": map[string]time.Time{"retained-completion": workflowCompletedAt},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(restarted.Workflows.StatePath, body, 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, scenario := range []struct {
 		name                             string
 		server                           Server
 		expired                          bool
 		tasks, total, completed, stopped int
 	}{
-		{name: "with workers", server: s, tasks: 5, total: 5, completed: 1, stopped: 1},
-		{name: "after restart", server: restarted, tasks: 5, total: 5, completed: 1, stopped: 1},
-		{name: "session history after retention", server: s, expired: true, tasks: 3, total: 4, completed: 1},
-		{name: "fresh session after retention", server: restarted, expired: true, tasks: 3, total: 3},
+		{name: "with workers", server: s, tasks: 6, total: 6, completed: 1, stopped: 1},
+		{name: "after restart", server: restarted, tasks: 6, total: 6, completed: 1, stopped: 1},
+		{name: "session history after retention", server: s, expired: true, tasks: 4, total: 5, completed: 1},
+		{name: "fresh session after retention", server: restarted, expired: true, tasks: 4, total: 4},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			if scenario.expired {
@@ -503,15 +524,18 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 				activeReviewSeconds := now.Sub(claimStartedAt).Seconds()
 				for _, task := range got.Tasks {
 					statuses[task.RequestID] = task.Status
-					if (task.RequestID == "retained-stop" || task.RequestID == "retained-error") && task.DurationSeconds != terminalDuration.Seconds() {
+					if isCompletedTaskStatus(task.Status) && task.DurationSeconds != terminalDuration.Seconds() {
 						t.Fatalf("%s %s duration = %v, want %v", endpoint, task.RequestID, task.DurationSeconds, terminalDuration.Seconds())
+					}
+					if task.RequestID == "unstarted" && (task.StartedAt != "" || task.DurationSeconds != 0) {
+						t.Fatalf("%s unstarted task has start %q and duration %v", endpoint, task.StartedAt, task.DurationSeconds)
 					}
 					if task.RequestID == "active-worker" && (task.StartedAt != startedAt || task.DurationSeconds != activeReviewSeconds) {
 						t.Fatalf("%s active worker start and duration = %s, %v, want %s, %v", endpoint,
 							task.StartedAt, task.DurationSeconds, startedAt, activeReviewSeconds)
 					}
 				}
-				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" ||
+				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" || statuses["unstarted"] != "queued" ||
 					statuses["retained-error"] != "error" || (!scenario.expired &&
 					(statuses["retained-stop"] != "stopped" || statuses["retained-completion"] != "completed")) {
 					t.Fatalf("%s task statuses = %v", endpoint, statuses)
@@ -520,11 +544,15 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 				stats := got.Stats
 				successRate := float64(scenario.completed) / float64(scenario.completed+scenario.stopped+1)
 				if stats.TotalTasks != scenario.total || stats.CompletedTasks != scenario.completed ||
-					stats.FailedTasks != 1 || stats.StoppedTasks != scenario.stopped || stats.ActiveTasks != 2 ||
-					stats.RunningTasks != 1 || stats.PendingTasks != 1 || stats.PausedTasks != 0 || stats.SuccessRate != successRate {
+					stats.FailedTasks != 1 || stats.StoppedTasks != scenario.stopped || stats.ActiveTasks != 3 ||
+					stats.RunningTasks != 1 || stats.PendingTasks != 2 || stats.PausedTasks != 0 || stats.SuccessRate != successRate {
 					t.Fatalf("%s dashboard stats = %+v", endpoint, stats)
 				}
 				stoppedReviewSeconds := float64(scenario.stopped) * terminalDuration.Seconds()
+				wantSaved := activeReviewSeconds + float64(scenario.completed)*workflowSavedSeconds
+				if stats.TotalSavedSeconds != wantSaved+stoppedReviewSeconds {
+					t.Fatalf("%s saved time = %v, want %v", endpoint, stats.TotalSavedSeconds, wantSaved+stoppedReviewSeconds)
+				}
 				if stats.ReviewTasks != 1+scenario.stopped || stats.ReviewActiveTasks != 1 ||
 					stats.ReviewSavedSeconds != activeReviewSeconds+stoppedReviewSeconds {
 					t.Fatalf("%s review stats = %+v", endpoint, stats)
@@ -535,8 +563,10 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 				}
 				if a, b := groups["delivery-a"], groups["delivery-b"]; len(stats.WorkflowTimes) != 2 ||
 					a.Name != "Delivery" || b.Name != "Delivery" || a.TotalSavedSeconds != stoppedReviewSeconds ||
-					a.ActiveTasks != 1 || a.Tasks != 2+scenario.stopped ||
-					b.ActiveTasks != 1 || b.Tasks != 1+scenario.completed || b.CompletedTasks != scenario.completed {
+					a.ActiveTasks != 2 || a.Tasks != 3+scenario.stopped ||
+					a.TotalDurationSeconds != activeReviewSeconds+terminalDuration.Seconds()+stoppedReviewSeconds ||
+					b.ActiveTasks != 1 || b.Tasks != 1+scenario.completed || b.CompletedTasks != scenario.completed ||
+					b.TotalSavedSeconds != wantSaved {
 					t.Fatalf("%s workflow timing groups = %+v", endpoint, groups)
 				}
 			}
