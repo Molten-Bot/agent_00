@@ -14546,8 +14546,11 @@
       }
     }
 
+    const snapshotReceiptTimes = new WeakMap();
+
     function observeTaskSnapshot(snapshot) {
       if (!snapshot || snapshotIsOlder(snapshot, lastObservedTaskSnapshot)) return false;
+      snapshotReceiptTimes.set(snapshot, performance.now());
       trackObservedTaskStatuses(lastObservedTaskSnapshot, snapshot);
       lastObservedTaskSnapshot = snapshot;
       return true;
@@ -14560,6 +14563,7 @@
     const dismissedSystemNotifications = new Map();
     let currentSystemNotification = null;
     let githubRateExpiryTimer;
+    let githubRateSnapshotReceivedAt;
 
     function setSystemNotificationExpanded(expanded) {
       systemNotificationToggle.setAttribute("aria-expanded", String(expanded));
@@ -14645,11 +14649,18 @@
       settingsRate.hidden = !quota;
     }
 
-    function expireGitHubRate(rate) {
+    function expireGitHubRate(snapshot) {
       window.clearTimeout(githubRateExpiryTimer);
-      if (!rate) return rate;
+      // Keep the same elapsed-time origin when rerendering a snapshot.
+      const elapsedNow = performance.now();
+      if (snapshot.generated_at !== state.snapshot?.generated_at) {
+        githubRateSnapshotReceivedAt = snapshotReceiptTimes.get(snapshot) ?? elapsedNow;
+      }
+      const rate = snapshot.github_rate;
+      const snapshotTime = Date.parse(snapshot.generated_at);
+      if (!rate || !Number.isFinite(snapshotTime)) return rate;
 
-      const now = Date.now();
+      const now = snapshotTime + (elapsedNow - githubRateSnapshotReceivedAt);
       const retryAt = Date.parse(rate.retryAt);
       const resetAt = Date.parse(rate.core?.resetAt);
       const nextExpiry = Math.min(retryAt > now ? retryAt : Infinity, resetAt > now ? resetAt : Infinity);
@@ -14675,7 +14686,7 @@
         return;
       }
       if (snapshotIsOlder(snapshot)) return;
-      const githubRate = expireGitHubRate(snapshot.github_rate);
+      const githubRate = expireGitHubRate(snapshot);
       if (githubRate !== snapshot.github_rate) {
         snapshot = { ...snapshot, github_rate: githubRate };
       }

@@ -76,15 +76,24 @@ for (const [name, viewport, mobile] of [
   ['phone', { width: 320, height: 844 }, true],
 ]) {
   test(`${name}: the latest system warning adjusts Studio spacing and stays dismissed`, async t => {
+    const clockSkew = 60_000;
+    let generatedAt = '2027-01-01T11:10:00Z';
     let rate = { core: { remaining: 100, limit: 5000, resetAt: '2027-01-01T12:00:00Z' } };
-    const { page } = await openPage(t, 'studio-library', viewport, mobile, () => ({ tasks: [], github_rate: rate }));
-    await page.clock.install({ time: new Date('2027-01-01T11:10:00Z') });
+    const { page } = await openPage(t, 'studio-library', viewport, mobile, () => ({
+      tasks: [], generated_at: generatedAt, github_rate: rate,
+    }));
+    await page.clock.install({ time: new Date(Date.parse(generatedAt) + clockSkew) });
     const studio = page.locator('.app.dashboard-app');
     const drawer = page.getByRole('complementary', { name: 'System notification' });
     const warning = page.locator('#system-notification-message');
     const toggle = page.getByRole('button', { name: 'System warning', exact: true });
     const dock = page.locator('.page-bottom-dock');
-    const publish = () => page.evaluate(github_rate => render({ ...state.snapshot, github_rate }), rate);
+    const publish = async () => {
+      generatedAt = await page.evaluate(skew => new Date(Date.now() - skew).toISOString(), clockSkew);
+      await page.evaluate(snapshot => render({ ...state.snapshot, ...snapshot }), {
+        generated_at: generatedAt, github_rate: rate,
+      });
+    };
     const bottomPadding = () => studio.evaluate(node => parseFloat(getComputedStyle(node).paddingBottom));
     const expectReservedSpace = async baseline => {
       await expect.poll(async () => {
@@ -163,12 +172,15 @@ for (const [name, viewport, mobile] of [
     await expect(drawer).toBeHidden();
     await expect.poll(bottomPadding).toBe(baseline);
 
-    rate = { retryAt: '2027-01-01T12:05:00Z' };
+    rate = { retryAt: '2027-01-01T12:01:00Z' };
     await publish();
     await expect(warning).toContainText('GitHub rate limited');
     await toggle.click();
     await expectReservedSpace(baseline);
-    await page.clock.fastForward('05:00');
+    await page.clock.fastForward('00:30');
+    await page.evaluate(() => render(state.snapshot));
+    await expect(drawer).toBeVisible();
+    await page.clock.fastForward('00:30');
     await expect(drawer).toBeHidden();
     await expect.poll(bottomPadding).toBe(baseline);
 
