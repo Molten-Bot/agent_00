@@ -627,13 +627,12 @@ exit 1
 	}
 	// Exceed Linux's per-argument limit and retain leading flags/newlines.
 	prompt := "--private-task-context\n" + strings.Repeat("review packet\n", 20000)
-	cmd, err := buildClaudeCommand(root, prompt, RunOptions{})
+	cmd, err := buildClaudeCommand("/bin/sh", root, prompt, RunOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A concurrent fork can briefly retain the script's write descriptor.
 	// Execute the shell so the probe only needs to be opened for reading.
-	cmd.Name = "/bin/sh"
 	cmd.Args = append([]string{script}, cmd.Args...)
 	_, err = (execx.OSRunner{}).Run(context.Background(), cmd)
 	if err == nil || !strings.Contains(err.Error(), "You've hit your session limit") {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -63,7 +64,7 @@ type Runtime struct {
 type definition struct {
 	defaultCommand string
 	defaultPackage string
-	build          func(targetDir, prompt string, opts RunOptions) (execx.Command, error)
+	build          func(command, targetDir, prompt string, opts RunOptions) (execx.Command, error)
 }
 
 var definitions = map[string]definition{
@@ -213,13 +214,13 @@ func (r Runtime) BuildCommand(targetDir, prompt string, opts RunOptions) (execx.
 		return execx.Command{}, fmt.Errorf("unsupported runtime harness %q", r.Harness)
 	}
 
-	cmd, err := def.build(targetDir, prompt, opts)
+	command := strings.TrimSpace(r.Command)
+	if command == "" {
+		return execx.Command{}, fmt.Errorf("runtime command is required")
+	}
+	cmd, err := def.build(command, targetDir, prompt, opts)
 	if err != nil {
 		return execx.Command{}, err
-	}
-	cmd.Name = strings.TrimSpace(r.Command)
-	if cmd.Name == "" {
-		return execx.Command{}, fmt.Errorf("runtime command is required")
 	}
 	if normalizeHarness(r.Harness) == HarnessClaude {
 		// Claude creates per-session scratch state next to its persistent
@@ -441,7 +442,7 @@ func normalizeHarness(harness string) string {
 // Broad root reads are mounted before Codex replaces /dev with a private device
 // tree. Use explicit read roots so RAM workspaces under /dev/shm are rebound
 // after that mount, including the shared guide and sibling context files.
-func reviewFilesystem(targetDir string, opts RunOptions) string {
+func reviewFilesystem(targetDir string, opts RunOptions, extraReadPaths ...string) string {
 	root := opts.WorkspaceDir
 	if root == "" {
 		root = targetDir
@@ -455,6 +456,9 @@ func reviewFilesystem(targetDir string, opts RunOptions) string {
 		}
 	}
 	add(root)
+	for _, path := range extraReadPaths {
+		add(path)
+	}
 	// Preserve access to user-installed tools and runtime configuration.
 	env := opts.Env
 	if len(env) == 0 {
@@ -487,16 +491,40 @@ func reviewFilesystem(targetDir string, opts RunOptions) string {
 	return filesystem
 }
 
-func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command, error) {
+// Codex reexecutes its canonical binary inside the shell sandbox. A symlink
+// in PATH can point to a release outside all of the PATH mounts.
+func symlinkedCodexExecutable(command, targetDir string) string {
+	if !filepath.IsAbs(command) && strings.ContainsRune(command, filepath.Separator) {
+		dir, err := filepath.Abs(targetDir)
+		if err != nil {
+			return ""
+		}
+		// Preserve symlink traversal before any subsequent .. component.
+		command = dir + string(filepath.Separator) + command
+	}
+	// execx resolves bare command names using the parent process's PATH.
+	path, err := exec.LookPath(command)
+	if err != nil || !filepath.IsAbs(path) {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved == filepath.Clean(path) {
+		return ""
+	}
+	return resolved
+}
+
+func buildCodexCommand(command, targetDir, prompt string, opts RunOptions) (execx.Command, error) {
 	// A review must retain read access to the prepared checkout without
 	// granting the implicit cwd write access of workspace-write.
 	readOnly := len(nonEmptyStrings(opts.DisallowedTools)) > 0
 	args := []string{"exec", "--ephemeral", "-c", `approval_policy="never"`}
 	if readOnly {
+		filesystem := reviewFilesystem(targetDir, opts, symlinkedCodexExecutable(command, targetDir))
 		// exec does not expose sandbox's -P flag; select the same named
 		// permissions through its supported configuration override instead.
 		args = append(args, "-c", `default_permissions="agent00_review"`, "-c",
-			"permissions.agent00_review={filesystem={"+reviewFilesystem(targetDir, opts)+"},network={enabled=false}}",
+			"permissions.agent00_review={filesystem={"+filesystem+"},network={enabled=false}}",
 			// Connectors, extensions, and hooks can run outside the shell sandbox.
 			"-c", "mcp_servers={}", "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
 			"--disable", "browser_use", "--disable", "computer_use")
@@ -546,6 +574,7 @@ func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command
 
 	// Codex requires UTF-8 stdin. Replace malformed byte runs without growing the prompt.
 	return execx.Command{
+		Name:               command,
 		Dir:                targetDir,
 		Args:               args,
 		Env:                append([]string(nil), opts.Env...),
@@ -554,7 +583,7 @@ func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command
 	}, nil
 }
 
-func buildClaudeCommand(targetDir, prompt string, opts RunOptions) (execx.Command, error) {
+func buildClaudeCommand(command, targetDir, prompt string, opts RunOptions) (execx.Command, error) {
 	args := []string{
 		"--print",
 		"--output-format", "text",
@@ -587,7 +616,7 @@ func buildClaudeCommand(targetDir, prompt string, opts RunOptions) (execx.Comman
 	// Keep task content out of argv: subprocess errors include the arguments,
 	// and large review packets can exceed the OS per-argument size limit.
 	args = append(args, "--")
-	return execx.Command{Dir: targetDir, Args: args, Env: append([]string(nil), opts.Env...), Stdin: prompt}, nil
+	return execx.Command{Name: command, Dir: targetDir, Args: args, Env: append([]string(nil), opts.Env...), Stdin: prompt}, nil
 }
 
 func nonEmptyStrings(values []string) []string {
