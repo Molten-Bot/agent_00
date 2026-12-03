@@ -721,7 +721,7 @@ test('issue task shows a configured one-cycle review before and during its pass'
   await card.locator('.task-progress-step.current[title^="Review (pass 1):"]').waitFor({ state: 'visible' });
 });
 
-test('issue task adds review and fix markers as each pass starts', async t => {
+test('issue task reuses review and fix markers as each pass starts', async t => {
   const now = new Date().toISOString();
   const task = {
     request_id: 'issue-review-cycle', source: 'github_issues', agent_harness: 'claude',
@@ -770,17 +770,22 @@ test('issue task adds review and fix markers as each pass starts', async t => {
   await stage('checks', 'status=failed attempt=1 repo_dir=.', 'Review Checks (pass 1)');
   await stage('claude', 'status=start mode=remediation attempt=1 repo_dir=.', 'Fix Failed Checks (attempt 1)');
   assert.equal(await current.locator('img').getAttribute('src'), '/static/logos/claude-code.svg');
+  assert.equal(await current.locator('.task-progress-step-pass').textContent(), '1');
   await stage('checks', 'status=start attempt=2 repo_dir=.', 'Review Checks (pass 1)');
   await current.locator('svg.lucide-shield-check').waitFor();
   await card.locator('.task-progress-step.done[title^="Fix Failed Checks (attempt 1):"]').waitFor();
 
   await stage('review', 'status=start action=pass pass=2 repo_dir=.', 'Review (pass 2)');
+  assert.deepEqual(await passNumbers.allTextContents(), ['2', '1', '1', '1']);
+  await card.locator('.task-progress-step.done[title^="Review Checks (pass 1):"]').waitFor();
   await stage('review_fix', 'status=start action=agent pass=2 repo_dir=.', 'Fix Findings (pass 2)');
   await stage('claude', 'status=running mode=review_fix attempt=2 repo_dir=.', 'Fix Findings (pass 2)');
   await stage('review_checks', 'status=start action=verify pass=2 repo_dir=.', 'Review Checks (pass 2)');
   await stage('claude', 'status=start mode=remediation attempt=1 repo_dir=.', 'Fix Failed Checks (attempt 1)');
   await stage('checks', 'status=start attempt=2 repo_dir=.', 'Review Checks (pass 2)');
   await stage('claude', 'status=start mode=remediation attempt=2 repo_dir=.', 'Fix Failed Checks (attempt 2)');
+  assert.equal(await current.locator('.task-progress-step-pass').textContent(), '2');
+  assert.equal(await card.locator('.task-progress-step[title^="Fix Failed Checks"]').count(), 1);
   await stage('checks', 'status=start attempt=3 repo_dir=.', 'Review Checks (pass 2)');
   const progress = card.locator('.task-progress');
   const scrollLeft = await progress.evaluate(node => {
@@ -794,10 +799,9 @@ test('issue task adds review and fix markers as each pass starts', async t => {
 
   await stage('review', 'status=start action=pass pass=3 repo_dir=.', 'Review (pass 3)');
   assert.deepEqual(await reviewMarkers.evaluateAll(nodes => nodes.map(node => node.title.split(':')[0])), [
-    'Review (pass 1)', 'Fix Findings (pass 1)', 'Review Checks (pass 1)',
-    'Review (pass 2)', 'Fix Findings (pass 2)', 'Review Checks (pass 2)', 'Review (pass 3)',
+    'Review (pass 3)', 'Fix Findings (pass 2)', 'Review Checks (pass 2)',
   ]);
-  assert.deepEqual(await passNumbers.allTextContents(), ['1', '1', '1', '2', '2', '2', '3']);
+  assert.deepEqual(await passNumbers.allTextContents(), ['3', '2', '2', '2']);
   await current.locator('svg.lucide-clipboard-check').waitFor();
   assert.equal(await current.evaluate(node => {
     const marker = node.getBoundingClientRect();
@@ -810,7 +814,7 @@ test('issue task adds review and fix markers as each pass starts', async t => {
   await stage('merge_conflict', 'status=start action=detect repo_dir=.', 'Resolve Merge Conflicts');
   await stage('claude', 'status=start mode=base_sync_conflict attempt=1 repo_dir=.', 'Resolve Merge Conflicts');
   assert.equal(await current.locator('img').getAttribute('src'), '/static/logos/claude-code.svg');
-  assert.match(await reviewMarkers.last().getAttribute('title'), /^Review \(pass 3\): done/);
+  assert.match(await reviewMarkers.first().getAttribute('title'), /^Review \(pass 3\): done/);
   await stage('git', 'status=start action=sync_base_commit repo_dir=.', 'Resolve Merge Conflicts');
   await stage('claude', 'status=start mode=remote_branch_sync_conflict attempt=1 repo_dir=.', 'Resolve Merge Conflicts');
   assert.equal(await card.locator('.task-progress-step[title^="Resolve Merge Conflicts:"]').count(), 2);
@@ -825,19 +829,18 @@ test('issue task adds review and fix markers as each pass starts', async t => {
   await card.locator('.task-github-link').first().waitFor();
   const restored = await page.evaluate(id => {
     const savedTask = state.taskHistoryByID.get(id);
-    const { steps, index } = taskProgressModel(savedTask);
     const progress = renderTaskProgress(savedTask);
     return {
-      active: steps[index].id,
-      reviews: steps.filter(step => step.label.includes('(pass ')).length,
+      active: progress.dataset.currentStepId,
+      reviews: progress.querySelectorAll('.task-progress-step[title*="(pass "]').length,
       passNumbers: [...progress.querySelectorAll('.task-progress-step-pass')].map(node => node.textContent),
       conflictLogo: progress.querySelector('.task-progress-step.done[title^="Resolve Merge Conflicts:"] img')?.getAttribute('src'),
       remediations: progress.querySelectorAll('.task-progress-step.done[title^="Fix Failed Checks"]').length,
     };
   }, task.request_id);
   assert.deepEqual(restored, {
-    active: 'finalize', reviews: 7, passNumbers: ['1', '1', '1', '2', '2', '2', '3'],
-    conflictLogo: '/static/logos/claude-code.svg', remediations: 3,
+    active: 'finalize', reviews: 3, passNumbers: ['3', '2', '2', '2'],
+    conflictLogo: '/static/logos/claude-code.svg', remediations: 1,
   });
 });
 
@@ -885,10 +888,9 @@ test('multi-repository task highlights initial checks for the current repository
   task.stage = 'review';
   task.logs.push({ stream: 'meta', text: 'task stage=review status=start action=pass pass=1 repo_dir=second' });
   await publish();
-  assert.equal(await reviews.count(), 2);
-  assert.match(await reviews.first().getAttribute('title'), /^Review \(pass 1\): done/);
-  assert.match(await reviews.last().getAttribute('title'), /^Review \(pass 1\): current/);
-  assert.equal(await doneReviews.count(), 3);
+  assert.equal(await reviews.count(), 1);
+  assert.match(await reviews.getAttribute('title'), /^Review \(pass 1\): current/);
+  assert.equal(await doneReviews.count(), 2);
 });
 
 test('current work lists running tasks by oldest start time first', async t => {
