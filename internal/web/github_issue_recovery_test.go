@@ -1678,6 +1678,44 @@ func TestWatchedIssueRecoveryFencesChangedOwnership(t *testing.T) {
 	}
 }
 
+func TestWatchedIssueRecoveryRecordsLocalOwnershipBlockAfterQuotaWait(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	owner := strings.Repeat("f", 32)
+	if err := os.WriteFile(filepath.Join(s.IssueClaims.Root, "instance"), []byte(`"`+owner+`"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+	var body struct {
+		Claims []struct {
+			Phase               string
+			NextAttemptAt       time.Time
+			LastRecoveryFailure *localruntime.IssueRecoveryFailure
+		}
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+		t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+	}
+	claim := body.Claims[0]
+	failure := claim.LastRecoveryFailure
+	if claim.Phase != "blocked" || !claim.NextAttemptAt.IsZero() || len(f.submissions) != 1 ||
+		failure == nil || failure.Error != localruntime.ErrIssueOwnershipChanged.Error() ||
+		failure.Disposition != "blocked" || !failure.RetryAt.IsZero() || failure.At.Before(before) || failure.At.After(time.Now()) {
+		t.Fatalf("automation status lost the ownership block: %s", response.Body.String())
+	}
+}
+
 func TestIssueRecoveryOnlyUnlocksClaimAfterConfirmedMerge(t *testing.T) {
 	t.Parallel()
 	s, f := recoveryServer(t)

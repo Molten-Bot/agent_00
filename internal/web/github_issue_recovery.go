@@ -653,6 +653,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			return nil
 		}
 		blockStaleIssueClaim(&record)
+		record.RecordRecoveryFailure(err, time.Now().UTC(), time.Time{})
 		return s.IssueClaims.Save(record)
 	}
 	if !invalidRetry && record.Outcome == "error" && record.Incident != localruntime.IssueIncidentBranchRecovery &&
