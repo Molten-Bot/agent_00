@@ -1618,7 +1618,7 @@ func TestHandlerIndexServesHTML(t *testing.T) {
 		!strings.Contains(markup, `const response = await fetch(refresh ? "/api/github/repos?refresh=1&include_disabled=1" : "/api/github/repos?include_disabled=1", { cache: "no-store" });`) ||
 		!strings.Contains(markup, `state.githubRepos = Array.isArray(body.repos) ? body.repos : [];`) ||
 		!strings.Contains(markup, `renderRepoHistoryOptions();`) ||
-		!strings.Contains(markup, `loadGitHubReposForChat({ force: true, keepExisting: true })`) ||
+		!strings.Contains(markup, `const githubReposPromise = loadGitHubReposForChat();`) ||
 		!strings.Contains(markup, `loadGitHubReposForChat({ force: true, refresh: true });`) ||
 		!strings.Contains(markup, `const allRepos = Array.isArray(state.githubRepos) ? state.githubRepos : [];`) ||
 		!strings.Contains(markup, `const CHAT_REPOS_MAX_PER_PAGE = 15;`) ||
@@ -3026,30 +3026,46 @@ func TestHandlerIndexHydratesCachedGitHubRepos(t *testing.T) {
 	}
 }
 
-func TestHandlerIndexPreloadsGitHubReposOnce(t *testing.T) {
+func TestServerPreloadsGitHubReposOnStartup(t *testing.T) {
 	t.Parallel()
 
-	srv := NewServer("", NewBroker())
+	srv := NewServer("127.0.0.1:0", NewBroker())
+	ready := make(chan error, 1)
+	srv.Ready = ready
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
-	srv.ResolveGitHubRepos = func(context.Context) ([]GitHubRepo, error) {
+	srv.ResolveGitHubRepos = func(ctx context.Context) ([]GitHubRepo, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 		}
-		<-release
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		return []GitHubRepo{{
 			Name:     "repo",
 			FullName: "acme/repo",
 			HTMLURL:  "https://github.com/acme/repo",
 		}}, nil
 	}
-	handler := srv.Handler()
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	resp := httptest.NewRecorder()
-	handler.ServeHTTP(resp, req)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("status = %d", resp.Code)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server startup")
 	}
 
 	select {
@@ -3071,16 +3087,16 @@ func TestHandlerIndexPreloadsGitHubReposOnce(t *testing.T) {
 		}
 	}
 
-	resp = httptest.NewRecorder()
-	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/", nil))
+	resp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/", nil))
 	if resp.Code != http.StatusOK {
-		t.Fatalf("second status = %d", resp.Code)
+		t.Fatalf("index status = %d", resp.Code)
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("ResolveGitHubRepos calls = %d, want 1", got)
 	}
 	if !strings.Contains(resp.Body.String(), `"githubReposReady":true`) {
-		t.Fatalf("expected second index render to hydrate preloaded github repositories")
+		t.Fatalf("expected first index render to hydrate preloaded github repositories")
 	}
 }
 

@@ -267,7 +267,7 @@ func TestSrvcovPreloadGitHubReposLogsResolveFailure(t *testing.T) {
 		},
 	}
 
-	srv.preloadGitHubRepos()
+	srv.preloadGitHubRepos(t.Context())
 
 	select {
 	case msg := <-logged:

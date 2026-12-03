@@ -291,6 +291,7 @@ func (s Server) Run(ctx context.Context) error {
 		notifyServerReady(s.Ready, err)
 		return err
 	}
+	s.preloadGitHubRepos(ctx)
 	notifyServerReady(s.Ready, nil)
 	if s.IssueRecovery != nil && s.IssueClaims != nil && s.GitHubIssueRunner != nil && s.SubmitLocalPrompt != nil && s.ReviewSettingsStatus != nil {
 		go s.runIssueRecovery(ctx)
@@ -1898,7 +1899,6 @@ func (s Server) injectIndexConfig(data []byte) []byte {
 	if configuredHarness != "" {
 		configuredAgentLabel = agentruntime.DisplayName(configuredHarness)
 	}
-	s.preloadGitHubRepos()
 	repos, reposReady := s.cachedGitHubRepos()
 	cfg, err := json.Marshal(indexConfig{
 		AutomaticMode:        s.AutomaticMode,
@@ -2470,12 +2470,12 @@ func (s Server) cachedGitHubRepos() ([]GitHubRepo, bool) {
 	return s.gitHubRepos.snapshot()
 }
 
-func (s Server) preloadGitHubRepos() {
+func (s Server) preloadGitHubRepos(ctx context.Context) {
 	if s.gitHubRepos == nil || s.gitHubRepos.active() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if _, err := s.resolveGitHubRepos(ctx); err != nil {
 			s.logf("localruntime.ui status=warn event=preload_github_repos err=%q", err)
