@@ -189,6 +189,7 @@ type issueTaskProjector func(Snapshot, time.Time) (Snapshot, []projectedIssueTas
 
 type projectedIssueTask struct {
 	task        Task
+	durationEnd time.Time
 	mergeTiming workflowTiming
 }
 
@@ -238,6 +239,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		task.GitHubIssueURL = stringsx.FirstNonEmpty(issue.URL, task.GitHubIssueURL)
 		task.Repo = stringsx.FirstNonEmpty(task.Repo, latest.Run.RepoURL)
 		task.Source = stringsx.FirstNonEmpty(task.Source, "github_issues")
+		task.Workflow = stringsx.FirstNonEmpty(latest.Run.LibraryTaskName, task.Workflow)
 		task.IssueState = latest.State
 		if latest.PRRecoveryBlocker != "" {
 			task.IssueState = "blocked"
@@ -363,6 +365,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		// Check the projected lifecycle, including a workflow merge receipt,
 		// before retaining the task. Worker outcomes can outlive the worker.
 		historyAt := parseTimeOrZero(task.UpdatedAt)
+		durationEnd := historyAt
 		if merged {
 			switch {
 			case !mergeCompletedAt.IsZero():
@@ -387,7 +390,9 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 			}
 			historyAt = mergeHistoryAt
 			task.HistoryCompletedAt = formatTimeOrEmpty(historyAt)
-			task.DurationSeconds = taskDuration(parseTimeOrZero(task.StartedAt), mergeCompletedAt, now, task.Status).Seconds()
+			durationEnd = mergeCompletedAt
+		} else if isCompletedTaskStatus(task.Status) && !latest.StoppedAt.IsZero() {
+			durationEnd = latest.StoppedAt
 		}
 		// Pruning a terminal worker attempt must not hide a claim still in progress.
 		hidden = hidden && isCompletedTaskStatus(task.Status)
@@ -456,7 +461,8 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		for i := len(attempts) - 1; task.PRURL == "" && i >= 0; i-- {
 			task.PRURL = stringsx.FirstNonEmpty(attempts[i].PRURL, byRequest[attempts[i].RequestID].PRURL)
 		}
-		entry := projectedIssueTask{task: task}
+		task.DurationSeconds = taskDuration(parseTimeOrZero(task.StartedAt), durationEnd, now, task.Status).Seconds()
+		entry := projectedIssueTask{task: task, durationEnd: durationEnd}
 		if merged {
 			savedStart := parseTimeOrZero(task.StartedAt)
 			for _, attempt := range attempts {
@@ -471,8 +477,6 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 				}
 			}
 			entry.mergeTiming = workflowTiming{startedAt: savedStart, finishedAt: mergeCompletedAt}
-		} else {
-			task.DurationSeconds = taskDuration(parseTimeOrZero(task.StartedAt), parseTimeOrZero(task.UpdatedAt), now, task.Status).Seconds()
 		}
 		projected = append(projected, entry)
 		if !expired && !hidden {

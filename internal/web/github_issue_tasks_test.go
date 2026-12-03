@@ -432,34 +432,39 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	s := NewServer("", newBroker())
 	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
 
-	save := func(issue, attempt int, request, workflowName, state, outcome string) {
+	const terminalDuration = 20 * time.Second
+	save := func(issue, attempt int, request, workflowID, template, state, outcome string) {
 		t.Helper()
 		id := fmt.Sprintf("%016x%016x", issue, attempt)
-		err := s.IssueClaims.Save(localruntime.IssueClaimRecord{
+		record := localruntime.IssueClaimRecord{
 			Version: 2, ID: id, RequestID: request, State: state, Outcome: outcome,
 			StartedAt: now.Add(-time.Minute),
 			Run: config.Config{
-				RepoURL: "https://github.com/acme/repo", AgentHarness: "codex",
+				RepoURL: "https://github.com/acme/repo", AgentHarness: "codex", LibraryTaskName: template,
 				GitHubIssue: &config.GitHubIssueConfig{
 					Repository: "acme/repo", Number: issue,
 					Claim: &config.GitHubIssueClaim{ID: id, Attempt: attempt},
 				},
 				Workflow: &config.WorkflowRunConfig{
-					ID: strings.ReplaceAll(strings.ToLower(workflowName), " ", "-"), Name: workflowName,
+					ID: workflowID, Name: "Delivery",
 				},
 			},
-		})
-		if err != nil {
+		}
+		if outcome == "stopped" || outcome == "error" {
+			// Saving the claim updates UpdatedAt after the worker stopped.
+			record.StoppedAt = record.StartedAt.Add(terminalDuration)
+		}
+		if err := s.IssueClaims.Save(record); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	save(1, 1, "first-attempt", "Delivery A", "retry_wait", "error")
-	save(1, 2, "retry-attempt", "Delivery A", "retry_wait", "error")
-	save(2, 1, "active-worker", "Delivery B", "running", "")
-	save(3, 1, "retained-stop", "Delivery A", "verifying", "stopped")
-	save(4, 1, "retained-error", "Delivery A", "blocked", "error")
-	save(5, 1, "retained-completion", "Delivery B", "fulfilled", "completed")
+	save(1, 1, "first-attempt", "delivery-a", "", "retry_wait", "error")
+	save(1, 2, "retry-attempt", "delivery-a", "", "retry_wait", "error")
+	save(2, 1, "active-worker", "delivery-b", "code-review", "running", "")
+	save(3, 1, "retained-stop", "delivery-a", "code-review", "verifying", "stopped")
+	save(4, 1, "retained-error", "delivery-a", "", "blocked", "error")
+	save(5, 1, "retained-completion", "delivery-b", "", "fulfilled", "completed")
 	s.Broker.IngestLog("task status=start request_id=first-attempt")
 	s.Broker.IngestLog("task status=error request_id=retry-attempt")
 	s.Broker.IngestLog("task status=start request_id=active-worker skill=code-review")
@@ -490,8 +495,15 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 					t.Fatalf("%s task count = %d, want %d", endpoint, len(got.Tasks), scenario.tasks)
 				}
 				statuses := map[string]string{}
+				var activeReviewSeconds float64
 				for _, task := range got.Tasks {
 					statuses[task.RequestID] = task.Status
+					if (task.RequestID == "retained-stop" || task.RequestID == "retained-error") && task.DurationSeconds != terminalDuration.Seconds() {
+						t.Fatalf("%s %s duration = %v, want %v", endpoint, task.RequestID, task.DurationSeconds, terminalDuration.Seconds())
+					}
+					if task.RequestID == "active-worker" {
+						activeReviewSeconds = task.DurationSeconds
+					}
 				}
 				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" ||
 					statuses["retained-error"] != "error" || (!scenario.expired &&
@@ -506,11 +518,17 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 					stats.RunningTasks != 1 || stats.PendingTasks != 1 || stats.PausedTasks != 0 || stats.SuccessRate != successRate {
 					t.Fatalf("%s dashboard stats = %+v", endpoint, stats)
 				}
+				stoppedReviewSeconds := float64(scenario.stopped) * terminalDuration.Seconds()
+				if stats.ReviewTasks != 1+scenario.stopped || stats.ReviewActiveTasks != 1 ||
+					stats.ReviewSavedSeconds != activeReviewSeconds+stoppedReviewSeconds {
+					t.Fatalf("%s review stats = %+v", endpoint, stats)
+				}
 				groups := map[string]TimeStatsGroup{}
 				for _, group := range stats.WorkflowTimes {
-					groups[group.Name] = group
+					groups[group.WorkflowID] = group
 				}
-				if a, b := groups["Delivery A"], groups["Delivery B"]; len(groups) != 2 ||
+				if a, b := groups["delivery-a"], groups["delivery-b"]; len(stats.WorkflowTimes) != 2 ||
+					a.Name != "Delivery" || b.Name != "Delivery" || a.TotalSavedSeconds != stoppedReviewSeconds ||
 					a.ActiveTasks != 1 || a.Tasks != 2+scenario.stopped ||
 					b.ActiveTasks != 1 || b.Tasks != 1+scenario.completed || b.CompletedTasks != scenario.completed {
 					t.Fatalf("%s workflow timing groups = %+v", endpoint, groups)

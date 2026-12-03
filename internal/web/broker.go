@@ -281,6 +281,7 @@ type RepositoryStats struct {
 // TimeStatsGroup captures observed runtime and saved time for one workflow or agent.
 type TimeStatsGroup struct {
 	Name                   string  `json:"name"`
+	WorkflowID             string  `json:"workflow_id,omitempty"`
 	Tasks                  int     `json:"tasks"`
 	ActiveTasks            int     `json:"active_tasks"`
 	CompletedTasks         int     `json:"completed_tasks"`
@@ -433,18 +434,20 @@ type releaseState struct {
 }
 
 type taskAttemptState struct {
-	RequestID string
-	RerunOf   string
-	Workflow  string
-	Agent     string
-	Source    string
-	Repos     []string
-	PRURL     string
-	Status    string
-	Error     string
-	StartedAt time.Time
-	UpdatedAt time.Time
-	Seq       uint64
+	RequestID    string
+	RerunOf      string
+	Workflow     string
+	WorkflowID   string
+	WorkflowName string
+	Agent        string
+	Source       string
+	Repos        []string
+	PRURL        string
+	Status       string
+	Error        string
+	StartedAt    time.Time
+	UpdatedAt    time.Time
+	Seq          uint64
 
 	Generation string
 }
@@ -1362,24 +1365,22 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTa
 	seen = b.collapseAttemptsByRootLocked(seen)
 	for _, projected := range issueTasks {
 		task := projected.task
-		updatedAt := parseTimeOrZero(task.UpdatedAt)
-		if task.Status == "merged" {
-			updatedAt = projected.mergeTiming.finishedAt
-		}
 		repos := task.Repos
 		if len(repos) == 0 && task.Repo != "" {
 			repos = []string{task.Repo}
 		}
 		seen[task.TaskID] = taskAttemptState{
-			RequestID: task.TaskID,
-			Workflow:  stringsx.FirstNonEmpty(task.WorkflowName, task.Workflow),
-			Agent:     task.AgentHarness,
-			Source:    task.Source,
-			Repos:     repos,
-			PRURL:     task.PRURL,
-			Status:    task.Status,
-			StartedAt: parseTimeOrZero(task.StartedAt),
-			UpdatedAt: updatedAt,
+			RequestID:    task.TaskID,
+			Workflow:     task.Workflow,
+			WorkflowID:   task.WorkflowID,
+			WorkflowName: task.WorkflowName,
+			Agent:        task.AgentHarness,
+			Source:       task.Source,
+			Repos:        repos,
+			PRURL:        task.PRURL,
+			Status:       task.Status,
+			StartedAt:    parseTimeOrZero(task.StartedAt),
+			UpdatedAt:    projected.durationEnd,
 		}
 	}
 	stats := DashboardStats{
@@ -1471,8 +1472,12 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTa
 		if reviewAttempt {
 			stats.ReviewSavedSeconds += savedDuration.Seconds()
 		}
-		addTimeStatsGroupWithSavedDuration(workflowGroups, workflowNamer.name(attempt.Workflow), status, duration, savedDuration)
-		addTimeStatsGroupWithSavedDuration(agentGroups, normalizedGroupName(attempt.Agent, "Unknown Agent"), status, duration, savedDuration)
+		workflowName := attempt.WorkflowName
+		if strings.TrimSpace(workflowName) == "" {
+			workflowName = workflowNamer.name(attempt.Workflow)
+		}
+		addTimeStatsGroupWithSavedDuration(workflowGroups, workflowName, attempt.WorkflowID, status, duration, savedDuration)
+		addTimeStatsGroupWithSavedDuration(agentGroups, normalizedGroupName(attempt.Agent, "Unknown Agent"), "", status, duration, savedDuration)
 		source := stringsx.FirstNonEmpty(attempt.Source, defaultTaskSourceForRequestID(requestID))
 		addCountStatsGroup(sourceGroups, sourceGroupName(source), status)
 	}
@@ -1830,15 +1835,22 @@ func libraryTaskDisplayNames() map[string]string {
 	return names
 }
 
-func addTimeStatsGroupWithSavedDuration(groups map[string]*TimeStatsGroup, name, status string, duration, savedDuration time.Duration) {
+func addTimeStatsGroupWithSavedDuration(groups map[string]*TimeStatsGroup, name, workflowID, status string, duration, savedDuration time.Duration) {
 	if groups == nil {
 		return
 	}
 	name = normalizedGroupName(name, "Unknown")
-	group := groups[name]
+	key := "name:" + name
+	if workflowID != "" {
+		key = "id:" + workflowID
+	}
+	group := groups[key]
 	if group == nil {
-		group = &TimeStatsGroup{Name: name}
-		groups[name] = group
+		group = &TimeStatsGroup{Name: name, WorkflowID: workflowID}
+		groups[key] = group
+	} else if name < group.Name {
+		// A workflow can have multiple captured names after a rename.
+		group.Name = name
 	}
 	group.Tasks++
 	if isActiveTaskStatus(status) {
@@ -1868,6 +1880,9 @@ func sortedTimeStatsGroups(groups map[string]*TimeStatsGroup) []TimeStatsGroup {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].TotalSavedSeconds == out[j].TotalSavedSeconds {
+			if out[i].Name == out[j].Name {
+				return out[i].WorkflowID < out[j].WorkflowID
+			}
 			return out[i].Name < out[j].Name
 		}
 		return out[i].TotalSavedSeconds > out[j].TotalSavedSeconds
