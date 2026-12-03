@@ -525,6 +525,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "pending checks outlive the wait budget", answer: localSuccess, change: true, pendingChecks: 3, wantExit: ExitPR},
 		{name: "head moves while checks are pending", answer: localSuccess, change: true, pendingChecks: 1, headMoved: true, wantExit: ExitPR},
 		{name: "failed checks block verification", answer: standardSuccess, change: true, checksFail: true, wantExit: ExitPR},
+		{name: "check fails on the standard handoff recheck", answer: standardSuccess, change: true, checksFail: true, wantExit: ExitPR,
+			checkRollups: []string{`[{"name":"CI","conclusion":"SUCCESS"}]`, `[{"name":"CI","conclusion":"FAILURE"}]`}},
 		{name: "retry verification on the same draft", answer: localSuccess, change: true, retry: true, wantExit: ExitPR},
 		{name: "retry rejected assignee on the same draft", answer: localSuccess, change: true, metadataError: "assignee", wantExit: ExitPR},
 		{name: "restore the retained draft before cloning on metadata retry", answer: localSuccess, change: true, metadataError: "label", retryWithoutCheckout: true, delivery: true, wantExit: ExitPR},
@@ -542,6 +544,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			recoverBaseMetadata: true, wantExit: ExitPR},
 		{name: "base changed during offline verification", answer: localSuccess, change: true, baseMovedAfterEvidence: true, wantExit: ExitPR},
 		{name: "published base moves while PR metadata is stale", answer: localSuccess, change: true, publishedBaseMoved: true},
+		{name: "published base moves on the standard handoff recheck", answer: standardSuccess, change: true, publishedBaseMoved: true},
 		{name: "ready an unchanged mergeable head with stale base metadata", answer: standardSuccess, change: true, repair: true, staleMergeableBase: true},
 		{name: "merge with stale base metadata after another base move during write pacing", answer: localSuccess, change: true,
 			repair: true, staleMergeableBase: true, delivery: true, deliveryRefresh: "paced merge"},
@@ -1976,6 +1979,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, errors.New("private draft file metadata requires authentication")
 							}
 							evidenceReads++
+							if standard && tc.publishedBaseMoved && evidenceReads == 2 {
+								advanceBase()
+							}
 							if tc.pauseDraftPolling && evidenceReads == 2 {
 								// Pause while the ready PR's metadata is in flight.
 								draftPollingPaused = true
@@ -3070,6 +3076,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.checksFail && !strings.Contains(fmt.Sprint(result.Err), "checks failed on the reviewed pull request head") {
 				t.Fatalf("expected failed checks to block verification, got %v", result.Err)
 			}
+			if tc.checksFail && (evidenceReads < len(tc.checkRollups) || passedVerifications != 0) {
+				t.Fatalf("failed checks allowed verification to pass: evidence reads=%d, passed=%d", evidenceReads, passedVerifications)
+			}
 			if tc.headMovedAfterEvidence || tc.publishedHeadMoved {
 				if creates != 1 || api.posts != 1 || verifications != 1 || !errors.Is(result.Err, ErrReviewHeadChanged) {
 					t.Fatalf("head movement after collecting evidence must invalidate the verified review: %+v", result)
@@ -3654,15 +3663,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
-				if tc.heldVerificationSlot {
+				if tc.heldVerificationSlot || tc.name == "deliver captured policy repair with worktree deletion" {
 					r := confirmedMerge.Run
 					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || r.AppMerge == nil || r.AppMerge.PendingVerification ||
 						r.RequestID != taskID || r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||
 						r.Outcome.ReviewReceipt.DraftVerificationMethod != wantMethod || r.Outcome.ReviewReceipt.Pass != 2 ||
 						r.Outcome.ReviewReceipt.Policy.FixPasses != 1 || repairs != 1 || api.posts != 2 || ready != 1 ||
 						len(resolvedThreads) != len(threadIDs) || api.head == headBeforeRepair {
-						t.Fatalf("standard handoff lost repaired-head delivery evidence: run=%+v, repairs=%d, reviews=%d, ready=%d, threads=%v",
-							r, repairs, api.posts, ready, resolvedThreads)
+						t.Fatalf("%s handoff lost repaired-head delivery evidence: run=%+v, repairs=%d, reviews=%d, ready=%d, threads=%v",
+							wantMethod, r, repairs, api.posts, ready, resolvedThreads)
 					}
 				}
 				if tc.pullHeadFallback == "exact branch" &&
