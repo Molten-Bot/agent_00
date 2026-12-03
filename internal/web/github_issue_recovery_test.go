@@ -3533,6 +3533,114 @@ func TestIssueRecoveryBlocksExternalRolloutWithoutRepair(t *testing.T) {
 	}
 }
 
+func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T) {
+	t.Parallel()
+	const devSummary = "Dev rollout and image verification remain pending."
+	const devBlocker = "The assigned runtime lacks registry credentials and container tooling. All repository checks passed."
+	const prodSummary = "Production rollout remains pending."
+	for _, tc := range []struct {
+		name, summary, details string
+		blocked                bool
+	}{
+		{"dev runtime", devSummary, devBlocker, true},
+		{"dev runtime with separate tooling clause", devSummary, "The assigned runtime lacks registry credentials, and container tooling is unavailable. All repository checks passed.", true},
+		{"dev runtime missing authorization", devSummary, "Registry authorization is missing in the assigned runtime. Container tooling is unavailable. All repository checks passed.", true},
+		{"dev runtime missing authorization and separate tooling clause", devSummary, "Registry authorization is missing in the assigned runtime, and container tooling is unavailable. All repository checks passed.", true},
+		{"dev runtime authorization and tooling unavailable", devSummary, "Registry authorization and container tooling are unavailable in the assigned runtime. All repository checks passed.", true},
+		{"bulleted dev runtime", devSummary, "- The assigned runtime lacks registry authorization. | - Container tooling is unavailable. | - All repository checks passed.", true},
+		{"production onboarding", prodSummary, "Local checks passed. External provider onboarding and deployment permissions are outstanding.", true},
+		{"production onboarding after validation label", prodSummary, "Validation: Local checks passed. | External provider onboarding is pending.", true},
+		{"production onboarding on validation line", prodSummary, "Validation: Local checks passed. External provider onboarding is pending.", true},
+		{"production onboarding after labeled validation failure", prodSummary, "Validation: Local checks failed. | External provider onboarding is pending.", false},
+		{"production onboarding with mixed validation results", prodSummary, "External provider onboarding is pending. | Validation: Deployment integration tests need fixes, unit tests passed.", false},
+		{"deployment permissions alone", prodSummary, "Deployment permissions are pending. All repository checks passed.", false},
+		{"registry access alone", devSummary, "Registry access is pending. All repository checks passed.", false},
+		{"repository failure", devSummary, devBlocker + " | Deployment integration tests failed.", false},
+		{"transient registry failure", devSummary, "All repository checks passed. Registry push returned HTTP 503.", false},
+		{"transient registry failure with tooling unavailable", devSummary, "Container tooling is unavailable. All repository checks passed. Registry push returned HTTP 503.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			reconcileOrAdmitTestIssue(t.Context(), s)
+			record := completeRecoveryRecord(t, s, "error", 1)
+			record.State = "retry_wait"
+			record.Incident = "missing_pr"
+			record.RunError = "codex: codex reported failure: Failure: " + tc.summary + " Error details: " + tc.details
+			if tc.blocked {
+				// Clear an existing deadline whether it is still cooling or due.
+				record.NextAttemptAt = time.Now().Add(time.Hour)
+				if tc.summary == devSummary {
+					record.NextAttemptAt = time.Now().Add(-time.Minute)
+				}
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReconcileIssueWork(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertHeld := func(server Server) {
+				t.Helper()
+				got := latestRecoveryRecord(t, server)
+				if got.ID != record.ID || got.RequestID != record.RequestID || got.AgentAttempts != record.AgentAttempts ||
+					got.State != "blocked" || got.Incident != localruntime.IssueIncidentExternalRollout ||
+					got.RunError != record.RunError || got.RepairRequestID != "" || !got.NextAttemptAt.IsZero() ||
+					got.Error != issueExplicitRetryError(localruntime.IssueIncidentExternalRollout) || len(f.submissions) != 1 {
+					t.Fatalf("rollout hold lost: state=%q incident=%q error=%q deadline=%v attempts=%d submissions=%d",
+						got.State, got.Incident, got.Error, got.NextAttemptAt, got.AgentAttempts, len(f.submissions))
+				}
+			}
+			if !tc.blocked {
+				got := latestRecoveryRecord(t, s)
+				if got.State != "retry_wait" || got.Incident != "missing_pr" || got.NextAttemptAt.IsZero() || len(f.submissions) != 1 {
+					t.Fatalf("ordinary retry not scheduled: state=%q incident=%q deadline=%v submissions=%d",
+						got.State, got.Incident, got.NextAttemptAt, len(f.submissions))
+				}
+				got.NextAttemptAt = time.Now().Add(-time.Minute)
+				if err := s.IssueClaims.Save(got); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ReconcileIssueWork(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if got := latestRecoveryRecord(t, s); len(f.submissions) != 2 || got.Run.GitHubIssue.Claim.Attempt != 2 {
+					t.Fatalf("ordinary retry did not dispatch: attempt=%d submissions=%d", got.Run.GitHubIssue.Claim.Attempt, len(f.submissions))
+				}
+				return
+			}
+			assertHeld(s)
+
+			restarted := NewServer("", NewBroker())
+			restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
+			restarted.IssueRecovery = s.IssueRecovery
+			restarted.Workflows = s.Workflows
+			restarted.GitHubIssueRunner = f
+			restarted.SubmitLocalPrompt = f.submit
+			restarted.ReviewSettingsStatus = s.ReviewSettingsStatus
+			if err := restarted.ReconcileIssueWork(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertHeld(restarted)
+
+			response := httptest.NewRecorder()
+			restarted.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+			var snapshot Snapshot
+			if err := json.Unmarshal(response.Body.Bytes(), &snapshot); response.Code != http.StatusOK || err != nil {
+				t.Fatalf("task state API: status=%d, decode error=%v", response.Code, err)
+			}
+			if len(snapshot.Tasks) != 1 || snapshot.Tasks[0].RequestID != record.RequestID ||
+				snapshot.Tasks[0].IssueState != "blocked" || snapshot.Tasks[0].RetryAt != "" ||
+				!strings.Contains(snapshot.Tasks[0].Error, "explicit retry required after provisioning") {
+				t.Fatalf("unexpected task state: %+v", snapshot.Tasks)
+			}
+			if response := retryIssue(t, restarted, record.ID, true); response.Code != http.StatusAccepted || len(f.submissions) != 2 {
+				t.Fatalf("explicit retry after restart: status=%d submissions=%d response=%s",
+					response.Code, len(f.submissions), response.Body.String())
+			}
+		})
+	}
+}
+
 func TestIssueRecoveryBlocksMissingExternalEvidenceWithoutRepair(t *testing.T) {
 	t.Parallel()
 	s, f := recoveryServer(t)
@@ -3647,6 +3755,7 @@ func TestIssueRecoveryRechecksStoredRolloutIncident(t *testing.T) {
 		recoveryStatusOnly   bool
 	}{
 		{name: "ambiguous preserved report", evidence: ambiguous, retry: true},
+		{name: "permissions without external evidence", evidence: prefix + "Deployment permissions are pending. All repository checks passed.", retry: true},
 		{name: "legacy error field", evidence: ambiguous, retry: true, legacyErrorFieldOnly: true},
 		{name: "legacy recovery status", evidence: "temporary GitHub verification failure", legacyErrorFieldOnly: true, recoveryStatusOnly: true},
 		{name: "confirmed preserved report", evidence: confirmed},

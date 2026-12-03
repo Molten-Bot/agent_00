@@ -225,7 +225,7 @@ func TestNonRemediableFailureReasonRequiresExternalRolloutEvidence(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			want := ""
 			if tc.blocked {
-				want = "production rollout requires external prerequisites"
+				want = ExternalRolloutPrerequisitesReason
 			}
 			if got := NonRemediableFailureReason(errors.New(tc.message)); got != want {
 				t.Errorf("NonRemediableFailureReason() = %q, want %q", got, want)
@@ -328,6 +328,41 @@ func TestExternalRolloutRejectsMixedProbeResults(t *testing.T) {
 			"Scoped IAM and shared reference key still require external provisioning.\n"+result) {
 			t.Errorf("mixed result suppressed repair: %s", result)
 		}
+	}
+}
+
+func TestExternalRolloutRecognizesDeploymentAccessPrerequisites(t *testing.T) {
+	t.Parallel()
+	const dev = "Failure: Dev deployment and image verification remain pending."
+	const prod = "Failure: Production rollout remains pending."
+	for _, tc := range []struct {
+		name, summary, details string
+		blocked                bool
+	}{
+		{"runtime lacks access", dev, "The assigned runtime lacks registry authorization. Container tooling is unavailable in this runtime. Local checks passed.", true},
+		{"runtime access and tooling unavailable", dev, "Registry authorization and container tooling are unavailable in the assigned runtime. All repository checks passed.", true},
+		{"unscoped access and tooling unavailable", dev, "Registry authorization and container tooling are unavailable. All repository checks passed.", false},
+		{"registry access pending alone", dev, "Registry access is pending. All repository checks passed.", false},
+		{"pending registry access with runtime evidence", dev, "Registry access is pending. The assigned runtime lacks registry credentials. All repository checks passed.", true},
+		{"explicit external registry access", dev, "Registry access requires external provisioning. All repository checks passed.", true},
+		{"bulleted prerequisites", dev, "- The assigned runtime lacks registry authorization.\n  * Container tooling is unavailable.\n+ All repository checks passed.", true},
+		{"bulleted failed check", dev, "- The assigned runtime lacks registry authorization.\n- Deployment integration tests failed.", false},
+		{"provider onboarding", prod, "Repository checks passed. Provider onboarding, deployment permissions, and image verification are pending.", true},
+		{"permissions alone", prod, "Deployment permissions are pending. All repository checks passed.", false},
+		{"permissions and verification only", dev, "Dev deployment permissions and image verification are pending. Repository checks passed.", false},
+		{"explicit external permissions", prod, "Production deployment permissions require external provisioning. Repository checks passed.", true},
+		{"permissions with separate onboarding evidence", prod, "Deployment permissions are pending. External provider onboarding is outstanding. Repository checks passed.", true},
+		{"missing tooling only", dev, "Container tooling is unavailable. Local checks passed.", false},
+		{"transient registry error", dev, "Image verification remains pending. Registry request timed out. Local checks passed.", false},
+		{"deployment config fixes", prod, "Fixes to provider onboarding and deployment permissions are pending. Local checks passed.", false},
+		{"compiler failure", dev, "The runtime has no registry credentials. | All repository checks passed. | deploy.go:21: undefined: deploy", false},
+		{"truncated report", dev, "The runtime has no registry credentials." + TruncatedErrorDetails, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsExternalRolloutFailure(tc.summary, tc.details); got != tc.blocked {
+				t.Fatalf("IsExternalRolloutFailure() = %t, want %t", got, tc.blocked)
+			}
+		})
 	}
 }
 

@@ -1463,7 +1463,7 @@ func TestShouldQueueFailureFollowUpSkipsNonRemediableFailureReasons(t *testing.T
 		ExitCode: app.ExitCodex,
 		Err:      errors.New("codex: codex reported failure: Failure: Production rollout is pending. Error details: IAM setup and Secrets Manager configuration require external provisioning."),
 	})
-	if ok || !strings.Contains(reason, "production rollout requires external prerequisites") {
+	if ok || !strings.Contains(reason, failurefollowup.ExternalRolloutPrerequisitesReason) {
 		t.Fatalf("shouldQueueFailureFollowUp(external rollout prerequisites) = (%v, %q), want provisioning skip", ok, reason)
 	}
 
