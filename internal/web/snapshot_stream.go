@@ -2,7 +2,10 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -21,6 +24,7 @@ const (
 type snapshotStream struct {
 	mu      sync.Mutex
 	session *streamSession
+	marshal func(any) ([]byte, error)
 }
 
 // All session fields are protected by snapshotStream.mu.
@@ -32,8 +36,38 @@ type streamSession struct {
 	latest            *streamFrame
 	refreshAt         time.Time
 	projectedRevision uint64
+	projectedJournals streamJournals
 	dashboardPending  bool
 	refreshRequested  bool
+}
+
+type streamJournals struct {
+	claims, workflows journalFile
+}
+
+type journalFile struct {
+	info fs.FileInfo
+	err  error
+}
+
+func (s Server) streamJournals() streamJournals {
+	var journals streamJournals
+	// Claim writes replace files atomically, changing the directory metadata.
+	if s.IssueClaims != nil && s.IssueClaims.Root != "" {
+		journals.claims.info, journals.claims.err = os.Stat(s.IssueClaims.Root)
+	}
+	if s.Workflows != nil && s.Workflows.StatePath != "" {
+		journals.workflows.info, journals.workflows.err = os.Stat(s.Workflows.StatePath)
+	}
+	return journals
+}
+
+func (a journalFile) matches(b journalFile) bool {
+	if a.info == nil || b.info == nil {
+		isMissing := func(f journalFile) bool { return f.err == nil || errors.Is(f.err, fs.ErrNotExist) }
+		return a.info == nil && b.info == nil && isMissing(a) && isMissing(b)
+	}
+	return os.SameFile(a.info, b.info) && a.info.ModTime().Equal(b.info.ModTime()) && a.info.Size() == b.info.Size()
 }
 
 type streamFrame struct {
@@ -51,6 +85,10 @@ type streamDashboardPayload struct {
 type streamCatalog struct {
 	json         []byte
 	repositories []Repository
+}
+
+type streamRepositories struct {
+	Repositories []Repository `json:"repositories"`
 }
 
 type streamDashboard struct {
@@ -152,11 +190,11 @@ func (h *snapshotStream) subscribe(s Server, loadIssueTasks func() issueTaskProj
 	}
 	session := h.session
 	session.readers++
-	// Wait for pending broker changes before sending a baseline. Connections
-	// arriving before the next refresh share it.
+	// Reuse a complete baseline only while the broker and journals still
+	// match it. Connections waiting for a refresh share that refresh.
 	var ready <-chan struct{}
 	if len(session.updates) > 0 || session.dashboardPending || session.projectedRevision != s.Broker.issueProjectionRevision.Load() ||
-		!time.Now().Before(session.refreshAt) {
+		!time.Now().Before(session.refreshAt) || s.journalsChanged(session.projectedJournals) {
 		session.refreshRequested = true
 		ready = session.changed
 	}
@@ -171,12 +209,21 @@ func (h *snapshotStream) subscribe(s Server, loadIssueTasks func() issueTaskProj
 	}
 }
 
+func (s Server) journalsChanged(previous streamJournals) bool {
+	current := s.streamJournals()
+	return !previous.claims.matches(current.claims) || !previous.workflows.matches(current.workflows)
+}
+
 func (h *snapshotStream) run(s Server, session *streamSession, loadIssueTasks func() issueTaskProjector) {
 	ticker := time.NewTicker(streamSnapshotInterval)
 	defer ticker.Stop()
 
 	var dashboard *streamDashboardPayload
 	var projector issueTaskProjector
+	marshal := h.marshal
+	if marshal == nil {
+		marshal = json.Marshal
+	}
 
 	for {
 		h.mu.Lock()
@@ -198,19 +245,24 @@ func (h *snapshotStream) run(s Server, session *streamSession, loadIssueTasks fu
 		refresh := dashboard == nil || revision != session.projectedRevision || session.refreshRequested ||
 			((dirty || session.dashboardPending) && !now.Before(session.refreshAt))
 		if dirty || refresh {
+			var journals streamJournals
 			if refresh {
+				// Record metadata before reading so a concurrent write is
+				// picked up by the next reconnect even if the read missed it.
+				journals = s.streamJournals()
 				projector = loadIssueTasks()
 			}
 			snapshot := s.withTaskControls(s.Broker.snapshot(snapshotOptions{
 				logs: snapshotLogsStream, aggregates: refresh, issueTasks: projector,
 			}))
-			frame, err := encodeStreamFrame(snapshot, dashboard, refresh)
+			frame, err := encodeStreamFrame(snapshot, dashboard, refresh, marshal)
 			if err != nil {
 				s.logf("localruntime.ui status=warn event=marshal_snapshot err=%q", err)
-			} else {
+			} else if revision == s.Broker.issueProjectionRevision.Load() {
 				dashboard = frame.dashboard
 				if refresh {
 					session.projectedRevision = revision
+					session.projectedJournals = journals
 					session.refreshAt = now.Add(streamDashboardInterval)
 					session.refreshRequested = false
 				}
@@ -230,9 +282,9 @@ func (h *snapshotStream) run(s Server, session *streamSession, loadIssueTasks fu
 	}
 }
 
-func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, refresh bool) (*streamFrame, error) {
+func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, refresh bool, marshal func(any) ([]byte, error)) (*streamFrame, error) {
 	if refresh {
-		body, err := json.Marshal(streamDashboard{
+		body, err := marshal(streamDashboard{
 			Stats: snapshot.Stats, Releases: snapshot.Releases,
 		})
 		if err != nil {
@@ -245,9 +297,7 @@ func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, ref
 		if dashboard != nil && slices.EqualFunc(snapshot.Repositories, dashboard.catalog.repositories, sameStreamRepository) {
 			catalog = dashboard.catalog
 		} else {
-			body, err := json.Marshal(struct {
-				Repositories []Repository `json:"repositories"`
-			}{snapshot.Repositories})
+			body, err := marshal(streamRepositories{Repositories: snapshot.Repositories})
 			if err != nil {
 				return nil, err
 			}
@@ -255,7 +305,7 @@ func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, ref
 		}
 		dashboard = &streamDashboardPayload{json: body, catalog: catalog}
 	}
-	body, err := json.Marshal(streamUpdate{
+	body, err := marshal(streamUpdate{
 		GeneratedAt: snapshot.GeneratedAt, Resources: snapshot.Resources, Tasks: snapshot.Tasks,
 		PromptedRepos: snapshot.PromptedRepos, CustomLibraryGeneration: snapshot.CustomLibraryGeneration,
 		GitHubRate: snapshot.GitHubRate, VerifiedTaskPRs: snapshot.VerifiedTaskPRs,

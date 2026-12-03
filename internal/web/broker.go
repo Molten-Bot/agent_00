@@ -601,6 +601,13 @@ func (b *Broker) IngestLog(line string) {
 		!b.isClosedTaskLocked(requestID, now) {
 		t := b.ensureTaskLocked(requestID, now)
 		b.updateTaskFromLineLocked(t, line, fields, now)
+		if strings.HasPrefix(line, "task status=") {
+			switch fields["status"] {
+			case "paused", "resumed", "forced":
+				// Task controls persist the claim before logging the change.
+				b.issueProjectionRevision.Add(1)
+			}
+		}
 	}
 	b.updateResourceMetricsFromLineLocked(line, fields, now)
 
@@ -1749,7 +1756,10 @@ func (b *Broker) updateRepositoryStatsLocked(now time.Time, attempts map[string]
 		b.repositories[i].PullRequests = nil
 	}
 	repoAttempts := map[string][]taskAttemptState{}
-	for _, attempt := range attempts {
+	// Sum fractional durations in a consistent order across refreshes so
+	// unchanged repository statistics stay equal.
+	for _, requestID := range slices.Sorted(maps.Keys(attempts)) {
+		attempt := attempts[requestID]
 		repos := appendNonEmptyUnique(nil, attempt.Repos...)
 		b.registerRepositoriesLocked(repos, nil)
 		for _, repoValue := range repos {
