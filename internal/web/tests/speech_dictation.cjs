@@ -63,7 +63,7 @@ async function openPage(t, { speech = { enabled: true, reachable: true }, blockS
       contentType: 'application/json',
       body: JSON.stringify({ ok: true, settings: { review_level: 'off', chat_enabled: true, default_library_enabled: true } }),
     }));
-    await page.route('**/api/stream', route => route.fulfill({ contentType: 'text/event-stream', body: '' }));
+    await page.route(url => url.pathname === '/api/stream', route => route.fulfill({ contentType: 'text/event-stream', body: '' }));
   }
   if (stripCapture) {
     await page.addInitScript(() => {
