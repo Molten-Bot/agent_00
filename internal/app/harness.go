@@ -5859,15 +5859,23 @@ func reviewOriginMatches(origin, repository string) bool {
 		return true // The SCP-style parser matches the entire remote.
 	}
 	remote := ref.urlValue
+	var defaultPort string
 	switch remote.Scheme {
-	case "http", "https", "ssh":
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	case "ssh":
+		defaultPort = "22"
 	default:
 		return false
 	}
+	port := remote.Port()
 	// Compare the full, encoded path so extra or escaped segments cannot
 	// change which repository Git contacts.
 	path := strings.TrimSuffix(remote.EscapedPath(), "/")
-	return strings.EqualFold(remote.Host, "github.com") &&
+	return strings.EqualFold(remote.Hostname(), "github.com") &&
+		(port == "" || port == defaultPort) &&
 		strings.EqualFold(strings.TrimSuffix(path, ".git"), "/"+identity)
 }
 

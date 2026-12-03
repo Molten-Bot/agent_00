@@ -137,6 +137,29 @@ func TestPrepareDraftReviewPatchBoundsArtifact(t *testing.T) {
 
 const draftHandoffWorkspaceID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
+func TestReviewOriginMatchesPorts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		origin string
+		want   bool
+	}{
+		{"https://github.com/acme/repo.git", true},
+		{"https://GitHub.com:443/acme/repo.git", true},
+		{"http://github.com:80/acme/repo.git", true},
+		{"ssh://git@github.com:22/acme/repo.git", true},
+		{"https://github.com:80/acme/repo.git", false},
+		{"http://github.com:443/acme/repo.git", false},
+		{"ssh://git@github.com:443/acme/repo.git", false},
+		{"https://other.example:443/acme/repo.git", false},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			if got := reviewOriginMatches(tc.origin, "acme/repo"); got != tc.want {
+				t.Errorf("reviewOriginMatches(%q, %q) = %t, want %t", tc.origin, "acme/repo", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClaimedIssueDraftHandoff(t *testing.T) {
 	t.Run("labeled issue batch reaches workers in priority order", testLabeledIssueBatchAdmission)
 
@@ -333,7 +356,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			requiredChecks: `{"checks":[{"context":"CI","app_id":15368}]}`, wrongCheckApp: true,
 			wantExit: ExitPR, wantChecksPending: true, wantEvidenceError: `required check "CI" is missing or from a different GitHub App`},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
-		{name: "deliver repaired draft without pull head ref", answer: localSuccess, change: true, delivery: true,
+		{name: "deliver repaired draft without pull head ref on HTTPS default port", answer: localSuccess, change: true, delivery: true,
 			repair: true, policyRepair: true, pullHeadFallback: "exact branch"},
 		{name: "gate missing pull head ref when source branch moves", answer: localSuccess, change: true, delivery: true,
 			pullHeadFallback: "moved branch", wantExit: ExitPR},
@@ -848,6 +871,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if args == "remote get-url origin" {
 						switch tc.pullHeadFallback {
+						case "exact branch":
+							return execx.Result{Stdout: "https://github.com:443/acme/repo.git"}, nil
 						case "wrong origin":
 							return execx.Result{Stdout: "git@github.com:other/repo.git"}, nil
 						case "extra origin path":
