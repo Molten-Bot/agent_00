@@ -77,6 +77,8 @@ type TaskDiskRequest struct {
 	Priority int
 	// Review gives review work first use of the next available worker slot.
 	Review bool
+	// ValidateRoot checks a candidate before any workspace directories are created.
+	ValidateRoot func(string) error
 	// CheckPersistentStorage validates the backing filesystem for retained work.
 	CheckPersistentStorage func(string) error
 	// CleanupOnCompletion identifies workspaces removed before reservation release.

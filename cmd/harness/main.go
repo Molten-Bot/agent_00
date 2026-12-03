@@ -294,7 +294,8 @@ func runServer(args []string) int {
 	if !agentruntime.CodexAPIKeyMode() {
 		daemonLogger("event=codex_capacity configured_workers=%d effective_codex_slots=%d", cfg.Scheduler.MaxParallel, codexSlots(cfg.Scheduler.MaxParallel))
 	}
-	logIssueWorkspaceStorage(filepath.Join(filepath.Dir(issueClaims.Root), "issue-workspaces"), "", daemonLogger)
+	issueWorkspaceRoot := filepath.Join(filepath.Dir(issueClaims.Root), "issue-workspaces")
+	logIssueWorkspaceStorage(issueWorkspaceRoot, issueWorkspaceRoot, "", daemonLogger)
 
 	runtimeCfg, runtimeErr := agentruntime.Resolve(cfg.AgentHarness, cfg.AgentCommand)
 	var authGate agentAuthGate
@@ -615,7 +616,7 @@ func runServer(args []string) int {
 			diskRequest.Priority = config.GitHubIssuePriorityRank(runCfg.GitHubIssuePriority())
 			diskRequest.CleanupOnCompletion = issueWork == nil && repairWork == nil
 			if issueWork != nil {
-				logIssueWorkspaceStorage(diskRequest.ExistingDir, requestID, daemonLogger)
+				logIssueWorkspaceStorage(diskRequest.Workspace.Root, diskRequest.ExistingDir, requestID, daemonLogger)
 			}
 			lease := &taskWorkspaceLease{
 				scheduler: scheduler, requestID: requestID, handle: taskHandle,
