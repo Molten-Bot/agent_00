@@ -96,8 +96,20 @@ for (const [name, viewport, mobile] of [
     const baselineWidth = await page.evaluate(() => document.documentElement.scrollWidth);
     await expect(drawer).toBeHidden();
 
-    rate = { ...rate, retryAt: '2027-01-01T11:30:00Z', discoveryPaused: true };
-    await publish();
+    rate = { ...rate, cooldownStartedAt: '2027-01-01T11:00:00Z', retryAt: '2027-01-01T11:30:00Z', discoveryPaused: true };
+    const animatesBehindDock = await page.evaluate(github_rate => {
+      render({ ...state.snapshot, github_rate });
+      const panel = document.querySelector('.system-notification-drawer');
+      const nav = document.querySelector('.page-bottom-dock');
+      const animation = panel.getAnimations().find(item => item.animationName === 'system-notification-slide-up');
+      animation.pause();
+      animation.currentTime = animation.effect.getTiming().duration / 2;
+      const bounds = nav.getBoundingClientRect();
+      const layers = document.elementsFromPoint(bounds.x + bounds.width / 2, bounds.y + 5);
+      animation.finish();
+      return layers.indexOf(nav) >= 0 && layers.indexOf(panel) > layers.indexOf(nav);
+    }, rate);
+    assert.ok(animatesBehindDock, 'opening warning passes behind navigation');
     await expect(warning).toContainText('GitHub rate limited');
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expectReservedSpace(baseline);
@@ -125,7 +137,7 @@ for (const [name, viewport, mobile] of [
     await page.getByRole('button', { name: 'Dismiss system warning' }).click();
     await expect(drawer).toBeHidden();
     await expect.poll(bottomPadding).toBe(baseline);
-    rate = { ...rate, core: { ...rate.core, remaining: 99 } };
+    rate = { ...rate, retryAt: '2027-01-01T11:45:00Z' };
     await publish();
     await expect(drawer).toBeHidden();
     await page.reload();
@@ -137,6 +149,9 @@ for (const [name, viewport, mobile] of [
     await publish();
     await expect(warning).toHaveText('New issue, review, and workflow scans are paused to reserve requests for work already in progress.');
     await expect(drawer).toBeVisible();
+    rate = { ...rate, cooldownStartedAt: '2027-01-01T11:50:00Z', retryAt: '2027-01-01T11:55:00Z' };
+    await publish();
+    await expect(warning).toContainText('GitHub rate limited');
     rate = {};
     await publish();
     await expect(drawer).toBeHidden();

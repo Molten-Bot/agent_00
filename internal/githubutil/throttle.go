@@ -43,6 +43,7 @@ func (e *WritePacingError) Error() string {
 type Cooldown struct {
 	mu               sync.Mutex
 	until            time.Time
+	startedAt        time.Time
 	delay            time.Duration
 	budgets          map[string]Budget
 	primary          map[string]time.Time
@@ -76,9 +77,10 @@ type Budget struct {
 	ResetAt   time.Time `json:"resetAt"`
 }
 type RateStatus struct {
-	Core            *Budget    `json:"core,omitempty"`
-	RetryAt         *time.Time `json:"retryAt,omitempty"`
-	DiscoveryPaused bool       `json:"discoveryPaused,omitempty"`
+	Core              *Budget    `json:"core,omitempty"`
+	RetryAt           *time.Time `json:"retryAt,omitempty"`
+	CooldownStartedAt *time.Time `json:"cooldownStartedAt,omitempty"`
+	DiscoveryPaused   bool       `json:"discoveryPaused,omitempty"`
 }
 
 func (c *Cooldown) Status() RateStatus {
@@ -91,6 +93,8 @@ func (c *Cooldown) Status() RateStatus {
 	now := c.clock()
 	if until := c.deadlineLocked(""); now.Before(until) {
 		status.RetryAt = &until
+		startedAt := c.startedAt
+		status.CooldownStartedAt = &startedAt
 	}
 	if budget := c.budgets["core"]; now.Before(budget.ResetAt) {
 		status.Core = &budget
@@ -135,7 +139,9 @@ func (c *Cooldown) observe(headers http.Header) {
 	}
 	c.budgets[resource] = Budget{Remaining: remaining, Limit: limit, ResetAt: resetAt}
 	if remaining == 0 {
+		previousDeadline := c.deadlineLocked("")
 		c.pausePrimary(resource, resetAt)
+		c.recordCooldownStart(c.clock(), previousDeadline)
 	}
 }
 
@@ -157,6 +163,13 @@ func (c *Cooldown) retryAt(resource string) time.Time {
 
 func (c *Cooldown) deadlineLocked(resource string) time.Time {
 	return latestTime(c.until, latestTime(c.primary["core"], c.primary[resource]))
+}
+
+// Only a gap in the global cooldown starts a new warning.
+func (c *Cooldown) recordCooldownStart(now, previousDeadline time.Time) {
+	if !now.Before(previousDeadline) && now.Before(c.deadlineLocked("")) {
+		c.startedAt = now
+	}
 }
 
 func latestTime(a, b time.Time) time.Time {
@@ -548,6 +561,7 @@ func (c *Cooldown) ClassifyFailure(status int, headers http.Header, message stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.clock()
+	defer c.recordCooldownStart(now, c.deadlineLocked(""))
 	retry := headers.Get("Retry-After")
 	resetSeconds, resetErr := strconv.ParseInt(headers.Get("X-RateLimit-Reset"), 10, 64)
 	reset := time.Unix(resetSeconds, 0)

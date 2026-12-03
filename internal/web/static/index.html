@@ -14628,7 +14628,7 @@
       if (rate?.retryAt) {
         currentSystemNotification = {
           kind: "github-rate-limit",
-          id: rate.retryAt,
+          id: rate.cooldownStartedAt || rate.retryAt,
           message: `GitHub rate limited issue, review, and workflow requests. Queued issue work will retry after ${new Date(rate.retryAt).toLocaleTimeString()}.`,
         };
       } else if (rate?.discoveryPaused) {

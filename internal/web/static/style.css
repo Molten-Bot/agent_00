@@ -1484,7 +1484,8 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
   width: auto;
   max-width: 540px;
   margin-inline: auto;
-  overflow: hidden;
+  /* Let the drawer pass behind the dock without changing its layout height. */
+  clip-path: inset(0 0 calc(-1 * var(--hub-floating-stack-height)) 0);
   border-radius: var(--radius-card);
 }
 
@@ -1497,7 +1498,7 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
 }
 
 @keyframes system-notification-slide-up {
-  from { transform: translateY(100%); }
+  from { transform: translateY(calc(100% + var(--hub-floating-stack-height))); }
   to { transform: translateY(0); }
 }
 
