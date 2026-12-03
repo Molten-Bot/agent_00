@@ -3617,7 +3617,7 @@ func TestHandlerServesStaticSiteHeaderComponent(t *testing.T) {
 		`updateSpeechConnection`,
 		`startConnectionStatus`,
 		`const response = await fetch("/api/status", { cache: "no-store" });`,
-		`connectionStatusStream = new EventSource("/api/stream");`,
+		`connectionStatusStream = new EventSource("/api/stream?catalog=initial");`,
 		`const gorillaLabel = headerState.label === "Claude Code" ? "Claude" : headerState.label;`,
 		`${gorillaLabel} is now a 600LB Gorilla!`,
 	}

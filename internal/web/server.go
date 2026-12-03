@@ -87,6 +87,7 @@ type sitePageData struct {
 
 // Server provides an HTTP UI for local task monitoring.
 type Server struct {
+	stream                  *streamFrames
 	Workflows               *workflow.Engine
 	CommitSigning           *localruntime.SigningSettings
 	Addr                    string
@@ -251,6 +252,7 @@ type ReviewSettingsRequest struct {
 func NewServer(addr string, broker *Broker) Server {
 	return Server{
 		Addr:              strings.TrimSpace(addr),
+		stream:            &streamFrames{},
 		Broker:            broker,
 		Logf:              func(string, ...any) {},
 		gitHubRepos:       &gitHubRepoCache{},
@@ -326,6 +328,7 @@ func (s Server) Handler() http.Handler {
 }
 
 func (s Server) handler(ctx context.Context) http.Handler {
+	s.stream = &streamFrames{}
 	s.assetPlaybackKey = []byte(rand.Text())
 	s.issueStarts = &issueStarts{ctx: ctx, jobs: make(map[string]issueStart)}
 	mux := http.NewServeMux()
@@ -1973,72 +1976,43 @@ func (s Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	updates, cancel := s.Broker.Subscribe()
 	defer cancel()
-	lastSnapshotAt := time.Now()
-	var snapshotTimer *time.Timer
-	var snapshotTimerCh <-chan time.Time
-
-	writeSSESnapshot := func() bool {
-		payload, err := json.Marshal(s.streamSnapshot())
-		if err != nil {
-			s.logf("localruntime.ui status=warn event=marshal_snapshot err=%q", err)
+	initialCatalogOnly := r.URL.Query().Get("catalog") == "initial"
+	var previous *streamFrame
+	writeFrame := func() bool {
+		frame := s.stream.next(r.Context(), s, previous == nil)
+		if frame == nil {
+			return false
+		}
+		if frame == previous {
 			return true
 		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+		encode := frame.full
+		if initialCatalogOnly && previous != nil {
+			encode = frame.withoutCatalog
+		}
+		payload, err := encode()
+		if err != nil {
+			s.logf("localruntime.ui status=warn event=marshal_snapshot err=%q", err)
+			return false
+		}
+		if _, err := w.Write(payload); err != nil {
 			return false
 		}
 		flusher.Flush()
-		lastSnapshotAt = time.Now()
+		previous = frame
 		return true
 	}
-	stopSnapshotTimer := func() {
-		if snapshotTimer == nil {
-			return
-		}
-		if !snapshotTimer.Stop() {
-			select {
-			case <-snapshotTimer.C:
-			default:
-			}
-		}
-		snapshotTimer = nil
-		snapshotTimerCh = nil
-	}
-	scheduleSnapshot := func() {
-		if snapshotTimer != nil {
-			return
-		}
-		wait := streamSnapshotInterval - time.Since(lastSnapshotAt)
-		if wait < 0 {
-			wait = 0
-		}
-		snapshotTimer = time.NewTimer(wait)
-		snapshotTimerCh = snapshotTimer.C
-	}
-	defer stopSnapshotTimer()
-
-	if !writeSSESnapshot() {
+	if !writeFrame() {
 		return
 	}
-
 	keepalive := time.NewTicker(15 * time.Second)
 	defer keepalive.Stop()
-
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-updates:
-			if time.Since(lastSnapshotAt) >= streamSnapshotInterval {
-				stopSnapshotTimer()
-				if !writeSSESnapshot() {
-					return
-				}
-				continue
-			}
-			scheduleSnapshot()
-		case <-snapshotTimerCh:
-			stopSnapshotTimer()
-			if !writeSSESnapshot() {
+			if !writeFrame() {
 				return
 			}
 		case <-keepalive.C:

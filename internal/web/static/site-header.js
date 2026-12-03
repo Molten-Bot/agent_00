@@ -492,7 +492,7 @@
       return;
     }
     connectionStatusStarted = true;
-    connectionStatusStream = new EventSource("/api/stream");
+    connectionStatusStream = new EventSource("/api/stream?catalog=initial");
     connectionStatusStream.onopen = () => {
       updateLocalConnection(true, "Connected");
     };
