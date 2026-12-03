@@ -102,11 +102,10 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 			s.issueAutomation.unlockAdmission()
 		}
 		var status issueAutomationStatus
-		var rate *githubutil.RateLimitError
 		if err != nil && !errors.Is(err, errIssueRecoveryDeferred) && ctx.Err() == nil {
 			status.addError(err)
-			if errors.As(err, &rate) {
-				s.logf("localruntime.ui status=waiting event=github_issue_recovery retry_at=%s", rate.RetryAt.UTC().Format(time.RFC3339))
+			if retryAt := issueGitHubRetryAt(err); !retryAt.IsZero() {
+				s.logf("localruntime.ui status=waiting event=github_issue_recovery retry_at=%s", retryAt.UTC().Format(time.RFC3339))
 			} else {
 				s.logf("localruntime.ui status=warn event=github_issue_recovery err=%q", status.Error)
 			}
@@ -312,6 +311,10 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 			return "", s.blockIssueClaim(record, fmt.Errorf("claim belongs to another attempt: %w", localruntime.ErrIssueOwnershipChanged))
 		}
 		if err := s.publishIssueAttempt(ctx, issue, record.ReservationSHA, record.InstanceID); err != nil {
+			var pacing *githubutil.WritePacingError
+			if errors.As(err, &pacing) {
+				return "", s.blockIssueClaim(record, err)
+			}
 			// An accepted mutation can lose its response. Confirm the exact tag.
 			check, checkErr := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
 			if checkErr != nil || check.Claim.ID != record.ID || check.InstanceID != record.InstanceID {
@@ -327,6 +330,10 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 	}
 	if !record.BranchReserved {
 		if err := s.reserveIssueBranch(ctx, record.IssueNodeID, issue.Claim.Branch, record.ReservationSHA); err != nil {
+			var pacing *githubutil.WritePacingError
+			if errors.As(err, &pacing) {
+				return "", s.blockIssueClaim(record, err)
+			}
 			target, checkErr := s.issueClaimTarget(ctx, issue.Repository, issue.Number)
 			sha, shaErr := s.issueBranchSHA(ctx, issue.Repository, issue.Claim.Branch)
 			if checkErr != nil || shaErr != nil || target.Linked != 1 || len(target.Branches) != 1 || target.Branches[0] != issue.Claim.Branch || sha != record.ReservationSHA {
@@ -1630,13 +1637,25 @@ func issueRetryFailures(record localruntime.IssueClaimRecord) int {
 	return max(record.AgentAttempts, record.Failures+issueRunFailures(record))
 }
 
+func issueGitHubRetryAt(cause error) time.Time {
+	var rate *githubutil.RateLimitError
+	var pacing *githubutil.WritePacingError
+	switch {
+	case errors.As(cause, &rate):
+		return rate.RetryAt
+	case errors.As(cause, &pacing):
+		return pacing.RetryAt
+	default:
+		return time.Time{}
+	}
+}
+
 func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause error) {
 	now := time.Now().UTC()
 	record.LastRecoveryError = cause.Error()
 	record.LastRecoveryAt = now
-	var rate *githubutil.RateLimitError
-	if errors.As(cause, &rate) {
-		record.NextAttemptAt = rate.RetryAt
+	if retryAt := issueGitHubRetryAt(cause); !retryAt.IsZero() {
+		record.NextAttemptAt = retryAt
 	} else {
 		record.Failures++
 		deadline := s.IssueRecovery.Defaults().RetryDeadline(now, record.ID, issueRetryFailures(*record), cause)
@@ -1917,9 +1936,8 @@ func (s Server) deferIssueUnlock(id string, cause error) error {
 	err := s.IssueClaims.Update(id, func(record *localruntime.IssueClaimRecord) error {
 		record.UnlockPending = true
 		record.UnlockError = cause.Error()
-		var rate *githubutil.RateLimitError
-		if errors.As(cause, &rate) {
-			record.NextUnlockAt = rate.RetryAt
+		if retryAt := issueGitHubRetryAt(cause); !retryAt.IsZero() {
+			record.NextUnlockAt = retryAt
 		} else {
 			record.UnlockFailures++
 			record.NextUnlockAt = s.IssueRecovery.Defaults().RetryDeadline(time.Now(), record.ID, record.UnlockFailures, cause)

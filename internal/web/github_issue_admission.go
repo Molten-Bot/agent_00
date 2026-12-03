@@ -18,9 +18,13 @@ func (s Server) runIssueGH(ctx context.Context, cmd execx.Command) (execx.Result
 	if s.GitHubIssueRunner == nil {
 		return execx.Result{}, fmt.Errorf("GitHub issue runner is unavailable")
 	}
+	ctx = githubutil.WithDefaultCaller(ctx, "issue_admission")
+	if !githubutil.IsReadCommand(cmd) {
+		return s.GitHubCooldown.RunWriteWithTimeout(ctx, s.GitHubIssueRunner, cmd, s.IssueRecovery != nil, githubIssueCommandTimeout)
+	}
 	ctx, cancel := context.WithTimeout(ctx, githubIssueCommandTimeout)
 	defer cancel()
-	return s.GitHubCooldown.Run(githubutil.WithDefaultCaller(ctx, "issue_admission"), s.GitHubIssueRunner, cmd, s.IssueRecovery != nil)
+	return s.GitHubCooldown.Run(ctx, s.GitHubIssueRunner, cmd, s.IssueRecovery != nil)
 }
 
 func (s Server) issueGitHubLogin(ctx context.Context) (string, error) {
