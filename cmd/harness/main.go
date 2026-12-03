@@ -510,8 +510,9 @@ func runServer(args []string) int {
 				return "", newDuplicateSubmissionError(duplicateOf, state)
 			}
 		}
+		attempt := rand.Text()
 		if isAppWorkflowInput(runCfg) && !runCfg.Workflow.DetachedReview {
-			if err := workflowEngine.BindInput(runCfg.Workflow.EventID, requestID); err != nil {
+			if err := workflowEngine.BindInput(runCfg.Workflow.EventID, requestID, attempt); err != nil {
 				if dedupeKey != "" {
 					localSubmitDeduper.Done(dedupeKey, requestID, "error")
 				}
@@ -520,7 +521,6 @@ func runServer(args []string) int {
 		}
 		runCtx, cancelRun := context.WithCancelCause(ctx)
 		taskHandle := localTaskController.Register(requestID, cancelRun)
-		attempt := rand.Text()
 		acceptedAt := time.Now()
 		runCtx = tasktiming.WithRecorder(runCtx, requestID, attempt, time.Now, daemonLogger)
 		if retry.resumePR || (issueWork != nil && (issueWork.record.Outcome == localruntime.IssueChecksPending ||

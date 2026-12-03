@@ -190,6 +190,8 @@ type Run struct {
 	GitHubRetryAt time.Time        `json:"githubRetryAt,omitzero"`
 	Input         *config.Config   `json:"input,omitempty"`
 
+	InputForgotten      bool             `json:"inputForgotten,omitempty"`
+	InputAttempt        string           `json:"inputAttempt,omitempty"`
 	TimingWait          *tasktiming.Span `json:"timingWait,omitempty"`
 	TimingChecksResumed bool             `json:"timingChecksResumed,omitempty"`
 	MergeRequested      bool             `json:"mergeRequested,omitempty"`
@@ -204,6 +206,13 @@ type mergeReceipt struct {
 	Title               string    `json:"title,omitempty"`
 	MergedAt            time.Time `json:"mergedAt,omitzero"`
 	PendingVerification bool      `json:"pendingVerification,omitempty"`
+}
+
+type AppMergeReceipt struct {
+	ActivationID string    `json:"activationId"`
+	PRURL        string    `json:"prUrl"`
+	Head         string    `json:"head"`
+	MergedAt     time.Time `json:"mergedAt"`
 }
 
 func (r Run) LinkedPRURL() string {
@@ -266,6 +275,8 @@ type State struct {
 	Observations map[string]observation    `json:"observations"`
 	Baselines    map[string]bool           `json:"baselines"`
 	Runs         []Run                     `json:"runs"`
+
+	AppMerges map[string]AppMergeReceipt `json:"appMerges,omitempty"`
 }
 
 func (s *State) retryStart(event string, fallback time.Time) time.Time {
@@ -324,6 +335,8 @@ type Engine struct {
 	// InputQueued publishes the task receipt while its input waits for capacity.
 	InputQueued func(Run)
 	Status      func(string) Outcome
+	// InputReviewRefresh exposes a retry once the app draft's review is stale.
+	InputReviewRefresh func(Run) error
 	// Reconcile looks for a worker binding. ErrIssueAdmissionPending means a
 	// durable issue claim still owns dispatch even without a worker.
 	Reconcile func(string) (string, error)
@@ -391,6 +404,15 @@ func (e *Engine) Runs() ([]Run, error) {
 	return s.Runs, err
 }
 
+// AppMerge returns a confirmed app merge even after its activation is retired.
+func (e *Engine) AppMerge(requestID string) (AppMergeReceipt, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s, err := e.load()
+	receipt, ok := s.AppMerges[requestID]
+	return receipt, ok, err
+}
+
 // RunsAndActivationStarts reads the workflow journal once for a status snapshot.
 func (e *Engine) RunsAndActivationStarts() ([]Run, map[string]time.Time, error) {
 	e.mu.Lock()
@@ -439,6 +461,15 @@ func (e *Engine) StopIssueTask(persist func() error) error {
 func (e *Engine) save(s State) error {
 	active := make([]Run, 0, len(s.Runs))
 	for _, run := range s.Runs {
+		if run.Item.Kind == "app" && run.Status == "merged" && run.RequestID != "" &&
+			run.AppMerge != nil && !run.AppMerge.PendingVerification {
+			if s.AppMerges == nil {
+				s.AppMerges = make(map[string]AppMergeReceipt)
+			}
+			s.AppMerges[run.RequestID] = AppMergeReceipt{
+				ActivationID: run.ID, PRURL: run.LinkedPRURL(), Head: run.MergeHead, MergedAt: run.MergeCompletionTime(),
+			}
+		}
 		if run.needsReconciliation() || (run.Status == "failed" && run.Outcome != nil &&
 			(run.Outcome.Status == outcomeCheckObservationFailed || run.Outcome.Status == outcomeReviewRetryFailed)) {
 			active = append(active, run)
@@ -1036,7 +1067,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			current := s.run(r.ID)
 			if current == nil || !sameOutcome(current.Outcome, expected.Outcome) || current.Status != expected.Status ||
 				current.RequestID != expected.RequestID || current.PRURL != expected.PRURL || !reflect.DeepEqual(current.TimingWait, expected.TimingWait) ||
-				current.TimingChecksResumed != expected.TimingChecksResumed || (current.Input == nil) != (expected.Input == nil) {
+				current.TimingChecksResumed != expected.TimingChecksResumed || current.InputForgotten != expected.InputForgotten ||
+				current.InputAttempt != expected.InputAttempt || (current.Input == nil) != (expected.Input == nil) {
 				stale = true
 				return errJournalUnchanged
 			}
@@ -1126,6 +1158,16 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		outcome.DraftReviewRefresh = true
 		r.Status, r.Reason = awaitingReview, outcome.Reason
 		r.Outcome, r.MergeHead = &outcome, ""
+		if r.Item.Kind == "app" {
+			r.Status, outcome.Status = "failed", "failed"
+			if err := finish(); err != nil || stale {
+				return err
+			}
+			if e.InputReviewRefresh != nil {
+				return e.InputReviewRefresh(r)
+			}
+			return nil
+		}
 		if err := finish(); err != nil {
 			return err
 		}
@@ -1445,6 +1487,9 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		return nil
 	}
 	if pendingReview {
+		if r.Item.Kind == "app" && r.Outcome.DraftReviewRefresh {
+			return refreshDraftReview()
+		}
 		if !exists {
 			r.Status, r.Reason = "completed", "Originating workflow removed before review resumed"
 		} else if original.Status == awaitingReview {
@@ -1697,7 +1742,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Reason = "Waiting for human approval"
 		} else if errors.Is(mergeErr, errMergePending) {
 			r.MergeRequested = true
-			if r.Item.Kind == "issue" {
+			if r.Item.Kind == "issue" || r.Item.Kind == "app" {
 				r.AppMerge = &mergeReceipt{Title: i.Title, PendingVerification: true}
 				if err := checkpointMerge(r.AppMerge, true); err != nil || stale {
 					return err
@@ -1745,7 +1790,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				r.Status, r.Reason = "merged", "Pull request merged"
 			} else {
 				r.MergeRequested = true
-				if r.Item.Kind == "issue" {
+				if r.Item.Kind == "issue" || r.Item.Kind == "app" {
 					r.AppMerge = &mergeReceipt{Title: i.Title, PendingVerification: true}
 					if err := checkpointMerge(r.AppMerge, true); err != nil || stale {
 						return err

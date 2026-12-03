@@ -69,6 +69,34 @@ func (r Run) InputConfig(input config.Config) config.Config {
 	return input
 }
 
+// DraftInputConfig restores only the published PR when the original input
+// predates input retention. The worker resumes checks and review on that PR.
+func (r Run) DraftInputConfig() (config.Config, bool) {
+	target := r.LinkedPRURL()
+	if r.Item.Kind != "app" || !IsInputEvent(r.Workflow.Trigger.Event) || r.InputForgotten ||
+		r.RequestID == "" || r.Item.Repository == "" || r.PRMergeConfirmed() ||
+		!strings.EqualFold(githubutil.PullRequestRepository(target), r.Item.Repository) {
+		return config.Config{}, false
+	}
+	input := config.Config{
+		RepoURL:      "https://github.com/" + r.Item.Repository,
+		Prompt:       "Review the changes already published on this pull request.",
+		TargetSubdir: r.Workflow.Task.TargetSubdir,
+		Complexity:   r.Workflow.Task.Complexity,
+		Draft:        r.Workflow.Task.Draft,
+	}
+	if instructions := strings.TrimSpace(r.Workflow.Task.Instructions); instructions != "" {
+		input.Prompt += config.InputWorkflowInstructionsSeparator + instructions
+	}
+	if r.Input != nil {
+		input = *r.Input
+	}
+	c := r.InputConfig(input)
+	c.Workflow.ResumePRURL = target
+	c.ApplyDefaults()
+	return c, true
+}
+
 const inputRequestPrefix = "local-workflow-"
 
 func (r Run) InputRequestID() string { return inputRequestPrefix + r.ID }
@@ -76,7 +104,7 @@ func (r Run) InputRequestID() string { return inputRequestPrefix + r.ID }
 func IsQueuedInputRequest(id string) bool { return strings.HasPrefix(id, inputRequestPrefix) }
 
 // BindInput records worker admission before the worker can make changes.
-func (e *Engine) BindInput(eventID, requestID string) error {
+func (e *Engine) BindInput(eventID, requestID, attempt string) error {
 	return e.transaction(func(s *State) error {
 		r := s.run(eventID)
 		if r == nil {
@@ -95,7 +123,7 @@ func (e *Engine) BindInput(eventID, requestID string) error {
 			r.TimingWait = prior.TimingWait
 			prior.Status, prior.Reason = "completed", "Superseded by same-task retry"
 		}
-		r.RequestID = requestID
+		r.RequestID, r.InputAttempt = requestID, attempt
 		return nil
 	})
 }
@@ -124,8 +152,9 @@ func (e *Engine) ForgetInput(requestID string) error {
 		changed := false
 		for i := range s.Runs {
 			r := &s.Runs[i]
-			if r.Item.Kind == "app" && r.RequestID == requestID && r.Input != nil {
+			if r.Item.Kind == "app" && r.RequestID == requestID && !r.InputForgotten {
 				r.Input = nil
+				r.InputForgotten = true
 				changed = true
 			}
 		}
@@ -146,6 +175,16 @@ func (e *Engine) logInputFailure(r Run, reason string) {
 // reading a completed activation. The saved fingerprint binds the retry to the
 // original workflow policy, and Tick still enforces current merge gates.
 func (e *Engine) DispatchRetry(ctx context.Context, id, policy, priorEvent string, item Item, execution *ExecutionPolicy, submit func(Run) (string, error)) (string, error) {
+	return e.dispatchRetry(ctx, id, policy, priorEvent, item, execution, nil, submit)
+}
+
+func (e *Engine) DispatchInputRetry(ctx context.Context, input config.Config, item Item, submit func(Run) (string, error)) (string, error) {
+	policy := input.Workflow
+	input.Workflow = nil
+	return e.dispatchRetry(ctx, policy.ID, policy.PolicyHash, policy.EventID, item, CapturedExecution(policy), &input, submit)
+}
+
+func (e *Engine) dispatchRetry(ctx context.Context, id, policy, priorEvent string, item Item, execution *ExecutionPolicy, input *config.Config, submit func(Run) (string, error)) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -159,6 +198,10 @@ func (e *Engine) DispatchRetry(ctx context.Context, id, policy, priorEvent strin
 				break
 			}
 			w.Enabled = true
+			if input != nil && IsInputEvent(w.Trigger.Event) {
+				item.Kind = "app"
+				return e.dispatch(w, execution, item, "Workflow retry", priorEvent, input, submit)
+			}
 			return e.dispatch(w, execution, item, "Workflow retry", priorEvent, nil, submit)
 		}
 	}
@@ -168,7 +211,7 @@ func (e *Engine) DispatchRetry(ctx context.Context, id, policy, priorEvent strin
 		return "", err
 	}
 	for _, r := range runs {
-		if r.ID == priorEvent && r.Item.Kind == "app" && r.Input != nil && r.LinkedPRURL() != "" {
+		if r.ID == priorEvent && r.Item.Kind == "app" && r.LinkedPRURL() != "" {
 			return "", fmt.Errorf("draft retry requires the originating workflow to be enabled with its original policy")
 		}
 	}
@@ -190,11 +233,11 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 	}()
 	err := e.transaction(func(state *State) error {
 		capErr := e.checkTaskCap(state, w.ID)
-		if capErr != nil && (input == nil || capErr != ErrTaskCapReached) {
+		if capErr != nil && (retryOf != "" || input == nil || capErr != ErrTaskCapReached) {
 			return capErr
 		}
-		if input != nil {
-			run.Input = input
+		run.Input = input
+		if input != nil && retryOf == "" {
 			wait := capErr == ErrTaskCapReached
 			for _, existing := range state.Runs {
 				if existing.Workflow.ID == w.ID && existing.Status == pendingInput {
@@ -212,10 +255,16 @@ func (e *Engine) dispatch(w Definition, execution *ExecutionPolicy, item Item, r
 					return fmt.Errorf("workflow retry already active")
 				}
 			}
-			if prior := state.run(retryOf); prior != nil && prior.Item.Kind == "app" && prior.Input != nil && item.URL != "" && item.URL == prior.LinkedPRURL() {
-				run.Input = prior.Input
-				run.Item.Kind = "app"
-				run.PRURL = prior.LinkedPRURL()
+			if prior := state.run(retryOf); prior != nil && prior.Item.Kind == "app" {
+				if prior.InputForgotten || prior.PRMergeConfirmed() || prior.LinkedPRURL() != item.URL {
+					return fmt.Errorf("original app workflow task changed before retry")
+				}
+				if prior.Input != nil {
+					run.Input = prior.Input
+				}
+				run.Item.Kind, run.PRURL = "app", item.URL
+			} else if run.Item.Kind == "app" {
+				run.PRURL = item.URL
 			}
 			startedAt := state.retryStart(retryOf, now)
 			run.StartedAt = &startedAt

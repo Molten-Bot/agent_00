@@ -306,6 +306,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 	}{
 		{name: "retry app draft after review fetch failure", appRestart: "before review", answer: localSuccess, change: true, delivery: true},
 		{name: "retry repaired app draft after review fetch failure", appRestart: "after repair", answer: localSuccess, change: true, repair: true, delivery: true},
+		{name: "refresh repaired app review after base movement", appRestart: "after repair", answer: localSuccess, change: true, repair: true, delivery: true, deliveryRefresh: "waiting"},
 		{name: "verify private draft from supplied evidence", answer: localSuccess, change: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "verify standard handoff from supplied evidence", answer: "Draft handoff: " + draftHandoffStandard, change: true},
 		{name: "unprotected checks pass at watch timeout on the same draft", answer: localSuccess, change: true,
@@ -2346,7 +2347,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				const requestID = "app-draft-task"
 				first, err := delivery.DispatchInput(t.Context(), doc.Workflows[0], cfg, func(run workflow.Run) (string, error) {
 					activation = run
-					return requestID, delivery.BindInput(run.ID, requestID)
+					return requestID, delivery.BindInput(run.ID, requestID, "first-attempt")
 				})
 				if err != nil || first != requestID {
 					t.Fatalf("submit app workflow: %q, %v", first, err)
@@ -2381,18 +2382,24 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				retained := runs[0]
 				repairedHead := api.head
-				retryCfg := retained.InputConfig(*retained.Input)
-				id, err := delivery.DispatchRetry(t.Context(), retained.Workflow.ID, retryCfg.Workflow.PolicyHash, retained.ID,
-					workflow.Item{Repository: "acme/repo", Number: 42, URL: prURL}, retained.Execution, func(run workflow.Run) (string, error) {
+				retryDraft := func(retained workflow.Run, workspaceID string) Result {
+					t.Helper()
+					retryCfg, ok := retained.DraftInputConfig()
+					if !ok {
+						t.Fatal("retained draft has no retry config")
+					}
+					id, err := delivery.DispatchInputRetry(t.Context(), retryCfg, workflow.Item{Repository: "acme/repo", Number: 42, URL: prURL}, func(run workflow.Run) (string, error) {
 						activation = run
-						return requestID, delivery.BindInput(run.ID, requestID)
+						return requestID, delivery.BindInput(run.ID, requestID, workspaceID)
 					})
-				if err != nil || id != requestID {
-					t.Fatalf("retry app workflow: %q, %v", id, err)
+					if err != nil || id != requestID {
+						t.Fatalf("retry app workflow: %q, %v", id, err)
+					}
+					retryCfg.Workflow.EventID = activation.ID
+					h.Workspace.NewGUID = func() string { return workspaceID }
+					return h.Run(t.Context(), retryCfg)
 				}
-				retryCfg.Workflow.EventID, retryCfg.Workflow.ResumePRURL = activation.ID, prURL
-				h.Workspace.NewGUID = func() string { return "restarted-app-workspace" }
-				result := h.Run(t.Context(), retryCfg)
+				result := retryDraft(retained, "restarted-app-workspace")
 				if result.Err != nil || !result.PRVerificationPassed || result.PRURL != prURL || result.ReviewReceipt == nil ||
 					!result.ReviewReceipt.Clean() || result.ReviewReceipt.Head != repairedHead || result.ReviewReceipt.Base != base ||
 					result.ReviewReceipt.Pass != spent+1 || result.ReviewReceipt.Policy.FixPasses != 1 || result.ReviewReceipt.Policy.Complexity != "easy" ||
@@ -2401,24 +2408,66 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatalf("retry lost draft evidence: %+v, implementations=%d creates=%d repairs=%d reviews=%d verifications=%d ready=%d threads=%v",
 						result, implementations, creates, repairs, api.posts, verifications, ready, resolvedThreads)
 				}
-				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: "succeeded", PRURL: prURL,
-					ReviewRequired: result.ReviewRequired, ReviewReceipt: result.ReviewReceipt, PendingReviewGate: result.PendingReviewGate}); err != nil {
-					t.Fatal(err)
+				complete := func(result Result) {
+					t.Helper()
+					if err := delivery.Complete(activation.ID, workflow.Outcome{Status: "succeeded", PRURL: prURL,
+						ReviewRequired: result.ReviewRequired, ReviewReceipt: result.ReviewReceipt, PendingReviewGate: result.PendingReviewGate}); err != nil {
+						t.Fatal(err)
+					}
 				}
+				complete(result)
+				if tc.deliveryRefresh != "" {
+					// Let review writeback finish while workflow merge checks
+					// still hold the PR, then advance the base before merging.
+					if err := delivery.Tick(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if ready != 1 || draft || len(resolvedThreads) != spent || merges != 0 {
+						t.Fatalf("expected verified ready PR before base move: ready=%d draft=%t threads=%v merges=%d", ready, draft, resolvedThreads, merges)
+					}
+					advanceBase()
+					liveBase = base
+					var refresh workflow.Run
+					delivery.InputReviewRefresh = func(run workflow.Run) error { refresh = run; return nil }
+					if err := delivery.Tick(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if refresh.RequestID != requestID || refresh.Status != "failed" || refresh.Outcome == nil ||
+						!refresh.Outcome.DraftReviewRefresh || refresh.Outcome.ReviewReceipt != nil || merges != 0 {
+						t.Fatalf("stale review must expose a same-task retry: %+v, merges=%d", refresh, merges)
+					}
+					result = retryDraft(refresh, "refreshed-app-workspace")
+					if result.Err != nil || !result.PRVerificationPassed || result.ReviewReceipt == nil || !result.ReviewReceipt.Clean() ||
+						result.ReviewReceipt.Base != base || result.ReviewReceipt.Head != repairedHead || result.ReviewReceipt.Pass != spent+1 ||
+						implementations != 1 || creates != 1 || repairs != spent || api.posts != spent+2 {
+						t.Fatalf("base refresh lost review, scope or repair budget: %+v, implementations=%d creates=%d repairs=%d reviews=%d", result, implementations, creates, repairs, api.posts)
+					}
+					complete(result)
+					refreshedDelivery = true
+				}
+				mergeChecksReady = true
 				delivery.RecordMerge = func(run workflow.Run, _ time.Time) error {
 					terminalDelivery = run
 					return nil
 				}
-				mergeChecksReady = true
 				for range 2 {
 					if err := delivery.Tick(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if merges != 1 || ready != 1 || draft || len(resolvedThreads) != spent ||
+				wantReady := 1
+				if tc.deliveryRefresh != "" {
+					wantReady++
+				}
+				if merges != 1 || ready != wantReady || draft || len(resolvedThreads) != spent ||
 					terminalDelivery.Status != "merged" || terminalDelivery.AppMerge == nil ||
 					terminalDelivery.RequestID != requestID || terminalDelivery.MergeHead != repairedHead {
-					t.Fatalf("missing terminal app merge receipt: merges=%d receipt=%+v", merges, terminalDelivery)
+					t.Fatalf("missing terminal app merge evidence: merges=%d readiness=%d receipt=%+v", merges, ready, terminalDelivery)
+				}
+				receipt, found, err := newEngine().AppMerge(requestID)
+				if err != nil || !found || receipt.ActivationID != activation.ID || receipt.PRURL != prURL ||
+					receipt.Head != repairedHead || receipt.MergedAt.IsZero() {
+					t.Fatalf("merge receipt missing after restart: %+v, %t, %v", receipt, found, err)
 				}
 				return
 			}

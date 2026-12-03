@@ -130,6 +130,9 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	engine := &workflow.Engine{Store: store, StatePath: filepath.Join(root, "workflow-state.json"), Fetch: gh.Fetch, InspectPR: gh.Inspect, InspectPRState: gh.InspectState, FinishReview: reviewer.ResumeReviewGate, Merge: gh.Merge, Logf: logf}
 	engine.RecordMerge = server.RecordWorkflowMerge
 	engine.RecordIssueMerge = server.RecordIssueMerge
+	engine.InputReviewRefresh = func(run workflow.Run) error {
+		return restoreInputDraftTask(broker, run, run.Reason)
+	}
 	engine.CheckReviewBase = gh.CheckReviewBase
 	engine.WakeIssueRecovery = server.WakeIssueRecovery
 	engine.RecordReviewOutcome = func(requestID string, outcome workflow.Outcome) error {
@@ -284,16 +287,13 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	return nil
 }
 
-// Restore only retained draft failures. Capacity-queued tasks still use InputQueued.
 func restoreFailedInputDrafts(engine *workflow.Engine, broker *web.Broker) error {
 	runs, err := engine.Runs()
 	if err != nil {
 		return err
 	}
 	for _, run := range runs {
-		target := run.LinkedPRURL()
-		if run.Item.Kind != "app" || run.Input == nil || run.RequestID == "" || run.PRMergeConfirmed() || target == "" ||
-			!strings.EqualFold(githubutil.PullRequestRepository(target), run.Item.Repository) {
+		if _, ok := run.DraftInputConfig(); !ok {
 			continue
 		}
 		reason := run.Reason
@@ -302,19 +302,49 @@ func restoreFailedInputDrafts(engine *workflow.Engine, broker *web.Broker) error
 			reason = run.Outcome.Reason
 		case run.Status == "failed":
 		case run.Outcome == nil && (run.Status == "dispatching" || run.Status == "running"):
+			archived, err := workflow.LoadReviewOutcome(filepath.Dir(engine.StatePath), run.RequestID)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("load app draft review outcome: %w", err)
+			}
+			if err == nil && archived.PRURL == run.LinkedPRURL() &&
+				(run.InputAttempt == "" || run.InputAttempt == archived.TimingAttempt) {
+				if archived.Status == "failed" {
+					archived.Reason = "Workflow worker failed before recording its outcome"
+				}
+				if err := engine.Complete(run.ID, archived); err != nil {
+					return err
+				}
+				if archived.Status != "failed" {
+					continue
+				}
+				reason = archived.Reason
+				break
+			}
 			reason = "Workflow worker interrupted by service restart"
+			if err := engine.Complete(run.ID, workflow.Outcome{Status: "failed", PRURL: run.LinkedPRURL(), Reason: reason, TimingAttempt: run.InputAttempt}); err != nil {
+				return err
+			}
 		default:
 			continue
 		}
-		c := run.InputConfig(*run.Input)
-		c.Workflow.ResumePRURL = target
-		data, err := json.Marshal(c)
-		if err != nil {
+		if err := restoreInputDraftTask(broker, run, reason); err != nil {
 			return err
 		}
-		broker.RecordTaskRunConfigWithSource(run.RequestID, data, strings.TrimPrefix(run.Workflow.Trigger.Event, "app."))
-		broker.IngestLog(fmt.Sprintf("task status=error request_id=%s pr_url=%s err=%q", run.RequestID, target, reason))
 	}
+	return nil
+}
+
+func restoreInputDraftTask(broker *web.Broker, run workflow.Run, reason string) error {
+	c, ok := run.DraftInputConfig()
+	if !ok {
+		return nil
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	broker.RecordTaskRunConfigWithSource(run.RequestID, data, strings.TrimPrefix(run.Workflow.Trigger.Event, "app."))
+	broker.IngestLog(fmt.Sprintf("task status=error request_id=%s pr_url=%s err=%q", run.RequestID, c.Workflow.ResumePRURL, reason))
 	return nil
 }
 
@@ -445,7 +475,7 @@ func retryWorkflowTask(ctx context.Context, engine *workflow.Engine, task web.Ta
 		item.Number, _ = strconv.Atoi(number)
 		item.URL = task.PRURL
 	}
-	return engine.DispatchRetry(ctx, cfg.Workflow.ID, cfg.Workflow.PolicyHash, cfg.Workflow.EventID, item, workflow.CapturedExecution(cfg.Workflow), func(run workflow.Run) (string, error) {
+	dispatch := func(run workflow.Run) (string, error) {
 		policy := *cfg.Workflow
 		if run.ID != "" {
 			policy.EventID = run.ID
@@ -457,7 +487,14 @@ func retryWorkflowTask(ctx context.Context, engine *workflow.Engine, task web.Ta
 		}
 		cfg.Workflow = &policy
 		return submit(cfg)
-	})
+	}
+	if isAppWorkflowInput(cfg) {
+		if cfg.Workflow.ResumePRURL != "" {
+			item.URL = cfg.Workflow.ResumePRURL
+		}
+		return engine.DispatchInputRetry(ctx, cfg, item, dispatch)
+	}
+	return engine.DispatchRetry(ctx, cfg.Workflow.ID, cfg.Workflow.PolicyHash, cfg.Workflow.EventID, item, workflow.CapturedExecution(cfg.Workflow), dispatch)
 }
 
 func taskRerunSubmitter(monitorBroker *web.Broker, localTaskController *localTaskController, workflowEngine *workflow.Engine,
