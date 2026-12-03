@@ -14559,6 +14559,7 @@
     const systemNotificationMessage = document.getElementById("system-notification-message");
     const dismissedSystemNotifications = new Map();
     let currentSystemNotification = null;
+    let githubRateExpiryTimer;
 
     function setSystemNotificationExpanded(expanded) {
       systemNotificationToggle.setAttribute("aria-expanded", String(expanded));
@@ -14644,6 +14645,28 @@
       settingsRate.hidden = !quota;
     }
 
+    function expireGitHubRate(rate) {
+      window.clearTimeout(githubRateExpiryTimer);
+      if (!rate) return rate;
+
+      const now = Date.now();
+      const retryAt = Date.parse(rate.retryAt);
+      const resetAt = Date.parse(rate.core?.resetAt);
+      const nextExpiry = Math.min(retryAt > now ? retryAt : Infinity, resetAt > now ? resetAt : Infinity);
+      if (Number.isFinite(nextExpiry)) {
+        // Browser timer delays are limited to a signed 32-bit integer.
+        githubRateExpiryTimer = window.setTimeout(() => render(state.snapshot), Math.min(nextExpiry - now, 2147483647));
+      }
+      if (retryAt <= now || resetAt <= now) {
+        return {
+          ...rate,
+          ...(retryAt <= now ? { retryAt: undefined, cooldownStartedAt: undefined } : {}),
+          ...(resetAt <= now ? { core: undefined, discoveryPaused: false } : {}),
+        };
+      }
+      return rate;
+    }
+
     function render(snapshot, immediate = false) {
       if (!snapshot) {
         renderTasks(snapshot, immediate);
@@ -14652,6 +14675,10 @@
         return;
       }
       if (snapshotIsOlder(snapshot)) return;
+      const githubRate = expireGitHubRate(snapshot.github_rate);
+      if (githubRate !== snapshot.github_rate) {
+        snapshot = { ...snapshot, github_rate: githubRate };
+      }
       if (snapshot.tasks?.some(task => task.issue_state === "merged_unverified" || task.status === "merged_unverified")) {
         snapshot = { ...snapshot, tasks: snapshot.tasks.map(normalizeIssueTask) };
       }

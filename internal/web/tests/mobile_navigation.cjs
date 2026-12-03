@@ -78,6 +78,7 @@ for (const [name, viewport, mobile] of [
   test(`${name}: the latest system warning adjusts Studio spacing and stays dismissed`, async t => {
     let rate = { core: { remaining: 100, limit: 5000, resetAt: '2027-01-01T12:00:00Z' } };
     const { page } = await openPage(t, 'studio-library', viewport, mobile, () => ({ tasks: [], github_rate: rate }));
+    await page.clock.install({ time: new Date('2027-01-01T11:10:00Z') });
     const studio = page.locator('.app.dashboard-app');
     const drawer = page.getByRole('complementary', { name: 'System notification' });
     const warning = page.locator('#system-notification-message');
@@ -149,7 +150,29 @@ for (const [name, viewport, mobile] of [
     await publish();
     await expect(warning).toHaveText('New issue, review, and workflow scans are paused to reserve requests for work already in progress.');
     await expect(drawer).toBeVisible();
-    rate = { ...rate, cooldownStartedAt: '2027-01-01T11:50:00Z', retryAt: '2027-01-01T11:55:00Z' };
+    rate = { ...rate, cooldownStartedAt: '2027-01-01T11:10:00Z', retryAt: '2027-01-01T11:15:00Z' };
+    await publish();
+    await expect(warning).toContainText('GitHub rate limited');
+    rate = { ...rate, retryAt: '2027-01-01T11:20:00Z' };
+    await publish();
+    await page.clock.fastForward('05:01');
+    await expect(warning).toContainText('GitHub rate limited');
+    await page.clock.fastForward('05:00');
+    await expect(warning).toContainText('scans are paused');
+    await page.clock.fastForward('40:00');
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+
+    rate = { retryAt: '2027-01-01T12:05:00Z' };
+    await publish();
+    await expect(warning).toContainText('GitHub rate limited');
+    await toggle.click();
+    await expectReservedSpace(baseline);
+    await page.clock.fastForward('05:00');
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+
+    rate = { retryAt: '2027-01-01T12:10:00Z' };
     await publish();
     await expect(warning).toContainText('GitHub rate limited');
     rate = {};
