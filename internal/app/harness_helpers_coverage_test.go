@@ -162,6 +162,10 @@ func TestHarnessRuntimeAndCheckSnapshotHelpers(t *testing.T) {
 	if got := summarizeCheckOutput(execx.Result{Stdout: long}); !strings.Contains(got, "...(truncated)") {
 		t.Fatalf("summarizeCheckOutput(long) = %q", got)
 	}
+	prefix := strings.Repeat("x", maxCheckSummaryChars-1)
+	if got := summarizeCheckOutput(execx.Result{Stdout: prefix + "é"}); got != prefix+"...(truncated)" {
+		t.Fatal("check summary did not truncate at the last complete rune within the byte budget")
+	}
 	if ts := checkSnapshotTime(ghPRCheck{StartedAt: "2026-04-09T10:11:12Z"}); ts.IsZero() {
 		t.Fatal("checkSnapshotTime(valid startedAt) = zero, want parsed time")
 	}

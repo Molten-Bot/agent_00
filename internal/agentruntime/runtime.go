@@ -544,11 +544,12 @@ func buildCodexCommand(targetDir, prompt string, opts RunOptions) (execx.Command
 		args = append(args, "--image", imagePath)
 	}
 
+	// Codex requires UTF-8 stdin. Replace malformed byte runs without growing the prompt.
 	return execx.Command{
 		Dir:                targetDir,
 		Args:               args,
 		Env:                append([]string(nil), opts.Env...),
-		Stdin:              prompt,
+		Stdin:              strings.ToValidUTF8(prompt, "?"),
 		OmitFailureDetails: opts.codexAPIKey,
 	}, nil
 }

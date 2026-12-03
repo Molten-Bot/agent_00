@@ -495,6 +495,19 @@ func TestSupportsPromptImages(t *testing.T) {
 	}
 }
 
+func TestBuildCommandCodexSanitizesStdin(t *testing.T) {
+	t.Parallel()
+
+	prompt := "é\xff\xfe中🚀"
+	cmd, err := Default().BuildCommand("/tmp/work", prompt, RunOptions{})
+	if err != nil {
+		t.Fatalf("BuildCommand() error = %v", err)
+	}
+	if cmd.Stdin != "é?中🚀" || len(cmd.Stdin) > len(prompt) {
+		t.Fatal("Codex stdin did not replace invalid bytes while preserving valid runes and the byte budget")
+	}
+}
+
 func TestBuildCommandCodex(t *testing.T) {
 	t.Parallel()
 
