@@ -142,12 +142,14 @@ var infrastructureResource = regexp.MustCompile(`^(?:production )?(?:infrastruct
 var managedServicePrerequisite = regexp.MustCompile(`^(?:production )?(?:ecs|cloudwatch|(?:authorized )?vault access)$`)
 
 const registryAccessPrerequisite = `(?:container )?registry (?:access|authorization|credentials)`
+const containerTooling = `(?:container tooling|a container runtime|docker)`
 const assignedRuntime = `(?:the |this )?(?:assigned |current )?runtime`
 
-var deploymentAccessPrerequisite = regexp.MustCompile(`^(?:(?:external |cloud )?provider onboarding|` + registryAccessPrerequisite + `)$`)
+var providerOnboarding = regexp.MustCompile(`^(?:external |cloud )?provider onboarding$`)
+var registryAccess = regexp.MustCompile(`^` + registryAccessPrerequisite + `$`)
 var deploymentPermissions = regexp.MustCompile(`^(?:` + rolloutEnvironment + ` )?deployment permissions?$`)
 var runtimeRegistryAccessMissing = regexp.MustCompile(`^(?:` + assignedRuntime + ` (?:lacks?|has no|does not have) ` + registryAccessPrerequisite +
-	`(?: (?:and|or) (?:container tooling|a container runtime|docker))?|(?:the )?` + registryAccessPrerequisite + ` (?:is|are) missing in ` + assignedRuntime + `)$`)
+	`(?: (?:and|or) ` + containerTooling + `)?|(?:the )?` + registryAccessPrerequisite + `(?: and ` + containerTooling + `)? (?:is|are) (?:missing|unavailable) in ` + assignedRuntime + `)$`)
 var pendingRolloutVerification = regexp.MustCompile(`^(?:(?:the )?` + rolloutOperationStatus + ` and )?(?:container )?image verification` + pendingRolloutStatus + `$`)
 var disabledRolloutStatus = regexp.MustCompile(`^(?:feature disabled|[a-z0-9][a-z0-9_-]*(?: and [a-z0-9][a-z0-9_-]*)* (?:flags?|evidence switches?) defaults?(?: to)? (?:off|disabled))$`)
 var unavailableContainerValidation = regexp.MustCompile(`^(?:docker-backed (?:[a-z0-9_-]+ )*integration(?: tests?)? could not run because no container runtime was available|(?:container tooling|(?:the )?container runtime|docker) (?:is |was )?unavailable(?: in (?:the |this )?(?:assigned |current )?runtime)?)$`)
@@ -699,8 +701,8 @@ func IsExternalRolloutFailure(summary, details string) bool {
 				continue
 			}
 			for _, item := range items {
-				// Pending deployment permissions can describe repository work.
-				if !deploymentPermissions.MatchString(item) || externalProvisioningRequired.MatchString(statement) {
+				// Pending registry access and deployment permissions can describe repository work.
+				if (!registryAccess.MatchString(item) && !deploymentPermissions.MatchString(item)) || externalProvisioningRequired.MatchString(statement) {
 					prerequisiteConfirmed = true
 				}
 				infrastructureConfirmed = infrastructureConfirmed || strings.TrimPrefix(item, "production ") == "infrastructure changes"
@@ -765,7 +767,7 @@ func externalRolloutPrerequisites(statement string) []string {
 		}
 		switch {
 		case iamProvisioning.MatchString(item), secretProvisioning.MatchString(item),
-			deploymentAccessPrerequisite.MatchString(item), deploymentPermissions.MatchString(item):
+			providerOnboarding.MatchString(item), registryAccess.MatchString(item), deploymentPermissions.MatchString(item):
 			prerequisites = append(prerequisites, item)
 		case explicitExternal && (iamConfiguration.MatchString(item) || secretConfiguration.MatchString(item) ||
 			infrastructureResource.MatchString(item) || managedServicePrerequisite.MatchString(item)):

@@ -340,6 +340,11 @@ func TestExternalRolloutRecognizesDeploymentAccessPrerequisites(t *testing.T) {
 		blocked                bool
 	}{
 		{"runtime lacks access", dev, "The assigned runtime lacks registry authorization. Container tooling is unavailable in this runtime. Local checks passed.", true},
+		{"runtime access and tooling unavailable", dev, "Registry authorization and container tooling are unavailable in the assigned runtime. All repository checks passed.", true},
+		{"unscoped access and tooling unavailable", dev, "Registry authorization and container tooling are unavailable. All repository checks passed.", false},
+		{"registry access pending alone", dev, "Registry access is pending. All repository checks passed.", false},
+		{"pending registry access with runtime evidence", dev, "Registry access is pending. The assigned runtime lacks registry credentials. All repository checks passed.", true},
+		{"explicit external registry access", dev, "Registry access requires external provisioning. All repository checks passed.", true},
 		{"bulleted prerequisites", dev, "- The assigned runtime lacks registry authorization.\n  * Container tooling is unavailable.\n+ All repository checks passed.", true},
 		{"bulleted failed check", dev, "- The assigned runtime lacks registry authorization.\n- Deployment integration tests failed.", false},
 		{"provider onboarding", prod, "Repository checks passed. Provider onboarding, deployment permissions, and image verification are pending.", true},

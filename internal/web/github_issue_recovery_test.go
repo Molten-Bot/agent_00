@@ -3165,9 +3165,11 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 	}{
 		{"dev runtime", devSummary, devBlocker, true},
 		{"dev runtime missing authorization", devSummary, "Registry authorization is missing in the assigned runtime. Container tooling is unavailable. All repository checks passed.", true},
+		{"dev runtime authorization and tooling unavailable", devSummary, "Registry authorization and container tooling are unavailable in the assigned runtime. All repository checks passed.", true},
 		{"bulleted dev runtime", devSummary, "- The assigned runtime lacks registry authorization. | - Container tooling is unavailable. | - All repository checks passed.", true},
 		{"production onboarding", prodSummary, "Local checks passed. External provider onboarding and deployment permissions are outstanding.", true},
 		{"deployment permissions alone", prodSummary, "Deployment permissions are pending. All repository checks passed.", false},
+		{"registry access alone", devSummary, "Registry access is pending. All repository checks passed.", false},
 		{"repository failure", devSummary, devBlocker + " | Deployment integration tests failed.", false},
 		{"transient registry failure", devSummary, "All repository checks passed. Registry push returned HTTP 503.", false},
 	} {
