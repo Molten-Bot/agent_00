@@ -14738,7 +14738,7 @@
     });
 
     function startStream() {
-      const stream = new EventSource("/api/stream");
+      const stream = new EventSource("/api/stream?catalog=initial");
 
       stream.onopen = () => {
         setLocalConnection(true, "Connected");
