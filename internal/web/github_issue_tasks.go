@@ -180,20 +180,19 @@ func (s Server) issueTaskProjector(records []localruntime.IssueClaimRecord) issu
 	if len(records) == 0 {
 		return nil
 	}
-	return func(snapshot Snapshot, now time.Time) (Snapshot, []mergedIssueTask) {
+	return func(snapshot Snapshot, now time.Time) (Snapshot, []projectedIssueTask) {
 		return s.projectIssueTasksLocked(snapshot, records, delivery, activationStarts, settingUpClaim, now)
 	}
 }
 
-type issueTaskProjector func(Snapshot, time.Time) (Snapshot, []mergedIssueTask)
+type issueTaskProjector func(Snapshot, time.Time) (Snapshot, []projectedIssueTask)
 
-type mergedIssueTask struct {
+type projectedIssueTask struct {
 	task        Task
-	completedAt time.Time
-	savedStart  time.Time
+	mergeTiming workflowTiming
 }
 
-func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntime.IssueClaimRecord, delivery map[string]workflow.Run, activationStarts map[string]time.Time, settingUpClaim string, now time.Time) (Snapshot, []mergedIssueTask) {
+func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntime.IssueClaimRecord, delivery map[string]workflow.Run, activationStarts map[string]time.Time, settingUpClaim string, now time.Time) (Snapshot, []projectedIssueTask) {
 	byRequest := make(map[string]Task, len(snapshot.Tasks))
 	for _, task := range snapshot.Tasks {
 		byRequest[task.RequestID] = task
@@ -212,7 +211,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 	tasks := slices.DeleteFunc(snapshot.Tasks, func(task Task) bool {
 		return claimed[task.RequestID]
 	})
-	var merges []mergedIssueTask
+	var projected []projectedIssueTask
 	for id, attempts := range groups {
 		slices.SortFunc(attempts, compareIssueTaskAttempts)
 		latest := attempts[len(attempts)-1]
@@ -252,6 +251,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		if !live {
 			task.HistoryOnly = true
 			task.Error = latest.FailureDetail()
+			task.AgentHarness = latest.Run.AgentHarness
 			task.ReviewPolicy = taskReviewPolicy(latest.Run.Workflow, latest.Run.Review != nil || latest.Run.LibraryTaskName == "code-review")
 		}
 		task.PRURL = stringsx.FirstNonEmpty(latest.PRURL, task.PRURL)
@@ -389,9 +389,11 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 			task.HistoryCompletedAt = formatTimeOrEmpty(historyAt)
 			task.DurationSeconds = taskDuration(parseTimeOrZero(task.StartedAt), mergeCompletedAt, now, task.Status).Seconds()
 		}
+		// Pruning a terminal worker attempt must not hide a claim still in progress.
+		hidden = hidden && isCompletedTaskStatus(task.Status)
 		expired := isCompletedTaskStatus(task.Status) && (merged || task.IssueState != "blocked") &&
 			now.Sub(historyAt) >= defaultClosedTaskRetention
-		if (expired || hidden) && !merged {
+		if (expired || hidden) && !issueAttemptsInBroker(s.Broker, attempts) {
 			continue
 		}
 		task.Controls.Stop = s.canStopRetainedIssueTask(latest, task)
@@ -454,7 +456,8 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		for i := len(attempts) - 1; task.PRURL == "" && i >= 0; i-- {
 			task.PRURL = stringsx.FirstNonEmpty(attempts[i].PRURL, byRequest[attempts[i].RequestID].PRURL)
 		}
-		if merged && (!expired || issueAttemptsInBroker(s.Broker, attempts)) {
+		entry := projectedIssueTask{task: task}
+		if merged {
 			savedStart := parseTimeOrZero(task.StartedAt)
 			for _, attempt := range attempts {
 				start := attempt.StartedAt
@@ -467,8 +470,11 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 					savedStart = start
 				}
 			}
-			merges = append(merges, mergedIssueTask{task: task, completedAt: mergeCompletedAt, savedStart: savedStart})
+			entry.mergeTiming = workflowTiming{startedAt: savedStart, finishedAt: mergeCompletedAt}
+		} else {
+			task.DurationSeconds = taskDuration(parseTimeOrZero(task.StartedAt), parseTimeOrZero(task.UpdatedAt), now, task.Status).Seconds()
 		}
+		projected = append(projected, entry)
 		if !expired && !hidden {
 			tasks = append(tasks, task)
 		}
@@ -480,7 +486,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		return strings.Compare(b.RequestID, a.RequestID)
 	})
 	snapshot.Tasks = tasks
-	return snapshot, merges
+	return snapshot, projected
 }
 
 // Keep expired cards out of a fresh session's totals, while still replacing

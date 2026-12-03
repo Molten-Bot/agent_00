@@ -201,7 +201,8 @@ type ResourceMetrics struct {
 	UpdatedAt     string  `json:"updated_at,omitempty"`
 }
 
-// DashboardStats captures in-memory run stats for the monitor dashboard.
+// DashboardStats includes retained issue tasks and the broker's session history,
+// including results that have aged out of the task list.
 type DashboardStats struct {
 	TotalTasks             int               `json:"total_tasks"`
 	ActiveTasks            int               `json:"active_tasks"`
@@ -778,16 +779,16 @@ func (b *Broker) snapshot(opts snapshotOptions) Snapshot {
 			Logs:              snapshotTaskLogs(t.Logs, opts.logs),
 		})
 	}
+	b.trackMaxConcurrentTasksLocked(tasks)
 	if !opts.aggregates {
-		b.trackMaxConcurrentTasksLocked(tasks)
 		return snapshot
 	}
-	var merges []mergedIssueTask
+	var issueTasks []projectedIssueTask
 	if opts.issueTasks != nil {
-		snapshot, merges = opts.issueTasks(snapshot, now)
+		snapshot, issueTasks = opts.issueTasks(snapshot, now)
 	}
 	snapshot.Releases = b.releasesSnapshotLocked()
-	snapshot.Stats = b.dashboardStatsLocked(now, tasks, merges)
+	snapshot.Stats = b.dashboardStatsLocked(now, tasks, issueTasks)
 	snapshot.Repositories = b.repositoriesSnapshotLocked()
 	snapshot.CustomLibraryGeneration = b.customLibraryGeneration
 
@@ -806,8 +807,7 @@ func snapshotTaskLogs(logs []TaskLog, mode snapshotLogMode) []TaskLog {
 	return append([]TaskLog(nil), logs...)
 }
 
-// trackMaxConcurrentTasksLocked keeps the dashboard's peak-concurrency mark
-// current for snapshots that skip dashboardStatsLocked.
+// trackMaxConcurrentTasksLocked tracks worker concurrency before issue projection.
 func (b *Broker) trackMaxConcurrentTasksLocked(tasks []*taskState) {
 	active := 0
 	for _, t := range tasks {
@@ -1314,39 +1314,25 @@ func (b *Broker) RecordRejectedPromptSubmissionWithSource(runConfigJSON []byte, 
 	return requestID
 }
 
-func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, merges []mergedIssueTask) DashboardStats {
-	// A durable merge supersedes all worker attempts for the logical issue,
-	// even when retries used different broker roots.
-	mergedRoots := make(map[string]bool)
-	for _, merge := range merges {
-		for _, attempt := range merge.task.IssueAttempts {
+func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTasks []projectedIssueTask) DashboardStats {
+	// One claim projection supersedes every worker attempt for the issue,
+	// including retries that used different broker roots.
+	issueRoots := make(map[string]string)
+	for _, projected := range issueTasks {
+		for _, attempt := range projected.task.IssueAttempts {
 			if attempt.RequestID != "" {
 				root := stringsx.FirstNonEmpty(b.attemptRoots[attempt.RequestID], attempt.RequestID)
-				mergedRoots[root] = true
+				issueRoots[root] = projected.task.TaskID
 			}
 		}
 	}
-	isMergedIssueAttempt := func(requestID string) bool {
-		return mergedRoots[stringsx.FirstNonEmpty(b.attemptRoots[requestID], requestID)]
+	isIssueAttempt := func(requestID string) bool {
+		return issueRoots[stringsx.FirstNonEmpty(b.attemptRoots[requestID], requestID)] != ""
 	}
-	active := 0
-	running := 0
-	paused := 0
-	pending := 0
 	seen := map[string]taskAttemptState{}
 	for _, t := range tasks {
-		if t == nil || isMergedIssueAttempt(t.RequestID) {
+		if t == nil || isIssueAttempt(t.RequestID) {
 			continue
-		}
-		if isActiveTaskStatus(t.Status) {
-			active++
-			if isPausedTaskStatus(t.Status) {
-				paused++
-			} else if isPendingTaskStatus(t.Status) {
-				pending++
-			} else if isRunningTaskStatus(t.Status) {
-				running++
-			}
 		}
 		if strings.TrimSpace(t.RequestID) == "" {
 			continue
@@ -1367,41 +1353,37 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, merges 
 	for _, attempts := range b.attempts {
 		for _, attempt := range attempts {
 			requestID := strings.TrimSpace(attempt.RequestID)
-			if requestID == "" || isMergedIssueAttempt(requestID) {
+			if requestID == "" || isIssueAttempt(requestID) {
 				continue
 			}
 			seen[requestID] = attempt
 		}
 	}
 	seen = b.collapseAttemptsByRootLocked(seen)
-	for _, merge := range merges {
-		task := merge.task
+	for _, projected := range issueTasks {
+		task := projected.task
+		updatedAt := parseTimeOrZero(task.UpdatedAt)
+		if task.Status == "merged" {
+			updatedAt = projected.mergeTiming.finishedAt
+		}
 		repos := task.Repos
 		if len(repos) == 0 && task.Repo != "" {
 			repos = []string{task.Repo}
 		}
 		seen[task.TaskID] = taskAttemptState{
 			RequestID: task.TaskID,
-			Workflow:  stringsx.FirstNonEmpty(task.Workflow, task.WorkflowName),
+			Workflow:  stringsx.FirstNonEmpty(task.WorkflowName, task.Workflow),
 			Agent:     task.AgentHarness,
 			Source:    task.Source,
 			Repos:     repos,
 			PRURL:     task.PRURL,
 			Status:    task.Status,
 			StartedAt: parseTimeOrZero(task.StartedAt),
-			UpdatedAt: merge.completedAt,
+			UpdatedAt: updatedAt,
 		}
 	}
-	if active > b.maxConcurrentTasks {
-		b.maxConcurrentTasks = active
-	}
-
 	stats := DashboardStats{
 		TotalTasks:            len(seen),
-		ActiveTasks:           active,
-		RunningTasks:          running,
-		PausedTasks:           paused,
-		PendingTasks:          pending,
 		MaxConcurrentTasks:    b.maxConcurrentTasks,
 		SessionRuntimeSeconds: taskDuration(b.sessionStartedAt, time.Time{}, now, "").Seconds(),
 		UpdatedAt:             now.UTC().Format(time.RFC3339Nano),
@@ -1414,31 +1396,22 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, merges 
 	var workflowNamer workflowStatsGroupNamer
 	agentGroups := map[string]*TimeStatsGroup{}
 	sourceGroups := map[string]*CountStatsGroup{}
-	repoAttempts := b.updateRepositoryStatsLocked(now, seen)
+	b.updateRepositoryStatsLocked(now, seen)
 	// Retry request IDs can be linked to their original task after their first
 	// workflow event. Resolve those links when computing the current total.
 	workflowTimings := make(map[string]workflowTiming, len(b.workflowTaskTimes))
 	for requestID, timing := range b.workflowTaskTimes {
 		root := stringsx.FirstNonEmpty(b.attemptRoots[requestID], requestID)
-		if !mergedRoots[root] {
-			workflowTimings[root] = workflowTimings[root].include(timing)
+		key := stringsx.FirstNonEmpty(issueRoots[root], root)
+		workflowTimings[key] = workflowTimings[key].include(timing)
+	}
+	for _, projected := range issueTasks {
+		if projected.task.Status == "merged" {
+			workflowTimings[projected.task.TaskID] = projected.mergeTiming
 		}
 	}
-	for _, merge := range merges {
-		workflowTimings[merge.task.TaskID] = workflowTiming{
-			startedAt:  merge.savedStart,
-			finishedAt: merge.completedAt,
-		}
-	}
-	counted := map[string]struct{}{}
-	recordAttempt := func(attempt taskAttemptState) {
-		requestID := strings.TrimSpace(attempt.RequestID)
-		if requestID != "" {
-			if _, ok := counted[requestID]; ok {
-				return
-			}
-			counted[requestID] = struct{}{}
-		}
+	for key, attempt := range seen {
+		requestID := attempt.RequestID
 		startedAt := attempt.StartedAt
 		updatedAt := attempt.UpdatedAt
 		if startedAt.IsZero() {
@@ -1451,6 +1424,17 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, merges 
 			earliest = startedAt
 		}
 		status := normalizeTaskTerminalStatus(attempt.Status)
+		if isActiveTaskStatus(status) {
+			stats.ActiveTasks++
+			switch {
+			case isPausedTaskStatus(status):
+				stats.PausedTasks++
+			case isPendingTaskStatus(status):
+				stats.PendingTasks++
+			default:
+				stats.RunningTasks++
+			}
+		}
 		if isSuccessfulTaskStatus(status) {
 			stats.CompletedTasks++
 			successfulTerminals++
@@ -1479,10 +1463,9 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, merges 
 		}
 		duration := taskDuration(startedAt, updatedAt, now, status)
 		savedDuration := savedDurationForAttempt(attempt, status, duration)
-		root := stringsx.FirstNonEmpty(b.attemptRoots[requestID], requestID)
-		if timing, ok := workflowTimings[root]; ok {
+		if timing, ok := workflowTimings[key]; ok {
 			savedDuration = taskDuration(timing.startedAt, timing.finishedAt, now, "completed")
-			delete(workflowTimings, root)
+			delete(workflowTimings, key)
 		}
 		stats.TotalSavedSeconds += savedDuration.Seconds()
 		if reviewAttempt {
@@ -1492,14 +1475,6 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, merges 
 		addTimeStatsGroupWithSavedDuration(agentGroups, normalizedGroupName(attempt.Agent, "Unknown Agent"), status, duration, savedDuration)
 		source := stringsx.FirstNonEmpty(attempt.Source, defaultTaskSourceForRequestID(requestID))
 		addCountStatsGroup(sourceGroups, sourceGroupName(source), status)
-	}
-	for _, repo := range b.repositories {
-		for _, attempt := range repoAttempts[repo.Key] {
-			recordAttempt(attempt)
-		}
-	}
-	for _, attempt := range seen {
-		recordAttempt(attempt)
 	}
 	// A workflow can finish after its task's live monitor history is gone.
 	for _, timing := range workflowTimings {
@@ -1562,10 +1537,6 @@ func isPendingTaskStatus(status string) bool {
 	default:
 		return false
 	}
-}
-
-func isRunningTaskStatus(status string) bool {
-	return !isCompletedTaskStatus(status) && !isPausedTaskStatus(status) && !isPendingTaskStatus(status)
 }
 
 func isStoppedTaskStatus(status string) bool {
@@ -1741,12 +1712,11 @@ func (b *Broker) registerRepositoriesLocked(values []string, githubRepos []GitHu
 	return changed
 }
 
-func (b *Broker) updateRepositoryStatsLocked(now time.Time, attempts map[string]taskAttemptState) map[string][]taskAttemptState {
+func (b *Broker) updateRepositoryStatsLocked(now time.Time, attempts map[string]taskAttemptState) {
 	for i := range b.repositories {
 		b.repositories[i].Stats = RepositoryStats{}
 		b.repositories[i].PullRequests = nil
 	}
-	repoAttempts := map[string][]taskAttemptState{}
 	for _, attempt := range attempts {
 		repos := appendNonEmptyUnique(nil, attempt.Repos...)
 		b.registerRepositoriesLocked(repos, nil)
@@ -1756,14 +1726,12 @@ func (b *Broker) updateRepositoryStatsLocked(now time.Time, attempts map[string]
 			if !ok {
 				continue
 			}
-			repoAttempts[key] = append(repoAttempts[key], attempt)
 			addRepositoryAttemptStats(&b.repositories[idx].Stats, attempt, now)
 			if prURL := strings.TrimSpace(attempt.PRURL); prURL != "" {
 				b.repositories[idx].PullRequests = appendNonEmptyUnique(b.repositories[idx].PullRequests, prURL)
 			}
 		}
 	}
-	return repoAttempts
 }
 
 func addRepositoryAttemptStats(stats *RepositoryStats, attempt taskAttemptState, now time.Time) {
