@@ -1728,6 +1728,7 @@ func TestWatchedIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := recoveryServer(t)
 			record := savedWatchedIssue(t, s, f)
+			record.NextAttemptAt = time.Now().Add(2 * time.Hour)
 			quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
 			record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
 			if err := s.IssueClaims.Save(record); err != nil {
@@ -1770,12 +1771,70 @@ func TestWatchedIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T)
 			if claim.Phase != localruntime.IssueChecksPending || failure == nil ||
 				!strings.HasPrefix(failure.Error, "load issue owner: ") || !strings.Contains(failure.Error, tc.detail) ||
 				failure.Disposition != "retry_scheduled" || failure.At.Before(before) || failure.At.After(time.Now()) ||
-				!failure.RetryAt.Equal(claim.NextAttemptAt) || !failure.RetryAt.After(failure.At) ||
+				!failure.RetryAt.Equal(claim.NextAttemptAt) || !claim.NextAttemptAt.Equal(quota.RetryAt) ||
 				got.Failures != record.Failures+1 || got.AgentAttempts != record.AgentAttempts ||
 				got.RequestID != record.RequestID || len(f.submissions) != 1 || f.deletes != 0 {
 				t.Fatalf("automation status lost the owner file failure: %s", response.Body.String())
 			}
 		})
+	}
+}
+
+func TestIssueRecoveryPreservesBranchHoldWhenOwnerFileIsUnreadable(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	reconcileOrAdmitTestIssue(t.Context(), s)
+	record := completeRecoveryRecord(t, s, "error", 1)
+	blockIssueBranchRecovery(&record, "Repair the reserved branch, then use Recover / retry")
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.IssueClaims.Root, "instance")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), "load issue owner: ") {
+		t.Fatalf("reconcile owner file error = %v", err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatalf("reconcile during cleanup backoff = %v", err)
+	}
+	got := latestRecoveryRecord(t, s)
+	if got.State != "blocked" || got.Incident != record.Incident || got.Error != record.Error || !got.NextAttemptAt.IsZero() ||
+		!got.UnlockPending || !strings.Contains(got.UnlockError, "load issue owner: ") || !got.NextUnlockAt.After(time.Now()) ||
+		got.UnlockFailures != record.UnlockFailures+1 || len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("owner file failure changed the branch hold or lost cleanup evidence: %+v", got)
+	}
+}
+
+func TestWatchedIssueRecoveryRecordsSettingsLoadFailureAfterQuotaWait(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	record := savedWatchedIssue(t, s, f)
+	record.NextAttemptAt = time.Now().Add(-time.Second)
+	quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	settingsErr := errors.New("could not load repository settings")
+	s.ReviewSettingsStatus = func(context.Context) (ReviewSettingsState, error) {
+		return ReviewSettingsState{}, settingsErr
+	}
+	before := time.Now()
+	for range 2 {
+		if err := s.ReconcileIssueWork(t.Context()); !errors.Is(err, settingsErr) {
+			t.Fatalf("reconcile settings error = %v", err)
+		}
+	}
+	got := latestRecoveryRecord(t, s)
+	failure := got.LastRecoveryFailure
+	if got.State != localruntime.IssueChecksPending || failure == nil || failure.Error != settingsErr.Error() ||
+		failure.Disposition != "retry_scheduled" || failure.At.Before(before) || failure.At.After(time.Now()) ||
+		!failure.RetryAt.Equal(got.NextAttemptAt) || !failure.RetryAt.After(failure.At) || got.Failures != record.Failures+1 ||
+		got.RequestID != record.RequestID || got.PRURL != record.PRURL || got.AgentAttempts != record.AgentAttempts ||
+		!reflect.DeepEqual(got.WatchedChecks, record.WatchedChecks) || len(f.submissions) != 1 || f.deletes != 0 {
+		t.Fatalf("settings load failure did not defer the retained check claim: %+v, failure=%+v", got, failure)
 	}
 }
 

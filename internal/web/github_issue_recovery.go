@@ -548,6 +548,10 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 	allowed, err := s.RepositoryAllowed(ctx, record.Run.GitHubIssue.Repository)
 	if err != nil {
+		if record.Outcome == localruntime.IssueChecksPending && record.State != "blocked" && record.Control == "" &&
+			!time.Now().Before(record.NextAttemptAt) {
+			return s.deferIssueRecord(record, err)
+		}
 		return err
 	}
 	if !allowed && !record.LabelAdded && !record.UnlockPending {
@@ -654,6 +658,15 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			return err
 		}
 		if !ownershipChanged {
+			if record.State == "blocked" || requiresExplicitRecovery {
+				if !cleanupPending {
+					return err
+				}
+				if time.Now().Before(record.NextUnlockAt) {
+					return nil
+				}
+				return s.deferIssueUnlock(record.ID, err)
+			}
 			// Replace stale quota evidence as soon as this blocker appears.
 			// Repeated scans must leave the scheduled retry deadline intact.
 			if failure := record.LastRecoveryFailure; failure != nil && failure.Error == err.Error() &&
@@ -1700,7 +1713,11 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 				current.NextAttemptAt = rate.RetryAt
 			} else {
 				current.Failures++
-				current.NextAttemptAt = s.IssueRecovery.Defaults().RetryDeadline(now, current.ID, current.Failures, cause)
+				deadline := s.IssueRecovery.Defaults().RetryDeadline(now, current.ID, current.Failures, cause)
+				// A local failure can surface while a retained check is still cooling down.
+				if deadline.After(current.NextAttemptAt) {
+					current.NextAttemptAt = deadline
+				}
 			}
 			current.RecordRecoveryFailure(cause, now, current.NextAttemptAt)
 			return nil
