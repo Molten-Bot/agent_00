@@ -9208,17 +9208,15 @@ func codexErrorDetailLines(lines []string, stopAtSection bool, detailsHeadingLev
 	return details
 }
 
-var reportedValidationFailure = regexp.MustCompile(`\b(?:tests?|checks?|validation) (?:still )?(?:fail(?:s|ed|ing)?|did not pass)\b`)
-
 func hasReportedValidationEvidence(body string) bool {
 	body = strings.ToLower(body)
-	if reportedValidationFailure.MatchString(body) || smokeCheckFailure.MatchString(body) || validationCommandExit.MatchString(body) ||
+	if failurefollowup.HasReportedValidationFailure(body) || smokeCheckFailure.MatchString(body) || validationCommandExit.MatchString(body) ||
 		failurefollowup.HasValidationTimeout(body) || failurefollowup.HasValidationFailureEvidence(body) ||
 		failurefollowup.HasRolloutFailureOutcome(body) || failurefollowup.HasHTTPFailureStatus(body) {
 		return true
 	}
 	for _, line := range strings.Split(body, "\n") {
-		if failurefollowup.IsPassingRolloutValidationCheck(line) {
+		if failurefollowup.HasPassingRolloutValidationCheck(line) {
 			return true
 		}
 	}

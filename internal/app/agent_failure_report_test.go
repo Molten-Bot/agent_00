@@ -464,6 +464,43 @@ func TestRunCodexCountsPassingValidationSectionAfterProgress(t *testing.T) {
 	}
 }
 
+func TestRunCodexPreservesRolloutValidationDetails(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, details, want string
+	}{
+		{
+			name:    "onboarding after passing checks on the same line",
+			details: "Validation: Local checks passed. External provider onboarding is pending.",
+			want:    failurefollowup.ExternalRolloutPrerequisitesReason,
+		},
+		{
+			name:    "onboarding with mixed validation results",
+			details: "External provider onboarding is pending.\nValidation: Deployment integration tests need fixes, unit tests passed.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := t.TempDir()
+			const prompt = "Complete the rollout"
+			output := "Failure: Production rollout remains pending.\nError details:\n" + tc.details
+			h := New(&fakeRunner{t: t, exps: []expectedRun{{
+				cmd: codexCommand(target, prompt),
+				res: execx.Result{Stdout: output},
+			}}})
+			err := h.runCodex(t.Context(), agentruntime.Default(), target, prompt, codexRunOptions{}, "", "")
+			if err == nil {
+				t.Fatal("pending rollout must remain a failed run")
+			}
+			if want := strings.ReplaceAll(tc.details, "\n", " | "); !strings.Contains(err.Error(), want) {
+				t.Errorf("displayed failure = %q, want details %q", err, want)
+			}
+			if got := failurefollowup.NonRemediableFailureReason(fmt.Errorf("codex: %w", err)); got != tc.want {
+				t.Errorf("reason = %q, want %q: %v", got, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestRunCodexClassifiesCompleteValidationReport(t *testing.T) {
 	t.Parallel()
 

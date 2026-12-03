@@ -114,7 +114,15 @@ var agentSubprocessFailurePrefix = regexp.MustCompile(`^(?:codex|claude): (?:run
 var blockedReviewReportPrefix = regexp.MustCompile(`^(?:review: )?post-task review pass [0-9]+ was blocked:`)
 var pendingHandoffSummary = regexp.MustCompile(`^failure: (?:[^.!?"\x60]+ )?(?:call|meeting) and email follow-up remain pending\.?$`)
 var humanOutreachPrerequisite = regexp.MustCompile(`^(?:[^.!?"\x60|]+ )?(?:call|meeting) (?:needs|requires) (?:[^.!?"\x60|]+ and )?human outreach(?:[.\n]| \| |$)`)
-var handoffValidationFailure = regexp.MustCompile(`\b(?:tests?|checks?|validation) (?:still )?(?:fail(?:s|ed|ing)?|did not pass)\b`)
+var reportedValidationFailure = regexp.MustCompile(`\b(?:tests?|checks?|validation) (?:still )?(?:fail(?:s|ed|ing)?|did not pass)\b`)
+var validationNeedsRepair = regexp.MustCompile(`\b(?:tests?|checks?|validation) (?:still )?(?:needs?|requires?) (?:fix(?:es|ing)|repairs?)\b`)
+
+// HasReportedValidationFailure reports whether an agent describes a check that
+// failed or needs repair.
+func HasReportedValidationFailure(text string) bool {
+	text = strings.ToLower(text)
+	return reportedValidationFailure.MatchString(text) || validationNeedsRepair.MatchString(text)
+}
 
 // Match a blocker in the agent's failure summary. Error details can quote the
 // same wording while describing a different, actionable failure. An apostrophe
@@ -631,7 +639,7 @@ func NonRemediableFailureReason(err error) string {
 func IsHumanActionFailure(summary, details string) bool {
 	summary = strings.ToLower(strings.TrimSpace(summary))
 	details = strings.ToLower(strings.TrimSpace(details))
-	if details == "" || HasTruncatedErrorDetails(details) || handoffValidationFailure.MatchString(details) ||
+	if details == "" || HasTruncatedErrorDetails(details) || reportedValidationFailure.MatchString(details) ||
 		HasValidationFailureEvidence(strings.ReplaceAll(details, " | ", "\n")) || HasValidationTimeout(details) ||
 		HasRolloutFailureOutcome(details) || HasHTTPFailureStatus(details) {
 		return false
@@ -792,10 +800,15 @@ func IsRolloutValidationSection(label string) bool {
 	}
 }
 
-// IsPassingRolloutValidationCheck identifies positive evidence inside a
-// validation section.
-func IsPassingRolloutValidationCheck(line string) bool {
-	return isPassingRolloutValidation(rolloutValidationCheckLine(strings.ToLower(line)), true)
+// HasPassingRolloutValidationCheck identifies positive evidence on a line
+// inside a validation section, including lines with multiple sentences.
+func HasPassingRolloutValidationCheck(line string) bool {
+	for _, statement := range rolloutSentenceBoundary.Split(strings.ToLower(line), -1) {
+		if isPassingRolloutValidation(rolloutValidationCheckLine(statement), true) {
+			return true
+		}
+	}
+	return false
 }
 
 func rolloutValidationCheckLine(line string) string {
@@ -819,6 +832,7 @@ func isPassingRolloutValidation(line string, inSection bool) bool {
 	}
 	return passed &&
 		(!inSection || !rolloutSectionCheckBlocker.MatchString(line)) &&
+		!validationNeedsRepair.MatchString(line) &&
 		!rolloutProgressBlocker.MatchString(line) && !rolloutSentenceBoundary.MatchString(line) &&
 		!HasValidationTimeout(line) && !HasHTTPFailureStatus(statusText)
 }

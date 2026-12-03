@@ -3173,6 +3173,7 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 		{"production onboarding after validation label", prodSummary, "Validation: Local checks passed. | External provider onboarding is pending.", true},
 		{"production onboarding on validation line", prodSummary, "Validation: Local checks passed. External provider onboarding is pending.", true},
 		{"production onboarding after labeled validation failure", prodSummary, "Validation: Local checks failed. | External provider onboarding is pending.", false},
+		{"production onboarding with mixed validation results", prodSummary, "External provider onboarding is pending. | Validation: Deployment integration tests need fixes, unit tests passed.", false},
 		{"deployment permissions alone", prodSummary, "Deployment permissions are pending. All repository checks passed.", false},
 		{"registry access alone", devSummary, "Registry access is pending. All repository checks passed.", false},
 		{"repository failure", devSummary, devBlocker + " | Deployment integration tests failed.", false},
