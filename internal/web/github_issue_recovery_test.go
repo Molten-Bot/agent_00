@@ -4599,6 +4599,10 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 	record := completeRecoveryRecord(t, s, localruntime.IssueChecksPending, 1)
 	record.PRURL = "https://github.com/acme/repo/pull/42"
 	record.State, record.UnlockPending = localruntime.IssueChecksPending, false
+	quota := &githubutil.RateLimitError{RetryAt: time.Now().Add(-time.Second)}
+	record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+	// Older claims can have the blocker without its recovery disposition.
+	record.PRRecoveryBlocker = (issuePullRequest{URL: record.PRURL, BaseBranch: "main", Closed: true}).recoveryBlocker(record.Run.GitHubIssue).Error()
 	if err := s.IssueClaims.Save(record); err != nil {
 		t.Fatal(err)
 	}
@@ -4614,6 +4618,7 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 			now = now.Add(retainedIssuePRPollInterval)
 			f.prs = recoveryPR(tc.state, "null", record.Run.GitHubIssue.Claim.Branch, tc.base)
 			before := len(f.submissions)
+			observedAfter := time.Now()
 			if err := s.ReconcileIssueWork(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -4629,6 +4634,21 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 			if delta != 0 || !strings.Contains(claim.PRRecoveryBlocker, tc.blocker) || len(tasks) != 1 ||
 				tasks[0].IssueState != "blocked" || tasks[0].CanRerun || !strings.Contains(tasks[0].Error, tc.blocker) {
 				t.Fatalf("blocked PR resumed or rendered as active: blocker=%q, submissions=%d, tasks=%+v", claim.PRRecoveryBlocker, delta, tasks)
+			}
+			response := httptest.NewRecorder()
+			s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+			var body struct {
+				Claims []struct {
+					LastRecoveryFailure *localruntime.IssueRecoveryFailure
+				}
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+				t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+			}
+			failure := body.Claims[0].LastRecoveryFailure
+			if failure == nil || failure.Disposition != "blocked" || !failure.RetryAt.IsZero() ||
+				failure.At.Before(observedAfter) || failure.At.After(time.Now()) || !strings.Contains(failure.Error, tc.blocker) {
+				t.Fatalf("automation status lost the latest PR blocker: %+v", failure)
 			}
 		})
 	}

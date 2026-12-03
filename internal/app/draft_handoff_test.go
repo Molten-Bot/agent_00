@@ -2391,7 +2391,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			cfg.RepoURL, cfg.TargetSubdir = repoURL, ""
 			cfg.GitHubIssue = &config.GitHubIssueConfig{Repository: "acme/repo", Number: 17, URL: "https://github.com/acme/repo/issues/17",
 				Claim: &config.GitHubIssueClaim{ID: "claim", Branch: branch, BaseBranch: "main", ExclusionLabel: "claimed", Attempt: 1}}
-			if tc.recoverBaseMetadata {
+			if tc.recoverBaseMetadata || tc.mergeabilityRateLimit > 0 {
 				cfg.GitHubIssue.Claim.ID = strings.Repeat("a", 32)
 			}
 			if tc.largePatch {
@@ -3009,15 +3009,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Complete(activation.ID, workflow.Outcome{Status: workflow.OutcomeChecksPending, PRURL: prURL}); err != nil {
 					t.Fatal(err)
 				}
-				now = rate.RetryAt
-				scope, merged, err := h.ObserveIssueChecks(t.Context(), prURL, wait.Scope)
-				if err != nil || merged || scope.Head != wait.Scope.Head || !slices.Equal(scope.Names, wait.Scope.Names) {
-					t.Fatalf("post-reset observation lost repaired head: scope=%+v merged=%t err=%v", scope, merged, err)
+				claim := localruntime.IssueClaimRecord{
+					Version: 2, ID: cfg.GitHubIssue.Claim.ID, RequestID: taskID, Run: cfg, Phase: "submitted",
+					LabelAdded: true, BranchReserved: true, RemoteRecorded: true, WorkspaceDir: h.IssueWorkspaceDir,
+					CheckoutComplete: true, PublicationReady: accepted, PRVerification: savedRequirement,
 				}
-				h.IssueChecksPRURL, h.IssueWatchedChecks = prURL, &scope
-				h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = true, accepted, savedRequirement
+				resumed := recoverDraftHandoffAfterQuota(t, delivery.Store.Path, claim, result, wait, rate, now)
+				now, cfg = rate.RetryAt, resumed.Run
+				h.IssueChecksPRURL, h.IssueWatchedChecks = resumed.PRURL, resumed.WatchedChecks
+				h.IssueCheckoutComplete, h.IssuePublicationReady, h.IssuePRVerification = resumed.CheckoutComplete, resumed.PublicationReady, resumed.PRVerification
 				result = run(t.Context())
-				if result.Err != nil || result.ReviewReceipt == nil || result.ReviewReceipt.Head != scope.Head ||
+				if result.Err != nil || result.ReviewReceipt == nil || result.ReviewReceipt.Head != wait.Scope.Head ||
 					result.ReviewReceipt.Pass != 2 || result.ReviewReceipt.Policy.FixPasses != 1 || !result.PRVerificationPassed {
 					t.Fatalf("recovery lost repaired head, review, or remaining budget: %+v", result)
 				}
@@ -4116,6 +4118,40 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Worker outcome persistence and idle recovery live outside package app.
+func recoverDraftHandoffAfterQuota(t *testing.T, workflowPath string, claim localruntime.IssueClaimRecord, result Result, wait *WatchedChecksWait, rate *githubutil.RateLimitError, now time.Time) localruntime.IssueClaimRecord {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "quota-handoff.json")
+	input, err := json.Marshal(struct {
+		Claim                   localruntime.IssueClaimRecord
+		PRURL, Error, Workflows string
+		ExitCode                int
+		Scope                   githubutil.WatchedChecks
+		Now, RetryAt            time.Time
+	}{claim, result.PRURL, result.Err.Error(), workflowPath, result.ExitCode, wait.Scope, now, rate.RetryAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, input, 0600); err != nil {
+		t.Fatal(err)
+	}
+	helper, err := (execx.OSRunner{}).Run(t.Context(), execx.Command{
+		Name: "go", Args: []string{"test", "../../cmd/harness", "-run", "^TestDraftHandoffQuotaRecovery$", "-args", "-draft-handoff-quota=" + path},
+	})
+	if err != nil {
+		t.Fatalf("recover from persisted worker outcome: %v\n%s\n%s", err, helper.Stdout, helper.Stderr)
+	}
+	output, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumed localruntime.IssueClaimRecord
+	if err := json.Unmarshal(output, &resumed); err != nil {
+		t.Fatal(err)
+	}
+	return resumed
 }
 
 func inspectPreparedReviewPatch(t *testing.T, ctx context.Context, reviewer execx.Command, base, head string, unavailable bool) (string, bool) {

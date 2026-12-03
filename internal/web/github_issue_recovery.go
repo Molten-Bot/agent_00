@@ -1323,12 +1323,22 @@ func (s Server) recordIssuePRBlocker(record *localruntime.IssueClaimRecord, pr i
 	if cause != nil {
 		blocker = cause.Error()
 	}
-	if record.PRRecoveryBlocker == blocker {
+	shouldRecordFailure := func(current *localruntime.IssueClaimRecord) bool {
+		if cause == nil || current.Control == "stopped" || current.Outcome == "stopped" {
+			return false
+		}
+		failure := current.LastRecoveryFailure
+		return current.PRRecoveryBlocker != blocker || failure == nil || failure.Disposition != "blocked" || failure.Error != blocker
+	}
+	if record.PRRecoveryBlocker == blocker && !shouldRecordFailure(record) {
 		return nil
 	}
 	record.PRRecoveryBlocker = blocker
 	return s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if !current.PRMerged() {
+			if shouldRecordFailure(current) {
+				current.RecordRecoveryFailure(cause, time.Now().UTC(), time.Time{})
+			}
 			current.PRRecoveryBlocker = blocker
 			if blocker != "" && current.PRURL == "" {
 				current.PRURL = pr.URL
