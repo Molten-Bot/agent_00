@@ -1260,7 +1260,7 @@ func TestBuildReviewPromptContextRetriesMetadataWithoutRateLimitedGitHubTokenEnv
 	}
 }
 
-func TestReviewCommentBodyUsesStructuredPositiveNegativePoints(t *testing.T) {
+func TestReviewCommentBodyOmitsLegacyPraise(t *testing.T) {
 	t.Parallel()
 
 	output := `Here is extra analysis that should not be posted.
@@ -1289,19 +1289,14 @@ func TestReviewCommentBodyUsesStructuredPositiveNegativePoints(t *testing.T) {
 	if !ok {
 		t.Fatal("parseReviewOutcome() ok = false, want true")
 	}
-	got := conciseReviewCommentBody(outcome)
-	want := "**Positive**\n" +
-		"- Adds focused regression coverage.\n" +
-		"- Keeps the existing public API unchanged.\n" +
-		"\n" +
-		"**Negative**\n" +
-		"- [Medium] src/worker.js:42 - Redaction misses query strings"
+	got := conciseReviewCommentBody(outcome, outcome.Findings)
+	want := "- [Medium] src/worker.js:42 - Redaction misses query strings"
 	if got != want {
 		t.Fatalf("reviewCommentBody() = %q, want %q", got, want)
 	}
 }
 
-func TestReviewCommentBodyCleanOutcomeKeepsPositiveNegativeShape(t *testing.T) {
+func TestReviewCommentBodyCleanOutcome(t *testing.T) {
 	t.Parallel()
 
 	output := "Verbose text that should be ignored.\n\n```json\n{\"status\":\"clean\",\"mergeReady\":true,\"summary\":\"No material issues found.\",\"findings\":[]}\n```"
@@ -1309,12 +1304,8 @@ func TestReviewCommentBodyCleanOutcomeKeepsPositiveNegativeShape(t *testing.T) {
 	if !ok {
 		t.Fatal("parseReviewOutcome() ok = false, want true")
 	}
-	got := conciseReviewCommentBody(outcome)
-	want := "**Positive**\n" +
-		"- No material issues found.\n" +
-		"\n" +
-		"**Negative**\n" +
-		"- No material issues found."
+	got := conciseReviewCommentBody(outcome, outcome.Findings)
+	want := "No material issues found."
 	if got != want {
 		t.Fatalf("reviewCommentBody(clean) = %q, want %q", got, want)
 	}

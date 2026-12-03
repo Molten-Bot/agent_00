@@ -18,6 +18,82 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
 
+func TestIssueWorkspaceAdmissionRejectsSymlinkAndRecovers(t *testing.T) {
+	t.Parallel()
+	store, record := lifecycleRecord(t)
+	root := filepath.Join(filepath.Dir(store.Root), "issue-workspaces")
+	target := t.TempDir()
+	if err := os.Symlink(target, root); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	work, _, err := prepareIssueExecution(store, record.Run, localruntime.IssueRecoveryConfig{})
+	if err != nil || work == nil {
+		t.Fatalf("prepare issue: %v, %v", work, err)
+	}
+	defer work.lock.Close()
+	history, err := localruntime.OpenTaskDiskHistory("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, issueExecutionContextKey{}, work)
+	disk := localTaskDiskRequest(ctx, history, "repo")
+	var line string
+	logIssueWorkspaceStorage(root, disk.ExistingDir, record.RequestID, func(format string, args ...any) {
+		line = fmt.Sprintf(format, args...)
+	})
+	if !strings.Contains(line, "workspace_storage status=error") || !strings.Contains(line, root+" is a symlink") {
+		t.Fatalf("storage diagnosis = %s", line)
+	}
+	prepares := 0
+	disk.Workspace.MkdirAll = func(path string, mode os.FileMode) error {
+		prepares++
+		return os.MkdirAll(path, mode)
+	}
+	scheduler := localruntime.NewAdaptiveScheduler(localruntime.SchedulerConfig{MaxParallel: 1}, t.Logf,
+		localruntime.WithSchedulerDiskSpace(func(string) (string, uint64, uint64, error) {
+			return "disk", 2 * workspace.MinimumFreeBytes, 2 * workspace.MinimumFreeBytes, nil
+		}))
+	acquire := func(force bool) error {
+		t.Helper()
+		got, release, err := scheduler.AcquireWorkspace(ctx, record.RequestID, disk, force)
+		if release != nil {
+			defer release()
+			if got != root {
+				t.Fatalf("admitted root = %q, want %q", got, root)
+			}
+		}
+		return err
+	}
+	for _, force := range []bool{false, true} {
+		err = acquire(force)
+		if !errors.Is(err, workspace.ErrUnsuitableStorage) || !strings.Contains(err.Error(), root+" is a symlink") || prepares != 0 {
+			t.Fatalf("force=%t: admission error = %v, root preparations = %d", force, err, prepares)
+		}
+	}
+	if err := work.finish(ctx, "error", app.Result{ExitCode: app.ExitPreflight, Err: fmt.Errorf("task acquire: %w", err)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := store.Load(record.ID)
+	if err != nil || blocked.State != "blocked" || blocked.Incident != localruntime.IssueIncidentWorkspaceStorage ||
+		blocked.AgentAttempts != record.AgentAttempts || !blocked.NextAttemptAt.IsZero() {
+		t.Fatalf("storage hold = %+v, error = %v", blocked, err)
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := acquire(false); err != nil {
+		t.Fatalf("admission after installing a real directory: %v", err)
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("symlink target changed during admission and recovery: entries=%v, err=%v", entries, err)
+	}
+}
+
 func TestWorkspaceAdmissionPausesDraftVerificationWatchdog(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -101,8 +177,8 @@ func TestTaskWorkspaceLeaseCreditsCheckoutGrowthOnReadmission(t *testing.T) {
 	}
 	disk := localruntime.TaskDiskRequest{
 		Workspace: workspace.Manager{Root: root}, ExistingDir: dir,
-		RequiredBytes: localTaskDiskRequirement(history, "repo", dir),
 	}
+	disk.RequiredBytes = localTaskDiskRequirement(history, "repo", disk)
 	free := uint64(estimate)
 	logf := func(string, ...any) {}
 	scheduler := localruntime.NewAdaptiveScheduler(localruntime.SchedulerConfig{MaxParallel: 1}, logf,

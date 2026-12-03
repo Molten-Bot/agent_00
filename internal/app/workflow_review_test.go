@@ -162,7 +162,7 @@ func TestStandaloneFindingReviewReconcilesAmbiguousWrite(t *testing.T) {
 	if err := os.MkdirAll(repo.Dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	const finding = `{"status":"findings","mergeReady":false,"findings":[{"severity":"Medium","path":"main.go","line":11,"title":"Handle the error"}]}`
+	const finding = `{"status":"findings","mergeReady":false,"positives":["Praise from legacy reviewer"],"findings":[{"severity":"Medium","path":"main.go","line":11,"title":"Handle the error"}]}`
 	const patch = "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +10,2 @@\n context\n-old\n+new\n"
 	for _, tc := range []struct {
 		name, diff   string
@@ -205,7 +205,8 @@ func TestStandaloneFindingReviewReconcilesAmbiguousWrite(t *testing.T) {
 			}
 			if api.posts != 1 || repo.ReviewReceipt != nil || len(api.comments) != tc.wantComments ||
 				!strings.HasPrefix(api.review.Body, "<!-- agent00-review ") ||
-				!strings.Contains(api.review.Body, "Handle the error") || strings.Contains(api.review.Body, "Checking the diff") {
+				strings.Contains(api.review.Body, "Handle the error") != (tc.wantComments == 0) ||
+				strings.Contains(api.review.Body, "Praise") || strings.Contains(api.review.Body, "Checking the diff") {
 				t.Fatalf("posts = %d, inline = %+v, body = %q, clean receipt = %+v", api.posts, api.comments, api.review.Body, repo.ReviewReceipt)
 			}
 		})
@@ -282,7 +283,14 @@ func TestReviewFindingThreadsUseDiffLines(t *testing.T) {
 		{Path: "main.go", Line: 11, Title: "Handle the error"},
 		{Path: "main.go", Line: 22, Title: "Outside the diff"},
 	}
-	comments := inlineReviewFindings(patch, findings)
+	comments, unanchored := inlineReviewFindings(patch, findings)
+	outcome := reviewOutcome{Status: "findings", Findings: findings}
+	if body := conciseReviewCommentBody(outcome, unanchored); body != "- [Finding] main.go:22 - Outside the diff" {
+		t.Fatalf("mixed review body = %q", body)
+	}
+	if body := conciseReviewCommentBody(outcome, nil); body != "See inline findings." {
+		t.Fatalf("inline review body = %q", body)
+	}
 	if len(comments) != 1 || comments[0].Path != "main.go" || comments[0].Line != 11 || comments[0].Side != "RIGHT" {
 		t.Fatalf("inline findings = %+v", comments)
 	}
@@ -306,7 +314,7 @@ func testWorkflowRepairConfirmation(t *testing.T, threadID string) {
 	root := t.TempDir()
 	const prURL = "https://github.com/acme/repo/pull/42"
 	const repoURL = "https://github.com/acme/repo.git"
-	const finding = `{"status":"findings","mergeReady":false,"findings":[{"severity":"high","path":"divide.sh","line":1,"title":"Handle division by zero"}]}`
+	const finding = `{"status":"findings","mergeReady":false,"positives":["Praise from legacy reviewer"],"findings":[{"severity":"high","path":"divide.sh","line":1,"title":"Handle division by zero"}]}`
 	const fixedScript = "if [ \"$1\" = 0 ]; then echo 'cannot divide by zero'; else echo \"$((10 / $1))\"; fi\n"
 	nativeFinding := threadID == "native-finding"
 	origin, seed := filepath.Join(root, "origin.git"), filepath.Join(root, "seed")
@@ -381,7 +389,7 @@ func testWorkflowRepairConfirmation(t *testing.T, threadID string) {
 					t.Fatalf("verification did not inspect the published repair: %v, head=%s", err, api.head)
 				}
 				if nativeFinding {
-					return reply(`{"status":"clean","mergeReady":true,"findings":[],"verifiedThreadIds":["native-finding","unknown"]}`)
+					return reply(`{"status":"clean","mergeReady":true,"findings":[],"positives":["Praise from legacy reviewer"],"verifiedThreadIds":["native-finding","unknown"]}`)
 				}
 				return reply(cleanReviewOutput)
 			}
@@ -517,6 +525,10 @@ func testWorkflowRepairConfirmation(t *testing.T, threadID string) {
 						t.Fatalf("expected a native inline finding, got %+v", api.comments)
 					}
 					firstReview, firstComment = api.review, api.comments[0]
+					if strings.Contains(firstReview.Body, "Praise") || strings.Contains(firstReview.Body, "Handle division by zero") ||
+						firstComment.Path != "divide.sh" || firstComment.Line != 1 || !strings.Contains(firstComment.Body, "Handle division by zero") {
+						t.Fatalf("unexpected finding placement: body=%q comment=%+v", firstReview.Body, firstComment)
+					}
 				case repair.ID:
 					h := New(runner)
 					h.Workspace = testWorkspaceManager("repair")
@@ -535,6 +547,9 @@ func testWorkflowRepairConfirmation(t *testing.T, threadID string) {
 					}
 					if err := os.RemoveAll(result.WorkspaceDir); err != nil {
 						t.Fatal(err)
+					}
+					if strings.Contains(api.review.Body, "Praise") {
+						t.Fatalf("clean review published praise: %q", api.review.Body)
 					}
 					outcome.ReviewReceipt, outcome.ReviewRequired, outcome.PendingReviewGate = result.ReviewReceipt, result.ReviewRequired, result.PendingReviewGate
 					if outcome.ReviewReceipt == nil || !outcome.ReviewReceipt.Clean() || outcome.ReviewReceipt.Head != api.head ||
