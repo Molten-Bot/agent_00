@@ -1932,7 +1932,7 @@ func TestRunLocalTaskRecordsOnlySuccessfulDiskUsageBeforeTerminalLog(t *testing.
 		{name: "partial clone", failedStage: "clone", prompt: "fix tests", wantState: "error"},
 		{name: "failed after checkout", failedStage: "config", prompt: "fix tests", wantState: "error"},
 		{name: "expected no changes", prompt: "inspect tests", wantState: "no_changes", wantSample: true},
-		{name: "unexpected no changes", prompt: "fix tests", wantState: "no_changes"},
+		{name: "unexpected no changes", prompt: "fix tests", wantState: "error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testRunLocalTaskDiskUsageBeforeTerminalLog(t, tc.failedStage, tc.prompt, tc.wantState, tc.wantSample)

@@ -287,12 +287,21 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	return nil
 }
 
-func restoreFailedInputDrafts(engine *workflow.Engine, broker *web.Broker) error {
+func restoreFailedInputTasks(engine *workflow.Engine, broker *web.Broker) error {
 	runs, err := engine.Runs()
 	if err != nil {
 		return err
 	}
 	for _, run := range runs {
+		if run.FailedInputNoOp() {
+			data, err := json.Marshal(run.InputConfig(*run.Input))
+			if err != nil {
+				return err
+			}
+			broker.RecordTaskRunConfigWithSource(run.RequestID, data, strings.TrimPrefix(run.Workflow.Trigger.Event, "app."))
+			broker.IngestLog(fmt.Sprintf("task status=error request_id=%s exit_code=%d err=%q", run.RequestID, run.Outcome.ExitCode, run.Outcome.Reason))
+			continue
+		}
 		if _, ok := run.DraftInputConfig(); !ok {
 			continue
 		}

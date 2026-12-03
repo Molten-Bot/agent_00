@@ -312,6 +312,8 @@ type Outcome struct {
 	ReviewReceipt     *githubutil.ReviewReceipt `json:"reviewReceipt,omitempty"`
 	ReviewInterrupted bool                      `json:"reviewInterrupted,omitempty"`
 	Status            string                    `json:"status"`
+	ExitCode          int                       `json:"exitCode,omitempty"`
+	NoChanges         bool                      `json:"noChanges,omitempty"`
 	PRURL             string                    `json:"prUrl,omitempty"`
 	Reason            string                    `json:"reason,omitempty"`
 	CompletedAt       time.Time                 `json:"completedAt,omitzero"`
@@ -456,7 +458,7 @@ func (e *Engine) StopIssueTask(persist func() error) error {
 	return nil
 }
 
-// save persists only runs that still need dispatch recovery or merge coordination.
+// save persists active runs and terminal receipts needed for recovery.
 // Keep the caller's slice intact so it can log a terminal transition after saving.
 func (e *Engine) save(s State) error {
 	active := make([]Run, 0, len(s.Runs))
@@ -470,7 +472,7 @@ func (e *Engine) save(s State) error {
 				ActivationID: run.ID, PRURL: run.LinkedPRURL(), Head: run.MergeHead, MergedAt: run.MergeCompletionTime(),
 			}
 		}
-		if run.needsReconciliation() || (run.Status == "failed" && run.Outcome != nil &&
+		if run.needsReconciliation() || run.FailedInputNoOp() || (run.Status == "failed" && run.Outcome != nil &&
 			(run.Outcome.Status == outcomeCheckObservationFailed || run.Outcome.Status == outcomeReviewRetryFailed)) {
 			active = append(active, run)
 		} else if run.Status != "merged" && run.RequestID != "" && run.StartedAt != nil && !run.StartedAt.IsZero() {
