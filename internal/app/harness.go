@@ -91,7 +91,7 @@ const (
 	prChecksNoReportRetryDelay       = 10 * time.Second
 	prTitleUpdatePropagationDelay    = 10 * time.Second
 	maxCheckSummaryChars             = 4000
-	defaultCIWorkflowPath            = ".github/workflows/ci.yml"
+	defaultCIWorkflowPath            = githubutil.DefaultCIWorkflowPath
 	ciFixLibraryTaskName             = "fix-pr-ci-tests"
 	mergeMainLibraryTaskName         = "fix-merge-main"
 	codeReviewLibraryTaskName        = "code-review"
