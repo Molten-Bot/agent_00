@@ -1978,6 +1978,7 @@ type githubIssuePullRequest struct {
 	Number   int
 	Title    string
 	State    string
+	Draft    bool
 	MergedAt *time.Time `json:"merged_at"`
 	Head     struct {
 		Ref  string
@@ -2147,21 +2148,14 @@ func (s Server) verifyRecoveredIssuePR(ctx context.Context, record localruntime.
 // Prefer a PR that can fulfill the claim. Keep unmerged PRs from any base
 // across pages so recovery can require reopening or retargeting before dispatch.
 func (s Server) findIssuePR(ctx context.Context, issue *config.GitHubIssueConfig) (issuePullRequest, error) {
-	owner, _, _ := strings.Cut(issue.Repository, "/")
 	var blocker issuePullRequest
 	for page := 1; ; page++ {
-		query := url.Values{"state": {"all"}, "head": {owner + ":" + issue.Claim.Branch}, "per_page": {"100"}, "page": {fmt.Sprint(page)}}
-		result, err := s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "repos/" + issue.Repository + "/pulls?" + query.Encode()}})
+		prs, err := s.issueBranchPRPage(ctx, issue.Repository, issue.Claim.Branch, "all", page)
 		if err != nil {
 			return issuePullRequest{}, err
 		}
-		var prs []githubIssuePullRequest
-		if err := json.Unmarshal([]byte(result.Stdout), &prs); err != nil {
-			return issuePullRequest{}, err
-		}
 		for _, pr := range prs {
-			if pr.Number <= 0 || pr.Head.Ref != issue.Claim.Branch ||
-				!strings.EqualFold(pr.Head.Repo.FullName, issue.Repository) || !strings.EqualFold(pr.Base.Repo.FullName, issue.Repository) {
+			if !pr.matchesIssueBranch(issue.Repository, issue.Claim.Branch) {
 				continue
 			}
 			match := pr.issuePR(issue.Repository)
@@ -2176,4 +2170,21 @@ func (s Server) findIssuePR(ctx context.Context, issue *config.GitHubIssueConfig
 			return blocker, nil
 		}
 	}
+}
+
+func (s Server) issueBranchPRPage(ctx context.Context, repository, branch, state string, page int) ([]githubIssuePullRequest, error) {
+	owner, _, _ := strings.Cut(repository, "/")
+	query := url.Values{"state": {state}, "head": {owner + ":" + branch}, "per_page": {"100"}, "page": {fmt.Sprint(page)}}
+	result, err := s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "repos/" + repository + "/pulls?" + query.Encode()}})
+	if err != nil {
+		return nil, err
+	}
+	var prs []githubIssuePullRequest
+	err = json.Unmarshal([]byte(result.Stdout), &prs)
+	return prs, err
+}
+
+func (pr githubIssuePullRequest) matchesIssueBranch(repository, branch string) bool {
+	return pr.Number > 0 && pr.Head.Ref == branch &&
+		strings.EqualFold(pr.Head.Repo.FullName, repository) && strings.EqualFold(pr.Base.Repo.FullName, repository)
 }

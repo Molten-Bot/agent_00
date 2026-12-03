@@ -451,23 +451,38 @@ func (s *IssueClaimStore) Identity() (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	body, err := os.ReadFile(filepath.Join(s.Root, "instance"))
-	if err == nil {
-		var id string
-		if json.Unmarshal(body, &id) != nil || !issueClaimIDPattern.MatchString(id) {
-			return "", fmt.Errorf("invalid persistent instance identity")
-		}
-		return id, nil
-	}
+	id, err := s.existingIdentity()
 	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+		return id, err
 	}
 	var bytes [16]byte
 	if _, err := rand.Read(bytes[:]); err != nil {
 		return "", err
 	}
-	id := hex.EncodeToString(bytes[:])
+	id = hex.EncodeToString(bytes[:])
 	return id, writeIssueJSON(s.Root, "instance", id)
+}
+
+// ExistingIdentity reads the runtime's ownership identity without creating one.
+func (s *IssueClaimStore) ExistingIdentity() (string, error) {
+	if s == nil || s.Root == "" {
+		return "", fmt.Errorf("issue claim storage is unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.existingIdentity()
+}
+
+func (s *IssueClaimStore) existingIdentity() (string, error) {
+	body, err := os.ReadFile(filepath.Join(s.Root, "instance"))
+	if err != nil {
+		return "", err
+	}
+	var id string
+	if json.Unmarshal(body, &id) != nil || !issueClaimIDPattern.MatchString(id) {
+		return "", fmt.Errorf("invalid persistent instance identity")
+	}
+	return id, nil
 }
 
 func (s *IssueClaimStore) CheckOwner(instanceID string) error {

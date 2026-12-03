@@ -631,6 +631,9 @@
       comments.appendChild(card);
     }
     detailBody.appendChild(comments);
+    if (String(issue.state).toLowerCase() === "open") {
+      renderDraftInspection(detailBody, issue, repo);
+    }
 
     const task = document.createElement("section");
     task.className = "github-issue-task";
@@ -672,6 +675,44 @@
     if (!recoveryReason || issueStarts.get(key)?.pending) {
       renderIssueStart(actions, issue, repo);
     }
+  }
+
+  function renderDraftInspection(parent, issue, repo) {
+    const section = addText(parent, "section", "github-issue-task", "");
+    const button = addText(section, "button", "prompt-action-button", "Inspect draft continuation");
+    button.type = "button";
+    const result = addText(section, "div", "", "");
+    result.setAttribute("role", "status");
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      result.textContent = "Loading draft continuation…";
+      try {
+        const query = new URLSearchParams({ repo: repo.full_name });
+        const status = await requestJSON(`/api/github/issues/${encodeURIComponent(issue.number)}/draft?${query}`, { cache: "no-store" });
+        result.replaceChildren();
+        if (status.prNumber) {
+          const link = addText(result, "a", "", `Draft PR #${status.prNumber}`);
+          link.href = `https://github.com/${repo.full_name}/pull/${status.prNumber}`;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          if (status.head) addText(result, "p", "", `Current head ${status.head.slice(0, 12)}`);
+        }
+        if (status.owner) addText(result, "p", "", `Claim owner ${status.owner} (attempt ${status.attempt})`);
+        if (status.ownerDetail) addText(result, "p", "", status.ownerDetail);
+        if (status.claimStatus) addText(result, "p", "", `Claim ${status.claimStatus.replaceAll("_", " ")}${status.requestId ? ` · task ${status.requestId}` : ""}`);
+        if (status.workflow) {
+          const workflowState = status.workflowState ? ` · ${status.workflowState.replaceAll("_", " ")}` : "";
+          const mergePolicy = typeof status.mergeEnabled === "boolean" ? ` · automatic merge ${status.mergeEnabled ? "enabled" : "disabled"} in captured policy` : "";
+          addText(result, "p", "", `Workflow ${status.workflow}${workflowState}${mergePolicy}`);
+        }
+        addText(result, "p", "", status.reason);
+        if (status.retryAt) addText(result, "p", "", `Retry scheduled for ${new Date(status.retryAt).toLocaleString()}`);
+      } catch (error) {
+        result.textContent = `Could not inspect draft continuation. ${error.message || "Request failed."}`;
+      } finally {
+        button.disabled = false;
+      }
+    });
   }
 
   function renderEmptyDetail(title, description) {

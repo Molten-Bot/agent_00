@@ -52,7 +52,9 @@ async function openPage(t, hash, viewport = { width: 430, height: 932 }, mobile 
       name: `task-${i}`, displayName: `Library task ${i + 1}`, type: 'quality',
       description: 'Review and improve the repository with focused changes.', prompt: 'Example prompt',
     }));
-    if (url.pathname === '/api/stream') return route.fulfill({ contentType: 'text/event-stream', body: '' });
+    // These fixtures inject snapshots directly. Stop EventSource reconnects
+    // from clearing a snapshot queued for rendering by a test.
+    if (url.pathname === '/api/stream') return route.fulfill({ status: 204 });
     return route.fulfill({ json });
   });
   await page.goto(`${baseURL}/#${hash}`);

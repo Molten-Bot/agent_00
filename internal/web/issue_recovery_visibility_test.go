@@ -17,6 +17,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
 func TestIssueClaimSetupVisibleBeforeWorkerAdmission(t *testing.T) {
@@ -166,6 +167,7 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 			StatePath string
 			Record    localruntime.IssueClaimRecord
 			Line      string
+			Head      string
 		}
 		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
 			t.Error(err)
@@ -191,7 +193,9 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 			record.PublicationReady, record.CheckoutComplete = true, true
 			record.PRVerification = "Verify the repaired draft"
 			record.StoppedAt = time.Now()
-			github.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
+			github.prs = strings.Replace(recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main"),
+				`"sha":"existing-commits"`, fmt.Sprintf(`"sha":%q`, event.Head), 1)
+			github.prs = strings.Replace(github.prs, `"state":"open"`, `"state":"open","draft":true`, 1)
 			github.closingPRURL = record.PRURL
 		}
 		var err error
@@ -235,6 +239,71 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 		}
 		capture()
 		if record.State == "verifying" {
+			inspect := func(server Server) issueDraftStatus {
+				res := httptest.NewRecorder()
+				path := "/api/github/issues/17/draft?repo=acme/repo"
+				server.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+				var status issueDraftStatus
+				if err := json.Unmarshal(res.Body.Bytes(), &status); res.Code != http.StatusOK || err != nil {
+					t.Errorf("draft inspection HTTP %d = %s, decode error = %v", res.Code, res.Body, err)
+				}
+				return status
+			}
+			// An operator may be looking at a fresh broker or another runtime.
+			restarted := s
+			restarted.Broker = NewBroker()
+			status := inspect(restarted)
+			if status.PRNumber != 42 || status.Head != event.Head || status.Owner != record.InstanceID ||
+				status.Attempt != record.Run.GitHubIssue.Claim.Attempt || status.RequestID != record.RequestID ||
+				status.WorkflowState != "awaiting_review" || status.MergeEnabled == nil || !*status.MergeEnabled ||
+				!strings.Contains(status.Reason, "waiting for pull request metadata") {
+				t.Errorf("draft lost its owner or continuation after broker restart: %+v", status)
+			}
+			restarted.IssueClaims = &localruntime.IssueClaimStore{Root: filepath.Join(t.TempDir(), "other-claims")}
+			if _, err := restarted.IssueClaims.Identity(); err != nil {
+				t.Error(err)
+			}
+			status = inspect(restarted)
+			if status.PRNumber != 42 || status.Owner != record.InstanceID || status.RequestID != "" ||
+				status.WorkflowState != "" || !strings.Contains(status.OwnerDetail, "different runtime") {
+				t.Errorf("draft on another runtime has misleading claim evidence: %+v", status)
+			}
+			ownerJSON, _ := json.Marshal(record.InstanceID)
+			if err := os.WriteFile(filepath.Join(restarted.IssueClaims.Root, "instance"), ownerJSON, 0o600); err != nil {
+				t.Error(err)
+			}
+			status = inspect(restarted)
+			if status.Owner != record.InstanceID || status.RequestID != "" ||
+				!strings.Contains(status.OwnerDetail, "This runtime owns the claim. Its journal entry is missing.") {
+				t.Errorf("missing local claim is indistinguishable from another runtime: %+v", status)
+			}
+			// The workflow may have retired after the worker failed, while the
+			// claim still holds the draft and the next retry.
+			waiting := *record
+			waiting.State = "retry_wait"
+			waiting.Error = "Review repair failed its local checks"
+			waiting.NextAttemptAt = time.Now().UTC().Add(time.Minute)
+			if err := restarted.IssueClaims.Save(waiting); err != nil {
+				t.Error(err)
+			}
+			restarted.Workflows = &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "workflow-state.json")}
+			status = inspect(restarted)
+			if status.PRNumber != 42 || status.RequestID != record.RequestID || status.ClaimStatus != "retry_wait" ||
+				!status.RetryAt.Equal(waiting.NextAttemptAt) || status.Reason != waiting.Error || status.MergeEnabled != nil {
+				t.Errorf("draft lost its retry evidence after workflow retirement: %+v", status)
+			}
+			restarted.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				if strings.Contains(strings.Join(cmd.Args, " "), "/git/matching-refs/tags/") {
+					return execx.Result{Stdout: "[]"}, nil
+				}
+				return github.Run(ctx, cmd)
+			})
+			status = inspect(restarted)
+			if status.PRNumber != 42 || status.Owner != "" || status.RequestID != "" ||
+				!strings.Contains(status.OwnerDetail, "no recorded issue claim") {
+				t.Errorf("draft without ownership evidence: %+v", status)
+			}
+
 			var retry *config.Config
 			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 				if len(snapshots) == 3 && latestRecoveryRecord(t, s).State == "reserving" {

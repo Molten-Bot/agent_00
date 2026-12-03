@@ -137,13 +137,18 @@ func (s Server) handleGitHubIssues(w http.ResponseWriter, r *http.Request) {
 		s.handleGitHubIssueList(w, r, repository)
 		return
 	}
-	if !strings.HasPrefix(path, "/") || strings.Contains(strings.TrimPrefix(path, "/"), "/") {
+	issuePath, view, hasView := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	if !strings.HasPrefix(path, "/") || (hasView && view != "draft") {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "issue endpoint not found"})
 		return
 	}
-	number, err := strconv.Atoi(strings.TrimPrefix(path, "/"))
+	number, err := strconv.Atoi(issuePath)
 	if err != nil || number <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "issue number must be positive"})
+		return
+	}
+	if view == "draft" {
+		s.handleGitHubIssueDraft(w, r, repository, number)
 		return
 	}
 	s.handleGitHubIssueDetail(w, r, repository, number)

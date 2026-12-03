@@ -186,6 +186,40 @@ async function openIssue(t, issue, { timezoneId = 'Asia/Tokyo', touch = false, a
   return page;
 }
 
+test('issue details can inspect the owner and hold for a draft absent from Current Work', async t => {
+  const page = await openIssue(t, assignedIssue, { touch: true });
+  const consoleErrors = [];
+  page.on('console', message => {
+    if (message.type() === 'error' && !message.text().startsWith('Failed to load resource:')) {
+      consoleErrors.push(message.text());
+    }
+  });
+  await page.route('**/api/github/issues/7/draft?*', route => {
+    assert.equal(route.request().method(), 'GET');
+    assert.equal(new URL(route.request().url()).searchParams.get('repo'), 'example/project');
+    return route.fulfill({ json: {
+      prNumber: 42,
+      head: '0123456789abcdef',
+      owner: 'example-runtime',
+      attempt: 2,
+      ownerDetail: "The matching issue claim is in this runtime's journal.",
+      claimStatus: 'verifying',
+      requestId: 'issue-task-7',
+      workflow: 'Issue delivery',
+      workflowState: 'awaiting_review',
+      mergeEnabled: true,
+      reason: 'Waiting for unresolved review threads',
+    } });
+  });
+  await page.getByRole('button', { name: 'Inspect draft continuation' }).click();
+  await expect(page.getByRole('link', { name: 'Draft PR #42' })).toHaveAttribute('href', 'https://github.com/example/project/pull/42');
+  await expect(page.getByText('Claim owner example-runtime (attempt 2)')).toBeVisible();
+  await expect(page.getByText('Claim verifying · task issue-task-7')).toBeVisible();
+  await expect(page.getByText('Workflow Issue delivery · awaiting review · automatic merge enabled in captured policy')).toBeVisible();
+  await expect(page.getByText('Waiting for unresolved review threads')).toBeVisible();
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('assignees and timestamps lead the issue header instead of trailing the description', async t => {
   const page = await openIssue(t, assignedIssue);
   assert.equal(await page.locator('.github-issue-detail-body .github-issue-metadata').count(), 0,
