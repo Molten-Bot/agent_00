@@ -74,7 +74,7 @@ type streamFrame struct {
 	update        []byte
 	dashboard     *streamDashboardPayload
 	withDashboard func() []byte
-	full          func() []byte
+	full          func() ([]byte, error)
 }
 
 type streamDashboardPayload struct {
@@ -83,7 +83,9 @@ type streamDashboardPayload struct {
 }
 
 type streamCatalog struct {
-	json         []byte
+	// The revision changes only when connected readers need a new catalog.
+	revision     uint64
+	json         func() ([]byte, error)
 	repositories []Repository
 }
 
@@ -153,8 +155,13 @@ func (s Server) serveStream(w http.ResponseWriter, r *http.Request, loadIssueTas
 		if frame != last {
 			payload := frame.update
 			switch {
-			case last == nil || frame.dashboard.catalog != last.dashboard.catalog:
-				payload = frame.full()
+			case last == nil || frame.dashboard.catalog.revision != last.dashboard.catalog.revision:
+				var err error
+				payload, err = frame.full()
+				if err != nil {
+					s.logf("localruntime.ui status=warn event=marshal_snapshot err=%q", err)
+					return
+				}
 			case frame.dashboard != last.dashboard:
 				payload = frame.withDashboard()
 			}
@@ -294,14 +301,25 @@ func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, ref
 		for i := range snapshot.Repositories {
 			slices.Sort(snapshot.Repositories[i].PullRequests)
 		}
-		if dashboard != nil && slices.EqualFunc(snapshot.Repositories, dashboard.catalog.repositories, sameStreamRepository) {
+		if dashboard != nil && reflect.DeepEqual(snapshot.Repositories, dashboard.catalog.repositories) {
 			catalog = dashboard.catalog
 		} else {
-			body, err := marshal(streamRepositories{Repositories: snapshot.Repositories})
-			if err != nil {
-				return nil, err
+			var revision uint64 = 1
+			if dashboard != nil {
+				revision = dashboard.catalog.revision
+				if !slices.EqualFunc(snapshot.Repositories, dashboard.catalog.repositories, sameStreamRepository) {
+					revision++
+				}
 			}
-			catalog = &streamCatalog{repositories: snapshot.Repositories, json: body}
+			// Keep elapsed durations current for new readers. Encode only when
+			// a reader needs a full frame, sharing the result across readers.
+			repositories := snapshot.Repositories
+			catalog = &streamCatalog{
+				revision: revision, repositories: repositories,
+				json: sync.OnceValues(func() ([]byte, error) {
+					return marshal(streamRepositories{Repositories: repositories})
+				}),
+			}
 		}
 		dashboard = &streamDashboardPayload{json: body, catalog: catalog}
 	}
@@ -320,8 +338,12 @@ func encodeStreamFrame(snapshot Snapshot, dashboard *streamDashboardPayload, ref
 		withDashboard: sync.OnceValue(func() []byte {
 			return joinStreamObjects(update, dashboard.json)
 		}),
-		full: sync.OnceValue(func() []byte {
-			return joinStreamObjects(update, dashboard.json, dashboard.catalog.json)
+		full: sync.OnceValues(func() ([]byte, error) {
+			catalog, err := dashboard.catalog.json()
+			if err != nil {
+				return nil, err
+			}
+			return joinStreamObjects(update, dashboard.json, catalog), nil
 		}),
 	}, nil
 }

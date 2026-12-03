@@ -208,6 +208,9 @@ func openDashboardStream(ctx context.Context, t *testing.T, ts *httptest.Server)
 func TestDashboardStreamOmitsCatalogOnSpacedWorkerLogs(t *testing.T) {
 	t.Parallel()
 	b := NewBroker()
+	started := time.Now()
+	var elapsed atomic.Int64
+	b.now = func() time.Time { return started.Add(time.Duration(elapsed.Load())) }
 	b.IngestLog("task status=start request_id=active repo=git@github.com:example/work.git")
 	ts := httptest.NewServer(NewServer("", b).Handler())
 	defer ts.Close()
@@ -218,14 +221,19 @@ func TestDashboardStreamOmitsCatalogOnSpacedWorkerLogs(t *testing.T) {
 	if len(snapshot.Repositories) != 1 || snapshot.Repositories[0].Stats.ActiveTasks != 1 {
 		t.Fatalf("expected catalog with an active task, got %v", snapshot.Repositories)
 	}
-	for _, marker := range []string{"first-spaced-log", "second-spaced-log"} {
+	for i, marker := range []string{"first-spaced-log", "second-spaced-log"} {
 		time.Sleep(streamDashboardInterval + streamSnapshotInterval)
+		elapsed.Store(int64(time.Duration(i+1) * time.Minute))
 		b.IngestLog("task request_id=active cmd phase=codex stream=stdout text=" + marker)
 		_, frame := read()
 		if !strings.Contains(frame, marker) || !strings.Contains(frame, `"stats":`) ||
 			strings.Contains(frame, `"repositories":`) {
 			t.Fatalf("expected refreshed stats and logs without catalog: %s", frame)
 		}
+	}
+	reconnected, frame := openDashboardStream(ctx, t, ts)()
+	if len(reconnected.Repositories) != 1 || reconnected.Repositories[0].Stats.TotalDurationSeconds != 120 {
+		t.Fatalf("reconnect missed refreshed repository duration: %s", frame)
 	}
 
 	b.SetGitHubRepositories([]GitHubRepo{{Name: "another", FullName: "example/another"}})
@@ -248,7 +256,7 @@ func TestDashboardStreamOmitsCatalogOnSpacedWorkerLogs(t *testing.T) {
 			break
 		}
 	}
-	reconnected, frame := openDashboardStream(ctx, t, ts)()
+	reconnected, frame = openDashboardStream(ctx, t, ts)()
 	if len(reconnected.Repositories) != 2 || len(reconnected.Tasks) != 1 ||
 		reconnected.Tasks[0].Status != "completed" || reconnected.Stats.CompletedTasks != 1 {
 		t.Fatalf("reconnect missed broker completion: %s", frame)
@@ -339,6 +347,7 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		bytes          []int
 		scans          int64
 		encodes        encodes
+		claimWrites    int
 		meanClaimWrite time.Duration
 	}
 	run := func(t *testing.T, readers int, shared bool) result {
@@ -457,6 +466,10 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		writes := make(chan claimWrites, 1)
 		writeCtx, stopWrites := context.WithCancel(ctx)
 		defer stopWrites()
+		// Use the same sampling window in both runs, with time for the shared
+		// producer's trailing scan while claim updates are still in progress.
+		writeWindow := time.NewTimer(2 * streamDashboardInterval)
+		defer writeWindow.Stop()
 		go func() {
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
@@ -497,9 +510,7 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 				}
 			}
 		}
-		stopWrites()
-		// Include the shared producer's trailing refresh in the byte and
-		// encoding counts. Claim writes are sampled during the active burst.
+		// Include the shared producer's trailing refresh in all measurements.
 		for i, read := range streams {
 			for !refreshed[i] {
 				_, frame := read()
@@ -507,10 +518,17 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 				refreshed[i] = strings.Contains(frame, `"stats":`)
 			}
 		}
+		select {
+		case <-writeWindow.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		stopWrites()
 		sample := <-writes
 		if sample.err != nil || sample.count == 0 {
 			t.Fatalf("claim update sampling failed after %d writes: %v", sample.count, sample.err)
 		}
+		measured.claimWrites = sample.count
 		measured.meanClaimWrite = sample.total / time.Duration(sample.count)
 		measured.scans = scans.Load() - initialScans
 		finalEncodes := encodeCounts()
@@ -525,8 +543,9 @@ func TestDashboardStreamOfflineComparison(t *testing.T) {
 		t.Run(fmt.Sprintf("%d-readers", readers), func(t *testing.T) {
 			before := run(t, readers, false)
 			after := run(t, readers, true)
-			t.Logf("steady-state SSE bytes by client: %v -> %v; scans per journal: %d -> %d; JSON encodes: %+v -> %+v; mean claim update: %v -> %v",
-				before.bytes, after.bytes, before.scans, after.scans, before.encodes, after.encodes, before.meanClaimWrite, after.meanClaimWrite)
+			t.Logf("steady-state SSE bytes by client: %v -> %v; scans per journal: %d -> %d; JSON encodes: %+v -> %+v; mean claim update: %v (%d writes) -> %v (%d writes)",
+				before.bytes, after.bytes, before.scans, after.scans, before.encodes, after.encodes,
+				before.meanClaimWrite, before.claimWrites, after.meanClaimWrite, after.claimWrites)
 			for i, size := range after.bytes {
 				if size >= before.bytes[i] {
 					t.Errorf("reader %d: expected fewer SSE bytes, got %d vs %d", i, size, before.bytes[i])
