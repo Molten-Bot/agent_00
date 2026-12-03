@@ -572,6 +572,10 @@ func (e *Engine) Preview(ctx context.Context, w Definition) ([]Decision, error) 
 	needs.include(w)
 	items, err := e.Fetch(githubutil.WithCaller(ctx, "workflow_preview"), w.Repository, needs)
 	kind := strings.Split(w.Trigger.Event, ".")[0]
+	var partial *issueSnapshotError
+	if kind == "issue" && errors.As(err, &partial) {
+		return nil, fmt.Errorf("incomplete GitHub issue discovery: %w", err)
+	}
 	if !usableSnapshot(kind, err) {
 		return nil, err
 	}
@@ -587,8 +591,12 @@ func (e *Engine) Preview(ctx context.Context, w Definition) ([]Decision, error) 
 }
 
 func usableSnapshot(kind string, err error) bool {
-	var partial *pullRequestSnapshotError
-	return err == nil || (kind == "issue" && errors.As(err, &partial))
+	var issue *issueSnapshotError
+	var pr *pullRequestSnapshotError
+	if errors.As(err, &pr) {
+		return kind == "issue"
+	}
+	return err == nil || errors.As(err, &issue)
 }
 
 func (e *Engine) wakeChannel() chan struct{} {
@@ -673,19 +681,6 @@ func (e *Engine) Tick(ctx context.Context) error {
 			key := strings.ToLower(w.Repository)
 			needs := needsByRepo[key]
 			needs.include(w)
-			if w.Trigger.Event == "issue.labeled" {
-				prefix := w.ID + ":" + w.ExecutionPolicyHash() + ":" + key + "#"
-				for entity, observation := range s.Observations {
-					if suffix, ok := strings.CutPrefix(entity, prefix); ok && observation.Fingerprint != "" {
-						if needs.observedIssues == nil {
-							needs.observedIssues = make(map[int]bool)
-						}
-						if number, err := strconv.Atoi(suffix); err == nil {
-							needs.observedIssues[number] = true
-						}
-					}
-				}
-			}
 			needsByRepo[key] = needs
 		}
 	}
@@ -721,11 +716,11 @@ func (e *Engine) Tick(ctx context.Context) error {
 			cache[source] = fetched
 		}
 		kind := strings.Split(w.Trigger.Event, ".")[0]
+		if fetched.err != nil && !reportedErrors[source] {
+			errs = append(errs, fetched.err)
+			reportedErrors[source] = true
+		}
 		if !usableSnapshot(kind, fetched.err) {
-			if !reportedErrors[source] {
-				errs = append(errs, fetched.err)
-				reportedErrors[source] = true
-			}
 			continue
 		}
 		if !e.StillEnabled(w) {
@@ -733,7 +728,9 @@ func (e *Engine) Tick(ctx context.Context) error {
 		}
 		// Configuration edits establish a fresh baseline; layout/name edits do not.
 		baselineKey := w.ID + ":" + w.ExecutionPolicyHash()
-		hadBaseline := s.Baselines[baselineKey]
+		skipBacklog := !s.Baselines[baselineKey] && !w.IncludeBacklog
+		var partial *issueSnapshotError
+		partialIssueSnapshot := kind == "issue" && errors.As(fetched.err, &partial)
 		items := fetched.items
 		if kind == "issue" {
 			// Issue submissions reserve remotely before reaching the worker queue.
@@ -756,7 +753,7 @@ func (e *Engine) Tick(ctx context.Context) error {
 			}
 			obsKey := baselineKey + ":" + entity
 			seen[obsKey] = true
-			old := s.Observations[obsKey]
+			old, observed := s.Observations[obsKey]
 			match, reason := Match(w, i)
 			fingerprint := ""
 			if match {
@@ -772,6 +769,11 @@ func (e *Engine) Tick(ctx context.Context) error {
 				fingerprint = strconv.Itoa(i.ActionRunAttempt)
 			}
 			if old.Fingerprint == fingerprint {
+				// An explicit non-match lets later polls distinguish a confirmed
+				// transition from backlog first seen before the baseline completes.
+				if partialIssueSnapshot && skipBacklog && !observed {
+					s.Observations[obsKey] = old
+				}
 				continue
 			}
 			// Keep observing a match becoming false while work is active. Only
@@ -779,7 +781,8 @@ func (e *Engine) Tick(ctx context.Context) error {
 			// transition is lost permanently when the current task finishes.
 			old.Fingerprint = fingerprint
 			old.Generation++
-			if !match || (!hadBaseline && !w.IncludeBacklog) {
+			knownIssue := kind == "issue" && observed
+			if !match || (skipBacklog && !knownIssue) {
 				s.Observations[obsKey] = old
 				continue
 			}
@@ -823,6 +826,10 @@ func (e *Engine) Tick(ctx context.Context) error {
 				}
 				errs = append(errs, err)
 			}
+		}
+		if partialIssueSnapshot {
+			// Finish the initial baseline only after seeing a complete snapshot.
+			continue
 		}
 		if !action {
 			// The issue/PR snapshot contains every open item. Record closed

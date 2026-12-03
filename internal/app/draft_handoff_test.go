@@ -255,6 +255,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		repairHeadLag          int
 		repairStillHasFindings bool
 		delivery               bool
+		issueOmittedFromREST   bool
 		implementationRetry    bool
 		prePRCheckFailure      bool
 		separatePRWorkflow     bool
@@ -331,6 +332,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "green draft check comes from an optional app", answer: localSuccess, change: true,
 			requiredChecks: `{"checks":[{"context":"CI","app_id":15368}]}`, wrongCheckApp: true,
 			wantExit: ExitPR, wantChecksPending: true, wantEvidenceError: `required check "CI" is missing or from a different GitHub App`},
+		{name: "deliver repaired issue omitted from REST collection", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, issueOmittedFromREST: true},
 		{name: "deliver clean review", answer: localSuccess, change: true, delivery: true},
 		{name: "retry review of temporary guide on the same draft", answer: localSuccess, change: true, delivery: true,
 			guideFinding: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -571,7 +573,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			api := &reviewAPIStub{t: t}
 			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
-			var implementations, creates, verifications, ready, evidenceReads, waits int
+			var implementations, creates, verifications, ready, evidenceReads, waits, issueDetailReads int
 			var alternateReads, initialEmptyWatches, missingRollupDispatches int
 			var deliveryCIRunReads int
 			var publicationDraftWrites int
@@ -1355,6 +1357,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: fmt.Sprintf(`{"ref":"refs/heads/main","object":{"sha":%q}}`, published)}, nil
 					case strings.HasSuffix(args, "--json state,headRefOid,reviewDecision,baseRefName"):
 						return execx.Result{Stdout: fmt.Sprintf(`{"state":"OPEN","headRefOid":%q,"reviewDecision":null,"baseRefName":"main"}`, api.head)}, nil
+					case tc.issueOmittedFromREST && strings.HasPrefix(args, "api --paginate repos/acme/repo/issues?"):
+						return execx.Result{Stdout: `[{"number":18,"title":"Unrelated issue","status":{"name":"Todo"}}]`}, nil
+					case tc.issueOmittedFromREST && strings.Contains(args, "issues(states:OPEN"):
+						if merged {
+							return execx.Result{Stdout: `[{"issues":{"nodes":[{"number":18}]}}]`}, nil
+						}
+						return execx.Result{Stdout: `[{"planningStatuses":{"totalCount":5},"issues":{"nodes":[
+							{"number":17,"state":"OPEN","title":"Issue","html_url":"https://github.com/acme/repo/issues/17",
+							"labelConnection":{"totalCount":101,"nodes":[{"name":"other"}]},"assigneeConnection":{"totalCount":0},"status":{"name":"Todo"}},
+							{"number":18}
+						]}}]`}, nil
+					case tc.issueOmittedFromREST && args == "api repos/acme/repo/issues/17 -H X-GitHub-Api-Version: 2026-03-10":
+						issueDetailReads++
+						return execx.Result{Stdout: `{"number":17,"state":"open","title":"Issue","html_url":"https://github.com/acme/repo/issues/17","labels":[{"name":"ready"}],"status":{"name":"Todo"}}`}, nil
 					case tc.delivery && strings.HasPrefix(args, "api --paginate repos/acme/repo/issues?"):
 						if merged {
 							return execx.Result{Stdout: "[]"}, nil
@@ -2246,6 +2262,23 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					dispatches++
 					activation = run
 				})
+				if tc.issueOmittedFromREST {
+					doc, err := delivery.Store.Load()
+					if err != nil {
+						t.Fatal(err)
+					}
+					w := &doc.Workflows[0]
+					w.Trigger = workflow.Trigger{Event: "issue.labeled", Value: "ready"}
+					if _, err := delivery.Store.Save(doc); err != nil {
+						t.Fatal(err)
+					}
+					decisions, err := delivery.Preview(t.Context(), *w)
+					if err != nil || len(decisions) != 2 || !slices.ContainsFunc(decisions, func(d workflow.Decision) bool {
+						return d.Matches && d.Item.Number == 17 && d.Item.IssueStatus == "Todo"
+					}) || dispatches != 0 {
+						t.Fatalf("preview failed to recover the Todo issue: decisions=%+v dispatches=%d err=%v", decisions, dispatches, err)
+					}
+				}
 				delivery.TimingLog = logTiming
 				delivery.RecordIssueMerge = func(run workflow.Run, pr workflow.Item, byApp bool) error {
 					mergeReceipts++
@@ -3475,6 +3508,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						draft || ready == 0 || len(resolvedThreads) != len(threadIDs) {
 						t.Fatalf("recovery did not retire the failure and deliver the repaired head: runs=%+v, merge=%+v, ready=%d, threads=%v, err=%v",
 							runs, confirmedMerge, ready, resolvedThreads, err)
+					}
+				}
+				if tc.issueOmittedFromREST {
+					receipt := result.ReviewReceipt
+					if receipt == nil || !receipt.Clean() || receipt.Head != api.head || receipt.Pass != 2 ||
+						receipt.Policy.FixPasses != 1 || repairs != 1 || api.posts != 2 || len(resolvedThreads) != len(threadIDs) ||
+						ready != 1 || draft || issueDetailReads < 2 || activation.Item.Number != 17 || !confirmedMerge.ByApp ||
+						confirmedMerge.Run.MergeHead != api.head || confirmedMerge.Run.AppMerge == nil {
+						t.Fatalf("recovered issue lost delivery evidence: detail reads=%d review=%+v repairs=%d reviews=%d threads=%v ready=%d merge=%+v",
+							issueDetailReads, receipt, repairs, api.posts, resolvedThreads, ready, confirmedMerge)
 					}
 				}
 				if tc.missingRollup {

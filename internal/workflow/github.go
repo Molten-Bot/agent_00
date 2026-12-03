@@ -31,11 +31,26 @@ type pullRequestSnapshotError struct{ err error }
 func (e *pullRequestSnapshotError) Error() string { return e.err.Error() }
 func (e *pullRequestSnapshotError) Unwrap() error { return e.err }
 
+// issueSnapshotError leaves confirmed rows usable while preventing missing
+// issues from being treated as closed.
+type issueSnapshotError struct{ err error }
+
+func (e *issueSnapshotError) Error() string { return e.err.Error() }
+func (e *issueSnapshotError) Unwrap() error { return e.err }
+
 func (g GitHub) command(ctx context.Context, args ...string) (string, error) {
 	return g.commandAfterWriteSlot(ctx, nil, args...)
 }
 
 func (g GitHub) commandAfterWriteSlot(ctx context.Context, check func(context.Context) error, args ...string) (string, error) {
+	r, err := g.commandResult(ctx, check, args...)
+	if err != nil {
+		return "", err
+	}
+	return r.Stdout, nil
+}
+
+func (g GitHub) commandResult(ctx context.Context, check func(context.Context) error, args ...string) (execx.Result, error) {
 	const commandTimeout = 45 * time.Second
 	cmd := execx.Command{Name: "gh", Args: args}
 	var r execx.Result
@@ -48,9 +63,9 @@ func (g GitHub) commandAfterWriteSlot(ctx context.Context, check func(context.Co
 		r, err = g.Cooldown.RunOrDeferAfterWriteSlot(ctx, g.Runner, cmd, g.Cooldown != nil, check, commandTimeout)
 	}
 	if err != nil {
-		return "", fmt.Errorf("GitHub %s: %w", args[0], err)
+		return r, fmt.Errorf("GitHub %s: %w", args[0], err)
 	}
-	return r.Stdout, nil
+	return r, nil
 }
 
 // ScanNeeds combines the GitHub data required by enabled triggers in one repository.
@@ -59,7 +74,6 @@ type ScanNeeds struct {
 	verifyDeliveryChecks                                        bool
 	expectedCheckHead                                           string
 	observedChecks                                              []string
-	observedIssues                                              map[int]bool
 	Issues, PullRequests, Viewer, LinkedIssues, Reviews, Checks bool
 
 	// A selected Actions workflow is fetched independently of issue/PR scans.
@@ -171,28 +185,29 @@ func (g GitHub) fetchActionRuns(ctx context.Context, repo, selector string) ([]I
 	return items, nil
 }
 
-// Reconcile suspicious REST listings against an independent open-issue index.
-// Keep the wire shape shared with the REST decoder so planning and filters
-// apply identically to recovered issues.
+const issueAPIVersion = "X-GitHub-Api-Version: 2026-03-10"
+
+// REST can omit open issues even when it returns a nonempty listing.
+// Fetch their metadata in the GraphQL pages to avoid a paced REST read per issue.
 const openIssueQuery = `query($owner:String!, $name:String!, $endCursor:String) {
   repository(owner:$owner, name:$name) {
+    planningStatuses(first:1) { totalCount }
     issues(states:OPEN, first:100, after:$endCursor) {
-      nodes { number title body url author { login __typename } issueType { name }
-        status { name } labels(first:100) { nodes { name } pageInfo { hasNextPage } }
-        assignees(first:100) { nodes { login } pageInfo { hasNextPage } } }
+      nodes {
+        number state title body html_url: url
+        user: author { login type: __typename }
+        type: issueType { name }
+        status { name }
+        labelConnection: labels(first:100) { totalCount nodes { name } }
+        assigneeConnection: assignees(first:10) { totalCount nodes { login } }
+      }
       pageInfo { hasNextPage endCursor }
     }
   }
 }`
 
-const openIssueRows = `[.data.repository.issues.nodes[] |
-  {number,title,body,html_url:.url,user:{login:.author.login,type:.author.__typename},
-   type:.issueType,status,labels:.labels.nodes,assignees:.assignees.nodes,
-   incomplete:(.labels.pageInfo.hasNextPage or .assignees.pageInfo.hasNextPage)}]`
-
 type collectionIssue struct {
 	State              string
-	Incomplete         bool // GraphQL nested connection exceeded its first page.
 	Number             int
 	Title, Body        string
 	HTMLURL            string `json:"html_url"`
@@ -208,63 +223,107 @@ type collectionIssue struct {
 	RequestedTeams     []struct{ Name, Slug string } `json:"requested_teams"`
 }
 
-func (g GitHub) reconcileIssuePages(ctx context.Context, repo string, pages [][]collectionIssue, observed map[int]bool) ([][]collectionIssue, error) {
+func (g GitHub) reconcileIssuePages(ctx context.Context, repo string, pages [][]collectionIssue) ([][]collectionIssue, error) {
 	listed := make(map[int]bool)
-	empty := true
 	for _, page := range pages {
 		for _, row := range page {
-			empty = false
 			if row.PullRequest == nil {
 				listed[row.Number] = true
 			}
 		}
 	}
-	reconcile := empty
-	for number := range observed {
-		reconcile = reconcile || !listed[number]
-	}
 
-	if !reconcile {
-		return pages, nil
-	}
 	owner, name, _ := strings.Cut(repo, "/")
 	raw, err := g.command(ctx, "api", "graphql", "--paginate", "-f", "query="+openIssueQuery,
-		"-f", "owner="+owner, "-f", "name="+name, "--jq", openIssueRows)
+		"-f", "owner="+owner, "-f", "name="+name, "--jq", "[.data.repository]")
 	if err != nil {
-		return nil, err
+		return pages, err
 	}
-	recovered, err := decodeGitHubPages[collectionIssue](raw)
-	if err != nil {
-		return nil, fmt.Errorf("decode reconciled GitHub issues: %w", err)
-	}
-	for _, page := range recovered {
-		var missing []collectionIssue
-		for _, row := range page {
-			if !listed[row.Number] {
-				if row.Incomplete {
-					raw, err := g.command(ctx, "api", fmt.Sprintf("repos/%s/issues/%d", repo, row.Number), "-H", "X-GitHub-Api-Version: 2026-03-10")
-					if err != nil {
-						return nil, err
-					}
-					var detail collectionIssue
-					if err := json.Unmarshal([]byte(raw), &detail); err != nil {
-						return nil, fmt.Errorf("decode issue detail: %w", err)
-					}
-					if detail.Number != row.Number {
-						return nil, fmt.Errorf("unexpected issue detail for #%d", row.Number)
-					}
-					if detail.State != "open" {
-						continue
-					}
-					row = detail
+	type repositoryPage struct {
+		PlanningStatuses *struct{ TotalCount int }
+		Issues           struct {
+			Nodes []*struct {
+				collectionIssue
+				LabelConnection *struct {
+					TotalCount int
+					Nodes      []struct{ Name string }
 				}
-				missing = append(missing, row)
-				listed[row.Number] = true
+				AssigneeConnection *struct {
+					TotalCount int
+					Nodes      []struct{ Login string }
+				}
 			}
 		}
-		pages = append(pages, missing)
 	}
-	return pages, nil
+	index, err := decodeGitHubPages[*repositoryPage](raw)
+	if err != nil {
+		return pages, fmt.Errorf("decode GitHub open issue index: %w", err)
+	}
+
+	var recovered []collectionIssue
+	var recoveryErr error
+	for _, page := range index {
+		for _, repository := range page {
+			if repository == nil || repository.Issues.Nodes == nil {
+				recoveryErr = errors.Join(recoveryErr, errors.New("GitHub open issue index is missing issue nodes"))
+				continue
+			}
+			for _, row := range repository.Issues.Nodes {
+				if row == nil || listed[row.Number] {
+					continue
+				}
+				if row.Number <= 0 || (row.State != "OPEN" && row.State != "CLOSED") || len(row.Status) == 0 {
+					recoveryErr = errors.Join(recoveryErr, fmt.Errorf("incomplete GitHub issue metadata for #%d", row.Number))
+					continue
+				}
+				listed[row.Number] = true
+				if row.State == "CLOSED" {
+					continue
+				}
+				issue := row.collectionIssue
+				if string(issue.Status) == "null" && (repository.PlanningStatuses == nil || repository.PlanningStatuses.TotalCount == 0) {
+					issue.Status = nil
+				}
+				if row.LabelConnection == nil || len(row.LabelConnection.Nodes) != row.LabelConnection.TotalCount ||
+					row.AssigneeConnection == nil || len(row.AssigneeConnection.Nodes) != row.AssigneeConnection.TotalCount {
+					detail, err := g.recoverIssueDetail(ctx, repo, row.Number)
+					if err != nil {
+						recoveryErr = errors.Join(recoveryErr, err)
+					} else if detail.State == "open" {
+						if len(detail.Status) == 0 {
+							detail.Status = issue.Status
+						}
+						recovered = append(recovered, detail)
+					}
+					continue
+				}
+				issue.Labels = row.LabelConnection.Nodes
+				issue.Assignees = row.AssigneeConnection.Nodes
+				recovered = append(recovered, issue)
+			}
+		}
+	}
+	return append(pages, recovered), recoveryErr
+}
+
+func (g GitHub) recoverIssueDetail(ctx context.Context, repo string, number int) (collectionIssue, error) {
+	// Only issues with a truncated GraphQL connection need an individual read.
+	result, err := g.commandResult(ctx, nil, "api", fmt.Sprintf("repos/%s/issues/%d", repo, number), "-H", issueAPIVersion)
+	if err != nil {
+		var rate *githubutil.RateLimitError
+		if !errors.As(err, &rate) && (strings.Contains(result.Stderr, "HTTP 404") || strings.Contains(err.Error(), "HTTP 404")) {
+			return collectionIssue{}, nil
+		}
+		return collectionIssue{}, fmt.Errorf("recover GitHub issue #%d: %w", number, err)
+	}
+	var detail collectionIssue
+	if err := json.Unmarshal([]byte(result.Stdout), &detail); err != nil {
+		return collectionIssue{}, fmt.Errorf("decode issue #%d detail: %w", number, err)
+	}
+	if detail.Number != number || detail.PullRequest != nil || (detail.State != "open" && detail.State != "closed") {
+		return collectionIssue{}, fmt.Errorf("unexpected issue detail for #%d", number)
+	}
+	return detail, nil
 }
 
 func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer string, needs ScanNeeds) ([]Item, error) {
@@ -273,7 +332,7 @@ func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer stri
 	}
 	args := []string{"api", "--paginate", "repos/" + repo + "/" + resource + "?state=open&per_page=100"}
 	if resource == "issues" {
-		args = append(args, "-H", "X-GitHub-Api-Version: 2026-03-10")
+		args = append(args, "-H", issueAPIVersion)
 	}
 	raw, err := g.command(ctx, args...)
 	if err != nil {
@@ -286,10 +345,14 @@ func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer stri
 	if err := g.Cooldown.CheckDiscovery(); err != nil {
 		return nil, err
 	}
+	var issueErr error
 	if resource == "issues" && needs.labeledIssues {
-		pages, err = g.reconcileIssuePages(ctx, repo, pages, needs.observedIssues)
+		pages, err = g.reconcileIssuePages(ctx, repo, pages)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
-			return nil, err
+			issueErr = &issueSnapshotError{err: err}
 		}
 	}
 	items := []Item{}
@@ -363,15 +426,15 @@ func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer stri
 	if batchPRs {
 		prs, err := g.fetchCollection(ctx, repo, "pulls", viewer, needs)
 		if err != nil {
-			return items, &pullRequestSnapshotError{err: err}
+			return items, errors.Join(issueErr, &pullRequestSnapshotError{err: err})
 		}
 		items = append(items, prs...)
 	}
 	if pullRequestErr != nil {
 		items = slices.DeleteFunc(items, func(i Item) bool { return i.Kind == "pr" })
-		return items, &pullRequestSnapshotError{err: pullRequestErr}
+		return items, errors.Join(issueErr, &pullRequestSnapshotError{err: pullRequestErr})
 	}
-	return items, nil
+	return items, issueErr
 }
 func (g GitHub) Inspect(ctx context.Context, repo, selector string) (Item, error) {
 	return g.inspect(githubutil.WithCaller(ctx, "workflow_inspect"), repo, selector, ScanNeeds{LinkedIssues: true, Reviews: true, Checks: true, verifyDeliveryChecks: true})
