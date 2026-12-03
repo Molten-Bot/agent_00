@@ -159,7 +159,7 @@ type Result struct {
 	NoChangeEvidence  bool
 	RepoResults       []RepoResult
 
-	// PRVerificationPassed records that the draft verifier completed successfully.
+	// PRVerificationPassed records that draft handoff verification completed successfully.
 	PRVerificationPassed bool
 	// PRAlreadyMerged records a merge observed on GitHub for a successful run.
 	PRAlreadyMerged bool
@@ -1214,6 +1214,7 @@ verifyReviewedMergeability:
 		tasktiming.Set(ctx, tasktiming.Verification)
 		h.step("pr_verification")
 		evidence, err := h.waitForDraftVerificationEvidence(ctx, *repo)
+		var verificationMethod string
 		if err == nil {
 			if err := h.requireWorkspace(reviewCtx); err != nil {
 				return ExitWorkspace, "workspace", err
@@ -1223,8 +1224,7 @@ verifyReviewedMergeability:
 			}
 		}
 		if err == nil {
-			h.logf("stage=pr_verification status=start action=verify_handoff")
-			err = h.verifyDraftHandoff(reviewCtx, *repo, runtime, codexOpts, evidence)
+			verificationMethod, err = h.verifyDraftHandoff(reviewCtx, *repo, runtime, codexOpts, evidence)
 		}
 		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
@@ -1255,9 +1255,10 @@ verifyReviewedMergeability:
 			return ExitPR, "pr_verification", err
 		}
 		repo.ReviewReceipt.DraftCheckNames = evidence.checkNames
+		repo.ReviewReceipt.DraftVerificationMethod = verificationMethod
 		repo.ReviewReceipt.Base = repo.ReviewedPatch.commits.Base
 		repo.ReviewReceipt.BaseBranch = repo.BaseBranch
-		h.logf("stage=pr_verification status=ok")
+		h.logf("stage=pr_verification status=ok method=%s", verificationMethod)
 	}
 	if repo.ReviewReceipt.Pass > 1 || repo.PRVerification != "" {
 		if err := h.requireWorkspace(reviewCtx); err != nil {

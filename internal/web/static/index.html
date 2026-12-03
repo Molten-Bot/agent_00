@@ -12983,7 +12983,9 @@
             const row = document.createElement("li");
             const label = document.createElement("span");
             label.textContent = `${labels[span.stage] || span.stage} · ${duration(span.wall_ms)}`;
-            if (span.agent_ms != null || ["implementation", "review", "repair", "draft_verification"].includes(span.stage)) {
+            if (span.verification_method === "deterministic") {
+              label.append(" · Deterministic");
+            } else if (span.agent_ms != null || span.verification_method === "agent" || ["implementation", "review", "repair"].includes(span.stage)) {
               label.append(` · Agent ${duration(span.agent_ms)}`);
             }
             const range = document.createElement("small");

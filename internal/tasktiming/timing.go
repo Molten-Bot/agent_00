@@ -32,13 +32,14 @@ const (
 // Span IDs are local to an attempt. Worker intervals are exclusive. The
 // workflow coordinator uses independent IDs for its remote waits and actions.
 type Span struct {
-	Attempt   string     `json:"attempt"`
-	ID        string     `json:"id"`
-	Stage     Stage      `json:"stage"`
-	StartedAt *time.Time `json:"started_at"`
-	EndedAt   *time.Time `json:"ended_at"`
-	WallMS    *int64     `json:"wall_ms"`
-	AgentMS   *int64     `json:"agent_ms"`
+	Attempt            string     `json:"attempt"`
+	ID                 string     `json:"id"`
+	Stage              Stage      `json:"stage"`
+	StartedAt          *time.Time `json:"started_at"`
+	EndedAt            *time.Time `json:"ended_at"`
+	WallMS             *int64     `json:"wall_ms"`
+	AgentMS            *int64     `json:"agent_ms"`
+	VerificationMethod string     `json:"verification_method,omitempty"`
 }
 
 type Logf func(string, ...any)
@@ -47,8 +48,8 @@ func (s Span) Write(logf Logf, requestID string) {
 	if logf == nil || requestID == "" {
 		return
 	}
-	logf("task_timing request_id=%s attempt=%s span=%s stage=%s started_at=%s ended_at=%s wall_ms=%s agent_ms=%s",
-		requestID, s.Attempt, s.ID, s.Stage, timestamp(s.StartedAt), timestamp(s.EndedAt), milliseconds(s.WallMS), milliseconds(s.AgentMS))
+	logf("task_timing request_id=%s attempt=%s span=%s stage=%s started_at=%s ended_at=%s wall_ms=%s agent_ms=%s verification_method=%s",
+		requestID, s.Attempt, s.ID, s.Stage, timestamp(s.StartedAt), timestamp(s.EndedAt), milliseconds(s.WallMS), milliseconds(s.AgentMS), s.VerificationMethod)
 }
 
 func (s Span) End(at time.Time) Span {
@@ -134,6 +135,12 @@ func Set(ctx context.Context, stage Stage) {
 	}
 }
 
+func SetVerificationMethod(ctx context.Context, method string) {
+	if r, _ := ctx.Value(recorderKey{}).(*recorder); r != nil && r.current.Stage == Verification {
+		r.current.VerificationMethod = method
+	}
+}
+
 // Enter temporarily replaces the current stage, so nested waits remain
 // visible without inflating the enclosing stage's elapsed time.
 func Enter(ctx context.Context, stage Stage) func() {
@@ -142,8 +149,12 @@ func Enter(ctx context.Context, stage Stage) func() {
 		return func() {}
 	}
 	previous := r.current.Stage
+	method := r.current.VerificationMethod
 	r.set(stage)
-	return func() { r.set(previous) }
+	return func() {
+		r.set(previous)
+		SetVerificationMethod(ctx, method)
+	}
 }
 
 func (r *recorder) set(stage Stage) {
