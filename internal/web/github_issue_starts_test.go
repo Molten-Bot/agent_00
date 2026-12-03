@@ -388,7 +388,7 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 			}
 			return "issue-" + f.submissions[len(f.submissions)-1].GitHubIssue.Claim.ID, nil
 		}
-		hold := githubIssueCommandTimeout + 10*time.Second
+		hold := 2*githubIssueCommandTimeout + 10*time.Second
 		permitDone := make(chan error, 1)
 		lookups, lookupsAtTag, refWrites := 0, 0, 0
 		var releasedAt time.Time
@@ -406,7 +406,7 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 						return execx.Result{}, nil
 					})
 					write := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/other/git/refs"}}
-					_, err := s.GitHubCooldown.RunWriteWithTimeout(t.Context(), competing, write, true, time.Minute)
+					_, err := s.GitHubCooldown.RunWriteWithTimeout(t.Context(), competing, write, true, 2*time.Minute)
 					permitDone <- err
 				}()
 				// Queue the competing write while the tag still holds the permit.
@@ -458,6 +458,18 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 			lookups != lookupsAtTag || refWrites != 0 || len(f.submissions) != 0 {
 			t.Fatalf("receipt = %+v, failures = %d, recovery = %+v, lookups after tag = %d, ref writes = %d, submissions = %d",
 				receipt, record.Failures, record.LastRecoveryFailure, lookups-lookupsAtTag, refWrites, len(f.submissions))
+		}
+
+		time.Sleep(time.Until(receipt.RetryAt))
+		err = s.ReconcileIssueWork(t.Context())
+		var deferred *githubutil.RateLimitError
+		waiting := latestRecoveryRecord(t, s)
+		if !errors.As(err, &deferred) || !deferred.Rejected || !errors.Is(err, context.DeadlineExceeded) ||
+			waiting.ID != record.ID || waiting.RequestID != receipt.RequestID || waiting.Failures != 0 ||
+			!waiting.NextAttemptAt.Equal(deferred.RetryAt) || !waiting.NextAttemptAt.After(time.Now()) ||
+			lookups != lookupsAtTag || refWrites != 0 || len(f.submissions) != 0 {
+			t.Fatalf("ownership lookup under contention: state=%q, failures=%d, retry=%v, lookups after tag=%d, ref writes=%d, submissions=%d, err=%v",
+				waiting.State, waiting.Failures, waiting.NextAttemptAt, lookups-lookupsAtTag, refWrites, len(f.submissions), err)
 		}
 		if err := <-permitDone; err != nil {
 			t.Fatal(err)

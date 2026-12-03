@@ -388,9 +388,15 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 		release, err := c.acquire(waitCtx, cmd, discovery, write, deferPacedWrite, boundWriteWait)
 		cancelWait()
 		if err != nil {
-			if boundWriteWait && errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				// A permit held by another command has no known release time.
-				err = &WritePacingError{RetryAt: c.clock().Add(requestInterval), Cause: err}
+				switch {
+				case boundWriteWait:
+					err = &WritePacingError{RetryAt: c.clock().Add(requestInterval), Cause: err}
+				case !write && caller == "issue_recovery":
+					// Ownership reads can contend for the same permit as writes.
+					err = &RateLimitError{RetryAt: c.clock().Add(requestInterval), Rejected: true, Cause: err}
+				}
 			}
 			var pacing *WritePacingError
 			if errors.As(err, &pacing) {
