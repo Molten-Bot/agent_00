@@ -331,32 +331,7 @@ func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 				ts := httptest.NewServer(server.Handler())
 				defer ts.Close()
 				for _, endpoint := range []string{"/api/status", "/api/stream"} {
-					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-					defer cancel()
-					req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+endpoint, nil)
-					if err != nil {
-						t.Fatal(err)
-					}
-					resp, err := ts.Client().Do(req)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer resp.Body.Close()
-					if resp.StatusCode != http.StatusOK {
-						t.Fatalf("%s status = %d", endpoint, resp.StatusCode)
-					}
-					decoder := json.NewDecoder(resp.Body)
-					if endpoint == "/api/stream" {
-						line, err := bufio.NewReader(resp.Body).ReadString('\n')
-						if err != nil || !strings.HasPrefix(line, "data: ") {
-							t.Fatalf("initial stream snapshot = %q, error = %v", line, err)
-						}
-						decoder = json.NewDecoder(strings.NewReader(strings.TrimPrefix(line, "data: ")))
-					}
-					var got Snapshot
-					if err := decoder.Decode(&got); err != nil {
-						t.Fatal(err)
-					}
+					got := readTaskSnapshot(t, ts, endpoint)
 					if len(got.Tasks) != 1 {
 						t.Fatalf("%s tasks = %+v, want one logical task", endpoint, got.Tasks)
 					}
@@ -409,6 +384,215 @@ func TestMergedIssueTaskSnapshotFreezesTimingAndCountsOnce(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkEndpoints(restarted, true)
+			}
+		})
+	}
+}
+
+func readTaskSnapshot(t *testing.T, ts *httptest.Server, endpoint string) Snapshot {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+endpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("%s status = %d", endpoint, resp.StatusCode)
+	}
+	decoder := json.NewDecoder(resp.Body)
+	if endpoint == "/api/stream" {
+		line, err := bufio.NewReader(resp.Body).ReadString('\n')
+		if err != nil || !strings.HasPrefix(line, "data: ") {
+			t.Fatalf("initial stream snapshot = %q, error = %v", line, err)
+		}
+		decoder = json.NewDecoder(strings.NewReader(strings.TrimPrefix(line, "data: ")))
+	}
+	var snapshot Snapshot
+	if err := decoder.Decode(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	claimStartedAt := now.Add(-time.Minute)
+	activationStartedAt := claimStartedAt.Add(-30 * time.Second)
+	workflowCompletedAt := claimStartedAt.Add(40 * time.Second)
+	workflowSavedSeconds := workflowCompletedAt.Sub(activationStartedAt).Seconds()
+	newBroker := func() *Broker {
+		b := NewBroker()
+		b.now = func() time.Time { return now }
+		return b
+	}
+	s := NewServer("", newBroker())
+	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
+
+	const terminalDuration = 20 * time.Second
+	save := func(issue, attempt int, request, workflowID, template, state, outcome string) {
+		t.Helper()
+		id := fmt.Sprintf("%016x%016x", issue, attempt)
+		record := localruntime.IssueClaimRecord{
+			Version: 2, ID: id, RequestID: request, State: state, Outcome: outcome,
+			StartedAt: claimStartedAt,
+			Run: config.Config{
+				RepoURL: "https://github.com/acme/repo", AgentHarness: "codex", LibraryTaskName: template,
+				GitHubIssue: &config.GitHubIssueConfig{
+					Repository: "acme/repo", Number: issue,
+					Claim: &config.GitHubIssueClaim{ID: id, Attempt: attempt},
+				},
+				Workflow: &config.WorkflowRunConfig{
+					ID: workflowID, Name: "Delivery", EventID: request,
+				},
+			},
+		}
+		if isCompletedTaskStatus(outcome) {
+			// Saving the claim updates UpdatedAt after the worker stopped.
+			record.StoppedAt = record.StartedAt.Add(terminalDuration)
+		}
+		if request == "unstarted" || request == "stopped-before-start" || request == "admission-error" {
+			record.StartedAt = time.Time{}
+		}
+		if request == "stopped-before-start" || request == "admission-error" {
+			record.StoppedAt = now.Add(10 * time.Second)
+		}
+		if request == "admission-error" {
+			record.Step, record.RunError = "task acquire", "task acquire: workspace acquisition failed"
+		}
+		if err := s.IssueClaims.Save(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	save(1, 1, "first-attempt", "delivery-a", "", "retry_wait", "error")
+	save(1, 2, "retry-attempt", "delivery-a", "", "retry_wait", "error")
+	save(2, 1, "active-worker", "delivery-b", "code-review", "running", "")
+	save(3, 1, "retained-stop", "delivery-a", "code-review", "verifying", "stopped")
+	save(4, 1, "retained-error", "delivery-a", "", "blocked", "error")
+	save(5, 1, "retained-completion", "delivery-b", "", "fulfilled", "completed")
+	save(6, 1, "unstarted", "delivery-a", "", "queued", "")
+	save(7, 1, "stopped-before-start", "delivery-a", "", "queued", "stopped")
+	save(8, 1, "admission-error", "delivery-a", "", "verifying", "error")
+	s.Broker.IngestLog("task status=queued request_id=unstarted")
+	s.Broker.IngestLog("task status=queued request_id=stopped-before-start")
+	s.Broker.IngestLog("task status=queued request_id=admission-error")
+	s.Broker.IngestLog("task status=start request_id=first-attempt")
+	s.Broker.IngestLog("task status=error request_id=retry-attempt")
+	s.Broker.IngestLog("task status=start request_id=active-worker skill=code-review")
+	s.Broker.IngestLog("task status=error request_id=retained-completion")
+	startedAt := claimStartedAt.Format(time.RFC3339Nano)
+	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-a request_id=retained-stop status=running started_at=" + startedAt)
+	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-b request_id=active-worker status=running started_at=" + startedAt)
+	s.Broker.IngestLog("workflow event=transition workflow_id=delivery-b request_id=retained-completion status=succeeded duration_ms=70000 started_at=" +
+		activationStartedAt.Format(time.RFC3339Nano))
+	now = now.Add(10 * time.Second)
+	s.Broker.IngestLog("task status=stopped request_id=stopped-before-start")
+	s.Broker.IngestLog("task status=error request_id=admission-error err=\"workspace acquisition failed\"")
+
+	restarted := NewServer("", newBroker())
+	restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
+	restarted.Workflows = &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "workflow-state.json")}
+	body, err := json.Marshal(map[string]any{
+		"version": 2, "observations": map[string]any{}, "baselines": map[string]bool{},
+		"retryStarts": map[string]time.Time{
+			"retained-completion":               activationStartedAt,
+			"issue-success:retained-completion": workflowCompletedAt,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(restarted.Workflows.StatePath, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []struct {
+		name                             string
+		server                           Server
+		expired                          bool
+		tasks, total, completed, stopped int
+		unstartedStops, failed           int
+	}{
+		{name: "with workers", server: s, tasks: 8, total: 8, completed: 1, stopped: 1, unstartedStops: 1, failed: 2},
+		{name: "after restart", server: restarted, tasks: 8, total: 8, completed: 1, stopped: 1, unstartedStops: 1, failed: 2},
+		{name: "session history after retention", server: s, expired: true, tasks: 4, total: 7, completed: 1, unstartedStops: 1, failed: 2},
+		{name: "fresh session after retention", server: restarted, expired: true, tasks: 4, total: 4, failed: 1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if scenario.expired {
+				now = time.Now().UTC().Add(defaultClosedTaskRetention + time.Minute)
+			}
+			ts := httptest.NewServer(scenario.server.Handler())
+			defer ts.Close()
+			unstartedStatus := "queued"
+			if scenario.server.Broker == s.Broker {
+				unstartedStatus = "pending"
+			}
+			for _, endpoint := range []string{"/api/status", "/api/stream"} {
+				got := readTaskSnapshot(t, ts, endpoint)
+				if len(got.Tasks) != scenario.tasks {
+					t.Fatalf("%s task count = %d, want %d", endpoint, len(got.Tasks), scenario.tasks)
+				}
+				statuses := map[string]string{}
+				activeReviewSeconds := now.Sub(claimStartedAt).Seconds()
+				for _, task := range got.Tasks {
+					statuses[task.RequestID] = task.Status
+					if task.RequestID == "unstarted" || task.RequestID == "stopped-before-start" || task.RequestID == "admission-error" {
+						if task.StartedAt != "" || task.DurationSeconds != 0 {
+							t.Fatalf("%s %s has start %q and duration %v", endpoint, task.RequestID, task.StartedAt, task.DurationSeconds)
+						}
+					} else if isCompletedTaskStatus(task.Status) && task.DurationSeconds != terminalDuration.Seconds() {
+						t.Fatalf("%s %s duration = %v, want %v", endpoint, task.RequestID, task.DurationSeconds, terminalDuration.Seconds())
+					}
+					if task.RequestID == "active-worker" && (task.StartedAt != startedAt || task.DurationSeconds != activeReviewSeconds) {
+						t.Fatalf("%s active worker start and duration = %s, %v, want %s, %v", endpoint,
+							task.StartedAt, task.DurationSeconds, startedAt, activeReviewSeconds)
+					}
+				}
+				if statuses["active-worker"] != "running" || statuses["retry-attempt"] != "queued" ||
+					statuses["unstarted"] != unstartedStatus ||
+					statuses["retained-error"] != "error" || (!scenario.expired && (statuses["admission-error"] != "error" ||
+					(statuses["retained-stop"] != "stopped" || statuses["stopped-before-start"] != "stopped" ||
+						statuses["retained-completion"] != "completed"))) {
+					t.Fatalf("%s task statuses = %v", endpoint, statuses)
+				}
+
+				stats := got.Stats
+				stopped := scenario.stopped + scenario.unstartedStops
+				successRate := float64(scenario.completed) / float64(scenario.completed+stopped+scenario.failed)
+				if stats.TotalTasks != scenario.total || stats.CompletedTasks != scenario.completed ||
+					stats.FailedTasks != scenario.failed || stats.StoppedTasks != stopped || stats.ActiveTasks != 3 ||
+					stats.RunningTasks != 1 || stats.PendingTasks != 2 || stats.PausedTasks != 0 || stats.SuccessRate != successRate {
+					t.Fatalf("%s dashboard stats = %+v", endpoint, stats)
+				}
+				stoppedReviewSeconds := float64(scenario.stopped) * terminalDuration.Seconds()
+				wantSaved := activeReviewSeconds + float64(scenario.completed)*workflowSavedSeconds
+				if stats.TotalSavedSeconds != wantSaved+stoppedReviewSeconds {
+					t.Fatalf("%s saved time = %v, want %v", endpoint, stats.TotalSavedSeconds, wantSaved+stoppedReviewSeconds)
+				}
+				if stats.ReviewTasks != 1+scenario.stopped || stats.ReviewActiveTasks != 1 ||
+					stats.ReviewSavedSeconds != activeReviewSeconds+stoppedReviewSeconds {
+					t.Fatalf("%s review stats = %+v", endpoint, stats)
+				}
+				groups := map[string]TimeStatsGroup{}
+				for _, group := range stats.WorkflowTimes {
+					groups[group.WorkflowID] = group
+				}
+				if a, b := groups["delivery-a"], groups["delivery-b"]; len(stats.WorkflowTimes) != 2 ||
+					a.Name != "Delivery" || b.Name != "Delivery" || a.TotalSavedSeconds != stoppedReviewSeconds ||
+					a.ActiveTasks != 2 || a.Tasks != 2+scenario.failed+stopped ||
+					a.TotalDurationSeconds != activeReviewSeconds+terminalDuration.Seconds()+stoppedReviewSeconds ||
+					b.ActiveTasks != 1 || b.Tasks != 1+scenario.completed || b.CompletedTasks != scenario.completed ||
+					b.TotalSavedSeconds != wantSaved {
+					t.Fatalf("%s workflow timing groups = %+v", endpoint, groups)
+				}
 			}
 		})
 	}

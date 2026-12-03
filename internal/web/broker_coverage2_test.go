@@ -479,8 +479,8 @@ func TestDashboardStatsLockedHandlesMissingAndZeroTimeAttempts(t *testing.T) {
 	if snap.Stats.TotalTasks != 3 {
 		t.Fatalf("stats.TotalTasks = %d, want 3 (nil task, blank id, and blank-request attempt must be skipped)", snap.Stats.TotalTasks)
 	}
-	if snap.Stats.ActiveTasks != 2 {
-		t.Fatalf("stats.ActiveTasks = %d, want 2 (active accounting happens before the blank-request-id task is skipped)", snap.Stats.ActiveTasks)
+	if snap.Stats.ActiveTasks != 1 {
+		t.Fatalf("stats.ActiveTasks = %d, want 1 (the blank-request-id task must be skipped)", snap.Stats.ActiveTasks)
 	}
 	if snap.Stats.CompletedTasks != 2 {
 		t.Fatalf("stats.CompletedTasks = %d, want 2", snap.Stats.CompletedTasks)
