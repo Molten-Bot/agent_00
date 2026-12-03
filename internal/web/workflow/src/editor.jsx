@@ -516,6 +516,8 @@ function Editor({ defaultComplexity, customEnabled }) {
   const libraryTask = libraryTasks.find(
     (t) => t.name === current?.task.libraryTaskName,
   );
+  const reviewInstructions = current?.reviewAgent?.instructions || "";
+  const selectedReviewTask = libraryTasks.find((task) => task.prompt === reviewInstructions);
   const instructionsLabel = current?.task.libraryTaskName
     ? (libraryTask?.promptContextLabel || "Additional context") +
       (libraryTask?.promptContextRequired ? " (required)" : " (optional)")
@@ -1366,9 +1368,28 @@ function Editor({ defaultComplexity, customEnabled }) {
                     onChange={(value) => updateReviewAgent("complexity", value)}
                   />
                   {doc?.defaultExecution && <p className="wf-muted">The reviewer runs at the higher of the default and custom complexity.</p>}
-                  <Field label="Review prompt (optional)">
+                  <Field label="Review prompt">
+                    <select
+                      aria-label="Review prompt"
+                      value={reviewInstructions ? selectedReviewTask?.name || "custom-instructions" : "code-review"}
+                      onChange={(e) => {
+                        const name = e.target.value;
+                        const task = libraryTasks.find((entry) => entry.name === name);
+                        updateReviewAgent("instructions", name === "code-review" ? "" : task?.prompt);
+                      }}
+                    >
+                      <option value="code-review">Pull Request Code Review (default)</option>
+                      {reviewInstructions && !selectedReviewTask && (
+                        <option value="custom-instructions" disabled>Custom instructions</option>
+                      )}
+                      {libraryTasks.filter((task) => task.name !== "code-review" && task.prompt).map((task) => (
+                        <option key={task.name} value={task.name}>{task.displayName || task.name}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Review instructions (optional)">
                     <textarea
-                      aria-label="Review prompt (optional)"
+                      aria-label="Review instructions (optional)"
                       rows={6}
                       value={current.reviewAgent?.instructions || ""}
                       onChange={(e) => updateReviewAgent("instructions", e.target.value)}

@@ -347,6 +347,7 @@ type Broker struct {
 	attemptSeq        uint64
 	rejectedSeq       uint64
 	subs              map[chan struct{}]struct{}
+	streamRevision    uint64
 
 	resources          ResourceMetrics
 	maxConcurrentTasks int
@@ -3160,7 +3161,14 @@ func (b *Broker) updateResourceMetricsFromLineLocked(line string, fields map[str
 	b.resources.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
 }
 
+func (b *Broker) streamVersion() uint64 {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.streamRevision
+}
+
 func (b *Broker) notifySubscribersLocked() {
+	b.streamRevision++
 	b.updateMaxConcurrentTasksLocked()
 	for ch := range b.subs {
 		select {

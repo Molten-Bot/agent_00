@@ -278,6 +278,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 			if errors.As(result.Err, &rate) {
 				record.NextAttemptAt = rate.RetryAt
 				record.Error = fmt.Sprintf("Waiting for GitHub quota. Retry after %s.", rate.RetryAt.UTC().Format(time.RFC3339))
+				record.RecordRecoveryFailure(result.Err, stoppedAt, record.NextAttemptAt)
 			} else if state == localruntime.IssueChecksPending && watched != nil && watched.Missing == "" && watched.Cause == nil {
 				record.NextAttemptAt = stoppedAt.Add(localruntime.WatchedChecksRetryDelay)
 				record.Error = fmt.Sprintf("Waiting for watched GitHub checks. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
@@ -285,6 +286,9 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 				record.Failures++
 				record.NextAttemptAt = e.policy.RetryDeadline(stoppedAt, record.ID, record.Failures, result.Err)
 				record.Error = fmt.Sprintf("Waiting for GitHub check verification. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
+				if state == localruntime.IssueChecksPending && result.Err != nil {
+					record.RecordRecoveryFailure(result.Err, stoppedAt, record.NextAttemptAt)
+				}
 			}
 		} else {
 			record.WatchedChecks = nil

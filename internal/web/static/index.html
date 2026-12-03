@@ -12916,6 +12916,23 @@
       }
     }
 
+    function timingInterval(span) {
+      return [Date.parse(span.started_at), Date.parse(span.ended_at)];
+    }
+
+    function elapsedTiming(spans) {
+      const intervals = spans.map(timingInterval).filter(([start, end]) => end >= start);
+      if (!intervals.length) return null;
+      intervals.sort((a, b) => a[0] - b[0]);
+      let elapsed = 0;
+      let previousEnd = -Infinity;
+      for (const [start, end] of intervals) {
+        elapsed += Math.max(0, end - Math.max(start, previousEnd));
+        previousEnd = Math.max(previousEnd, end);
+      }
+      return elapsed;
+    }
+
     function renderTaskTiming(task, open) {
       const requestIDs = new Set((task.issue_attempts || []).map(attempt => attempt.request_id).filter(Boolean));
       requestIDs.add(task.request_id);
@@ -12970,28 +12987,89 @@
             return;
           }
           content.replaceChildren();
+          const totals = [];
+          const addTotal = (name, ms) => {
+            if (ms == null) return;
+            const minutes = Math.floor(ms / 60000);
+            const seconds = Number(((ms % 60000) / 1000).toFixed(3));
+            const value = ms < 1000 ? duration(ms) : (minutes ? minutes + "m " : "") + seconds + "s";
+            totals.push(name + " " + value);
+          };
+          addTotal("Elapsed", elapsedTiming(spans));
+          for (const stage of ["codex_session_wait", "ci_wait", "queue", "github_wait", "workflow_wait", "merge_wait"]) {
+            addTotal(labels[stage], elapsedTiming(spans.filter(span => span.stage === stage)));
+          }
+          const measured = spans.filter(span => Number.isFinite(span.agent_ms));
+          if (measured.length) addTotal("Measured agent time", measured.reduce((sum, span) => sum + span.agent_ms, 0));
+          const overview = document.createElement("p");
+          overview.textContent = totals.join(" · ");
+          content.append(overview);
           const attempts = new Map();
           for (const span of spans) {
-            let list = attempts.get(span.attempt);
-            if (!list) {
-              const heading = document.createElement("strong");
-              heading.textContent = `Attempt ${attempts.size + 1}`;
-              list = document.createElement("ul");
-              attempts.set(span.attempt, list);
-              content.append(heading, list);
-            }
+            if (!attempts.has(span.attempt)) attempts.set(span.attempt, []);
+            attempts.get(span.attempt).push(span);
+          }
+          const renderRow = (span) => {
             const row = document.createElement("li");
             const label = document.createElement("span");
             label.textContent = `${labels[span.stage] || span.stage} · ${duration(span.wall_ms)}`;
             if (span.verification_method === "deterministic") {
               label.append(" · Deterministic");
-            } else if (span.agent_ms != null || span.verification_method === "agent" || ["implementation", "review", "repair"].includes(span.stage)) {
+            } else if (span.agent_ms != null || span.verification_method === "agent") {
               label.append(` · Agent ${duration(span.agent_ms)}`);
             }
             const range = document.createElement("small");
             range.append(time(span.started_at), " → ", time(span.ended_at));
             row.append(label, range);
-            list.append(row);
+            return row;
+          };
+          let number = 0;
+          for (const attempt of attempts.values()) {
+            const heading = document.createElement("strong");
+            heading.textContent = "Attempt " + (++number);
+            const list = document.createElement("ul");
+            content.append(heading, list);
+            const firstStage = attempt.find(span => span.wall_ms > 0 &&
+              ["implementation", "pr_publication", "ci_wait", "review", "repair"].includes(span.stage));
+            if (number > 1 && task.pr_url && ["ci_wait", "review"].includes(firstStage?.stage)) {
+              heading.append(" · Continued PR at " + labels[firstStage.stage]);
+            }
+            const nested = new Map();
+            const checks = attempt.filter(span => span.stage === "ci_wait");
+            for (const probe of checks) {
+              const [start, end] = timingInterval(probe);
+              const parent = checks.find(other => {
+                const [from, to] = timingInterval(other);
+                return from <= start && to >= end && (from < start || to > end);
+              });
+              if (parent) nested.set(probe, parent);
+            }
+            const appendSpan = (target, span) => {
+              const row = renderRow(span);
+              target.append(row);
+              const children = checks.filter(child => nested.get(child) === span);
+              if (!children.length) return;
+              const probes = document.createElement("details");
+              const title = document.createElement("summary");
+              title.textContent = "CI probes (" + children.length + ")";
+              const items = document.createElement("ul");
+              probes.append(title, items);
+              row.append(probes);
+              for (const child of children) appendSpan(items, child);
+            };
+            const empty = attempt.filter(span => span.wall_ms === 0 && span.agent_ms == null && !span.verification_method);
+            for (const span of attempt) {
+              if (!nested.has(span) && !empty.includes(span)) appendSpan(list, span);
+            }
+            if (empty.length) {
+              const transitions = document.createElement("details");
+              const title = document.createElement("summary");
+              title.textContent = "Empty transitions (" + empty.length + ")";
+              const items = document.createElement("ul");
+              for (const span of empty) items.append(renderRow(span));
+              transitions.append(title, items);
+              content.append(transitions);
+            }
           }
         } catch {
           content.textContent = "Could not load stage timing.";
@@ -14660,7 +14738,7 @@
     });
 
     function startStream() {
-      const stream = new EventSource("/api/stream");
+      const stream = new EventSource("/api/stream?catalog=initial");
 
       stream.onopen = () => {
         setLocalConnection(true, "Connected");

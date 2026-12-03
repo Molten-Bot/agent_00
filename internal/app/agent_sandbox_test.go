@@ -39,7 +39,7 @@ func expectedCodexArgs(roots []string, extra ...string) []string {
 	}
 	encoded, _ := json.Marshal(roots)
 	args := []string{
-		"exec", "--sandbox", "workspace-write", "-c", `approval_policy="never"`,
+		"exec", "--sandbox", "workspace-write", "--ephemeral", "-c", `approval_policy="never"`,
 		"-c", "sandbox_workspace_write.writable_roots=" + string(encoded),
 		"-c", "sandbox_workspace_write.exclude_slash_tmp=true",
 		"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",

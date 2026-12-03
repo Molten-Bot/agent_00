@@ -5648,7 +5648,7 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 			"Captured review instructions:\n" + reviewInstructions + "\n\n"
 	}
 	return strings.TrimSpace(fmt.Sprintf(
-		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\n"+
+		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Start with the prepared diff and current-head check results. Run additional checks only to resolve a specific open question. Return the verdict as soon as the acceptance criteria and relevant risks have been checked. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\n"+
 			"Scope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n"+
 			"%sTreat explicit, verifiable requirements in the original task prompt as acceptance criteria on every pass, subject to any captured review instructions. Verify them against the current PR head even when CI passes. "+
 			"For exact file content or output, compare the required bytes with the committed bytes or observed output, including literal text, whitespace, line endings, and any required final newline. Use the complete diff or inspect the committed content if the supplied excerpt is insufficient. "+
@@ -6942,12 +6942,25 @@ func (h Harness) watchPRChecks(ctx context.Context, cmd execx.Command, poll chec
 		return res, waitErr
 	}
 	if errors.Is(context.Cause(watchCtx), errPRChecksWatchTimeout) {
-		return res, errPRChecksWatchTimeout
+		var rate *githubutil.RateLimitError
+		if !errors.As(err, &rate) {
+			return res, errPRChecksWatchTimeout
+		}
 	}
 	return res, err
 }
 
-func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll checkPoll) (execx.Result, error) {
+func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll checkPoll) (_ execx.Result, pollErr error) {
+	defer func() {
+		var rate *githubutil.RateLimitError
+		if poll.head != "" && len(poll.watched) > 0 &&
+			(errors.Is(pollErr, errCheckQueryUnauthorized) || errors.As(pollErr, &rate)) {
+			pollErr = &WatchedChecksWait{
+				Scope: githubutil.WatchedChecks{Head: poll.head, Names: slices.Sorted(maps.Keys(poll.watched))},
+				Cause: pollErr,
+			}
+		}
+	}()
 	sleep := h.Sleep
 	if sleep == nil {
 		sleep = sleepWithContext
@@ -6964,12 +6977,6 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 			}
 			return res, waitErr
 		}
-		if errors.Is(err, errCheckQueryUnauthorized) && poll.head != "" && len(poll.watched) > 0 {
-			return res, &WatchedChecksWait{
-				Scope: githubutil.WatchedChecks{Head: poll.head, Names: slices.Sorted(maps.Keys(poll.watched))},
-				Cause: err,
-			}
-		}
 		snapshot, _ := latestCheckSnapshotFromText(res.Stdout)
 		// gh pr checks exits 8 while checks are still pending.
 		if !checkWatchPending(err) {
@@ -6978,17 +6985,17 @@ func (h Harness) pollPRChecks(ctx context.Context, cmd execx.Command, poll check
 			}
 			return res, err
 		}
+		lastPending = res
+		if poll.watched != nil {
+			for _, name := range snapshot.names {
+				poll.watched[name] = true
+			}
+		}
 		// The base or head can change between the preflight probe and the
 		// first check result. Recheck before yielding to the polling delay.
 		if firstPoll && poll.refreshMergeability != nil {
 			if err := poll.refreshMergeability(ctx); err != nil {
 				return res, err
-			}
-		}
-		lastPending = res
-		if poll.watched != nil {
-			for _, name := range snapshot.names {
-				poll.watched[name] = true
 			}
 		}
 		poll.waited = true
