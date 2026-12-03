@@ -5355,11 +5355,11 @@ func (h Harness) runFinalReviewCycle(
 		if exactFileRedactor != nil {
 			publishedOutcome = redactExactFileReview(outcome, exactFileRedactor, exactRequirements, exactOverrides, verifiedExactFiles)
 		}
-		publishedOutcome.Positives = normalizeReviewCommentPoints(publishedOutcome.Positives, 3)
-		commentBody := finalReviewCommentBody(publishedOutcome, pass, passLabelTotal, exactFileRedactor)
-		inline := inlineReviewFindings(reviewContext.Diff, publishedOutcome.Findings)
+		publishedOutcome.Positives = nil
+		inline, unanchored := inlineReviewFindings(reviewContext.Diff, publishedOutcome.Findings)
+		commentBody := finalReviewCommentBody(publishedOutcome, unanchored, pass, passLabelTotal, exactFileRedactor)
 		if exactFileRedactor != nil {
-			originalInline := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
+			originalInline, _ := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
 			for i := range inline {
 				inline[i].Body = exactFileRedactor.Replace(inline[i].Body)
 				inline[i].originalBody = originalInline[i].Body
@@ -5663,9 +5663,9 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 	))
 }
 
-func finalReviewCommentBody(outcome reviewOutcome, pass, total int, redact *exactFileRedactor) string {
+func finalReviewCommentBody(outcome reviewOutcome, unanchored []reviewFinding, pass, total int, redact *exactFileRedactor) string {
 	marker := fmt.Sprintf("<!-- agent00-review-cycle pass=%d total=%d -->", pass, total)
-	body := conciseReviewCommentBody(outcome)
+	body := conciseReviewCommentBody(outcome, unanchored)
 	if redact != nil {
 		body = redact.Replace(body)
 	}
@@ -6209,7 +6209,7 @@ func (h Harness) completeReviewRun(
 	if !ok {
 		return fmt.Errorf("review agent returned no valid structured outcome")
 	}
-	outcome.Positives = normalizeReviewCommentPoints(outcome.Positives, 3)
+	outcome.Positives = nil
 	clean := reviewOutcomeAllowsAutoMerge(outcome)
 	if clean {
 		outcome.Status = "clean"
@@ -6221,8 +6221,8 @@ func (h Harness) completeReviewRun(
 		if reviewContext == nil {
 			return fmt.Errorf("missing reviewed pull request context")
 		}
-		inline := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
-		body := truncateReviewCommentBody(conciseReviewCommentBody(outcome))
+		inline, unanchored := inlineReviewFindings(reviewContext.Diff, outcome.Findings)
+		body := truncateReviewCommentBody(conciseReviewCommentBody(outcome, unanchored))
 		receipt, err := h.publishSubmittedReview(ctx, cfg, *repo, reviewContext, runDir, 1, 0, outcome, body, inline)
 		if err != nil {
 			return h.reviewPublicationError(ctx, repo, 1, 1, fmt.Errorf("publish pull request review: %w", err))
@@ -6466,33 +6466,19 @@ func reviewMergeMethod(value string) string {
 	}
 }
 
-func conciseReviewCommentBody(outcome reviewOutcome) string {
-	positives := normalizeReviewCommentPoints(outcome.Positives, 3)
-	if len(positives) == 0 {
-		if reviewOutcomeAllowsAutoMerge(outcome) || (strings.EqualFold(outcome.Status, "clean") && len(outcome.Findings) == 0) {
-			positives = []string{"No material issues found."}
-		} else if summary := cleanReviewCommentPoint(outcome.Summary); summary != "" {
-			positives = []string{summary}
-		} else {
-			positives = []string{"Review completed."}
+func conciseReviewCommentBody(outcome reviewOutcome, unanchored []reviewFinding) string {
+	if len(outcome.Findings) == 0 {
+		if outcome.Status == "blocked" {
+			return cleanReviewCommentPoint(outcome.Summary)
 		}
+		return "No material issues found."
 	}
-
-	negatives := reviewFindingPoints(outcome.Findings, 6)
-	if len(negatives) == 0 {
-		if strings.EqualFold(outcome.Status, "blocked") && strings.TrimSpace(outcome.Summary) != "" {
-			negatives = []string{cleanReviewCommentPoint(outcome.Summary)}
-		} else {
-			negatives = []string{"No material issues found."}
-		}
+	if len(unanchored) == 0 {
+		return "See inline findings."
 	}
-
-	var b strings.Builder
-	b.WriteString("**Positive**\n")
-	writeReviewCommentBullets(&b, positives)
-	b.WriteString("\n**Negative**\n")
-	writeReviewCommentBullets(&b, negatives)
-	return strings.TrimSpace(b.String())
+	var body strings.Builder
+	writeReviewCommentBullets(&body, reviewFindingPoints(unanchored, len(unanchored)))
+	return strings.TrimSpace(body.String())
 }
 
 func writeReviewCommentBullets(b *strings.Builder, points []string) {
@@ -6505,24 +6491,6 @@ func writeReviewCommentBullets(b *strings.Builder, points []string) {
 		b.WriteString(point)
 		b.WriteString("\n")
 	}
-}
-
-func normalizeReviewCommentPoints(points []string, limit int) []string {
-	if limit <= 0 {
-		return nil
-	}
-	out := make([]string, 0, min(len(points), limit))
-	for _, point := range points {
-		point = cleanReviewCommentPoint(point)
-		if point == "" {
-			continue
-		}
-		out = append(out, point)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
 }
 
 func reviewFindingPoints(findings []reviewFinding, limit int) []string {
