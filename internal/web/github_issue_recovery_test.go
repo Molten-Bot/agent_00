@@ -3164,6 +3164,7 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 		blocked                bool
 	}{
 		{"dev runtime", devSummary, devBlocker, true},
+		{"dev runtime missing authorization", devSummary, "Registry authorization is missing in the assigned runtime. Container tooling is unavailable. All repository checks passed.", true},
 		{"production onboarding", prodSummary, "Local checks passed. External provider onboarding and deployment permissions are outstanding.", true},
 		{"repository failure", devSummary, devBlocker + " | Deployment integration tests failed.", false},
 		{"transient registry failure", devSummary, "All repository checks passed. Registry push returned HTTP 503.", false},

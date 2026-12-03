@@ -1130,6 +1130,9 @@ func TestIssueRepairOutboxRechecksTruncatedRolloutFromStdout(t *testing.T) {
 			record.State = tc.state
 			if tc.state == "blocked" {
 				record.Error = failurefollowup.ExternalRolloutPrerequisitesReason
+				if tc.sourceAlreadyBlocked {
+					record.Error = "production rollout requires external prerequisites"
+				}
 			}
 			if err := q.store.Save(record); err != nil {
 				t.Fatal(err)
@@ -1233,8 +1236,8 @@ func TestIssueRepairOutboxRechecksTruncatedRolloutFromStdout(t *testing.T) {
 					source.RunError != issue.RunError || source.RepairRequestID != issue.RepairRequestID {
 					t.Fatalf("source claim lost retry blocker or evidence: incident=%q next attempt=%v", source.Incident, source.NextAttemptAt)
 				}
-			} else if calls != 1 || got.State != "queued" {
-				t.Fatalf("actionable failure: calls=%d state=%q", calls, got.State)
+			} else if calls != 1 || got.State != "queued" || got.ReopenedRollout != (tc.state == "blocked") {
+				t.Fatalf("actionable failure: calls=%d state=%q reopened=%t", calls, got.State, got.ReopenedRollout)
 			} else if source.Incident != issue.Incident || !source.NextAttemptAt.Equal(issue.NextAttemptAt) {
 				t.Fatalf("actionable source claim changed: incident=%q next attempt=%v", source.Incident, source.NextAttemptAt)
 			}

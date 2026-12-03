@@ -25,6 +25,7 @@ import (
 
 const issueRepairSource = "issue_repair"
 const issueRepairSourceFulfilledReason = "source issue already fulfilled"
+const legacyExternalRolloutReason = "production rollout requires external prerequisites"
 
 var errIssueRepairSourceFulfilled = errors.New(issueRepairSourceFulfilledReason)
 var errIssueRepairSourceCheck = errors.New("recheck reopened repair source")
@@ -237,13 +238,14 @@ func issueRepairDispatchFinished(record localruntime.IssueRepairRecord) bool {
 }
 
 func isSkippedRolloutRepair(record localruntime.IssueRepairRecord) bool {
-	return record.State == "blocked" && record.Error == failurefollowup.ExternalRolloutPrerequisitesReason && !record.Started && record.PRURL == ""
+	return record.State == "blocked" && !record.Started && record.PRURL == "" &&
+		(record.Error == failurefollowup.ExternalRolloutPrerequisitesReason || record.Error == legacyExternalRolloutReason)
 }
 
 func isIssueRepairDependencyBlock(reason string) bool {
 	switch reason {
 	case failurefollowup.OpenDependencyReason, failurefollowup.UnmergedDependencyReason,
-		failurefollowup.ExternalRolloutPrerequisitesReason, failurefollowup.ExternalEvidencePrerequisitesReason,
+		failurefollowup.ExternalRolloutPrerequisitesReason, legacyExternalRolloutReason, failurefollowup.ExternalEvidencePrerequisitesReason,
 		failurefollowup.HumanActionRequiredReason:
 		return true
 	default:

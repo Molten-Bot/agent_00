@@ -140,8 +140,13 @@ var iamConfiguration = regexp.MustCompile(`^` + iamPrerequisite + `(?: (?:config
 var secretConfiguration = regexp.MustCompile(`^(?:` + secretPrerequisite + ` (?:configuration|keys?|secrets?|setup)|(?:production )?shared reference keys?)$`)
 var infrastructureResource = regexp.MustCompile(`^(?:production )?(?:infrastructure changes|(?:cloud |service )?accounts?|cloud resources?|(?:kubernetes |eks |ecs |gke |aks )?clusters?|credentials?|(?:tls |ssl )?certificates?|(?:database|network) (?:access|credentials)|databases?|dns(?: (?:delegation|records?|zones?))?|firewall rules?|kms keys?|(?:private )?networks?|subnets?|vpcs?|vpc endpoints?)$`)
 var managedServicePrerequisite = regexp.MustCompile(`^(?:production )?(?:ecs|cloudwatch|(?:authorized )?vault access)$`)
-var deploymentAccessPrerequisite = regexp.MustCompile(`^(?:(?:external |cloud )?provider onboarding|(?:` + rolloutEnvironment + ` )?deployment permissions?|(?:container )?registry (?:access|authorization|credentials))$`)
-var runtimeRegistryAccessMissing = regexp.MustCompile(`^(?:the |this )?(?:assigned |current )?runtime (?:lacks?|has no|does not have) (?:container )?registry (?:access|authorization|credentials)(?: (?:and|or) (?:container tooling|a container runtime|docker))?$`)
+
+const registryAccessPrerequisite = `(?:container )?registry (?:access|authorization|credentials)`
+const assignedRuntime = `(?:the |this )?(?:assigned |current )?runtime`
+
+var deploymentAccessPrerequisite = regexp.MustCompile(`^(?:(?:external |cloud )?provider onboarding|(?:` + rolloutEnvironment + ` )?deployment permissions?|` + registryAccessPrerequisite + `)$`)
+var runtimeRegistryAccessMissing = regexp.MustCompile(`^(?:` + assignedRuntime + ` (?:lacks?|has no|does not have) ` + registryAccessPrerequisite +
+	`(?: (?:and|or) (?:container tooling|a container runtime|docker))?|(?:the )?` + registryAccessPrerequisite + ` (?:is|are) missing in ` + assignedRuntime + `)$`)
 var pendingRolloutVerification = regexp.MustCompile(`^(?:(?:the )?` + rolloutOperationStatus + ` and )?(?:container )?image verification` + pendingRolloutStatus + `$`)
 var disabledRolloutStatus = regexp.MustCompile(`^(?:feature disabled|[a-z0-9][a-z0-9_-]*(?: and [a-z0-9][a-z0-9_-]*)* (?:flags?|evidence switches?) defaults?(?: to)? (?:off|disabled))$`)
 var unavailableContainerValidation = regexp.MustCompile(`^(?:docker-backed (?:[a-z0-9_-]+ )*integration(?: tests?)? could not run because no container runtime was available|(?:container tooling|(?:the )?container runtime|docker) (?:is |was )?unavailable(?: in (?:the |this )?(?:assigned |current )?runtime)?)$`)
