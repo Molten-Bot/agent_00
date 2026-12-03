@@ -639,17 +639,28 @@ func expireIssueArtifacts(ctx context.Context, path string, claims map[string][]
 }
 
 func openIssueArtifactRoot(path string) (*os.Root, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
+	exists, err := issueArtifactRootExists(path)
+	if err != nil || !exists {
 		return nil, err
 	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("issue artifact path %s is not a directory", path)
-	}
 	return os.OpenRoot(path)
+}
+
+func issueArtifactRootExists(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: issue artifact path %s is a symlink; use a real directory on persistent disk", workspace.ErrUnsuitableStorage, path)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%w: issue artifact path %s is not a directory", workspace.ErrUnsuitableStorage, path)
+	}
+	return true, nil
 }
 
 func reclaimIssueFile(root *os.Root, name string, stats *issueRetentionStats) error {

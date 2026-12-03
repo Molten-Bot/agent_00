@@ -50,15 +50,9 @@ func (r issueCacheReclaimer) reclaimCaches(ctx context.Context, path, device str
 	if err != nil {
 		return free, err
 	}
-	info, err := os.Lstat(rootPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return free, nil
-	}
-	if err != nil {
+	exists, err := issueArtifactRootExists(rootPath)
+	if err != nil || !exists {
 		return free, err
-	}
-	if !info.IsDir() {
-		return free, fmt.Errorf("issue workspace root is not a directory")
 	}
 	pool, _, _, err := r.diskSpace(rootPath)
 	if err != nil || pool != device {

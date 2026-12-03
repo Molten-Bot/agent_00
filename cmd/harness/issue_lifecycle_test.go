@@ -375,7 +375,8 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 }
 
 func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
-	t.Parallel()
+	// A concurrent subprocess fork can briefly retain the worker's file lock.
+	// Keep this test serial so the fake clock measures only the retry deadline.
 	synctest.Test(t, func(t *testing.T) {
 		store, record := lifecycleRecord(t)
 		record.CheckoutComplete, record.PublicationReady = true, true
@@ -387,9 +388,9 @@ func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
 		prURL := "https://github.com/acme/repo/pull/42"
 		start := func() *issueExecution {
 			t.Helper()
-			work, _, err := prepareIssueExecution(store, record.Run, policy)
+			work, request, err := prepareIssueExecution(store, record.Run, policy)
 			if err != nil || work == nil {
-				t.Fatalf("prepare retained execution: work=%v, err=%v", work, err)
+				t.Fatalf("prepare retained execution at %s: work=%v, request=%q, err=%v", time.Now(), work, request, err)
 			}
 			return work
 		}
@@ -470,8 +471,17 @@ func TestWatchedIssueChecksSnapshotErrorPreservesScope(t *testing.T) {
 }
 
 func TestIssueCheckResumeRecordsAlreadyMergedPRAsFulfilled(t *testing.T) {
-	t.Parallel()
+	t.Setenv("CODEX_HOME", t.TempDir())
 	store, record := lifecycleRecord(t)
+	root := filepath.Join(filepath.Dir(store.Root), "issue-workspaces")
+	target := t.TempDir()
+	if err := os.Symlink(target, root); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	record.Run.Prompt = "Update fixture."
+	record.Run.AgentHarness = "codex"
+	record.Run.GitHubIssue.URL = "https://github.com/acme/repo/issues/17"
+	record.Run.GitHubIssue.Claim.ExclusionLabel = "in-progress"
 	record.Outcome, record.State = localruntime.IssueChecksPending, localruntime.IssueChecksPending
 	record.PRURL = "https://github.com/acme/repo/pull/42"
 	record.PRVerification = "Verify CI on the reviewed draft."
@@ -484,8 +494,33 @@ func TestIssueCheckResumeRecordsAlreadyMergedPRAsFulfilled(t *testing.T) {
 	if err != nil || work == nil {
 		t.Fatalf("prepare issue execution = %v, %v", work, err)
 	}
-	result := app.Result{PRURL: record.PRURL, PRAlreadyMerged: true}
-	if err := work.finish(t.Context(), "completed", result, nil); err != nil {
+	defer work.lock.Close()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	ctx = context.WithValue(ctx, issueExecutionContextKey{}, work)
+	handle := newLocalTaskController().Register(record.RequestID, cancel)
+	disk := localTaskDiskRequest(ctx, nil, "repo")
+	disk.Workspace.MkdirAll = func(string, os.FileMode) error {
+		t.Fatal("remote reconciliation tried to prepare the workspace")
+		return nil
+	}
+	lease := &taskWorkspaceLease{
+		disk: disk, scheduler: localruntime.NewAdaptiveScheduler(localruntime.SchedulerConfig{MaxParallel: 1}, t.Logf),
+		handle: handle, requestID: record.RequestID, logf: t.Logf,
+	}
+	ctx = context.WithValue(ctx, taskWorkspaceLeaseKey{}, lease)
+	defer lease.suspend()
+	runner := repairPRRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		if cmd.Name == "gh" && strings.HasPrefix(strings.Join(cmd.Args, " "), "pr view 42 ") {
+			return execx.Result{Stdout: `{"state":"MERGED"}`}, nil
+		}
+		return execx.Result{}, nil
+	})
+	outcome := runLocalTask(ctx, runner, t.Logf, "local", record.RequestID, record.Run, 0, handle, nil, nil, disk.Workspace, nil, false)
+	if outcome.State != "completed" || outcome.Result.Err != nil || !outcome.Result.PRAlreadyMerged || outcome.Result.WorkspaceDir != "" {
+		t.Fatalf("remote reconciliation = %+v", outcome)
+	}
+	if err := work.finish(ctx, outcome.State, outcome.Result, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Load(record.ID)
