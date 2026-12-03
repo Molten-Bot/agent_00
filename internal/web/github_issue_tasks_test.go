@@ -469,6 +469,10 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 	s.Broker.IngestLog("task status=error request_id=retry-attempt")
 	s.Broker.IngestLog("task status=start request_id=active-worker skill=code-review")
 	s.Broker.IngestLog("task status=error request_id=retained-completion")
+	startedAt := now.Add(-time.Minute).Format(time.RFC3339Nano)
+	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-a request_id=retained-stop status=running started_at=" + startedAt)
+	s.Broker.IngestLog("workflow event=submission workflow_id=delivery-b request_id=active-worker status=running started_at=" + startedAt)
+	now = now.Add(10 * time.Second)
 
 	restarted := NewServer("", newBroker())
 	restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}

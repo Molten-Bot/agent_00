@@ -1320,17 +1320,17 @@ func (b *Broker) RecordRejectedPromptSubmissionWithSource(runConfigJSON []byte, 
 func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTasks []projectedIssueTask) DashboardStats {
 	// One claim projection supersedes every worker attempt for the issue,
 	// including retries that used different broker roots.
-	issueRoots := make(map[string]string)
+	issueRoots := make(map[string]bool)
 	for _, projected := range issueTasks {
 		for _, attempt := range projected.task.IssueAttempts {
 			if attempt.RequestID != "" {
 				root := stringsx.FirstNonEmpty(b.attemptRoots[attempt.RequestID], attempt.RequestID)
-				issueRoots[root] = projected.task.TaskID
+				issueRoots[root] = true
 			}
 		}
 	}
 	isIssueAttempt := func(requestID string) bool {
-		return issueRoots[stringsx.FirstNonEmpty(b.attemptRoots[requestID], requestID)] != ""
+		return issueRoots[stringsx.FirstNonEmpty(b.attemptRoots[requestID], requestID)]
 	}
 	seen := map[string]taskAttemptState{}
 	for _, t := range tasks {
@@ -1403,8 +1403,12 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTa
 	workflowTimings := make(map[string]workflowTiming, len(b.workflowTaskTimes))
 	for requestID, timing := range b.workflowTaskTimes {
 		root := stringsx.FirstNonEmpty(b.attemptRoots[requestID], requestID)
-		key := stringsx.FirstNonEmpty(issueRoots[root], root)
-		workflowTimings[key] = workflowTimings[key].include(timing)
+		// Use the claim projection for retained issues so timing is consistent
+		// before and after restart, even when a workflow log has no finish time.
+		if issueRoots[root] {
+			continue
+		}
+		workflowTimings[root] = workflowTimings[root].include(timing)
 	}
 	for _, projected := range issueTasks {
 		if projected.task.Status == "merged" {
