@@ -1707,11 +1707,10 @@ func runLocalTask(
 			res = failureResult
 		}
 	}
-	outcome := classifyLocalTaskResult(taskCtx, issueWork, requestID, res, logf)
-	if checkoutComplete && recordDiskUsage != nil && (outcome.State == "completed" || outcome.State == "no_changes") && res.ExitCode == app.ExitSuccess && ctx.Err() == nil {
+	if checkoutComplete && recordDiskUsage != nil && res.Err == nil && res.ExitCode == app.ExitSuccess && ctx.Err() == nil && !taskHandle.IsStopped() {
 		recordDiskUsage(res.WorkspaceDir)
 	}
-	return outcome
+	return classifyLocalTaskResult(taskCtx, issueWork, requestID, res, logf)
 }
 
 func classifyLocalTaskResult(ctx context.Context, issueWork *issueExecution, requestID string, res app.Result, logf func(string, ...any)) localTaskOutcome {
