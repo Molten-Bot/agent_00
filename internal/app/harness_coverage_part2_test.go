@@ -23,21 +23,6 @@ func h2covReviewFinding(severity, path string, line int, title string) reviewFin
 	return reviewFinding{Severity: severity, Path: path, Line: line, Title: title}
 }
 
-func TestNormalizeReviewCommentPointsLimits(t *testing.T) {
-	t.Parallel()
-
-	if got := normalizeReviewCommentPoints([]string{"a", "b"}, 0); got != nil {
-		t.Fatalf("normalizeReviewCommentPoints(limit=0) = %v, want nil", got)
-	}
-	if got := normalizeReviewCommentPoints([]string{"a", "b"}, -1); got != nil {
-		t.Fatalf("normalizeReviewCommentPoints(limit<0) = %v, want nil", got)
-	}
-	got := normalizeReviewCommentPoints([]string{"one", "", "  ", "two", "three"}, 2)
-	if want := []string{"one", "two"}; !slicesEqualH2(got, want) {
-		t.Fatalf("normalizeReviewCommentPoints(limit=2) = %v, want %v", got, want)
-	}
-}
-
 func TestReviewFindingPointsLimits(t *testing.T) {
 	t.Parallel()
 
@@ -701,16 +686,4 @@ func TestReconcileNoChecksWithWorkflowDispatch(t *testing.T) {
 			t.Fatalf("reconcileNoChecksWithWorkflowDispatch(pending) = (%v, %q, %v)", reconciled, summary, err)
 		}
 	})
-}
-
-func slicesEqualH2(got, want []string) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
 }

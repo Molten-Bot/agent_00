@@ -392,6 +392,12 @@ func (c *AdaptiveScheduler) reserveDiskLocked(waiter *taskWaiter, force bool, sa
 			}
 			continue
 		}
+		if waiter.disk.ValidateRoot != nil {
+			if err := waiter.disk.ValidateRoot(root); err != nil {
+				setupErr = err
+				continue
+			}
+		}
 		err, prepared := preparedRoots[root]
 		if !prepared {
 			manager.Root = root

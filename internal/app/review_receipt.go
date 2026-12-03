@@ -162,7 +162,7 @@ var reviewHunkHeader = regexp.MustCompile(`^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:
 
 // Use new-side lines from the exact reviewed diff. Findings outside an available
 // hunk stay in the summary and are still sent to the repair agent.
-func inlineReviewFindings(patch string, findings []reviewFinding) []inlineReviewFinding {
+func inlineReviewFindings(patch string, findings []reviewFinding) ([]inlineReviewFinding, []reviewFinding) {
 	byPath := map[string]map[int][]reviewFinding{}
 	for _, finding := range findings {
 		if byPath[finding.Path] == nil {
@@ -193,10 +193,17 @@ func inlineReviewFindings(patch string, findings []reviewFinding) []inlineReview
 					Path: path, Line: line, Side: "RIGHT", Body: reviewFindingPoint(finding), exactFileDigest: finding.exactFileDigest,
 				})
 			}
+			delete(byPath[path], line)
 			line++
 		}
 	}
-	return comments
+	var unanchored []reviewFinding
+	for _, finding := range findings {
+		if len(byPath[finding.Path][finding.Line]) > 0 {
+			unanchored = append(unanchored, finding)
+		}
+	}
+	return comments, unanchored
 }
 
 // The journal is outside the checkout. O_EXCL reserves the write before
@@ -281,12 +288,6 @@ func (h Harness) publishSubmittedReview(
 		}
 		if reviewOutcomeAllowsAutoMerge(outcome) {
 			body = githubutil.CleanReviewVerdict + "\nNo material issues found."
-			if positives := normalizeReviewCommentPoints(outcome.Positives, 3); len(positives) > 0 {
-				var text strings.Builder
-				text.WriteString(body + "\n\n**Positive**\n")
-				writeReviewCommentBullets(&text, positives)
-				body = truncateReviewCommentBody(text.String())
-			}
 		}
 		payload, _ := json.Marshal(struct {
 			CommitID string                `json:"commit_id"`

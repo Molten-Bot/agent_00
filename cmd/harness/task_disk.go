@@ -83,18 +83,20 @@ func localTaskDiskRequest(ctx context.Context, history *localruntime.TaskDiskHis
 	}
 	if issue, ok := ctx.Value(issueExecutionContextKey{}).(*issueExecution); ok {
 		request.ExistingDir = issue.record.WorkspaceDir
+		request.ValidateRoot = checkIssueWorkspaceRoot
 		request.CheckPersistentStorage = workspace.CheckPersistentStorage
 	}
 	if request.ExistingDir != "" {
 		request.Workspace.Root = filepath.Dir(request.ExistingDir)
 	}
-	request.RequiredBytes = localTaskDiskRequirement(history, key, request.ExistingDir)
+	request.RequiredBytes = localTaskDiskRequirement(history, key, request)
 	return request
 }
 
-func localTaskDiskRequirement(history *localruntime.TaskDiskHistory, key, dir string) func() uint64 {
+func localTaskDiskRequirement(history *localruntime.TaskDiskHistory, key string, disk localruntime.TaskDiskRequest) func() uint64 {
+	dir := disk.ExistingDir
 	var existingBytes uint64
-	if dir != "" {
+	if dir != "" && (disk.ValidateRoot == nil || disk.ValidateRoot(disk.Workspace.Root) == nil) {
 		if size, err := workspace.DiskUsage(dir); err == nil {
 			existingBytes = size
 		}
@@ -108,8 +110,18 @@ func localTaskDiskRequirement(history *localruntime.TaskDiskHistory, key, dir st
 	}
 }
 
-func logIssueWorkspaceStorage(path, requestID string, logf func(string, ...any)) {
-	device, free, total, err := workspace.DiskSpace(path)
+func checkIssueWorkspaceRoot(root string) error {
+	_, err := issueArtifactRootExists(root)
+	return err
+}
+
+func logIssueWorkspaceStorage(root, path, requestID string, logf func(string, ...any)) {
+	var device string
+	var free, total uint64
+	err := checkIssueWorkspaceRoot(root)
+	if err == nil {
+		device, free, total, err = workspace.DiskSpace(path)
+	}
 	if err == nil {
 		err = workspace.CheckPersistentStorage(path)
 	}
@@ -191,7 +203,7 @@ func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 	l.handle.SetRunning(false)
 	l.reportState("queued")
 	if l.history != nil {
-		disk.RequiredBytes = localTaskDiskRequirement(l.history, l.diskKey, disk.ExistingDir)
+		disk.RequiredBytes = localTaskDiskRequirement(l.history, l.diskKey, disk)
 	}
 	force := false
 	for {
