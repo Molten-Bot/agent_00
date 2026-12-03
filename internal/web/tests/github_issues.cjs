@@ -186,6 +186,16 @@ async function openIssue(t, issue, { timezoneId = 'Asia/Tokyo', touch = false, a
   return page;
 }
 
+test('unchanged repository catalog refresh preserves the open issue', async t => {
+  const page = await openIssue(t, assignedIssue);
+  await page.evaluate(async () => {
+    await window.RepositoryVisibility.retry();
+    await window.initGitHubIssuesPanel();
+  });
+  await expect(page.locator('#github-issues-repo')).toHaveValue('example/project');
+  await expect(page.locator('#github-issue-detail .github-issue-body')).toHaveText('Example description.');
+});
+
 test('assignees and timestamps lead the issue header instead of trailing the description', async t => {
   const page = await openIssue(t, assignedIssue);
   assert.equal(await page.locator('.github-issue-detail-body .github-issue-metadata').count(), 0,

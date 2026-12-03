@@ -7083,12 +7083,15 @@
       },
     };
     let repositoryVisibilitySnapshot = "";
-    let lastVisibleCatalog = null;
     function notifyRepositoryVisibility() {
-      const snapshot = JSON.stringify([state.settingsLoaded, state.reviewSettings.disabledRepositories, state.githubReposReady]);
-      if (snapshot === repositoryVisibilitySnapshot && lastVisibleCatalog === state.githubRepos) return;
+      const snapshot = JSON.stringify([
+        state.settingsLoaded,
+        state.reviewSettings.disabledRepositories,
+        state.githubReposReady ? state.githubRepos : null,
+        !state.githubReposReady && Boolean(state.githubReposLoadError),
+      ]);
+      if (snapshot === repositoryVisibilitySnapshot) return;
       repositoryVisibilitySnapshot = snapshot;
-      lastVisibleCatalog = state.githubRepos;
       window.dispatchEvent(new Event("repository-visibility-changed"));
     }
 
