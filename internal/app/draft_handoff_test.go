@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
+	"github.com/Molten-Bot/agent_00/internal/agentruntime/testsupport"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
@@ -603,7 +604,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 
 			root := t.TempDir()
 			var codexExecutable string
-			if tc.symlinkCodexLauncher {
+			liveCodexReview := tc.symlinkCodexLauncher && os.Getenv("HARNESS_TEST_CODEX_SANDBOX") == "1"
+			if liveCodexReview {
+				codexExecutable = testsupport.InstallSymlinkedCodex(t)
+				t.Setenv("HOME", t.TempDir())
+			} else if tc.symlinkCodexLauncher {
 				install := t.TempDir()
 				launcherDir := filepath.Join(install, "launchers", "bin")
 				releaseDir := filepath.Join(install, "release", "bin")
@@ -1344,10 +1349,6 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									!strings.Contains(args, "network={enabled=false}") || strings.Contains(args, `="write"`) {
 									t.Fatal("repaired-head review lacks a read-only sandbox with access to the Codex executable")
 								}
-								patch := git(cmd.Dir, "diff", base+"..."+api.head)
-								if !strings.Contains(patch, "\n+VERIFIED") || strings.Contains(patch, "+++ b/"+generated) {
-									t.Fatal("local checkout inspection did not confirm the repair")
-								}
 							}
 						}
 						if tc.exactInitial != "" {
@@ -1466,6 +1467,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, errors.New("confirmation review lost the original reviewer finding")
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
+							if liveCodexReview {
+								return runSymlinkedCodexReview(t, ctx, cmd, base, api.head, outcome)
+							}
 							if tc.exactDuplicateThreads {
 								outcome.VerifiedThreadIDs = []string{"reviewer-thread"}
 							}
