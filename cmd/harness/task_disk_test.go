@@ -89,6 +89,9 @@ func TestIssueWorkspaceAdmissionRejectsSymlinkAndRecovers(t *testing.T) {
 	if err := acquire(false); err != nil {
 		t.Fatalf("admission after installing a real directory: %v", err)
 	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("symlink target changed during admission and recovery: entries=%v, err=%v", entries, err)
+	}
 }
 
 func TestWorkspaceAdmissionPausesDraftVerificationWatchdog(t *testing.T) {

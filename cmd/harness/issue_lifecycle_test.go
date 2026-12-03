@@ -375,7 +375,8 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 }
 
 func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
-	t.Parallel()
+	// A concurrent subprocess fork can briefly retain the worker's file lock.
+	// Keep this test serial so the fake clock measures only the retry deadline.
 	synctest.Test(t, func(t *testing.T) {
 		store, record := lifecycleRecord(t)
 		record.CheckoutComplete, record.PublicationReady = true, true
@@ -387,9 +388,9 @@ func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
 		prURL := "https://github.com/acme/repo/pull/42"
 		start := func() *issueExecution {
 			t.Helper()
-			work, _, err := prepareIssueExecution(store, record.Run, policy)
+			work, request, err := prepareIssueExecution(store, record.Run, policy)
 			if err != nil || work == nil {
-				t.Fatalf("prepare retained execution: work=%v, err=%v", work, err)
+				t.Fatalf("prepare retained execution at %s: work=%v, request=%q, err=%v", time.Now(), work, request, err)
 			}
 			return work
 		}
