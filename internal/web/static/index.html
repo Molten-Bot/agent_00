@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=25">
+  <link rel="stylesheet" href="/static/style.css?v=26">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -11962,7 +11962,7 @@
           if (reviewChecksID.startsWith("review_checks:") && Number.isSafeInteger(attempt) && attempt > 0) {
             const id = `review_remediation:${reviewChecksID}:${attempt}`;
             const step = TASK_PROGRESS_STEP_DEFS.review_remediation;
-            signals.reviewSteps.set(id, { ...step, id, repoDir, reviewChecksID, label: `${step.label} (attempt ${attempt})` });
+            signals.reviewSteps.set(id, { ...step, id, repoDir, reviewChecksID, attempt, label: `${step.label} (attempt ${attempt})` });
             signals.activeReviewStepID = id;
           }
         } else if (repairStart && !signals.activeMergeConflictStepID && signals.activeReviewStepID.startsWith("review:")) {
@@ -12447,12 +12447,23 @@
 
       const { steps: stepsModel, index } = taskProgressModel(task);
       if (!stepsModel.length) return null;
+      const currentStep = stepsModel[index];
+      const markersByStage = new Map();
+      for (const [position, step] of stepsModel.entries()) {
+        // Loop step IDs include iteration details. Keep each marker in its
+        // first position and show its latest occurrence, or the active one.
+        const key = step.id.startsWith("merge_conflict:") ? "review_merge_conflict" : step.id.split(":", 1)[0];
+        if (markersByStage.get(key)?.step === currentStep) continue;
+        markersByStage.set(key, { step, done: position < index || step.done });
+      }
+      const markers = [...markersByStage.values()];
+      const currentIndex = markers.findIndex(({ step }) => step === currentStep);
       const progress = document.createElement("div");
       progress.className = "task-progress";
-      progress.dataset.currentStepId = stepsModel[index]?.id || "";
+      progress.dataset.currentStepId = currentStep.id;
       const taskStatus = normalizedTaskStatus(task.status);
       progress.classList.toggle("is-running", taskStatus === "running" || taskStatus === "active");
-      const current = taskProgressStatus(task, stepsModel[index]);
+      const current = taskProgressStatus(task, currentStep);
 
       const track = document.createElement("div");
       track.className = "task-progress-track";
@@ -12462,8 +12473,8 @@
 
       const fill = document.createElement("div");
       fill.className = "task-progress-fill";
-      if (stepsModel.length > 1) {
-        fill.style.setProperty("--task-progress-fill-width", `${(index / (stepsModel.length - 1)) * 100}%`);
+      if (markers.length > 1) {
+        fill.style.setProperty("--task-progress-fill-width", `${(currentIndex / (markers.length - 1)) * 100}%`);
       } else {
         fill.classList.add("task-progress-fill-single-step");
       }
@@ -12473,12 +12484,11 @@
       steps.className = "task-progress-steps";
       const details = document.createElement("div");
       details.className = "task-progress-details";
-      for (let i = 0; i < stepsModel.length; i += 1) {
-        const step = stepsModel[i];
+      for (const { step, done } of markers) {
         const isIssueStep = step.id === "entry_github_issue";
         const isGitHubStep = String(step?.icon || "").trim().toLowerCase() === "github";
         const githubHref = isIssueStep ? taskIssueURL(task) : isGitHubStep ? taskGitHubLinkURL(task) : "";
-        const isCurrent = i === index;
+        const isCurrent = step === currentStep;
         const marker = document.createElement(isCurrent ? "button" : githubHref ? "a" : "span");
         marker.className = "task-progress-step";
         if (githubHref) {
@@ -12507,17 +12517,18 @@
           marker.classList.add("current");
           marker.classList.toggle("is-queued", Boolean(current.queued));
           stateText = "current";
-        } else if (i < index || step.done) {
+        } else if (done) {
           marker.classList.add("done");
           stateText = "done";
         }
 
         appendTaskStepIcon(marker, isCurrent && current.icon ? { ...step, icon: current.icon } : step, task);
-        if (step.pass) {
+        const iteration = step.pass ?? step.attempt;
+        if (iteration) {
           const pass = document.createElement("span");
           pass.className = "task-progress-step-pass";
           pass.setAttribute("aria-hidden", "true");
-          pass.textContent = String(step.pass);
+          pass.textContent = String(iteration);
           marker.appendChild(pass);
         }
 
