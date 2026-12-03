@@ -95,9 +95,9 @@ var ErrGitHubPushProtection = errors.New(GitHubPushProtectionReason)
 // UnmergedDependencyReason identifies an agent-reported prerequisite PR.
 const UnmergedDependencyReason = "required pull request is unmerged"
 
-// ExternalRolloutPrerequisitesReason identifies cloud provisioning that must
-// happen before a production rollout can continue.
-const ExternalRolloutPrerequisitesReason = "production rollout requires external prerequisites"
+// ExternalRolloutPrerequisitesReason identifies external prerequisites that
+// must be met before a rollout can continue.
+const ExternalRolloutPrerequisitesReason = "rollout requires external prerequisites"
 
 // ExternalEvidencePrerequisitesReason identifies evidence and access the runtime
 // needs from an authorized source before the task can proceed.
@@ -121,7 +121,11 @@ var handoffValidationFailure = regexp.MustCompile(`\b(?:tests?|checks?|validatio
 // between word characters can be part of a contraction rather than a quote.
 var unmergedDependencySummary = regexp.MustCompile(`^(?:codex: codex|claude: claude) reported failure: failure:(?:[^"'\x60\r\n]|\b'\b)*\bblocked by (?:an? |the )?unmerged (?:pull request |pr )?\x60?#[1-9][0-9]*\b`)
 
-var pendingProductionRolloutSummary = regexp.MustCompile(`^failure:\s*(?:(?:the )?production (?:rollout|deployment)(?: for #[1-9][0-9]*)?|#[1-9][0-9]* production (?:rollout|deployment)) (?:remains|is|is still) (?:pending|incomplete)\.?$`)
+const rolloutEnvironment = `(?:dev|development|production)`
+const rolloutOperationStatus = rolloutEnvironment + ` (?:rollout|deployment)`
+const pendingRolloutStatus = ` (?:remains?|is|are)(?: still)? (?:pending|incomplete)`
+
+var pendingRolloutSummary = regexp.MustCompile(`^failure:\s*(?:(?:the )?` + rolloutOperationStatus + `(?: for #[1-9][0-9]*)?|#[1-9][0-9]* ` + rolloutOperationStatus + `)(?: and (?:container )?image verification)?` + pendingRolloutStatus + `\.?$`)
 var outstandingProvisioning = regexp.MustCompile(` (?:remains?|are|is)(?: still)? (?:outstanding|pending)$`)
 var externalProvisioningRequired = regexp.MustCompile(` (?:still )?requires? external provisioning$`)
 var provisioningListSeparator = regexp.MustCompile(`, (?:and )?| and `)
@@ -136,8 +140,11 @@ var iamConfiguration = regexp.MustCompile(`^` + iamPrerequisite + `(?: (?:config
 var secretConfiguration = regexp.MustCompile(`^(?:` + secretPrerequisite + ` (?:configuration|keys?|secrets?|setup)|(?:production )?shared reference keys?)$`)
 var infrastructureResource = regexp.MustCompile(`^(?:production )?(?:infrastructure changes|(?:cloud |service )?accounts?|cloud resources?|(?:kubernetes |eks |ecs |gke |aks )?clusters?|credentials?|(?:tls |ssl )?certificates?|(?:database|network) (?:access|credentials)|databases?|dns(?: (?:delegation|records?|zones?))?|firewall rules?|kms keys?|(?:private )?networks?|subnets?|vpcs?|vpc endpoints?)$`)
 var managedServicePrerequisite = regexp.MustCompile(`^(?:production )?(?:ecs|cloudwatch|(?:authorized )?vault access)$`)
+var deploymentAccessPrerequisite = regexp.MustCompile(`^(?:(?:external |cloud )?provider onboarding|(?:` + rolloutEnvironment + ` )?deployment permissions?|(?:container )?registry (?:access|authorization|credentials))$`)
+var runtimeRegistryAccessMissing = regexp.MustCompile(`^(?:the |this )?(?:assigned |current )?runtime (?:lacks?|has no|does not have) (?:container )?registry (?:access|authorization|credentials)(?: (?:and|or) (?:container tooling|a container runtime|docker))?$`)
+var pendingRolloutVerification = regexp.MustCompile(`^(?:(?:the )?` + rolloutOperationStatus + ` and )?(?:container )?image verification` + pendingRolloutStatus + `$`)
 var disabledRolloutStatus = regexp.MustCompile(`^(?:feature disabled|[a-z0-9][a-z0-9_-]*(?: and [a-z0-9][a-z0-9_-]*)* (?:flags?|evidence switches?) defaults?(?: to)? (?:off|disabled))$`)
-var unavailableContainerValidation = regexp.MustCompile(`^docker-backed (?:[a-z0-9_-]+ )*integration(?: tests?)? could not run because no container runtime was available$`)
+var unavailableContainerValidation = regexp.MustCompile(`^(?:docker-backed (?:[a-z0-9_-]+ )*integration(?: tests?)? could not run because no container runtime was available|(?:container tooling|(?:the )?container runtime|docker) (?:is |was )?unavailable(?: in (?:the |this )?(?:assigned |current )?runtime)?)$`)
 var unverifiedProductionChecks = regexp.MustCompile(`^production (?:(?:api|database|data|endpoint|provider|service|statement|task|worker) ){0,3}(?:connectivity|reachability)(?:, root cause)?(?:,? and authenticated (?:[a-z0-9-]+ ){0,2}(?:reads?|retrieval))? (?:remains?|is|are) unverified$`)
 var rolloutProgress = regexp.MustCompile(`^(?:added|implemented|updated|wired) \S`)
 var rolloutProgressFollowOn = regexp.MustCompile(`^(?:added|implemented|updated|wired|tests cover) \S`)
@@ -150,6 +157,7 @@ var unspacedRolloutStatusBoundary = regexp.MustCompile(`([.!?…]+)((?:[a-z0-9][
 // Status statements can use unspaced ellipses. Progress and validation lines
 // can contain commands such as `go test ./...`, so use spaced breaks there.
 var rolloutStatementBoundary = regexp.MustCompile(rolloutSentenceBreak + `|\.{3,}|…+`)
+var localRolloutValidationPassed = regexp.MustCompile(`^(?:all )?(?:local |repository |local repository )(?:tests|checks|validation) (?:(?:all )?passed|are passing)[.!]?$`)
 var rolloutValidationPassed = regexp.MustCompile(`^validation passed for [^;\s][^;]*$`)
 var rolloutSectionCheckPassed = regexp.MustCompile(`^[^;\s][^;]*[ :]passed[.!]?$`)
 var rolloutSectionCheckBlocker = regexp.MustCompile(`^no\b|\b(?:0|zero) passed\b|\b(?:never|crash(?:ed|es|ing)?|couldn't|didn't)\b`)
@@ -645,43 +653,46 @@ func ExternalPrerequisiteFailureReason(summary, details string) string {
 	return ExternalEvidencePrerequisitesReason
 }
 
-// IsExternalRolloutFailure identifies a reported rollout blocked by infrastructure.
+// IsExternalRolloutFailure identifies a reported rollout blocked by external prerequisites.
 // Pass the complete diagnostic when available so a later code failure can veto it.
 func IsExternalRolloutFailure(summary, details string) bool {
-	if !pendingProductionRolloutSummary.MatchString(strings.ToLower(strings.TrimSpace(summary))) {
+	if !pendingRolloutSummary.MatchString(strings.ToLower(strings.TrimSpace(summary))) {
 		return false
 	}
 	// Some flattened reports omit the space after a period before a status
 	// statement such as "API flags default to off".
 	details = strings.ToLower(strings.TrimSpace(details))
-	details = unspacedRolloutStatusBoundary.ReplaceAllString(details, "$1\n$2")
-	lines := strings.Split(strings.ReplaceAll(details, " | ", "\n"), "\n")
+	if HasTruncatedErrorDetails(details) {
+		return false
+	}
+	details = unspacedRolloutStatusBoundary.ReplaceAllString(strings.ReplaceAll(details, " | ", "\n"), "$1\n$2")
+	if HasValidationFailureEvidence(details) || HasRolloutFailureOutcome(details) {
+		return false
+	}
+	lines := strings.Split(details, "\n")
 	statements := rolloutStatements(lines[0])
-	if len(statements) == 0 || HasValidationFailureEvidence(details) || HasRolloutFailureOutcome(details) {
-		return false
-	}
-	first := strings.TrimSpace(statements[0])
-	legacy := legacyRolloutPrerequisites.MatchString(first)
-	if !legacy && len(externalRolloutPrerequisites(first)) == 0 {
-		return false
-	}
+	legacy := legacyRolloutPrerequisites.MatchString(strings.TrimSpace(statements[0]))
 	// A legacy status line can describe pending repository work. Corroborate
 	// both prerequisites before treating it as an external handoff.
-	var infrastructureConfirmed, secretConfirmed bool
+	var prerequisiteConfirmed, infrastructureConfirmed, secretConfirmed bool
 	checkStatements := func(statements []string) bool {
 		for _, statement := range statements {
 			statement = strings.TrimSpace(statement)
 			items := externalRolloutPrerequisites(statement)
 			if len(items) == 0 {
 				switch {
+				case runtimeRegistryAccessMissing.MatchString(statement):
+					prerequisiteConfirmed = true
 				case statement == "", disabledRolloutStatus.MatchString(statement), unavailableContainerValidation.MatchString(statement),
+					pendingRolloutVerification.MatchString(statement), localRolloutValidationPassed.MatchString(statement),
 					publicRolloutProbe.MatchString(statement),
 					unverifiedProductionChecks.MatchString(statement) && !rolloutProgressBlocker.MatchString(statement):
-					continue
 				default:
 					return false
 				}
+				continue
 			}
+			prerequisiteConfirmed = true
 			for _, item := range items {
 				infrastructureConfirmed = infrastructureConfirmed || strings.TrimPrefix(item, "production ") == "infrastructure changes"
 				secretConfirmed = secretConfirmed || secretProvisioning.MatchString(item) || secretConfiguration.MatchString(item)
@@ -689,7 +700,10 @@ func IsExternalRolloutFailure(summary, details string) bool {
 		}
 		return true
 	}
-	if !checkStatements(statements[1:]) {
+	if legacy {
+		statements = statements[1:]
+	}
+	if !checkStatements(statements) {
 		return false
 	}
 	// Completion notes can include filenames and versions. Match them as
@@ -719,7 +733,7 @@ func IsExternalRolloutFailure(summary, details string) bool {
 			return false
 		}
 	}
-	return (!legacy || (infrastructureConfirmed && secretConfirmed)) && !progressPending
+	return prerequisiteConfirmed && (!legacy || (infrastructureConfirmed && secretConfirmed)) && !progressPending
 }
 
 func externalRolloutPrerequisites(statement string) []string {
@@ -739,12 +753,13 @@ func externalRolloutPrerequisites(statement string) []string {
 			item = name
 		}
 		switch {
-		case iamProvisioning.MatchString(item), secretProvisioning.MatchString(item):
+		case iamProvisioning.MatchString(item), secretProvisioning.MatchString(item), deploymentAccessPrerequisite.MatchString(item):
 			prerequisites = append(prerequisites, item)
 		case explicitExternal && (iamConfiguration.MatchString(item) || secretConfiguration.MatchString(item) ||
 			infrastructureResource.MatchString(item) || managedServicePrerequisite.MatchString(item)):
 			prerequisites = append(prerequisites, item)
-		case item == "deployment", item == "deployed source verification", item == "live source verification", item == "live verification":
+		case item == "deployment", item == "image verification", item == "container image verification",
+			item == "deployed source verification", item == "live source verification", item == "live verification":
 		default:
 			return nil
 		}
@@ -777,7 +792,7 @@ func rolloutValidationCheckLine(line string) string {
 }
 
 func isPassingRolloutValidation(line string, inSection bool) bool {
-	passed := rolloutValidationPassed.MatchString(line)
+	passed := localRolloutValidationPassed.MatchString(line) || rolloutValidationPassed.MatchString(line)
 	statusText := line
 	if inSection {
 		statusText = expectedUnauthorizedResult.ReplaceAllString(line, "")
