@@ -33,12 +33,14 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 	const customWorkflows = `{"total_count":2,"workflows":[{"id":16,"name":"Lint","path":".github/workflows/lint.yml","state":"active"},{"id":17,"name":"CI","path":".github/workflows/build.yml","state":"active"}]}`
 	withStatus := `[{"context":"lint","state":"SUCCESS"},` + required[1:]
 	lintRun := strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`, "CR_green", "CR_lint").Replace(green)
-	pushCheckRuns := strings.Replace(passingRuns, `[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]`, "[]", 1)
+	pushCheck := strings.Replace(green, `[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]`, "[]", 1)
+	pushCheckRuns := `{"total_count":1,"check_runs":[` + pushCheck + `]}`
+	lintPushCheck := strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`, "CR_green", "CR_lint", `"id":42`, `"id":43`).Replace(pushCheck)
 	for _, tc := range []struct {
 		name, runs, rules, flat, paginated, finalHead string
 		protection404, fullProtection, contexts       string
 		mergeState, commitStatus, configuredWorkflows string
-		workflowRuns, lintRuns, workflows             string
+		workflowRuns, lintRuns, workflows, customPath string
 		want, lowQuota, fork                          bool
 		exactReads                                    int
 	}{
@@ -56,6 +58,11 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 			protection404: "false", rules: "[]", want: true, exactReads: 2},
 		{name: "custom CI among several workflows", runs: pushCheckRuns, workflowRuns: pushCIRuns,
 			workflows: customWorkflows, protection404: "false", rules: "[]", want: true, exactReads: 2},
+		{name: "explicit custom CI path", runs: pushCheckRuns, workflowRuns: pushCIRuns,
+			workflows: strings.Replace(customWorkflows, `"CI"`, `"Build and Test"`, 1), customPath: ".github/workflows/build.yml", protection404: "false", rules: "[]", want: true, exactReads: 2},
+		{name: "passing sibling push check has separate suite linkage", runs: `{"total_count":2,"check_runs":[` + pushCheck + "," + lintPushCheck + `]}`,
+			workflowRuns: pushCIRuns, lintRuns: strings.Replace(pushCIRuns, `"check_suite_id":42`, `"check_suite_id":43`, 1), workflows: customWorkflows, protection404: "false", rules: "[]", want: true, exactReads: 2},
+		{name: "unrelated cancelled workflow cannot block required push check", runs: pushCheckRuns, workflowRuns: pushCIRuns, lintRuns: strings.Replace(mixedCIRuns, "other-branch", "task", 1), workflows: customWorkflows, want: true, exactReads: 2},
 		{name: "successful lint does not identify custom CI", runs: passingRuns, lintRuns: ciRuns,
 			workflows: strings.Replace(customWorkflows, `"CI"`, `"Build"`, 1), protection404: "false", rules: "[]", exactReads: 2},
 		{name: "successful lint cannot substitute for named CI", runs: passingRuns, lintRuns: ciRuns, workflows: customWorkflows,
@@ -204,7 +211,11 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 						return reply(`{"total_count":1,"workflows":[{"id":17,"name":"CI","path":".github/workflows/build.yml","state":"active"}]}`)
 					}
 					return reply(`{"total_count":0,"workflows":[]}`)
-				case args == "api repos/acme/repo/actions/workflows/17/runs?head_sha=current&per_page=100":
+				case strings.Contains(args, "/actions/variables/HARNESS_CI_WORKFLOW_PATH"):
+					return reply(tc.customPath)
+				case strings.Contains(args, "/actions/runs?check_suite_id=43"):
+					return reply(tc.lintRuns)
+				case strings.Contains(args, "/actions/runs?check_suite_id=42") || args == "api repos/acme/repo/actions/workflows/17/runs?head_sha=current&per_page=100":
 					if tc.workflowRuns == "" {
 						return reply(`{"total_count":0,"workflow_runs":[]}`)
 					}
