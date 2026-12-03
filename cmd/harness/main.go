@@ -1702,7 +1702,16 @@ func runLocalTask(
 	if issue && errors.As(context.Cause(ctx), &stepTimeout) && stepTimeout.Step == "checks" {
 		res.Err = errors.Join(app.ErrChecksUnavailable, res.Err)
 	}
-	return classifyLocalTaskResult(taskCtx, issueWork, requestID, res, logf)
+	if res.Err == nil {
+		if failureResult, failed := localNoChangesFailureResult(source, res, runCfg); failed {
+			res = failureResult
+		}
+	}
+	outcome := classifyLocalTaskResult(taskCtx, issueWork, requestID, res, logf)
+	if checkoutComplete && recordDiskUsage != nil && (outcome.State == "completed" || outcome.State == "no_changes") && res.ExitCode == app.ExitSuccess && ctx.Err() == nil {
+		recordDiskUsage(res.WorkspaceDir)
+	}
+	return outcome
 }
 
 func classifyLocalTaskResult(ctx context.Context, issueWork *issueExecution, requestID string, res app.Result, logf func(string, ...any)) localTaskOutcome {
@@ -1715,16 +1724,8 @@ func classifyLocalTaskResult(ctx context.Context, issueWork *issueExecution, req
 			return localTaskOutcome{State: localruntime.IssueChecksPending, Result: res}
 		}
 	}
-	if res.Err == nil {
-		if failureResult, failed := localNoChangesFailureResult(source, res, runCfg); failed {
-			res = failureResult
-		}
-	}
 	if res.Err != nil {
 		return localTaskOutcome{State: "error", Result: res}
-	}
-	if checkoutComplete && recordDiskUsage != nil && res.ExitCode == app.ExitSuccess && ctx.Err() == nil {
-		recordDiskUsage(res.WorkspaceDir)
 	}
 	if res.NoChanges && !resultHasPR(res) {
 		logf(
