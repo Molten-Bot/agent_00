@@ -605,7 +605,7 @@ func TestFailedAppDraftRetryHTTPAfterRestart(t *testing.T) {
 			if _, err := restarted.Workflows.Store.Save(doc); err != nil {
 				t.Fatal(err)
 			}
-			if err := restoreFailedInputDrafts(restarted.Workflows, broker); err != nil {
+			if err := restoreFailedInputTasks(restarted.Workflows, broker); err != nil {
 				t.Fatal(err)
 			}
 			if tc.name == "archived success" {

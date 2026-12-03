@@ -69,6 +69,18 @@ func (r Run) InputConfig(input config.Config) config.Config {
 	return input
 }
 
+// FailedNoOp reports a worker failure that left no changes or pull request.
+func (o Outcome) FailedNoOp() bool {
+	return o.Status == "failed" && o.NoChanges && o.PRURL == ""
+}
+
+// FailedInputNoOp identifies a retained app submission that needs repository changes.
+func (r Run) FailedInputNoOp() bool {
+	return r.Item.Kind == "app" && r.RequestID != "" && r.Input != nil && !r.InputForgotten &&
+		r.Status != "completed" && r.LinkedPRURL() == "" &&
+		r.Outcome != nil && r.Outcome.FailedNoOp()
+}
+
 // DraftInputConfig restores only the published PR when the original input
 // predates input retention. The worker resumes checks and review on that PR.
 func (r Run) DraftInputConfig() (config.Config, bool) {

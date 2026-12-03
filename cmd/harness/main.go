@@ -801,7 +801,7 @@ func runServer(args []string) int {
 						},
 					})
 				}
-				outcome := runLocalTask(taskCtx, taskRunner, daemonLogger, "local", requestID, runCfg, taskReviewPasses(runCfg), taskHandle, signingSnapshot, monitorBroker, taskWorkspace, func(runDir string) {
+				outcome := runLocalTask(taskCtx, taskRunner, daemonLogger, source, requestID, runCfg, taskReviewPasses(runCfg), taskHandle, signingSnapshot, monitorBroker, taskWorkspace, func(runDir string) {
 					recordLocalTaskDiskUsage(diskHistory, diskKey, requestID, runDir, daemonLogger)
 				}, canRetryWorkspace)
 				if taskHandle != nil {
@@ -829,6 +829,8 @@ func runServer(args []string) int {
 					ReviewReceipt: outcome.Result.ReviewReceipt, ReviewInterrupted: outcome.Result.ReviewInterrupted,
 					PendingReviewGate: outcome.Result.PendingReviewGate,
 					ReviewRequired:    outcome.Result.ReviewRequired,
+					NoChanges:         outcome.Result.NoChanges && outcome.State != "stopped",
+					ExitCode:          outcome.Result.ExitCode,
 					TimingAttempt:     attempt,
 					TimingAcceptedAt:  acceptedAt.UTC(),
 				}
@@ -856,27 +858,15 @@ func runServer(args []string) int {
 					daemonLogger("task status=warn action=save_review_outcome request_id=%s err=%q", requestID, reviewArchiveErr)
 				}
 				completeWorkflow(reviewOutcome)
+				if outcome.State == "error" {
+					// Publish the worker error after recording the full workflow receipt.
+					outcome.Result.LogWorkerError(requestID, joinAllPRURLs(outcome.Result.RepoResults), daemonLogger)
+				}
 				issueResult = outcome.Result
 				finalState = outcome.State
-				switch outcome.State {
-				case "error":
-					if errors.Is(outcome.Result.Err, agentruntime.ErrClaudeAuthRequired) {
-						if gate, ok := authGate.(interface{ RequireReauthentication() }); ok {
-							gate.RequireReauthentication()
-						}
-					}
-				case "no_changes":
-					if failureResult, failed := localNoChangesFailureResult(source, outcome.Result, runCfg); failed {
-						finalState = "error"
-						daemonLogger(
-							"task status=error request_id=%s exit_code=%d workspace=%s branch=%s pr_url=%s err=%q",
-							requestID,
-							failureResult.ExitCode,
-							failureResult.WorkspaceDir,
-							failureResult.Branch,
-							failureResult.PRURL,
-							failureResult.Err,
-						)
+				if outcome.State == "error" && errors.Is(outcome.Result.Err, agentruntime.ErrClaudeAuthRequired) {
+					if gate, ok := authGate.(interface{ RequireReauthentication() }); ok {
+						gate.RequireReauthentication()
 					}
 				}
 				if diskRequest.CleanupOnCompletion && reviewArchiveErr == nil {
@@ -1107,8 +1097,8 @@ func runServer(args []string) int {
 			return localTaskController.Stop(requestID)
 		}
 		uiServer.CancelMergedTask = localTaskController.CancelMergedTask
-		if err := restoreFailedInputDrafts(workflowEngine, monitorBroker); err != nil {
-			daemonLogger("workflow status=warn action=restore_input_drafts err=%q", err)
+		if err := restoreFailedInputTasks(workflowEngine, monitorBroker); err != nil {
+			daemonLogger("workflow status=warn action=restore_input_tasks err=%q", err)
 		}
 		go func() {
 			if err := uiServer.Run(ctx); err != nil {
@@ -1558,7 +1548,7 @@ func runLocalTask(
 	ctx context.Context,
 	runner execx.Runner,
 	logf func(string, ...any),
-	skill string,
+	source string,
 	requestID string,
 	runCfg config.Config,
 	finalReviewPasses int,
@@ -1571,9 +1561,8 @@ func runLocalTask(
 ) localTaskOutcome {
 	taskCtx := ctx
 	logf(
-		"task status=start request_id=%s skill=%s repo=%s repos=%s explicit_terminal=true",
+		"task status=start request_id=%s skill=local repo=%s repos=%s explicit_terminal=true",
 		requestID,
-		skill,
 		runCfg.RepoURL,
 		strings.Join(runCfg.RepoList(), ","),
 	)
@@ -1686,11 +1675,6 @@ func runLocalTask(
 		}
 	}
 	taskHandle.BeginFinalization()
-	if checkoutComplete && recordDiskUsage != nil && res.ExitCode == app.ExitSuccess && res.Err == nil && ctx.Err() == nil && !taskHandle.IsStopped() {
-		if _, unexpectedNoChanges := localNoChangesFailureResult(skill, res, runCfg); !unexpectedNoChanges {
-			recordDiskUsage(res.WorkspaceDir)
-		}
-	}
 	if res.Err != nil && context.Cause(ctx) != nil {
 		res.Err = errors.Join(res.Err, context.Cause(ctx))
 	}
@@ -1718,6 +1702,14 @@ func runLocalTask(
 	if issue && errors.As(context.Cause(ctx), &stepTimeout) && stepTimeout.Step == "checks" {
 		res.Err = errors.Join(app.ErrChecksUnavailable, res.Err)
 	}
+	if res.Err == nil {
+		if failureResult, failed := localNoChangesFailureResult(source, res, runCfg); failed {
+			res = failureResult
+		}
+	}
+	if checkoutComplete && recordDiskUsage != nil && res.Err == nil && res.ExitCode == app.ExitSuccess && ctx.Err() == nil && !taskHandle.IsStopped() {
+		recordDiskUsage(res.WorkspaceDir)
+	}
 	return classifyLocalTaskResult(taskCtx, issueWork, requestID, res, logf)
 }
 
@@ -1732,7 +1724,6 @@ func classifyLocalTaskResult(ctx context.Context, issueWork *issueExecution, req
 		}
 	}
 	if res.Err != nil {
-		res.LogWorkerError(requestID, joinAllPRURLs(res.RepoResults), logf)
 		return localTaskOutcome{State: "error", Result: res}
 	}
 	if res.NoChanges && !resultHasPR(res) {
