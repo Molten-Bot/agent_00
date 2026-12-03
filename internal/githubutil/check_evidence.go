@@ -407,8 +407,8 @@ func resolveCIWorkflows(ctx context.Context, gh ReviewCommand, repo string, pref
 	var result struct {
 		TotalCount *int `json:"total_count"`
 		Workflows  []struct {
-			ID          int64
-			Path, State string
+			ID                int64
+			Name, Path, State string
 		}
 	}
 	if json.Unmarshal([]byte(raw), &result) != nil || result.TotalCount == nil ||
@@ -418,8 +418,9 @@ func resolveCIWorkflows(ctx context.Context, gh ReviewCommand, repo string, pref
 	if len(result.Workflows) == 0 {
 		return nil, nil
 	}
-	// Keep the harness's CI convention when branch policy does not name the
-	// required checks. Otherwise any active workflow may supply PR linkage.
+	// Without required check sources, use the conventional CI file or a
+	// workflow explicitly named CI. Other workflows only supply PR linkage
+	// for checks already identified by branch policy.
 	var defaultID int64
 	var activeIDs []int64
 	for _, workflow := range result.Workflows {
@@ -432,12 +433,15 @@ func resolveCIWorkflows(ctx context.Context, gh ReviewCommand, repo string, pref
 			}
 			defaultID = workflow.ID
 		}
-		if workflow.State == "active" {
+		if workflow.State == "active" && (!preferDefault || strings.EqualFold(workflow.Name, "CI")) {
 			activeIDs = append(activeIDs, workflow.ID)
 		}
 	}
 	if defaultID > 0 {
 		return []int64{defaultID}, nil
+	}
+	if preferDefault && len(activeIDs) != 1 {
+		return nil, fmt.Errorf("cannot identify a unique active CI workflow")
 	}
 	if len(activeIDs) == 0 {
 		return nil, fmt.Errorf("cannot identify an active CI workflow")
@@ -486,17 +490,19 @@ func addLinkedWorkflowSuites(ctx context.Context, gh ReviewCommand, repo string,
 		return fmt.Errorf("incomplete CI workflow run inventory")
 	}
 	for _, run := range result.Runs {
+		// Push and dispatch runs can omit pull_requests. A same-repository PR
+		// can still be linked by its exact head branch and commit.
+		linked := checkRunLinkedTo(run.PullRequests, repo, pr) ||
+			(len(run.PullRequests) == 0 && (run.Event == "push" || run.Event == "workflow_dispatch") &&
+				pr.IsCrossRepository != nil && !*pr.IsCrossRepository && run.HeadBranch == pr.HeadRefName &&
+				strings.EqualFold(run.HeadRepository.FullName, repo))
+		if !linked {
+			continue
+		}
 		if run.HeadSHA != pr.HeadRefOID || run.CheckSuiteID <= 0 || run.Status != "completed" || run.Conclusion != "success" {
 			return fmt.Errorf("CI workflow run has not passed on the current pull request head")
 		}
-		// Push and dispatch runs can omit pull_requests. A same-repository PR
-		// can still be linked by its exact head branch and commit.
-		if checkRunLinkedTo(run.PullRequests, repo, pr) ||
-			(len(run.PullRequests) == 0 && (run.Event == "push" || run.Event == "workflow_dispatch") &&
-				pr.IsCrossRepository != nil && !*pr.IsCrossRepository && run.HeadBranch == pr.HeadRefName &&
-				strings.EqualFold(run.HeadRepository.FullName, repo)) {
-			suites[run.CheckSuiteID] = true
-		}
+		suites[run.CheckSuiteID] = true
 	}
 	return nil
 }

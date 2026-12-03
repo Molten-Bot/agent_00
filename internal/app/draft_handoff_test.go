@@ -1508,9 +1508,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "0"}, nil
 					case tc.lateCI && args == "api repos/acme/repo/actions/workflows?per_page=100":
-						return execx.Result{Stdout: `{"total_count":2,"workflows":[{"id":16,"path":".github/workflows/lint.yml","state":"active"},{"id":17,"path":".github/workflows/build.yml","state":"active"}]}`}, nil
+						return execx.Result{Stdout: `{"total_count":2,"workflows":[{"id":16,"name":"Lint","path":".github/workflows/lint.yml","state":"active"},{"id":17,"name":"CI","path":".github/workflows/build.yml","state":"active"}]}`}, nil
 					case tc.lateCI && args == "api repos/acme/repo/actions/workflows/16/runs?head_sha="+api.head+"&per_page=100":
-						return execx.Result{Stdout: `{"total_count":0,"workflow_runs":[]}`}, nil
+						return execx.Result{Stdout: fmt.Sprintf(`{"total_count":1,"workflow_runs":[{"head_sha":%q,"head_branch":%q,"head_repository":{"full_name":"acme/repo"},"event":"push","check_suite_id":41,"status":"completed","conclusion":"success","pull_requests":[]}]}`, api.head, branch)}, nil
 					case tc.lateCI && args == "api repos/acme/repo/actions/workflows/17/runs?head_sha="+api.head+"&per_page=100":
 						deliveryCIRunReads++
 						if !mergeChecksReady {

@@ -23,11 +23,14 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		rule          = `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI","integration_id":15368}]}}]`
 		required      = `[{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true,"checkSuite":{"app":{"databaseId":15368}}}]`
 		passingRuns   = `{"total_count":1,"check_runs":[` + green + `]}`
-		ciRuns        = `{"total_count":1,"workflow_runs":[{"head_sha":"current","check_suite_id":42,"status":"completed","conclusion":"success","pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`
+		linkedCIRun   = `{"head_sha":"current","check_suite_id":42,"status":"completed","conclusion":"success","pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}`
+		ciRuns        = `{"total_count":1,"workflow_runs":[` + linkedCIRun + `]}`
 		pushCIRuns    = `{"total_count":1,"workflow_runs":[{"head_sha":"current","head_branch":"task","head_repository":{"full_name":"acme/repo"},"event":"push","check_suite_id":42,"status":"completed","conclusion":"success","pull_requests":[]}]}`
+		cancelledPush = `{"head_sha":"current","head_branch":"other-branch","head_repository":{"full_name":"acme/repo"},"event":"push","check_suite_id":43,"status":"completed","conclusion":"cancelled","pull_requests":[]}`
+		mixedCIRuns   = `{"total_count":2,"workflow_runs":[` + cancelledPush + "," + linkedCIRun + `]}`
 		failedSibling = `{"total_count":2,"check_runs":[` + green + `,{"id":2,"name":"lint","head_sha":"current","status":"completed","conclusion":"failure","app":{"id":15368},"pull_requests":[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]}]}`
 	)
-	const customWorkflows = `{"total_count":2,"workflows":[{"id":16,"path":".github/workflows/lint.yml","state":"active"},{"id":17,"path":".github/workflows/build.yml","state":"active"}]}`
+	const customWorkflows = `{"total_count":2,"workflows":[{"id":16,"name":"Lint","path":".github/workflows/lint.yml","state":"active"},{"id":17,"name":"CI","path":".github/workflows/build.yml","state":"active"}]}`
 	withStatus := `[{"context":"lint","state":"SUCCESS"},` + required[1:]
 	lintRun := strings.NewReplacer(`"CI"`, `"lint"`, `"id":1,`, `"id":2,`, "CR_green", "CR_lint").Replace(green)
 	pushCheckRuns := strings.Replace(passingRuns, `[{"number":42,"url":"https://api.github.com/repos/acme/repo/pulls/42","head":{"sha":"current"}}]`, "[]", 1)
@@ -35,7 +38,7 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 		name, runs, rules, flat, paginated, finalHead string
 		protection404, fullProtection, contexts       string
 		mergeState, commitStatus, configuredWorkflows string
-		workflowRuns, workflows                       string
+		workflowRuns, lintRuns, workflows             string
 		want, lowQuota, fork                          bool
 		exactReads                                    int
 	}{
@@ -53,8 +56,14 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 			protection404: "false", rules: "[]", want: true, exactReads: 2},
 		{name: "custom CI among several workflows", runs: pushCheckRuns, workflowRuns: pushCIRuns,
 			workflows: customWorkflows, protection404: "false", rules: "[]", want: true, exactReads: 2},
-		{name: "custom workflows must have a matching suite", runs: passingRuns, workflows: customWorkflows,
+		{name: "successful lint does not identify custom CI", runs: passingRuns, lintRuns: ciRuns,
+			workflows: strings.Replace(customWorkflows, `"CI"`, `"Build"`, 1), protection404: "false", rules: "[]", exactReads: 2},
+		{name: "successful lint cannot substitute for named CI", runs: passingRuns, lintRuns: ciRuns, workflows: customWorkflows,
 			protection404: "false", rules: "[]", exactReads: 2},
+		{name: "cancelled run on another branch does not block linked CI", runs: passingRuns, workflowRuns: mixedCIRuns,
+			protection404: "false", rules: "[]", want: true, exactReads: 2},
+		{name: "cancelled run on the PR branch blocks CI alongside a success", runs: passingRuns,
+			workflowRuns: strings.Replace(mixedCIRuns, "other-branch", "task", 1), protection404: "false", rules: "[]", exactReads: 2},
 		{name: "same-repository push CI supplies missing PR linkage", runs: pushCheckRuns, workflowRuns: pushCIRuns,
 			protection404: "false", rules: "[]", want: true, exactReads: 2},
 		{name: "same-repository push CI supplies missing linkage for required checks", runs: pushCheckRuns, workflowRuns: pushCIRuns,
@@ -192,7 +201,7 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 						return reply(tc.workflows)
 					}
 					if tc.configuredWorkflows == "1" || tc.workflowRuns != "" {
-						return reply(`{"total_count":1,"workflows":[{"id":17,"path":".github/workflows/build.yml","state":"active"}]}`)
+						return reply(`{"total_count":1,"workflows":[{"id":17,"name":"CI","path":".github/workflows/build.yml","state":"active"}]}`)
 					}
 					return reply(`{"total_count":0,"workflows":[]}`)
 				case args == "api repos/acme/repo/actions/workflows/17/runs?head_sha=current&per_page=100":
@@ -200,7 +209,10 @@ func TestMergeReconcilesMissingPRChecks(t *testing.T) {
 						return reply(`{"total_count":0,"workflow_runs":[]}`)
 					}
 					return reply(tc.workflowRuns)
-				case tc.workflows == customWorkflows && args == "api repos/acme/repo/actions/workflows/16/runs?head_sha=current&per_page=100":
+				case args == "api repos/acme/repo/actions/workflows/16/runs?head_sha=current&per_page=100":
+					if tc.lintRuns != "" {
+						return reply(tc.lintRuns)
+					}
 					return reply(`{"total_count":0,"workflow_runs":[]}`)
 				case strings.Contains(args, "/rules/branches/main?"):
 					if tc.rules != "" {
