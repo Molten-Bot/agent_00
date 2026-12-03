@@ -19,6 +19,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/config"
@@ -198,6 +199,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyOverride = "For this fixture, report a finding on line 1 if it contains PENDING. The required repair is to replace PENDING with VERIFIED. Check the actual diff and verify the original thread on the repaired head."
 		scopedOverride = "Flag PENDING on line 1 of work.txt and require VERIFIED."
 	)
+	reviewSummaryPrefix := strings.Repeat("x", maxReviewDiffStatChars-len("é")-1) + "é"
 	for _, tc := range []struct {
 		name, answer           string
 		appRestart             string
@@ -240,6 +242,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		filesPartial           bool
 		filesTruncated         bool
 		largePatch             bool
+		multibyteReviewSummary bool
 		advanceBaseOnRetry     bool
 		staleConflict          string
 		conflictBaseCurrent    bool
@@ -400,7 +403,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
-		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true},
+		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, multibyteReviewSummary: true},
 		{name: "repair bare JSON literal with local byte evidence before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: "{}\n", exactPrompt: "Create work.txt containing exactly JSON and a newline. The final byte must be ASCII 10. Make no other changes.",
 			exactWorkflow: true, exactReviewerEcho: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -908,6 +911,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				switch cmd.Name {
 				case "git":
+					if tc.multibyteReviewSummary && strings.HasPrefix(args, "diff --stat --summary ") {
+						return execx.Result{Stdout: reviewSummaryPrefix + "🚀\n"}, nil
+					}
 					if tc.appRestart != "" && !appRestarted && (tc.appRestart == "before review" || repairs > 0) &&
 						commandsEqual(cmd, fetchPullRequestHeadCommand(cmd.Dir, 42)) {
 						return execx.Result{}, errors.New("fixture pull ref fetch outage")
@@ -1152,6 +1158,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						if tc.multibyteReviewSummary {
+							if !utf8.ValidString(cmd.Stdin) {
+								t.Error("reviewer stdin contains invalid UTF-8")
+							}
+							if !strings.Contains(cmd.Stdin, "Local git diff summary:\n```text\n"+reviewSummaryPrefix+"\n...(truncated)\n```") {
+								t.Error("review summary did not retain the complete prefix within the byte budget")
+							}
+						}
 						var promptEcho string
 						if tc.exactReviewerEcho {
 							// Codex can echo the prompt before printing its structured result.
