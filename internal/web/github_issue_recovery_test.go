@@ -1891,12 +1891,38 @@ func TestIssueRecoveryPreservesLegacyErrorAcrossOwnerFileFailure(t *testing.T) {
 			incident: localruntime.IssueIncidentHumanAction,
 			action:   "explicit retry required after the handoff",
 		},
+		{
+			name:     "external rollout",
+			report:   prefix + "Production rollout remains pending. Error details: Secrets Manager provisioning and production IAM approval are outstanding.",
+			incident: localruntime.IssueIncidentExternalRollout,
+			action:   "explicit retry required after provisioning",
+		},
+		{
+			name:     "external evidence",
+			report:   prefix + "Equipment audit remains blocked. Error details: This runtime had no approved inspection record or authorized access to matching equipment logs.",
+			incident: localruntime.IssueIncidentExternalEvidence,
+			action:   "explicit retry required after evidence and access are available",
+		},
+		{
+			name:     "truncated external rollout",
+			report:   prefix + "Production rollout remains pending. Error details: Scoped IAM approval is outstanding." + failurefollowup.TruncatedErrorDetails,
+			incident: localruntime.IssueIncidentExternalRollout,
+			action:   "explicit retry required after provisioning",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := recoveryServer(t)
 			reconcileOrAdmitTestIssue(t.Context(), s)
 			record := completeRecoveryRecord(t, s, "error", 1)
 			record.Error = tc.report
+			if failurefollowup.HasTruncatedErrorDetails(tc.report) {
+				s.IssueExternalPrerequisiteFromLogs = func(requestID, failure string) (string, bool) {
+					if requestID != record.RequestID || failure != tc.report {
+						t.Fatalf("log lookup used request %q and failure %q", requestID, failure)
+					}
+					return failurefollowup.ExternalRolloutPrerequisitesReason, true
+				}
+			}
 			if tc.incident == localruntime.IssueIncidentBranchRecovery {
 				f.prs = recoveryPR("open", "null", record.Run.GitHubIssue.Claim.Branch, "main")
 			}
@@ -4907,6 +4933,19 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 			if err := s.ReconcileIssueWork(t.Context()); err != nil {
 				t.Fatal(err)
 			}
+			if tc.state == "closed" {
+				now = now.Add(retainedIssuePRPollInterval)
+				path := filepath.Join(s.IssueClaims.Root, "instance")
+				if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), "load issue owner: ") {
+					t.Fatalf("reconcile owner file error = %v", err)
+				}
+				if err := os.WriteFile(path, fmt.Appendf(nil, "%q", record.InstanceID), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			claim := latestRecoveryRecord(t, s)
 			delta := len(f.submissions) - before
 			if tc.blocker == "" {
@@ -4916,6 +4955,9 @@ func TestIssueRecoveryResumesChecksOnlyAfterLinkedPRBlockerClears(t *testing.T) 
 				return
 			}
 			tasks := s.snapshot().Tasks
+			if !claim.NextAttemptAt.Equal(record.NextAttemptAt) || claim.Failures != record.Failures {
+				t.Fatalf("blocked PR scheduled a retry: retry at=%v failures=%d", claim.NextAttemptAt, claim.Failures)
+			}
 			if delta != 0 || !strings.Contains(claim.PRRecoveryBlocker, tc.blocker) || len(tasks) != 1 ||
 				tasks[0].IssueState != "blocked" || tasks[0].CanRerun || !strings.Contains(tasks[0].Error, tc.blocker) {
 				t.Fatalf("blocked PR resumed or rendered as active: blocker=%q, submissions=%d, tasks=%+v", claim.PRRecoveryBlocker, delta, tasks)

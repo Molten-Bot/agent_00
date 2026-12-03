@@ -658,7 +658,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			return err
 		}
 		if !ownershipChanged {
-			if record.State == "blocked" || requiresExplicitRecovery {
+			if record.State == "blocked" || record.PRRecoveryBlocker != "" || requiresExplicitRecovery {
 				if !cleanupPending {
 					return err
 				}
@@ -1746,10 +1746,11 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			// Preserve legacy terminal reports needed to classify explicit recovery holds.
 			if current.Outcome == "error" && current.RunError == "" {
 				switch failurefollowup.NonRemediableFailureReason(errors.New(current.Error)) {
-				case failurefollowup.OpenDependencyReason, failurefollowup.UnmergedDependencyReason, failurefollowup.HumanActionRequiredReason:
+				case failurefollowup.OpenDependencyReason, failurefollowup.UnmergedDependencyReason, failurefollowup.HumanActionRequiredReason,
+					failurefollowup.ExternalEvidencePrerequisitesReason, failurefollowup.ExternalRolloutPrerequisitesReason:
 					current.RunError = current.Error
 				default:
-					if strings.HasSuffix(current.Error, legacyIssueBranchRenameFailure) {
+					if strings.HasSuffix(current.Error, legacyIssueBranchRenameFailure) || failurefollowup.HasTruncatedErrorDetails(current.Error) {
 						current.RunError = current.Error
 					}
 				}
