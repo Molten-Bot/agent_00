@@ -361,9 +361,9 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 			task.CanRerun = false
 			task.DeleteScope = nil
 		}
-		// Pending workers and workers stopped before execution can have
-		// an enqueue timestamp in the broker.
-		if !latest.StartedAt.IsZero() || isPendingTaskStatus(task.Status) || task.Status == "stopped" {
+		// The broker can report an enqueue timestamp for workers that are
+		// still pending or that stopped or failed before execution.
+		if !latest.StartedAt.IsZero() || isPendingTaskStatus(task.Status) || task.Status == "stopped" || task.Status == "error" {
 			task.StartedAt = formatTimeOrEmpty(latest.StartedAt)
 		}
 		// Check the projected lifecycle, including a workflow merge receipt,

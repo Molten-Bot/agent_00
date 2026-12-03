@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -173,6 +174,27 @@ func TestWorkflowTerminalTransitionDuration(t *testing.T) {
 				t.Fatalf("terminal logs = %v, want one transition ending in %q", logs, test.want)
 			}
 			if run.Item.Kind == "issue" {
+				// Match the previous release's strict journal schema.
+				var previous struct {
+					RetryParents map[string]string          `json:"retryParents,omitempty"`
+					Schedules    map[string]ScheduleCursor  `json:"schedules,omitempty"`
+					RetryStarts  map[string]time.Time       `json:"retryStarts,omitempty"`
+					Version      int                        `json:"version"`
+					Observations map[string]observation     `json:"observations"`
+					Baselines    map[string]bool            `json:"baselines"`
+					Runs         []Run                      `json:"runs"`
+					AppMerges    map[string]AppMergeReceipt `json:"appMerges,omitempty"`
+				}
+				body, err := os.ReadFile(e.StatePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := decodeStrict(body, &previous); err != nil {
+					t.Fatalf("previous release cannot read journal: %v", err)
+				}
+				if err := writeAtomic(e.StatePath, previous); err != nil {
+					t.Fatal(err)
+				}
 				restarted := &Engine{StatePath: e.StatePath}
 				runs, starts, successes, err := restarted.RunsAndActivationTimes()
 				if err != nil || len(runs) != 0 || !starts[run.ID].Equal(start) || !successes[run.ID].Equal(start.Add(3*time.Second)) {
