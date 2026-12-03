@@ -646,8 +646,21 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 
 	staleOwner := isStaleIssueClaim(record)
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
-		if !errors.Is(err, localruntime.ErrIssueOwnershipChanged) {
+		ownershipChanged := errors.Is(err, localruntime.ErrIssueOwnershipChanged)
+		if record.Control == "stopped" || record.Outcome == "stopped" {
+			if ownershipChanged {
+				return nil
+			}
 			return err
+		}
+		if !ownershipChanged {
+			// Replace stale quota evidence as soon as this blocker appears.
+			// Repeated scans must leave the scheduled retry deadline intact.
+			if failure := record.LastRecoveryFailure; failure != nil && failure.Error == err.Error() &&
+				time.Now().Before(record.NextAttemptAt) {
+				return nil
+			}
+			return s.deferIssueRecord(record, err)
 		}
 		if staleOwner && record.NextAttemptAt.IsZero() {
 			return nil

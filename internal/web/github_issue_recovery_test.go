@@ -1555,12 +1555,11 @@ func TestIssueCheckRecoveryFailureSurvivesOperatorStop(t *testing.T) {
 	if err := s.persistRetainedIssueStop(waiting); err != nil {
 		t.Fatal(err)
 	}
-	// A later ownership read can fail while reconciling the stopped claim.
-	// That failure cannot replace the stopped state or its retry history.
-	stopped := latestRecoveryRecord(t, s)
-	ownershipErr := errors.New("could not read issue claim references")
-	if err := s.deferIssueRecord(stopped, ownershipErr); !errors.Is(err, ownershipErr) {
-		t.Fatalf("stopped claim recovery error = %v", err)
+	if err := os.WriteFile(filepath.Join(s.IssueClaims.Root, "instance"), []byte(`"`+strings.Repeat("f", 32)+`"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileIssueWork(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	response := httptest.NewRecorder()
 	s.handleIssueAutomationStatus(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
@@ -1575,7 +1574,8 @@ func TestIssueCheckRecoveryFailureSurvivesOperatorStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	if response.Code != http.StatusOK || len(body.Claims) != 1 || body.Claims[0].Error != "task was stopped by operator" ||
-		!body.Claims[0].NextAttemptAt.IsZero() || !reflect.DeepEqual(body.Claims[0].LastRecoveryFailure, failure) {
+		!body.Claims[0].NextAttemptAt.IsZero() || !reflect.DeepEqual(body.Claims[0].LastRecoveryFailure, failure) ||
+		len(f.submissions) != 1 || f.deletes != 0 {
 		t.Fatalf("stop changed recovery evidence: %s", response.Body.String())
 	}
 }
@@ -1713,6 +1713,69 @@ func TestWatchedIssueRecoveryRecordsLocalOwnershipBlockAfterQuotaWait(t *testing
 		failure == nil || failure.Error != localruntime.ErrIssueOwnershipChanged.Error() ||
 		failure.Disposition != "blocked" || !failure.RetryAt.IsZero() || failure.At.Before(before) || failure.At.After(time.Now()) {
 		t.Fatalf("automation status lost the ownership block: %s", response.Body.String())
+	}
+}
+
+func TestWatchedIssueRecoveryRecordsOwnerFileFailureAfterQuotaWait(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		detail string
+	}{
+		{"decode", "invalid persistent instance identity"},
+		{"read", "read "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			record := savedWatchedIssue(t, s, f)
+			quota := &githubutil.RateLimitError{RetryAt: record.NextAttemptAt}
+			record.RecordRecoveryFailure(quota, quota.RetryAt.Add(-time.Minute), quota.RetryAt)
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.IssueClaims.Root, "instance")
+			if tc.name == "read" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			before := time.Now()
+			if err := s.ReconcileIssueWork(t.Context()); err == nil || !strings.Contains(err.Error(), tc.detail) {
+				t.Fatalf("reconcile owner file error = %v", err)
+			}
+			if err := s.ReconcileIssueWork(t.Context()); err != nil {
+				t.Fatalf("reconcile during owner file backoff = %v", err)
+			}
+			response := httptest.NewRecorder()
+			s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+			var body struct {
+				Claims []struct {
+					Phase               string
+					NextAttemptAt       time.Time
+					LastRecoveryFailure *localruntime.IssueRecoveryFailure
+				}
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusOK || len(body.Claims) != 1 {
+				t.Fatalf("automation response = %d %s (%v)", response.Code, response.Body.String(), err)
+			}
+			claim := body.Claims[0]
+			failure := claim.LastRecoveryFailure
+			got := latestRecoveryRecord(t, s)
+			if claim.Phase != localruntime.IssueChecksPending || failure == nil ||
+				!strings.HasPrefix(failure.Error, "load issue owner: ") || !strings.Contains(failure.Error, tc.detail) ||
+				failure.Disposition != "retry_scheduled" || failure.At.Before(before) || failure.At.After(time.Now()) ||
+				!failure.RetryAt.Equal(claim.NextAttemptAt) || !failure.RetryAt.After(failure.At) ||
+				got.Failures != record.Failures+1 || got.AgentAttempts != record.AgentAttempts ||
+				got.RequestID != record.RequestID || len(f.submissions) != 1 || f.deletes != 0 {
+				t.Fatalf("automation status lost the owner file failure: %s", response.Body.String())
+			}
+		})
 	}
 }
 
