@@ -191,9 +191,9 @@ func TestIssueRecoveryPreservesRetryBudgetDuringPacing(t *testing.T) {
 				})
 				err = s.ReconcileIssueWork(t.Context())
 				if lowQuota {
-					var rate *githubutil.RateLimitError
+					var pacing *githubutil.ReadPacingError
 					got := latestRecoveryRecord(t, s)
-					if !errors.As(err, &rate) || !rate.Rejected || !got.NextAttemptAt.Equal(reset) || got.Failures != 0 {
+					if !errors.As(err, &pacing) || !got.NextAttemptAt.Equal(reset) || got.Failures != 0 {
 						t.Fatalf("local pacing should defer without a failure: retry=%v, failures=%d, err=%v", got.NextAttemptAt, got.Failures, err)
 					}
 					time.Sleep(time.Until(reset))
@@ -206,6 +206,63 @@ func TestIssueRecoveryPreservesRetryBudgetDuringPacing(t *testing.T) {
 				}
 				if elapsed := writes[4].Sub(writes[0]); elapsed < 32*time.Second {
 					t.Fatalf("five writes completed after %s, want at least 32s", elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestIssueRecoveryBacksOffUnconfirmedMutationWhenReadIsPaced(t *testing.T) {
+	for _, mutation := range []string{"--method POST repos/acme/repo/git/refs", "createLinkedBranch"} {
+		t.Run(mutation, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, f := recoveryServer(t)
+				s.GitHubCooldown = &githubutil.Cooldown{Logf: t.Logf}
+				run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, f.issue, config.GitHubIssueLinkReference)
+				claim := &config.GitHubIssueClaim{
+					ID: newIssueClaimID(), Branch: "agent00-issue-17", BaseBranch: "main",
+					ExclusionLabel: localruntime.DefaultGitHubIssueExclusionLabel, Attempt: 1,
+				}
+				run.GitHubIssue.Claim = claim
+				record := localruntime.IssueClaimRecord{
+					Version: 2, ID: claim.ID, InstanceID: s.instanceID(), Phase: "reserving", State: "reserving",
+					Run: run, IssueNodeID: "I_17", ReservationSHA: "base",
+				}
+				if err := s.IssueClaims.Save(record); err != nil {
+					t.Fatal(err)
+				}
+				release := make(chan struct{})
+				defer close(release)
+				writes := 0
+				s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					if !strings.Contains(strings.Join(cmd.Args, " "), mutation) {
+						return f.Run(ctx, cmd)
+					}
+					writes++
+					go func() {
+						holder := githubIssueRunnerFunc(func(context.Context, execx.Command) (execx.Result, error) {
+							<-release
+							return execx.Result{}, nil
+						})
+						read := execx.Command{Name: "gh", Args: []string{"api", "repos/acme/other"}}
+						_, _ = s.GitHubCooldown.Run(t.Context(), holder, read, false)
+					}()
+					// Queue the competing request while the mutation holds the permit.
+					synctest.Wait()
+					<-ctx.Done()
+					return execx.Result{}, ctx.Err()
+				})
+
+				ctx := githubutil.WithCaller(t.Context(), "issue_recovery")
+				_, err := s.resumeIssueAdmission(ctx, record, s.SubmitLocalPrompt)
+				got := latestRecoveryRecord(t, s)
+				wantRetry := got.LastRecoveryAt.Add(s.IssueRecovery.Defaults().RetryDelay(record.ID, 1))
+				if !errors.Is(err, context.DeadlineExceeded) || writes != 1 || len(f.submissions) != 0 ||
+					got.ID != record.ID || got.Failures != 1 || !got.NextAttemptAt.Equal(wantRetry) ||
+					got.LastRecoveryFailure == nil || got.LastRecoveryFailure.Disposition != "retry_scheduled" ||
+					!strings.Contains(got.Error, "Local GitHub read pacing: context deadline exceeded before command start") {
+					t.Fatalf("unconfirmed mutation: writes=%d, failures=%d, retry=%v (want %v), recovery=%+v, err=%v",
+						writes, got.Failures, got.NextAttemptAt, wantRetry, got.LastRecoveryFailure, err)
 				}
 			})
 		})
