@@ -917,6 +917,20 @@ func (s Server) handleIssueAutomationRetry(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, 409, fmt.Errorf("claim changed; refresh before retrying"))
 		return
 	}
+	if s.IssueRecovery != nil && s.IssueClaims != nil && remote.Claim.ID != "" {
+		record, err := s.IssueClaims.Load(remote.Claim.ID)
+		if err == nil && record.Version == 2 && record.PRMerged() && record.InstanceID == remote.InstanceID &&
+			record.Run.GitHubIssue.Number == request.Number && strings.EqualFold(record.Run.GitHubIssue.Repository, repository) &&
+			len(record.ProcessGroups) != 0 && record.ProcessPIDNamespace == "" &&
+			(record.LabelAdded || record.UnlockPending || record.ExecutionAgentAttempts != nil) {
+			if status, err := s.confirmMergedIssueWorkerStopped(r.Context(), record); err != nil {
+				writeJSONError(w, githubErrorStatus(w, status, err), err)
+			} else {
+				writeJSON(w, status, map[string]any{"ok": true, "request_id": record.RequestID, "prUrl": record.PRURL})
+			}
+			return
+		}
+	}
 	submit := s.issueRetrySubmitter()
 	result, status, err := s.recoverIssueClaimWithRun(r.Context(), repository, request.Number, remote, submit, false, nil)
 	if err != nil {
@@ -1113,7 +1127,11 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		}
 		if pr.Merged {
 			if previous.Version == 2 && previous.InstanceID == remote.InstanceID && previous.InstanceID == s.instanceID() {
-				if err := s.recordMergedIssuePR(ctx, previous, pr); err != nil {
+				if err := s.saveObservedIssueMerge(previous, pr); err != nil {
+					return issueRetryResult{}, http.StatusServiceUnavailable, err
+				}
+				// Reacquire the worker lock before cleaning up reservations.
+				if err := s.reconcileIssueRecord(ctx, previous); err != nil {
 					return issueRetryResult{}, http.StatusServiceUnavailable, err
 				}
 			}
@@ -1121,12 +1139,6 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		}
 		if err := pr.recoveryBlocker(claimedIssue); err != nil {
 			return issueRetryResult{}, http.StatusConflict, err
-		}
-		if pr.Merged && previous.Version == 2 && previous.InstanceID == remote.InstanceID && previous.InstanceID == s.instanceID() {
-			if err := s.recordMergedIssuePR(ctx, previous, pr); err != nil {
-				return issueRetryResult{}, http.StatusServiceUnavailable, err
-			}
-			return issueRetryResult{}, http.StatusConflict, errors.New(issueAlreadyMergedError)
 		}
 		if !automatic && previous.PRRecoveryBlocker != "" && knownPR != "" && strings.EqualFold(pr.URL, knownPR) {
 			if err := s.recordIssuePRBlocker(&previous, pr, nil); err != nil {

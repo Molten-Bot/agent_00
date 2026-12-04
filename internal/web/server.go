@@ -125,6 +125,7 @@ type Server struct {
 	assetTransport          http.RoundTripper
 	assetPlaybackKey        []byte
 	IssueClaims             *localruntime.IssueClaimStore
+	issueProcessProbe       localruntime.IssueProcessProbe
 	// IssueRecovery is enabled only when the submitter implements durable
 	// receipts and inherited worker locks. Legacy embedders remain manual-only.
 	IssueRecovery *localruntime.IssueRecoveryConfig

@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -177,9 +179,20 @@ func (r IssueRunner) track(cmd execx.Command) (execx.Command, error) {
 		return cmd, nil
 	}
 	boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	bootID := strings.TrimSpace(string(boot))
+	namespace := issueProcessNamespace(os.DirFS("/proc"))
 	if err := r.Store.Update(r.RecordID, func(record *IssueClaimRecord) error {
+		if bootID != "" && record.ProcessBootID != "" && bootID != record.ProcessBootID {
+			record.ProcessGroups = nil
+		}
+		if len(record.ProcessGroups) == 0 {
+			record.ProcessBootID = bootID
+			record.ProcessPIDNamespace = namespace
+			record.ProcessSandboxes = nil
+		} else if record.requiresProcessPIDNamespace() && (namespace == "" || namespace != record.ProcessPIDNamespace) {
+			return errors.New("tracked subprocesses are in an unverified PID namespace")
+		}
 		record.ProcessUncertain = true
-		record.ProcessBootID = strings.TrimSpace(string(boot))
 		return nil
 	}); err != nil {
 		return cmd, err
@@ -187,6 +200,7 @@ func (r IssueRunner) track(cmd execx.Command) (execx.Command, error) {
 	cmd.Started = func(pid int) error {
 		return r.Store.Update(r.RecordID, func(record *IssueClaimRecord) error {
 			record.ProcessGroups = append(record.ProcessGroups, pid)
+			delete(record.ProcessSandboxes, pid)
 			record.ProcessUncertain = false
 			return nil
 		})
@@ -194,15 +208,28 @@ func (r IssueRunner) track(cmd execx.Command) (execx.Command, error) {
 	cmd.StartFailed = func() {
 		_ = r.Store.Update(r.RecordID, func(record *IssueClaimRecord) error { record.ProcessUncertain = false; return nil })
 	}
+	var sandbox IssueSandboxProcess
+	cmd.BeforeReap = func(pid int) {
+		sandbox = issueGroupSandbox(pid)
+	}
 	cmd.Exited = func(pid int) {
 		alive, err := processGroupAlive(pid)
-		if err != nil || alive {
+		stopped := err == nil && !alive
+		if !stopped && (sandbox.PID == "" || bootID == "") {
 			return
 		}
 		// A failed update leaves conservative evidence of a possibly live group.
 		_ = r.Store.Update(r.RecordID, func(record *IssueClaimRecord) error {
-			record.ProcessGroups = slices.DeleteFunc(record.ProcessGroups, func(group int) bool { return group == pid })
-			record.ProcessUncertain = false
+			if stopped {
+				record.ProcessGroups = slices.DeleteFunc(record.ProcessGroups, func(group int) bool { return group == pid })
+				delete(record.ProcessSandboxes, pid)
+				record.ProcessUncertain = false
+			} else if record.ProcessBootID == bootID {
+				if record.ProcessSandboxes == nil {
+					record.ProcessSandboxes = make(map[int]IssueSandboxProcess)
+				}
+				record.ProcessSandboxes[pid] = sandbox
+			}
 			return nil
 		})
 	}
@@ -212,18 +239,45 @@ func (r IssueRunner) track(cmd execx.Command) (execx.Command, error) {
 // IssueProcessesStopped distinguishes proven termination from an orphaned
 // process group or a crash between dispatch intent and process registration.
 func IssueProcessesStopped(record IssueClaimRecord) (bool, error) {
+	return (IssueProcessProbe{}).withDefaults().stopped(record)
+}
+
+// IssueProcessProbe reads process evidence. The zero value uses the host.
+type IssueProcessProbe struct {
+	Proc       fs.FS
+	GroupAlive func(int) (bool, error)
+}
+
+// IssueSandboxProcess identifies a sandbox observed before its group leader was reaped.
+type IssueSandboxProcess struct {
+	PID          string `json:"pid"`
+	StartTicks   int64  `json:"startTicks"`
+	PIDNamespace string `json:"pidNamespace"`
+}
+
+func (p IssueProcessProbe) stopped(record IssueClaimRecord) (bool, error) {
 	if !record.ProcessUncertain && len(record.ProcessGroups) == 0 {
 		return true, nil
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err == nil && record.ProcessBootID != "" && strings.TrimSpace(string(boot)) != record.ProcessBootID {
+	boot, err := fs.ReadFile(p.Proc, "sys/kernel/random/boot_id")
+	if currentBoot := strings.TrimSpace(string(boot)); err == nil && currentBoot != "" &&
+		record.ProcessBootID != "" && currentBoot != record.ProcessBootID {
 		return true, nil
 	}
 	if record.ProcessUncertain {
 		return false, fmt.Errorf("subprocess start was interrupted; termination requires explicit confirmation")
 	}
+	// ESRCH only proves absence in the caller's PID namespace.
+	if record.requiresProcessPIDNamespace() {
+		namespace := issueProcessNamespace(p.Proc)
+		for _, group := range record.ProcessGroups {
+			if namespace == "" || record.groupPIDNamespace(group) != namespace {
+				return false, nil
+			}
+		}
+	}
 	for _, pid := range record.ProcessGroups {
-		alive, err := processGroupAlive(pid)
+		alive, err := p.GroupAlive(pid)
 		if err != nil {
 			return false, err
 		}
@@ -232,6 +286,44 @@ func IssueProcessesStopped(record IssueClaimRecord) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+func (record IssueClaimRecord) requiresProcessPIDNamespace() bool {
+	return runtime.GOOS == "linux" || record.ProcessPIDNamespace != "" || len(record.ProcessSandboxes) != 0
+}
+
+func (record IssueClaimRecord) groupPIDNamespace(group int) string {
+	if record.ProcessPIDNamespace != "" {
+		return record.ProcessPIDNamespace
+	}
+	return record.ProcessSandboxes[group].PIDNamespace
+}
+
+// IssueMergeProcessesQuiesced checks the host for quiescence after a confirmed merge.
+// The caller must hold the issue control lock.
+func IssueMergeProcessesQuiesced(record IssueClaimRecord) (bool, error) {
+	return (IssueProcessProbe{}).MergeProcessesQuiesced(record)
+}
+
+// MergeProcessesQuiesced allows reservation cleanup if the worker finished and
+// only orphaned sandbox monitors remain. The caller must hold the issue control lock.
+func (p IssueProcessProbe) MergeProcessesQuiesced(record IssueClaimRecord) (bool, error) {
+	p = p.withDefaults()
+	stopped, err := p.stopped(record)
+	if stopped || err != nil || !record.PRMerged() || record.StoppedAt.IsZero() {
+		return stopped, err
+	}
+	return p.orphanedSandboxGroups(record)
+}
+
+func (p IssueProcessProbe) withDefaults() IssueProcessProbe {
+	if p.Proc == nil {
+		p.Proc = os.DirFS("/proc")
+	}
+	if p.GroupAlive == nil {
+		p.GroupAlive = processGroupAlive
+	}
+	return p
 }
 
 func (r IssueRunner) check(ctx context.Context, cmd execx.Command) error {

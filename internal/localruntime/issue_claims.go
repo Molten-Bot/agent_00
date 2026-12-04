@@ -75,6 +75,12 @@ type IssueClaimRecord struct {
 	NoChangeEvidence bool          `json:"noChangeEvidence,omitempty"`
 	Control          string        `json:"control,omitempty"`
 
+	ProcessSandboxes map[int]IssueSandboxProcess `json:"processSandboxes,omitempty"`
+	// ProcessPIDNamespace applies to every group registered by the worker.
+	ProcessPIDNamespace string `json:"processPidNamespace,omitempty"`
+	// Set by explicit operator confirmation during merged-claim cleanup.
+	LegacyProcessStopConfirmed bool `json:"legacyProcessStopConfirmed,omitempty"`
+
 	MergeCompletedAt  time.Time `json:"prMergeCompletedAt,omitzero"`
 	WorkflowStartedAt time.Time `json:"workflowStartedAt,omitzero"`
 
