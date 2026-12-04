@@ -38,19 +38,28 @@ func TestWorkflowSettingsDefaultAndPersistence(t *testing.T) {
 
 func TestWorkflowSettingsPreserveLegacyPause(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"log_level":"info"}`), 0o600); err != nil {
-		t.Fatal(err)
+	for name, contents := range map[string]string{"missing config": "", "legacy config": `{"log_level":"info"}`} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if contents != "" {
+				if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(WorkflowStorePath(path), []byte(`{"version":1,"workflows":[]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			assertPaused := func() {
+				t.Helper()
+				if settings, err := LoadRuntimeConfigUISettings(path); err != nil || settings.WorkflowEnabled {
+					t.Fatalf("Workflow = %v, load error = %v, want paused", settings.WorkflowEnabled, err)
+				}
+			}
+			assertPaused()
+			if err := SaveRuntimeConfigReviewDefaultLibraryAndGitHubIssuesSettings(path, InitConfig{}, ReviewWatchConfig{}, nil, nil, nil, nil, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			assertPaused()
+		})
 	}
-	assertPaused := func() {
-		t.Helper()
-		if settings, err := LoadRuntimeConfigUISettings(path); err != nil || settings.WorkflowEnabled {
-			t.Fatalf("Workflow = %v, load error = %v, want paused", settings.WorkflowEnabled, err)
-		}
-	}
-	assertPaused()
-	if err := SaveRuntimeConfigReviewDefaultLibraryAndGitHubIssuesSettings(path, InitConfig{}, ReviewWatchConfig{}, nil, nil, nil, nil, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	assertPaused()
 }

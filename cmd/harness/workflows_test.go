@@ -284,6 +284,27 @@ func TestWorkflowLibraryPromptResolvesPerOccurrenceAndSurvivesSubmission(t *test
 	}
 }
 
+func TestConfigureWorkflowsPersistsDefaultBeforeCreatingStore(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"log_level":"info"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := loadServerBootRuntimeConfigOrDefault(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := web.NewServer("", web.NewBroker())
+	for range 2 {
+		if err := configureWorkflows(t.Context(), cfg, nil, &server, server.Broker, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !server.Workflows.Enabled() {
+			t.Fatal("Workflow must default to on with a preferences-only config and stay on across restarts")
+		}
+	}
+}
+
 func TestConfigureWorkflowsNeverImportsLegacyConfiguration(t *testing.T) {
 	t.Parallel()
 	for _, existing := range []bool{false, true} {
