@@ -76,7 +76,7 @@ type Cooldown struct {
 	requestNext      time.Time
 	coreNext         time.Time
 	writeNext        time.Time
-	writeQueue       []writeReservation
+	writeQueue       []*writeReservation
 	writeChanged     chan struct{}
 	slowUntil        time.Time
 
@@ -244,8 +244,8 @@ type cliTraceKey struct{}
 type writeReservationKey struct{}
 
 type writeReservation struct {
-	id      string
-	readyAt time.Time
+	id      string    // Empty for a live waiter, which removes itself on exit.
+	readyAt time.Time // Earliest admission time under the request budgets.
 }
 
 // WithWriteReservation lets a deferred write claim its place on a later retry.
@@ -256,17 +256,25 @@ func WithWriteReservation(ctx context.Context, id string) context.Context {
 
 // CancelWriteReservation releases priority when the retry is no longer eligible.
 func (c *Cooldown) CancelWriteReservation(id string) {
-	if c == nil {
+	if c == nil || id == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if index := slices.IndexFunc(c.writeQueue, func(r writeReservation) bool { return r.id == id }); index >= 0 {
+	c.removeWriteReservationLocked(slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }))
+}
+
+func (c *Cooldown) removeWriteReservationLocked(index int) {
+	if index >= 0 {
 		c.writeQueue = slices.Delete(c.writeQueue, index, index+1)
-		if c.writeChanged != nil {
-			close(c.writeChanged)
-			c.writeChanged = nil
-		}
+		c.notifyWriteWaitersLocked()
+	}
+}
+
+func (c *Cooldown) notifyWriteWaitersLocked() {
+	if c.writeChanged != nil {
+		close(c.writeChanged)
+		c.writeChanged = nil
 	}
 }
 
@@ -314,6 +322,14 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 	}
 	c.mu.Unlock()
 	release := func() { <-c.serial }
+	var waiter *writeReservation
+	defer func() {
+		if waiter != nil {
+			c.mu.Lock()
+			c.removeWriteReservationLocked(slices.Index(c.writeQueue, waiter))
+			c.mu.Unlock()
+		}
+	}()
 	for {
 		select {
 		case c.serial <- struct{}{}:
@@ -347,37 +363,61 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 		now := c.clock()
 		var changed <-chan struct{}
 		var deferWrite bool
+		var waitForTurn bool
 		if write {
 			id, fromReconciler := ctx.Value(writeReservationKey{}).(string)
-			c.writeQueue = slices.DeleteFunc(c.writeQueue, func(r writeReservation) bool { return !now.Before(r.readyAt.Add(writeInterval)) })
-			// A distant deadline can reflect resource-specific pacing. Keep
-			// other writes moving while they have room before the reserved slot.
-			blocked := len(c.writeQueue) > 0 && c.writeQueue[0].id != id &&
-				!now.Add(writeInterval).Before(c.writeQueue[0].readyAt)
 			writePaced := now.Before(c.writeNext)
 			next = latestTime(next, c.writeNext)
+			if waiter != nil && !waiter.readyAt.Equal(next) {
+				waiter.readyAt = next
+				c.notifyWriteWaitersLocked()
+			}
+			c.writeQueue = slices.DeleteFunc(c.writeQueue, func(r *writeReservation) bool {
+				return r.id != "" && !now.Before(r.readyAt.Add(writeInterval))
+			})
+			// A distant deadline can reflect resource-specific pacing. Keep
+			// other writes moving while they have room before the reserved slot.
+			var blocker *writeReservation
+			for _, reservation := range c.writeQueue {
+				if now.Add(writeInterval).Before(reservation.readyAt) {
+					continue
+				}
+				if reservation != waiter && (id == "" || reservation.id != id) {
+					blocker = reservation
+				}
+				break
+			}
+			blocked := blocker != nil
 			deferWrite = deferPacedWrite && writePaced || blocked && (deferPacedWrite || fromReconciler)
 			if blocked && deferWrite {
-				next = latestTime(next, latestTime(c.writeQueue[0].readyAt, now.Add(requestInterval)))
+				next = latestTime(next, latestTime(blocker.readyAt, now.Add(requestInterval)))
 			}
 			if deferWrite && id != "" {
-				if index := slices.IndexFunc(c.writeQueue, func(r writeReservation) bool { return r.id == id }); index >= 0 {
+				if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 {
 					c.writeQueue[index].readyAt = next
 				} else {
-					c.writeQueue = append(c.writeQueue, writeReservation{id, next})
+					c.writeQueue = append(c.writeQueue, &writeReservation{id, next})
 				}
+			}
+			if waiter == nil && id == "" && !fromReconciler && !deferPacedWrite && (blocked || now.Before(next)) {
+				waiter = &writeReservation{readyAt: next}
+				c.writeQueue = append(c.writeQueue, waiter)
 			}
 			if blocked && !deferWrite {
 				if c.writeChanged == nil {
 					c.writeChanged = make(chan struct{})
 				}
 				changed = c.writeChanged
-				// Leave room for preliminary reads, then expire abandoned reservations.
-				next = latestTime(next, c.writeQueue[0].readyAt.Add(writeInterval))
+				if blocker.id == "" {
+					waitForTurn = true
+				} else {
+					// Leave room for preliminary reads, then expire abandoned reservations.
+					next = latestTime(next, blocker.readyAt.Add(writeInterval))
+				}
 			}
 		}
 		c.mu.Unlock()
-		if !now.Before(next) {
+		if !waitForTurn && !now.Before(next) {
 			return release, nil
 		}
 		// Release the permit so a paced write or scan cannot hold up
@@ -395,15 +435,23 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 				return nil, &ReadPacingError{RetryAt: next}
 			}
 		}
-		timer := time.NewTimer(next.Sub(c.clock()))
+		var wakeAt <-chan time.Time
+		var timer *time.Timer
+		if !waitForTurn {
+			timer = time.NewTimer(next.Sub(c.clock()))
+			wakeAt = timer.C
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
+		case <-wakeAt:
 		case <-changed:
 		}
-		timer.Stop()
+		if timer != nil {
+			timer.Stop()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 }
 

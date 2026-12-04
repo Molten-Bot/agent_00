@@ -28,7 +28,23 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		retryAt := start.Add(8 * time.Second)
 		const inspectDuration = 250 * time.Millisecond
 		const verifyDuration = 500 * time.Millisecond
-		e.InspectPR = func(context.Context, string, string) (Item, error) {
+		inspectionStarted := make(chan time.Time, 1)
+		inspectionYielded := make(chan time.Time, 1)
+		slowInspection := true
+		e.InspectPR = func(ctx context.Context, _ string, url string) (Item, error) {
+			if url == "https://github.com/acme/repo/pull/5" {
+				if slowInspection {
+					slowInspection = false
+					inspectionStarted <- time.Now()
+					select {
+					case <-ctx.Done():
+						inspectionYielded <- time.Now()
+						return Item{}, ctx.Err()
+					case <-time.After(20 * time.Second):
+					}
+				}
+				return Item{Open: false}, nil
+			}
 			if !time.Now().Before(retryAt) {
 				// A competing write can reach admission before these reads finish.
 				time.Sleep(inspectDuration)
@@ -126,11 +142,28 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		}()
 		time.Sleep(4 * time.Second)
 		queue("later", 3)
+		queue("slow-inspection", 5)
 		e.RequestScan()
 		time.Sleep(4 * time.Second)
 		synctest.Wait()
 		if writes, _, _ := observed(); !slices.Equal(writes, []string{"seed"}) {
 			t.Fatalf("write ran before slot and verification: %v", writes)
+		}
+		select {
+		case at := <-inspectionStarted:
+			if !at.Equal(start.Add(4 * time.Second)) {
+				t.Fatalf("unrelated inspection started at %v", at)
+			}
+		default:
+			t.Fatal("unrelated inspection never started")
+		}
+		select {
+		case at := <-inspectionYielded:
+			if !at.Equal(retryAt) {
+				t.Fatalf("unrelated inspection yielded at %v, want %v", at, retryAt)
+			}
+		default:
+			t.Fatal("unrelated inspection did not yield at the retry deadline")
 		}
 		time.Sleep(33 * time.Second)
 		synctest.Wait()
@@ -138,11 +171,14 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 		order, times, counts := observed()
-		if !slices.Equal(order, []string{"seed", "first", "second", "later", "competing"}) {
+		if !slices.Equal(order, []string{"seed", "first", "second", "competing", "later"}) {
 			t.Fatalf("write order = %v", order)
 		}
 		for i, id := range []string{"first", "second", "later"} {
 			want := retryAt.Add(time.Duration(i)*8*time.Second + time.Duration(i+1)*(inspectDuration+verifyDuration))
+			if id == "later" {
+				want = want.Add(8 * time.Second)
+			}
 			if !times[id].Equal(want) || counts[id] != 1 {
 				t.Fatalf("%s merged at %v, want %v, receipts=%d", id, times[id], want, counts[id])
 			}
@@ -150,7 +186,7 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 				t.Fatalf("%s app merge receipt = %+v, %t, %v", id, receipt, ok, err)
 			}
 		}
-		if times["competing"].Sub(times["later"]) != 8*time.Second {
+		if times["competing"].Sub(times["second"]) != 8*time.Second {
 			t.Fatalf("competing write skipped the shared write interval: %v", times)
 		}
 

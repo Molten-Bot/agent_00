@@ -76,6 +76,43 @@ func TestCLIWriteCancellationBeforeAndAfterPermit(t *testing.T) {
 	})
 }
 
+func TestCanceledWriteWaiterReleasesQueueTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		c := &Cooldown{Logf: t.Logf, writeNext: start.Add(writeInterval)}
+		cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/git/refs"}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		canceled := make(chan error, 1)
+		go func() {
+			_, err := c.Run(ctx, cliRunner(func(context.Context, execx.Command) (execx.Result, error) {
+				t.Error("canceled write reached GitHub")
+				return execx.Result{}, nil
+			}), cmd, false)
+			canceled <- err
+		}()
+		synctest.Wait()
+		next := make(chan error, 1)
+		go func() {
+			_, err := c.Run(t.Context(), cliRunner(func(context.Context, execx.Command) (execx.Result, error) {
+				if at := time.Now(); !at.Equal(start.Add(writeInterval)) {
+					t.Errorf("next write started at %v, want %v", at, start.Add(writeInterval))
+				}
+				return execx.Result{}, nil
+			}), cmd, false)
+			next <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-canceled; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting writer returned %v", err)
+		}
+		if err := <-next; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestCLIThrottleSharesObservedQuotaAcrossCallers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reset := time.Now().Add(time.Minute)

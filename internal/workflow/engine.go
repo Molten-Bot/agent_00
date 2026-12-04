@@ -767,12 +767,31 @@ func (e *Engine) tick(ctx context.Context, retryOnly bool) error {
 	})
 	var errs []error
 	for _, r := range runs {
-		if e.MemoryPressure != nil && e.MemoryPressure() {
+		if ctx.Err() != nil || e.MemoryPressure != nil && e.MemoryPressure() {
 			return errors.Join(errs...)
 		}
+		// A run earlier in this tick may have just reserved a merge slot.
+		// Bound unrelated reconciliation before it starts another GitHub call.
+		runCtx := ctx
+		cancel := func() {}
+		if !r.mergeRetry() || e.now().Before(r.GitHubRetryAt) {
+			if at := e.nextMergeRetry(); !at.IsZero() {
+				delay := at.Sub(e.now())
+				if delay <= 0 {
+					return errors.Join(errs...)
+				}
+				runCtx, cancel = context.WithTimeout(ctx, delay)
+			}
+		}
 		w, exists := definitions[r.Workflow.ID]
-		if err := e.reconcileRun(ctx, r, w, exists, featureEnabled); err != nil {
+		err := e.reconcileRun(runCtx, ctx, r, w, exists, featureEnabled)
+		yieldErr := runCtx.Err()
+		cancel()
+		if err != nil && !errors.Is(err, yieldErr) {
 			errs = append(errs, err)
+		}
+		if yieldErr != nil {
+			return errors.Join(errs...)
 		}
 	}
 	if retryOnly {
@@ -1111,7 +1130,7 @@ func (e *Engine) finishSubmission(id, request string, submitErr error) error {
 
 func sameOutcome(a, b *Outcome) bool { return reflect.DeepEqual(a, b) }
 
-func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, exists, featureEnabled bool) error {
+func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w Definition, exists, featureEnabled bool) error {
 	r := original
 	if e.MergeCooldown != nil {
 		defer func() {
@@ -1440,7 +1459,9 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			return err
 		}
 		if reserved {
-			return e.submitReserved(ctx, r)
+			// Once dispatch is journaled, use the parent context so a merge
+			// retry deadline cannot turn a queued submission into a failure.
+			return e.submitReserved(submitCtx, r)
 		}
 		return nil
 	}
