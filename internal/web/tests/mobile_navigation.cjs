@@ -194,6 +194,27 @@ for (const [name, viewport, mobile] of [
   });
 }
 
+test('short phone viewport keeps warning dismissal reachable and details scrollable', async t => {
+  const generatedAt = new Date().toISOString();
+  const { page } = await openPage(t, 'studio-library', { width: 320, height: 120 }, true, () => ({
+    tasks: [], generated_at: generatedAt,
+    github_rate: { retryAt: new Date(Date.parse(generatedAt) + 60_000).toISOString() },
+  }));
+  const drawer = page.getByRole('complementary', { name: 'System notification' });
+  await expect(drawer).toBeVisible();
+  await expect(drawer.locator('.system-notification-drawer')).toHaveCSS('transform', 'none');
+  const dismiss = page.getByRole('button', { name: 'Dismiss system warning' });
+  await expect(dismiss).toBeInViewport({ ratio: 1 });
+
+  const details = page.locator('#system-notification-details > div');
+  await details.hover();
+  await page.mouse.wheel(0, 100);
+  await expect.poll(() => details.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+
+  await dismiss.click();
+  await expect(drawer).toBeHidden();
+});
+
 test('320px: legends fit inside both charts and leave room for the focused share', async t => {
   if (!hasD3(t)) return;
   const sourceMix = ['Chat', 'Prompt', 'Library', 'GitHub Issues', 'JSON']

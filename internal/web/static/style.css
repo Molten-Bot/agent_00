@@ -1477,9 +1477,11 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
 }
 
 .system-notification {
+  --system-notification-bottom: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height));
+  --system-notification-available-height: calc(100dvh - var(--system-notification-bottom) - env(safe-area-inset-top));
   position: fixed;
   inset-inline: max(12px, env(safe-area-inset-left), env(safe-area-inset-right));
-  bottom: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height));
+  bottom: var(--system-notification-bottom);
   z-index: 60;
   width: auto;
   max-width: 540px;
@@ -1490,6 +1492,9 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
 }
 
 .system-notification-drawer {
+  display: flex;
+  flex-direction: column;
+  max-height: max(26px, var(--system-notification-available-height));
   border: 1px solid color-mix(in srgb, var(--warn) 60%, var(--border));
   border-radius: inherit;
   color: var(--text);
@@ -1504,6 +1509,7 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
 
 .system-notification-header {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   padding-inline: 4px;
 }
@@ -1512,7 +1518,8 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 44px;
+  /* Keep room for the message when the viewport is barely taller than the dock. */
+  min-height: clamp(24px, calc(var(--system-notification-available-height) - 20px), 44px);
   padding-inline: 10px;
   border-radius: var(--radius-sm);
   cursor: pointer;
@@ -1556,6 +1563,7 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
 
 .system-notification-details {
   display: grid;
+  min-height: 0;
   grid-template-rows: 0fr;
   transition: grid-template-rows 200ms ease;
 }
@@ -1566,7 +1574,7 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
 
 .system-notification-details > div {
   min-height: 0;
-  overflow: hidden;
+  overflow: auto;
 }
 
 #system-notification-message {
