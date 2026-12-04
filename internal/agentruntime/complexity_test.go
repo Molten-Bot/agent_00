@@ -104,20 +104,28 @@ func TestCodexAPIKeyModelDiscovery(t *testing.T) {
 func TestComplexitySelectionReachesRuntimeCommand(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		harness, level, wantModel, wantEffort string
-		image                                 bool
+		harness, level, wantModel, wantEffort, opusOverride string
+		image                                               bool
 	}{
-		{"codex", "easy", "fast", "low", false},
-		{"codex", "standard", "text-only", "", false},
-		{"codex", "advanced", "deep", "ultra", true},
-		{"claude", "easy", "haiku", "", false},
-		{"claude", "standard", "sonnet", "", false},
-		{"claude", "advanced", "provider-model", "", false},
+		{harness: "codex", level: "easy", wantModel: "fast", wantEffort: "low"},
+		{harness: "codex", level: "standard", wantModel: "text-only"},
+		{harness: "codex", level: "advanced", wantModel: "deep", wantEffort: "ultra", image: true},
+		{harness: "claude", level: "easy", wantModel: "haiku"},
+		{harness: "claude", level: "standard", wantModel: "sonnet"},
+		{harness: "claude", level: "advanced", wantModel: "opus"},
+		{harness: "claude", level: "advanced", wantModel: "provider-model", opusOverride: "provider-model"},
 	} {
-		t.Run(tc.harness+"/"+tc.level, func(t *testing.T) {
+		name := tc.harness + "/" + tc.level
+		if tc.opusOverride != "" {
+			name += "/provider-override"
+		}
+		t.Run(name, func(t *testing.T) {
 			rt, _ := Resolve(tc.harness, "test-cli")
 			dir := t.TempDir()
-			opts := RunOptions{Env: []string{"CODEX_HOME=" + dir, "ANTHROPIC_DEFAULT_OPUS_MODEL=provider-model"}}
+			opts := RunOptions{Env: []string{"CODEX_HOME=" + dir}}
+			if tc.opusOverride != "" {
+				opts.Env = append(opts.Env, "ANTHROPIC_DEFAULT_OPUS_MODEL="+tc.opusOverride)
+			}
 			if tc.image {
 				opts.ImagePaths = []string{"image.png"}
 			}
