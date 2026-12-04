@@ -201,6 +201,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyOverride = "For this fixture, report a finding on line 1 if it contains PENDING. The required repair is to replace PENDING with VERIFIED. Check the actual diff and verify the original thread on the repaired head."
 		scopedOverride = "Flag PENDING on line 1 of work.txt and require VERIFIED."
 	)
+	lateExactPrefix := "PENDING\n" + strings.Repeat("unchanged\n", 8)
 	reviewSummaryPrefix := strings.Repeat("x", maxReviewDiffStatChars-len("é")-1) + "é"
 	for _, tc := range []struct {
 		name, answer           string
@@ -285,6 +286,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactCIRemediation     bool
 		exactFindingCollision  bool
 		coalescedExactFinding  bool
+		exactLateAnchor        bool
 		unverifiedSameLine     bool
 		resumeSubmittedReview  bool
 		recoverReviewEvidence  bool
@@ -439,6 +441,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "publish one high severity thread for an exact file mismatch", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
 			coalescedExactFinding: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "publish exact file mismatch at the reviewer diff anchor", answer: localSuccess, change: true,
+			repair: true, exactInitial: lateExactPrefix + "changed\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
+			coalescedExactFinding: true, exactLateAnchor: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "keep unrelated same line thread open after exact file repair", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\nextra line\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
 			coalescedExactFinding: true, unverifiedSameLine: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -669,7 +674,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			git(root, "init", "--bare", "-b", "main", remote)
 			git(seed, "init", "-b", "main")
-			if err := os.WriteFile(filepath.Join(seed, "work.txt"), []byte("base\n"), 0o600); err != nil {
+			seedBytes := "base\n"
+			if tc.exactLateAnchor {
+				seedBytes = lateExactPrefix + seedBytes
+			}
+			if err := os.WriteFile(filepath.Join(seed, "work.txt"), []byte(seedBytes), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			git(seed, "add", "work.txt")
@@ -965,10 +974,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.coalescedExactFinding {
 							comment := api.comments[0]
 							severity := "High"
+							line := 1
 							if tc.unverifiedSameLine {
 								severity = "Critical"
 							}
-							if comment.Path != "work.txt" || comment.Line != 1 || !strings.HasPrefix(comment.Body, "["+severity+"] work.txt:1 - "+exactFilePublicFindingTitle) {
+							if tc.exactLateAnchor {
+								line = 10
+							}
+							if comment.Path != "work.txt" || comment.Line != line || !strings.HasPrefix(comment.Body, fmt.Sprintf("[%s] work.txt:%d - %s", severity, line, exactFilePublicFindingTitle)) {
 								t.Fatalf("exact mismatch lost its location or highest severity: %+v", comment)
 							}
 						}
@@ -1398,6 +1411,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 										{Severity: "Low", Path: "work.txt", Line: 1, Title: mismatchTitle},
 										{Severity: "High", Path: "work.txt", Line: 1, Title: mismatchTitle},
 									}}
+									if tc.exactLateAnchor {
+										outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "Medium", Path: "work.txt", Line: 10,
+											Title: "Remove the extra lines", ExactFileContentMismatch: true})
+									} else if !tc.unverifiedSameLine {
+										outcome.Findings = append(outcome.Findings,
+											reviewFinding{Severity: "Low", Path: "work.txt", Line: 1, Title: "Set line 1 to VERIFIED"},
+											reviewFinding{Severity: "High", Path: "work.txt", Line: 1, Title: "Set line 1 to VERIFIED"})
+									}
 									if tc.unverifiedSameLine {
 										outcome.Findings[0].Title = "Replace PENDING with VERIFIED"
 										outcome.Findings[1] = reviewFinding{Severity: "Critical", Path: "work.txt", Line: 2,

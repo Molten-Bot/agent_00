@@ -308,10 +308,23 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 
 // Coalesce before redaction, which can render unrelated findings identically.
 // Keep the harness finding's digest so the repaired bytes can verify its thread.
-func mergeExactFileFindings(mismatches []exactFileMismatch, reviewerFindings []reviewFinding) []reviewFinding {
+func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, reviewerFindings []reviewFinding) []reviewFinding {
 	findings := make([]reviewFinding, 0, len(mismatches)+len(reviewerFindings))
 	for _, mismatch := range mismatches {
 		findings = append(findings, mismatch.finding)
+	}
+	type location struct {
+		path string
+		line int
+	}
+	candidates := slices.Concat(findings, reviewerFindings)
+	for i := range candidates {
+		candidates[i].Path = path.Clean(strings.TrimSpace(candidates[i].Path))
+	}
+	inline, _ := inlineReviewFindings(patch, candidates)
+	anchored := make(map[location]bool, len(inline))
+	for _, comment := range inline {
+		anchored[location{comment.Path, comment.Line}] = true
 	}
 	severities := []string{"low", "medium", "high", "critical"}
 	reviewerIndexes := make(map[reviewFinding]int)
@@ -320,7 +333,12 @@ func mergeExactFileFindings(mismatches []exactFileMismatch, reviewerFindings []r
 		i := slices.IndexFunc(mismatches, func(mismatch exactFileMismatch) bool {
 			return mismatch.finding.Path == name
 		})
-		if i >= 0 && !matchesExactFileFinding(mismatches[i], finding) {
+		if i >= 0 && matchesExactFileFinding(mismatches[i], finding) {
+			// Prefer the harness line when it can be published inline.
+			if !anchored[location{name, findings[i].Line}] && anchored[location{name, finding.Line}] {
+				findings[i].Line = finding.Line
+			}
+		} else if i >= 0 {
 			// Without a confirmed match, only coalesce identical reviewer evidence.
 			key := finding
 			key.Severity = ""
@@ -354,14 +372,33 @@ func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) 
 	if finding.Line != mismatch.finding.Line {
 		return false
 	}
-	title := normalizeReviewWhitespace(finding.Title)
-	if title == mismatch.finding.Title || title == exactFilePublicFindingTitle ||
-		strings.EqualFold(strings.TrimSuffix(title, "."), "The committed contents do not match the required bytes") {
+	title := strings.TrimSpace(finding.Title)
+	normalized := normalizeReviewWhitespace(title)
+	if normalized == mismatch.finding.Title || normalized == exactFilePublicFindingTitle ||
+		strings.EqualFold(strings.TrimSuffix(normalized, "."), "The committed contents do not match the required bytes") {
 		return true
 	}
-	// Older verdicts can describe the same literal replacement without the flag.
-	match := exactFileReplacementTitle.FindStringSubmatch(title)
-	return match != nil && strings.Trim(match[2], "`\"") == strings.TrimRight(mismatch.expected, "\r\n")
+	// Match literal directives while preserving whitespace and case in the payload.
+	literal := strings.TrimRight(mismatch.expected, "\r\n")
+	if match := exactFileReplacementTitle.FindStringSubmatch(title); match != nil {
+		return strings.Trim(match[2], "`\"") == literal
+	}
+	if match := exactFileSetLineTitle.FindStringSubmatch(title); match != nil {
+		return match[1]+match[2]+match[3] == literal
+	}
+	if match := exactFileFirstLineRequirementTitle.FindStringSubmatch(title); match != nil {
+		return match[2]+match[3]+match[4] == literal
+	}
+	if match := exactFileWholeFileRequirementTitle.FindStringSubmatch(title); match != nil {
+		// Bare words such as "executable" may describe properties other than content.
+		return (match[4] == "" || strings.EqualFold(match[1], "contain")) && match[2]+match[3]+match[4] == literal
+	}
+	if match := exactFileDirective.FindStringIndex(title); match != nil && match[0] == 0 && match[1] == len(strings.TrimSuffix(title, ".")) {
+		return slices.ContainsFunc(parseExactFileDirectives(title, ""), func(directive exactFileRequirement) bool {
+			return directive.name == mismatch.finding.Path && directive.expected == mismatch.expected
+		})
+	}
+	return false
 }
 
 func verifiedExactFilePrompt(head string, verified []exactFileRequirement) string {

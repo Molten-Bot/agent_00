@@ -5339,7 +5339,7 @@ func (h Harness) runFinalReviewCycle(
 			}
 			outcome.Status = "findings"
 			outcome.MergeReady = false
-			outcome.Findings = mergeExactFileFindings(exactFindings, outcome.Findings)
+			outcome.Findings = mergeExactFileFindings(reviewContext.Diff, exactFindings, outcome.Findings)
 		}
 
 		if pass > 1 || retriedGuideReview || retriedExactFileReview {
