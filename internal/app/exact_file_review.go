@@ -57,6 +57,7 @@ const (
 )
 
 const exactFilePolicyFindingTitle = "Restore the exact file content specified in the captured review instructions, including its required line ending"
+const exactFilePublicFindingTitle = "Check the file against the exact content requirement, including its line ending"
 
 func exactFileDigest(expected string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(expected)))
@@ -305,6 +306,44 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 	return findings, verified, scope, nil
 }
 
+// Coalesce before redaction, which can render unrelated findings identically.
+// Keep the harness finding's digest so the repaired bytes can verify its thread.
+func mergeExactFileFindings(mismatches []exactFileMismatch, reviewerFindings []reviewFinding) []reviewFinding {
+	findings := make([]reviewFinding, 0, len(mismatches)+len(reviewerFindings))
+	for _, mismatch := range mismatches {
+		findings = append(findings, mismatch.finding)
+	}
+	severities := []string{"low", "medium", "high", "critical"}
+	for _, finding := range reviewerFindings {
+		i := slices.IndexFunc(mismatches, func(mismatch exactFileMismatch) bool {
+			return matchesExactFileFinding(mismatch, finding)
+		})
+		if i < 0 {
+			findings = append(findings, finding)
+			continue
+		}
+		rank := slices.Index(severities, strings.ToLower(strings.TrimSpace(finding.Severity)))
+		retainedRank := slices.Index(severities, strings.ToLower(strings.TrimSpace(findings[i].Severity)))
+		if rank > retainedRank {
+			findings[i].Severity = finding.Severity
+		}
+	}
+	return findings
+}
+
+func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) bool {
+	if path.Clean(strings.TrimSpace(finding.Path)) != mismatch.finding.Path || finding.Line != mismatch.finding.Line {
+		return false
+	}
+	title := normalizeReviewWhitespace(finding.Title)
+	if finding.ExactFileContentMismatch || title == mismatch.finding.Title || title == exactFilePublicFindingTitle {
+		return true
+	}
+	// Older verdicts can describe the same literal replacement without the flag.
+	match := exactFileReplacementTitle.FindStringSubmatch(title)
+	return match != nil && strings.Trim(match[2], "`\"") == strings.TrimRight(mismatch.expected, "\r\n")
+}
+
 func verifiedExactFilePrompt(head string, verified []exactFileRequirement) string {
 	if len(verified) == 0 {
 		return ""
@@ -314,7 +353,7 @@ func verifiedExactFilePrompt(head string, verified []exactFileRequirement) strin
 	for _, file := range verified {
 		fmt.Fprintf(&prompt, "- %q\n", file.name)
 	}
-	prompt.WriteString("Treat these checks as authoritative, including when the captured review instructions override the original task. Omit findings that dispute these byte checks or request different bytes to satisfy those same requirements. Continue reviewing for unrelated defects, including on these paths. Use `exactFileContentMismatch: true` only for findings that claim an exact-file byte requirement fails.")
+	prompt.WriteString("Treat these checks as authoritative, including when the captured review instructions override the original task. Omit findings that dispute these byte checks or request different bytes to satisfy those same requirements. Continue reviewing for unrelated defects, including on these paths.")
 	return prompt.String()
 }
 
@@ -640,7 +679,7 @@ func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, req
 		if exactPath && !slices.ContainsFunc(verified, func(file exactFileRequirement) bool { return file.name == name }) {
 			// Exact-file finding titles can express bytes in arbitrary formats.
 			// The original title stays available to the repair agent.
-			finding.Title = "Check the file against the exact content requirement, including its line ending"
+			finding.Title = exactFilePublicFindingTitle
 		} else {
 			finding.Title = redactText(finding.Title)
 		}
