@@ -531,7 +531,7 @@ func (s Server) injectBottomDockComponent(ctx context.Context, data []byte) []by
 		return data
 	}
 	chatEnabled, jsonEnabled, githubIssuesEnabled := true, true, false
-	workflowEnabled := false
+	workflowEnabled := true
 	if s.ReviewSettingsStatus != nil {
 		settings, settingsErr := s.ReviewSettingsStatus(ctx)
 		chatEnabled = settingsErr == nil && settings.ChatEnabled
@@ -2074,9 +2074,10 @@ func (s Server) handleReviewSettings(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet, http.MethodPost) {
 		return
 	}
+	defaultState := ReviewSettingsState{MergeMethod: "squash", ReviewLevel: "off", DefaultLibraryEnabled: true, WorkflowEnabled: true}
 	switch r.Method {
 	case http.MethodGet:
-		state := ReviewSettingsState{MergeMethod: "squash", ReviewLevel: "off", DefaultLibraryEnabled: true, ChatEnabled: false, JSONEnabled: false}
+		state := defaultState
 		if s.ReviewSettingsStatus != nil {
 			next, err := s.ReviewSettingsStatus(r.Context())
 			if strings.TrimSpace(next.MergeMethod) == "" {
@@ -2104,7 +2105,7 @@ func (s Server) handleReviewSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotImplemented, map[string]any{
 				"ok":       false,
 				"error":    "review settings are unavailable",
-				"settings": ReviewSettingsState{MergeMethod: "squash", ReviewLevel: "off", DefaultLibraryEnabled: true, ChatEnabled: false, JSONEnabled: false},
+				"settings": defaultState,
 			})
 			return
 		}

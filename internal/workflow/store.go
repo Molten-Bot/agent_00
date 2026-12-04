@@ -51,6 +51,10 @@ func (s *Store) Save(d Document) (Document, error) {
 	if d.DefaultExecution == nil {
 		d.DefaultExecution = old.DefaultExecution
 	}
+	// The startup migration belongs to the store, including when clients omit it.
+	if old.Migration == DefaultEnabledMigration || d.Migration == DefaultEnabledMigration {
+		d.Migration = old.Migration
+	}
 	if err := d.DefaultExecution.Validate(); err != nil {
 		return old, err
 	}

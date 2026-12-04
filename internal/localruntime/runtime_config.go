@@ -13,6 +13,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
 const (
@@ -304,11 +305,7 @@ func SaveRuntimeConfigReviewDefaultLibraryAndGitHubIssuesSettings(
 			doc["default_complexity"] = *setting.DefaultComplexity
 		}
 		if setting.WorkflowEnabled != nil {
-			if *setting.WorkflowEnabled {
-				doc["workflow_enabled"] = true
-			} else {
-				delete(doc, "workflow_enabled")
-			}
+			doc["workflow_enabled"] = *setting.WorkflowEnabled
 		}
 		if setting.OnlyAssigned != nil {
 			onlyAssigned = *setting.OnlyAssigned
@@ -601,10 +598,12 @@ func githubIssueExclusionLabelFromDoc(doc map[string]any) string {
 // malformed or unreadable settings, which must not silently disable automation.
 func LoadRuntimeConfigUISettings(path string) (RuntimeConfigUISettings, error) {
 	var loadErr error
-	var doc map[string]any
-	if path = strings.TrimSpace(path); path != "" {
+	doc := map[string]any{}
+	path = strings.TrimSpace(path)
+	if path != "" {
 		doc, loadErr = readRuntimeConfigDoc(path)
 		if errors.Is(loadErr, os.ErrNotExist) {
+			doc = map[string]any{}
 			loadErr = nil
 		}
 	}
@@ -637,7 +636,7 @@ func LoadRuntimeConfigUISettings(path string) (RuntimeConfigUISettings, error) {
 		GitHubIssueRepositories:            repositories,
 		DefaultLibraryEnabled:              defaultLibraryEnabledFromDoc(doc),
 		ChatEnabled:                        chatEnabledFromDoc(doc),
-		WorkflowEnabled:                    doc["workflow_enabled"] == true,
+		WorkflowEnabled:                    loadErr == nil && workflowEnabledFromDoc(path, doc),
 		JSONEnabled:                        jsonEnabledFromDoc(doc),
 		GitHubIssuesEnabled:                githubIssuesEnabledFromDoc(doc),
 		GitHubIssueLinkMode:                githubIssueLinkModeFromDoc(doc),
@@ -648,6 +647,34 @@ func LoadRuntimeConfigUISettings(path string) (RuntimeConfigUISettings, error) {
 		AssignCreator:                      assignCreatorFromDoc(doc),
 		DisabledRepositories:               disabledRepositoriesFromDoc(doc),
 	}, loadErr
+}
+
+// WorkflowStorePath returns the workflow definitions file beside the runtime config.
+func WorkflowStorePath(path string) string {
+	return filepath.Join(filepath.Dir(path), "workflows.json")
+}
+
+func workflowEnabledFromDoc(path string, doc map[string]any) bool {
+	if enabled, exists := doc["workflow_enabled"]; exists {
+		return enabled == true
+	}
+	if doc == nil {
+		return false
+	}
+	if path == "" {
+		return true
+	}
+	// Older versions omitted the key when paused, but could already have a workflow store.
+	store := &workflow.Store{Path: WorkflowStorePath(path)}
+	_, err := os.Lstat(store.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	workflows, err := store.Load()
+	return err == nil && workflows.Migration == workflow.DefaultEnabledMigration
 }
 
 func disabledRepositoriesFromDoc(doc map[string]any) []string {
@@ -1050,6 +1077,10 @@ func writeRuntimeConfigDoc(path string, doc map[string]any) error {
 	} {
 		delete(doc, key)
 	}
+	return writeRuntimeConfigJSON(path, doc)
+}
+
+func writeRuntimeConfigJSON(path string, doc map[string]any) error {
 	encoded, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode runtime config: %w", err)
@@ -1068,7 +1099,7 @@ func loadRuntimeConfigDoc(path string, initCfg InitConfig) (map[string]any, erro
 		}
 		return doc, nil
 	case errors.Is(err, os.ErrNotExist):
-		baseDoc, buildErr := runtimeConfigBaseDoc(initCfg)
+		baseDoc, buildErr := runtimeConfigBaseDoc(path, initCfg)
 		if buildErr != nil {
 			return nil, buildErr
 		}
@@ -1138,12 +1169,7 @@ func ensureRuntimeConfigLogLevelPersisted(path, preferred string) error {
 		return nil
 	}
 	ensureRuntimeConfigLogLevel(doc, preferred)
-	encoded, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode runtime config: %w", err)
-	}
-	encoded = append(encoded, '\n')
-	return writeRuntimeConfigFile(path, encoded)
+	return writeRuntimeConfigJSON(path, doc)
 }
 
 func runtimeConfigLibraryTaskUsage(v any) map[string]int {
@@ -1207,21 +1233,9 @@ func SaveRuntimeConfigClaudeOAuthToken(path string, initCfg InitConfig, oauthTok
 		return fmt.Errorf("claude oauth token is required")
 	}
 
-	doc := map[string]any{}
-	data, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(data, &doc); err != nil {
-			return fmt.Errorf("parse runtime config: %w", err)
-		}
-	case errors.Is(err, os.ErrNotExist):
-		baseDoc, buildErr := runtimeConfigBaseDoc(initCfg)
-		if buildErr != nil {
-			return buildErr
-		}
-		doc = baseDoc
-	default:
-		return fmt.Errorf("read runtime config: %w", err)
+	doc, err := loadRuntimeConfigDoc(path, initCfg)
+	if err != nil {
+		return err
 	}
 
 	doc["claude_code_oauth_token"] = oauthToken
@@ -1262,7 +1276,7 @@ func ClearRuntimeConfigClaudeOAuthToken(path string) error {
 	return writeRuntimeConfigDoc(path, doc)
 }
 
-func runtimeConfigBaseDoc(initCfg InitConfig) (map[string]any, error) {
+func runtimeConfigBaseDoc(path string, initCfg InitConfig) (map[string]any, error) {
 	explicitHarness := strings.TrimSpace(initCfg.AgentHarness)
 	explicitCommand := strings.TrimSpace(initCfg.AgentCommand)
 	initCfg.ApplyDefaults()
@@ -1281,6 +1295,7 @@ func runtimeConfigBaseDoc(initCfg InitConfig) (map[string]any, error) {
 	if err := json.Unmarshal(encoded, &doc); err != nil {
 		return nil, fmt.Errorf("decode runtime config base: %w", err)
 	}
+	doc["workflow_enabled"] = workflowEnabledFromDoc(path, doc)
 	return doc, nil
 }
 

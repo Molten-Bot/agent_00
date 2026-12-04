@@ -19,6 +19,9 @@ import (
 const Version = 2
 const ActionFailedEvent = "action.failed"
 
+// DefaultEnabledMigration identifies stores initialized with Workflow enabled by default.
+const DefaultEnabledMigration = "workflow-default-enabled"
+
 type Document struct {
 	DefaultExecution         *ExecutionPolicy `json:"defaultExecution,omitempty"`
 	LibrarySchedulesMigrated bool             `json:"librarySchedulesMigrated,omitempty"`

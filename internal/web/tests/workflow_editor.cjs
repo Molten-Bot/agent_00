@@ -99,6 +99,35 @@ test('Features saves default execution with custom workflows disabled', async t 
   await page.request.put(baseURL+'/api/workflows',{data:{...latest,defaultExecution:before.defaultExecution}});
  }
 });
+test('enabled workflows show paused when settings fail to load', async t => {
+ const {page}=await openEditor(t);
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues',exact:true}).click();
+ await waitForSaved(page);
+ await page.getByRole('button',{name:'Enable',exact:true}).click();
+ const running=page.getByRole('button',{name:'Implement issues, acme/repo, Running',exact:true});
+ const paused=page.getByText('Custom execution is paused in Settings.',{exact:true});
+ await running.waitFor();
+
+ const settingsRoute='**/api/review-settings';
+ const unavailable=route=>route.fulfill({status:500,json:{error:'Settings unavailable'}});
+ await page.route(settingsRoute,unavailable);
+ await page.locator('#settings-open').click();
+ await page.locator('#review-settings-status').filter({hasText:'Settings unavailable'}).waitFor();
+ await page.locator('#review-settings-close').click();
+ await paused.waitFor();
+ assert.equal(await running.count(),0);
+
+ await page.reload();
+ await paused.waitFor();
+ assert.equal(await running.count(),0);
+
+ await page.unroute(settingsRoute,unavailable);
+ await page.reload();
+ await selectRepository(page,'acme/repo');
+ await running.waitFor();
+});
+
 test('Workflow actions use the saved Settings revision without reloading the page', async t => {
  const {page,getDocument,setDocument,onSave}=await openEditor(t);
  await selectRepository(page,'acme/repo');

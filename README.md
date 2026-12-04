@@ -657,8 +657,10 @@ to set the review policy for Prompt, Chat, JSON, Library, and manual GitHub Issu
 starts. New installations and older definitions without this policy start with
 one fix pass and a Standard reviewer. Set 10 passes and Easy for delivery smoke
 tests. Tasks and issue claims retain the effective policy they captured.
-Enable **Custom workflow execution (beta)** in Settings → Features to run
-repository workflows. Automatic merge still requires its separate workflow gate.
+New installations enable repository workflow execution by default. Existing
+installations with no saved Workflow setting stay paused on upgrade. Use
+**Workflow** in Settings → Features to change it. Automatic merge requires its
+separate workflow gate.
 The React Flow editor defines an executable pipeline: repository → trigger →
 filters → task → bounded review cycles → optional merge. Select a node to edit
 its policy and drag nodes to arrange the canvas. Connections describe this

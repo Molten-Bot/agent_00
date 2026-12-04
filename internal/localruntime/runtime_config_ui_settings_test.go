@@ -19,14 +19,15 @@ func TestReadRuntimeConfigUISettingsMatchesIndividualReaders(t *testing.T) {
 		return path
 	}
 	paths := map[string]string{
-		"empty path": "",
-		"missing":    filepath.Join(dir, "missing.json"),
-		"invalid":    write("invalid.json", "{"),
-		"null":       write("null.json", "null"),
-		"defaults":   write("defaults.json", "{}"),
+		"empty path":  "",
+		"missing":     filepath.Join(dir, "missing.json"),
+		"invalid":     write("invalid.json", "{"),
+		"null":        write("null.json", "null"),
+		"preferences": write("preferences.json", "{}"),
 		"custom": write("custom.json", `{
 			"default_library_enabled": false,
 			"chat_enabled": true,
+			"workflow_enabled": false,
 			"json_enabled": true,
 			"github_issues_enabled": true,
 			"github_issue_link_mode": "close",
@@ -42,6 +43,7 @@ func TestReadRuntimeConfigUISettingsMatchesIndividualReaders(t *testing.T) {
 			DefaultComplexity:                  "standard",
 			DefaultLibraryEnabled:              ReadRuntimeConfigDefaultLibraryEnabled(path),
 			ChatEnabled:                        ReadRuntimeConfigChatEnabled(path),
+			WorkflowEnabled:                    name == "empty path" || name == "missing" || name == "preferences",
 			JSONEnabled:                        ReadRuntimeConfigJSONEnabled(path),
 			GitHubIssuesEnabled:                ReadRuntimeConfigGitHubIssuesEnabled(path),
 			GitHubIssueLinkMode:                ReadRuntimeConfigGitHubIssueLinkMode(path),
