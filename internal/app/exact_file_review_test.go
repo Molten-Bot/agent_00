@@ -99,7 +99,31 @@ func TestMatchesExactFileFindingDirective(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			mismatch := exactFileMismatch{finding: reviewFinding{Path: "work.txt", Line: 1}, expected: tc.expected}
 			finding := reviewFinding{Path: "work.txt", Line: 1, Title: tc.title}
-			if got := matchesExactFileFinding(mismatch, finding); got != tc.matches {
+			if got := matchesExactFileFinding(mismatch, finding, ""); got != tc.matches {
+				t.Fatalf("matchesExactFileFinding = %t, want %t", got, tc.matches)
+			}
+		})
+	}
+}
+
+func TestMatchesExactFileFindingDirectiveInTargetSubdir(t *testing.T) {
+	t.Parallel()
+	mismatch := exactFileMismatch{
+		finding:  reviewFinding{Path: "docs/work.txt", Line: 1},
+		expected: "VERIFIED\n",
+	}
+	for _, tc := range []struct {
+		title   string
+		matches bool
+	}{
+		{"Write work.txt with exactly VERIFIED and LF.", true},
+		{"Write docs/work.txt with exactly VERIFIED and LF.", true},
+		{"Write other/work.txt with exactly VERIFIED and LF.", false},
+		{"Write work.txt with exactly VERIFIED and CRLF.", false},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			finding := reviewFinding{Path: "docs/work.txt", Line: 1, Title: tc.title}
+			if got := matchesExactFileFinding(mismatch, finding, "docs"); got != tc.matches {
 				t.Fatalf("matchesExactFileFinding = %t, want %t", got, tc.matches)
 			}
 		})

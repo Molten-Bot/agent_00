@@ -5340,10 +5340,8 @@ func (h Harness) runFinalReviewCycle(
 			outcome.Status = "findings"
 			outcome.MergeReady = false
 		}
-		if len(exactFindings) > 0 || slices.ContainsFunc(outcome.Findings, func(finding reviewFinding) bool {
-			return finding.ExactFileContentMismatch || isExactFileByteMismatchTitle(finding.Title)
-		}) {
-			outcome.Findings = mergeExactFileFindings(reviewContext.Diff, exactFindings, outcome.Findings)
+		if len(exactFindings) > 0 || slices.ContainsFunc(outcome.Findings, isExactFileReviewerFinding) {
+			outcome.Findings = mergeExactFileFindings(reviewContext.Diff, cfg.TargetSubdir, exactFindings, outcome.Findings)
 		}
 
 		if pass > 1 || retriedGuideReview || retriedExactFileReview {

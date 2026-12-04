@@ -310,7 +310,7 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 
 // Coalesce before redaction, which can render unrelated findings identically.
 // Keep the harness finding's digest so the repaired bytes can verify its thread.
-func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, reviewerFindings []reviewFinding) []reviewFinding {
+func mergeExactFileFindings(patch, targetSubdir string, mismatches []exactFileMismatch, reviewerFindings []reviewFinding) []reviewFinding {
 	findings := make([]reviewFinding, 0, len(mismatches)+len(reviewerFindings))
 	for _, mismatch := range mismatches {
 		findings = append(findings, mismatch.finding)
@@ -351,7 +351,7 @@ func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, review
 		i := slices.IndexFunc(mismatches, func(mismatch exactFileMismatch) bool {
 			return mismatch.finding.Path == name
 		})
-		if i >= 0 && matchesExactFileFinding(mismatches[i], finding) {
+		if i >= 0 && matchesExactFileFinding(mismatches[i], finding, targetSubdir) {
 			// Prefer the harness line when it can be published inline.
 			if !anchored[location{name, findings[i].Line}] && anchored[location{name, finding.Line}] {
 				findings[i].Line = finding.Line
@@ -360,7 +360,7 @@ func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, review
 			// Without a confirmed match, only coalesce identical reviewer evidence.
 			if tracked && index >= 0 {
 				i = index
-			} else if tracked || i >= 0 || isExactFileByteMismatchTitle(finding.Title) {
+			} else if tracked || i >= 0 || isExactFileReviewerFinding(finding) {
 				reviewerIndexes[key] = len(findings)
 				i = -1
 			}
@@ -384,7 +384,13 @@ func isExactFileByteMismatchTitle(title string) bool {
 		strings.EqualFold(title, "The committed contents do not match the required bytes")
 }
 
-func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) bool {
+func isExactFileReviewerFinding(finding reviewFinding) bool {
+	title := normalizeReviewWhitespace(finding.Title)
+	return finding.ExactFileContentMismatch || isExactFileByteMismatchTitle(title) ||
+		exactFileAddEndingTitle.MatchString(title) || exactFileRemoveEndingTitle.MatchString(title)
+}
+
+func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding, targetSubdir string) bool {
 	if path.Clean(strings.TrimSpace(finding.Path)) != mismatch.finding.Path {
 		return false
 	}
@@ -402,7 +408,8 @@ func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) 
 	// An explicit whole-file directive describes the bytes regardless of its diff anchor.
 	if match := exactFileDirective.FindStringIndex(title); match != nil && match[0] == 0 && match[1] == len(strings.TrimSuffix(title, ".")) {
 		return slices.ContainsFunc(parseExactFileDirectives(title, ""), func(directive exactFileRequirement) bool {
-			return directive.name == mismatch.finding.Path && directive.expected == mismatch.expected
+			return directive.expected == mismatch.expected && (directive.name == mismatch.finding.Path ||
+				path.Join(filepath.ToSlash(targetSubdir), directive.name) == mismatch.finding.Path)
 		})
 	}
 	if finding.Line != mismatch.finding.Line {

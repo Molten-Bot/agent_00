@@ -291,7 +291,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactLateAnchor        bool
 		exactNewlineFinding    bool
 		exactWithoutFinalLF    bool
-		unflaggedByteMismatch  bool
+		unflaggedExactTitle    string
 		unverifiedSameLine     bool
 		resumeSubmittedReview  bool
 		recoverReviewEvidence  bool
@@ -488,7 +488,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			coalescedExactFinding: true, exactWithoutFinalLF: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "coalesce unflagged byte mismatch without a final LF", answer: localSuccess, change: true, repair: true,
 			exactInitial: "JSON\n", exactPrompt: "Write work.txt with exactly JSON and no final newline.", exactFinalBytes: "JSON",
-			coalescedExactFinding: true, exactWithoutFinalLF: true, unflaggedByteMismatch: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
+			coalescedExactFinding: true, exactWithoutFinalLF: true, unflaggedExactTitle: byteMismatch, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "coalesce unflagged final newline findings for exact content without a final LF", answer: localSuccess, change: true, repair: true,
+			exactInitial: "JSON\n", exactPrompt: "Write work.txt with exactly JSON and no final newline.", exactFinalBytes: "JSON",
+			coalescedExactFinding: true, exactWithoutFinalLF: true, unflaggedExactTitle: removeLFTitle, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
 		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: `{"status":"verified"}` + "\n", exactPrompt: literalTask, exactWorkflow: true, delivery: true},
@@ -998,8 +1001,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if tc.exactWithoutFinalLF {
 								title = removeLFTitle
 							}
-							if tc.unflaggedByteMismatch {
-								title = byteMismatch
+							if tc.unflaggedExactTitle != "" {
+								title = tc.unflaggedExactTitle
 							}
 							if comment.Path != "work.txt" || comment.Line != line || !strings.HasPrefix(comment.Body, fmt.Sprintf("[%s] work.txt:%d - %s", severity, line, title)) {
 								t.Fatalf("exact mismatch lost its location or highest severity: %+v", comment)
@@ -1220,8 +1223,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.exactWithoutFinalLF {
 							wantFinding = removeLFTitle
 						}
-						if tc.unflaggedByteMismatch {
-							wantFinding = byteMismatch
+						if tc.unflaggedExactTitle != "" {
+							wantFinding = tc.unflaggedExactTitle
 						}
 						if tc.exactPolicy != "" {
 							wantFinding = policyFinding
@@ -1439,12 +1442,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									mismatchTitle := byteMismatch
 									if tc.exactNewlineFinding {
 										mismatchTitle = "Missing final newline"
-									} else if tc.exactWithoutFinalLF && !tc.unflaggedByteMismatch {
+									} else if tc.exactWithoutFinalLF {
 										mismatchTitle = removeLFTitle
+									}
+									if tc.unflaggedExactTitle != "" {
+										mismatchTitle = tc.unflaggedExactTitle
 									}
 									outcome := reviewOutcome{Status: "findings", Findings: []reviewFinding{
 										{Severity: "Low", Path: "work.txt", Line: 1, Title: mismatchTitle},
-										{Severity: "High", Path: "work.txt", Line: 1, Title: mismatchTitle, ExactFileContentMismatch: tc.exactWithoutFinalLF && !tc.unflaggedByteMismatch},
+										{Severity: "High", Path: "work.txt", Line: 1, Title: mismatchTitle, ExactFileContentMismatch: tc.exactWithoutFinalLF && tc.unflaggedExactTitle == ""},
 									}}
 									if tc.exactLateAnchor {
 										outcome.Findings = append(outcome.Findings,
