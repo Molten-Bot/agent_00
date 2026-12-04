@@ -45,7 +45,25 @@ A later read-only inspection found #1663 still open as a draft at
 the same runtime and request. The claim was blocked with the saved
 reason “issue journal ran out of space; free space, then select Retry”.
 
-[PR timeline](https://github.com/Molten-Bot/agent_00/pull/1663)
+At 02:13 UTC, the draft inspection endpoint returned HTTP 200 for issue
+#1651 while #1663 was still a green draft on that same head. It identified
+the original claim owner and attempt 2. It also showed an independent
+merge-enabled PR workflow, `Verify notification drawer`, running as
+`local-1796350391-000001`. Its saved reason was “Trigger and filters match”.
+The operator started this scoped continuation after the original claim blocked.
+
+That workflow published clean review `6182018057` at 02:14:19 UTC. Its
+receipt identifies the inspected head and all six verified thread IDs.
+The app retried a timeout during thread resolution, verified current-head
+checks, and marked the draft ready at 02:15:34. GitHub showed all six
+threads resolved and all four checks passing, including Web and browser
+tests. After waiting for GitHub's write budget, the same workflow journaled
+`status=merged reason=merged` for request `local-1796350391-000001`
+at 02:16:08 UTC. GitHub recorded the squash merge to main at that time
+with commit `7efdab3a5e18`.
+
+[PR timeline](https://github.com/Molten-Bot/agent_00/pull/1663) ·
+[Clean review](https://github.com/Molten-Bot/agent_00/pull/1663#pullrequestreview-6182018057)
 
 PR #1664 was a green draft linked to open issue #1650. For that same PR,
 inspection of GitHub tag `agent00-issue-1650-claim-1` and the local claim
