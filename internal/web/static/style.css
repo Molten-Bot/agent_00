@@ -8447,6 +8447,7 @@ html[data-hover-mode="off"] .task-fullscreen-toggle:hover {
 /* Settings design: selected options and review intensity follow the active theme. */
 .review-settings-automation { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .review-settings-automation > .complexity-slider,
+#settings-default-execution,
 #settings-github-rate {
   grid-column: 1 / -1;
 }
@@ -8454,6 +8455,28 @@ html[data-hover-mode="off"] .task-fullscreen-toggle:hover {
   padding-bottom: 8px;
   border-bottom: 1px solid var(--surface-control-border);
 }
+#settings-default-execution {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--surface-control-border);
+}
+#settings-default-execution .wf-review-slider { margin: 0 0 8px; }
+#settings-default-execution .wf-review-slider > label { color: inherit; font-size: inherit; }
+#settings-default-execution output { float: right; font-variant-numeric: tabular-nums; }
+#settings-default-execution input[type="range"] {
+  min-height: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+#settings-default-execution .wf-review-stops button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 12px;
+  box-shadow: none;
+}
+#settings-default-reviewer { display: block; width: 100%; margin-top: 4px; }
 #settings-github-rate {
   margin: 0;
   padding-top: 8px;

@@ -45,22 +45,46 @@ async function openEditor(t,viewport={width:1280,height:900},initialSettings={wo
 async function waitForSaved(page) {
  await page.locator('.wf-save-state:empty').waitFor({state:'attached'});
 }
-test('default execution remains editable with custom workflows disabled', async t => {
+test('Features saves default execution with custom workflows disabled', async t => {
  const {page}=await openEditor(t,undefined,{workflow_enabled:false},undefined,false);
  const read=async()=>(await page.request.get(baseURL+'/api/workflows')).json();
  const before=await read();
  try {
-  await page.getByText('Default execution',{exact:true}).click();
-  await page.getByLabel('Default review fix passes').fill('10');
-  await page.getByLabel('Default reviewer complexity').selectOption('easy');
+  const instructions = 'Verify the test results.';
+  const seeded = await page.request.put(baseURL+'/api/workflows', { data: {
+   ...before, defaultExecution: { reviewCycles: 3, reviewAgent: { complexity: 'standard', instructions } },
+  }});
+  assert.equal(seeded.status(), 200);
+  assert.equal(await page.getByText('Default execution',{exact:true}).count(), 0);
+  await page.locator('#settings-open').click();
+  await page.getByRole('tab', { name: 'Features' }).click();
+  const passes = page.getByRole('slider', { name: 'Default Review passes', exact: true });
+  const taskComplexity = page.getByRole('slider', { name: 'Default task complexity' });
+  await passes.waitFor();
+  assert.equal(await passes.inputValue(), '3');
+  assert.ok((await passes.boundingBox()).y > (await taskComplexity.boundingBox()).y);
+  await passes.press('End');
+  assert.equal(await passes.getAttribute('aria-valuetext'), '10 passes');
+  assert.equal(await page.locator('#settings-default-review-passes output').textContent(), '10 passes');
+  await page.getByRole('button', { name: '4 passes', exact: true }).click();
+  await passes.press('ArrowRight');
+  assert.equal(await passes.inputValue(), '5');
+  const reviewer = page.getByLabel('Default reviewer complexity');
+  await reviewer.selectOption('easy');
   const saved=page.waitForResponse(response=>response.url().endsWith('/api/workflows')&&response.request().method()==='PUT');
-  await page.getByRole('button',{name:'Save default execution'}).click();
+  await page.locator('#review-settings-close').click();
   assert.equal((await saved).status(),200);
-  assert.deepEqual((await read()).defaultExecution,{reviewCycles:10,reviewAgent:{complexity:'easy'}});
+  await page.locator('#settings-gate').waitFor({ state: 'hidden' });
+  const after = await read();
+  assert.deepEqual(after.defaultExecution,{reviewCycles:5,reviewAgent:{complexity:'easy', instructions}});
+  assert.deepEqual(after.workflows, before.workflows);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => { location.hash = 'settings'; });
   await page.reload();
-  await page.getByText('Default execution',{exact:true}).click();
-  assert.equal(await page.getByLabel('Default review fix passes').inputValue(),'10');
-  assert.equal(await page.getByLabel('Default reviewer complexity').inputValue(),'easy');
+  await page.getByRole('tab', { name: 'Features' }).click();
+  assert.equal(await passes.inputValue(),'5');
+  assert.equal(await reviewer.inputValue(),'easy');
+  assert.equal(await taskComplexity.getAttribute('aria-valuetext'), 'Standard');
  } finally {
   const latest=await read();
   await page.request.put(baseURL+'/api/workflows',{data:{...latest,defaultExecution:before.defaultExecution}});

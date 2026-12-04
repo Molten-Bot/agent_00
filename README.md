@@ -652,12 +652,12 @@ go build -o bin/harness ./cmd/harness
 
 Local `harness serve` listens on `127.0.0.1:7777` by default.
 
-Edit **Default execution** in the Workflow tab to set the review fix-pass budget
-and reviewer complexity for Prompt, Chat, JSON, Library, and manual GitHub Issue
+In Settings → Features, use **Default Review passes** and **Default reviewer complexity**
+to set the review policy for Prompt, Chat, JSON, Library, and manual GitHub Issue
 starts. New installations and older definitions without this policy start with
 one fix pass and a Standard reviewer. Set 10 passes and Easy for delivery smoke
 tests. Tasks and issue claims retain the effective policy they captured.
-Enable **Custom workflow execution (beta)** in Settings → Automation to run
+Enable **Custom workflow execution (beta)** in Settings → Features to run
 repository workflows. Automatic merge still requires its separate workflow gate.
 The React Flow editor defines an executable pipeline: repository → trigger →
 filters → task → bounded review cycles → optional merge. Select a node to edit
