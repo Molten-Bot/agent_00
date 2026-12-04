@@ -462,11 +462,13 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 
 		time.Sleep(time.Until(receipt.RetryAt))
 		err = s.ReconcileIssueWork(t.Context())
-		var deferred *githubutil.RateLimitError
+		var deferred *githubutil.ReadPacingError
 		waiting := latestRecoveryRecord(t, s)
-		if !errors.As(err, &deferred) || !deferred.Rejected || !errors.Is(err, context.DeadlineExceeded) ||
+		if !errors.As(err, &deferred) || !errors.Is(err, context.DeadlineExceeded) ||
 			waiting.ID != record.ID || waiting.RequestID != receipt.RequestID || waiting.Failures != 0 ||
 			!waiting.NextAttemptAt.Equal(deferred.RetryAt) || !waiting.NextAttemptAt.After(time.Now()) ||
+			!strings.Contains(waiting.Error, "Local GitHub read pacing: context deadline exceeded before command start") ||
+			waiting.LastRecoveryFailure == nil || waiting.LastRecoveryFailure.Disposition != "waiting_for_read_pacing" ||
 			lookups != lookupsAtTag || refWrites != 0 || len(f.submissions) != 0 {
 			t.Fatalf("ownership lookup under contention: state=%q, failures=%d, retry=%v, lookups after tag=%d, ref writes=%d, submissions=%d, err=%v",
 				waiting.State, waiting.Failures, waiting.NextAttemptAt, lookups-lookupsAtTag, refWrites, len(f.submissions), err)

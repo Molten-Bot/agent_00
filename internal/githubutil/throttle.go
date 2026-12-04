@@ -44,6 +44,21 @@ func (e *WritePacingError) Error() string {
 
 func (e *WritePacingError) Unwrap() error { return e.Cause }
 
+// ReadPacingError reports a read deferred by the local request coordinator.
+type ReadPacingError struct {
+	RetryAt time.Time
+	Cause   error
+}
+
+func (e *ReadPacingError) Error() string {
+	if e.Cause != nil {
+		return "Local GitHub read pacing: " + e.Cause.Error() + " before command start"
+	}
+	return "Waiting for the shared GitHub read budget until " + e.RetryAt.UTC().Format(time.RFC3339Nano)
+}
+
+func (e *ReadPacingError) Unwrap() error { return e.Cause }
+
 // Cooldown is shared by pollers using the same GitHub credentials. Pollers
 // retry on their normal ticks. Never replay a possibly mutating gh command.
 type Cooldown struct {
@@ -305,9 +320,9 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 			if boundWriteWait {
 				return nil, &WritePacingError{RetryAt: next}
 			}
-			if ctx.Value(requestClassKey{}) == "issue_recovery" {
+			if !write && ctx.Value(requestClassKey{}) == "issue_recovery" {
 				// Keep the claim's retry budget intact while reads are paced.
-				return nil, &RateLimitError{RetryAt: next, Rejected: true}
+				return nil, &ReadPacingError{RetryAt: next}
 			}
 		}
 		if err := c.Wait(ctx, next); err != nil {
@@ -395,7 +410,7 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 					err = &WritePacingError{RetryAt: c.clock().Add(requestInterval), Cause: err}
 				case !write && caller == "issue_recovery":
 					// Ownership reads can contend for the same permit as writes.
-					err = &RateLimitError{RetryAt: c.clock().Add(requestInterval), Rejected: true, Cause: err}
+					err = &ReadPacingError{RetryAt: c.clock().Add(requestInterval), Cause: err}
 				}
 			}
 			var pacing *WritePacingError

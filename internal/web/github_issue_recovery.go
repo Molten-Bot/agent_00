@@ -318,7 +318,7 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 			// An accepted mutation can lose its response. Confirm the exact tag.
 			check, checkErr := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
 			if checkErr != nil || check.Claim.ID != record.ID || check.InstanceID != record.InstanceID {
-				return "", s.blockIssueClaim(record, errors.Join(err, checkErr))
+				return "", s.blockIssueClaim(record, issueMutationConfirmationError(err, checkErr))
 			}
 		}
 	} else if remote.InstanceID != record.InstanceID {
@@ -337,7 +337,7 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 			target, checkErr := s.issueClaimTarget(ctx, issue.Repository, issue.Number)
 			sha, shaErr := s.issueBranchSHA(ctx, issue.Repository, issue.Claim.Branch)
 			if checkErr != nil || shaErr != nil || target.Linked != 1 || len(target.Branches) != 1 || target.Branches[0] != issue.Claim.Branch || sha != record.ReservationSHA {
-				return "", s.blockIssueClaim(record, errors.Join(err, checkErr, shaErr))
+				return "", s.blockIssueClaim(record, issueMutationConfirmationError(err, checkErr, shaErr))
 			}
 		}
 		record.BranchReserved = true
@@ -346,6 +346,17 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 		}
 	}
 	return s.finishIssueAdmission(ctx, record, submit)
+}
+
+func issueMutationConfirmationError(mutationErr error, readErrs ...error) error {
+	confirmationErr := errors.Join(readErrs...)
+	var pacing *githubutil.ReadPacingError
+	if errors.As(confirmationErr, &pacing) {
+		// Keep the confirmation detail without letting local read pacing replace
+		// the retry policy of the mutation whose outcome is still unknown.
+		return fmt.Errorf("%w\n%s", mutationErr, confirmationErr)
+	}
+	return errors.Join(mutationErr, confirmationErr)
 }
 
 // ReconcileIssueWork checks existing claims after startup and worker teardown. It does not rely on
@@ -1225,8 +1236,7 @@ func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.Iss
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		var rate *githubutil.RateLimitError
-		if !errors.Is(err, app.ErrChecksUnavailable) && !errors.As(err, &rate) {
+		if !errors.Is(err, app.ErrChecksUnavailable) && issueGitHubRetryAt(err).IsZero() {
 			return false, s.deferIssueRecord(*record, fmt.Errorf("%w: %w", errTerminalIssueCheckObservation, err))
 		}
 		s.logf("task request_id=%s stage=checks status=waiting action=check_observation_deferred reviewed_head=%q",
@@ -1639,12 +1649,15 @@ func issueRetryFailures(record localruntime.IssueClaimRecord) int {
 
 func issueGitHubRetryAt(cause error) time.Time {
 	var rate *githubutil.RateLimitError
-	var pacing *githubutil.WritePacingError
+	var writePacing *githubutil.WritePacingError
+	var readPacing *githubutil.ReadPacingError
 	switch {
 	case errors.As(cause, &rate):
 		return rate.RetryAt
-	case errors.As(cause, &pacing):
-		return pacing.RetryAt
+	case errors.As(cause, &writePacing):
+		return writePacing.RetryAt
+	case errors.As(cause, &readPacing):
+		return readPacing.RetryAt
 	default:
 		return time.Time{}
 	}
@@ -1710,8 +1723,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			}
 			current.LastRecoveryError = cause.Error()
 			current.LastRecoveryAt = now
-			var rate *githubutil.RateLimitError
-			errors.As(cause, &rate)
+			retryAt := issueGitHubRetryAt(cause)
 			action := ""
 			switch {
 			case app.IsTerminalCheckAuthError(cause):
@@ -1719,7 +1731,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			case errors.Is(cause, errTerminalIssueCheckObservation):
 				action = "Resolve the GitHub check query error and use Recover / retry"
 			}
-			if rate == nil && action != "" {
+			if retryAt.IsZero() && action != "" {
 				current.State = "blocked"
 				current.Incident = issueCheckObservationIncident
 				current.Error = fmt.Sprintf("%s: %v", action, cause)
@@ -1733,8 +1745,8 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			if errors.Is(cause, app.ErrCheckAccessRetry) {
 				current.CheckAccessRetryUsed = true
 			}
-			if rate != nil {
-				current.NextAttemptAt = rate.RetryAt
+			if !retryAt.IsZero() {
+				current.NextAttemptAt = retryAt
 			} else {
 				current.Failures++
 				deadline := s.IssueRecovery.Defaults().RetryDeadline(now, current.ID, current.Failures, cause)

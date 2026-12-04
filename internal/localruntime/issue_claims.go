@@ -108,14 +108,17 @@ type IssueRecoveryFailure struct {
 func (r *IssueClaimRecord) RecordRecoveryFailure(cause error, at, retryAt time.Time) {
 	disposition := "retry_scheduled"
 	var rate *githubutil.RateLimitError
-	var pacing *githubutil.WritePacingError
+	var writePacing *githubutil.WritePacingError
+	var readPacing *githubutil.ReadPacingError
 	switch {
 	case retryAt.IsZero():
 		disposition = "blocked"
 	case errors.As(cause, &rate):
 		disposition = "waiting_for_quota"
-	case errors.As(cause, &pacing):
+	case errors.As(cause, &writePacing):
 		disposition = "waiting_for_write_pacing"
+	case errors.As(cause, &readPacing):
+		disposition = "waiting_for_read_pacing"
 	}
 	r.LastRecoveryFailure = &IssueRecoveryFailure{
 		Error: cause.Error(), At: at, Disposition: disposition, RetryAt: retryAt,
