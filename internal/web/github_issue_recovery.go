@@ -1500,8 +1500,14 @@ func (s Server) finishMergedIssue(ctx context.Context, record localruntime.Issue
 	if markMerged && !isCompletedTaskStatus(task.Status) {
 		s.cancelMergedIssueWorker(record.RequestID)
 	}
-	if stopped, err := localruntime.IssueProcessesStopped(record); err != nil || !stopped {
-		return err
+	if markMerged || record.ExecutionAgentAttempts != nil || record.LabelAdded || record.UnlockPending {
+		check := s.issueMergeProcessCheck
+		if check == nil {
+			check = localruntime.IssueMergeProcessesQuiesced
+		}
+		if quiesced, err := check(record); err != nil || !quiesced {
+			return err
+		}
 	}
 	if markMerged {
 		mergedAt := formatTimeOrEmpty(record.PRMergedAt)

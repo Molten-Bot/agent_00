@@ -1113,7 +1113,11 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		}
 		if pr.Merged {
 			if previous.Version == 2 && previous.InstanceID == remote.InstanceID && previous.InstanceID == s.instanceID() {
-				if err := s.recordMergedIssuePR(ctx, previous, pr); err != nil {
+				if err := s.saveObservedIssueMerge(previous, pr); err != nil {
+					return issueRetryResult{}, http.StatusServiceUnavailable, err
+				}
+				// Reacquire the worker lock before cleaning up reservations.
+				if err := s.reconcileIssueRecord(ctx, previous); err != nil {
 					return issueRetryResult{}, http.StatusServiceUnavailable, err
 				}
 			}
@@ -1121,12 +1125,6 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		}
 		if err := pr.recoveryBlocker(claimedIssue); err != nil {
 			return issueRetryResult{}, http.StatusConflict, err
-		}
-		if pr.Merged && previous.Version == 2 && previous.InstanceID == remote.InstanceID && previous.InstanceID == s.instanceID() {
-			if err := s.recordMergedIssuePR(ctx, previous, pr); err != nil {
-				return issueRetryResult{}, http.StatusServiceUnavailable, err
-			}
-			return issueRetryResult{}, http.StatusConflict, errors.New(issueAlreadyMergedError)
 		}
 		if !automatic && previous.PRRecoveryBlocker != "" && knownPR != "" && strings.EqualFold(pr.URL, knownPR) {
 			if err := s.recordIssuePRBlocker(&previous, pr, nil); err != nil {

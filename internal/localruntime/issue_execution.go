@@ -234,6 +234,17 @@ func IssueProcessesStopped(record IssueClaimRecord) (bool, error) {
 	return true, nil
 }
 
+// IssueMergeProcessesQuiesced allows reservation cleanup after a confirmed
+// merge if the worker finished and only orphaned sandbox monitors remain.
+// The caller must hold the issue control lock.
+func IssueMergeProcessesQuiesced(record IssueClaimRecord) (bool, error) {
+	stopped, err := IssueProcessesStopped(record)
+	if stopped || err != nil || !record.PRMerged() || record.StoppedAt.IsZero() {
+		return stopped, err
+	}
+	return issueOrphanedSandboxGroups(record)
+}
+
 func (r IssueRunner) check(ctx context.Context, cmd execx.Command) error {
 	if r.Check != nil {
 		for _, arg := range cmd.Args {
