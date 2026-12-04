@@ -556,6 +556,35 @@ test('in-app workflows keep defaults opt-in and compose review and merge steps',
  assert.equal(await page.locator('[data-id="trigger"] .lucide-file-json').count(),1);
 });
 
+test('a default review budget keeps review passes in the review step', async t => {
+ const {page,getDocument,setDocument}=await openEditor(t);
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Prompt submission',exact:true}).click();
+ await waitForSaved(page);
+ const {id}=getDocument().workflows[0];
+ setDocument({...getDocument(),defaultExecution:{reviewCycles:4,reviewAgent:{complexity:'easy'}}});
+ await page.goto(`${baseURL}/#workflow/${id}`);
+ await page.reload();
+ const review=page.locator('[data-id="review"]');
+ await review.click();
+ const panel=page.getByRole('complementary',{name:'Step settings'});
+ assert.equal(await panel.getByRole('checkbox',{name:/Custom review budget|Review step/}).count(),0);
+ assert.equal(await panel.getByText(/Effective fix passes|Turning off custom cycles/).count(),0);
+ const edge=page.getByTestId('rf__edge-review-reviewAgent');
+ assert.match(await edge.getAttribute('aria-label'),/up to 4 cycles/);
+ const slider=panel.getByRole('slider',{name:'Review passes',exact:true});
+ assert.equal(await slider.getAttribute('aria-valuetext'),'Inherit default');
+ await panel.getByRole('button',{name:'8 passes',exact:true}).click();
+ await waitForSaved(page);
+ assert.equal(getDocument().workflows[0].reviewCycles,8);
+ assert.match(await edge.getAttribute('aria-label'),/up to 8 cycles/);
+ assert.equal(await panel.getByRole('checkbox',{name:'Custom review budget'}).count(),0);
+ await panel.getByRole('button',{name:'0 passes',exact:true}).click();
+ await waitForSaved(page);
+ assert.equal(getDocument().workflows[0].reviewCycles,0);
+ assert.match(await edge.getAttribute('aria-label'),/up to 4 cycles/);
+});
+
 test('review cycles loop through an independently configurable review agent', async t => {
  const {page,getDocument}=await openEditor(t);
  await selectRepository(page,'acme/repo');
