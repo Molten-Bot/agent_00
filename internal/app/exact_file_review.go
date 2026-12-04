@@ -314,10 +314,23 @@ func mergeExactFileFindings(mismatches []exactFileMismatch, reviewerFindings []r
 		findings = append(findings, mismatch.finding)
 	}
 	severities := []string{"low", "medium", "high", "critical"}
+	reviewerIndexes := make(map[reviewFinding]int)
 	for _, finding := range reviewerFindings {
+		name := path.Clean(strings.TrimSpace(finding.Path))
 		i := slices.IndexFunc(mismatches, func(mismatch exactFileMismatch) bool {
-			return matchesExactFileFinding(mismatch, finding)
+			return mismatch.finding.Path == name
 		})
+		if i >= 0 && !matchesExactFileFinding(mismatches[i], finding) {
+			// Without a confirmed match, only coalesce identical reviewer evidence.
+			key := finding
+			key.Severity = ""
+			if index, ok := reviewerIndexes[key]; ok {
+				i = index
+			} else {
+				reviewerIndexes[key] = len(findings)
+				i = -1
+			}
+		}
 		if i < 0 {
 			findings = append(findings, finding)
 			continue
@@ -332,11 +345,18 @@ func mergeExactFileFindings(mismatches []exactFileMismatch, reviewerFindings []r
 }
 
 func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) bool {
-	if path.Clean(strings.TrimSpace(finding.Path)) != mismatch.finding.Path || finding.Line != mismatch.finding.Line {
+	if path.Clean(strings.TrimSpace(finding.Path)) != mismatch.finding.Path {
+		return false
+	}
+	if finding.ExactFileContentMismatch {
+		return true
+	}
+	if finding.Line != mismatch.finding.Line {
 		return false
 	}
 	title := normalizeReviewWhitespace(finding.Title)
-	if finding.ExactFileContentMismatch || title == mismatch.finding.Title || title == exactFilePublicFindingTitle {
+	if title == mismatch.finding.Title || title == exactFilePublicFindingTitle ||
+		strings.EqualFold(strings.TrimSuffix(title, "."), "The committed contents do not match the required bytes") {
 		return true
 	}
 	// Older verdicts can describe the same literal replacement without the flag.

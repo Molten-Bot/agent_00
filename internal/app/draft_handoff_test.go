@@ -440,7 +440,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
 			coalescedExactFinding: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "keep unrelated same line thread open after exact file repair", answer: localSuccess, change: true,
-			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
+			repair: true, exactInitial: "PENDING\nextra line\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
 			coalescedExactFinding: true, unverifiedSameLine: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "unavailable review evidence preserves fix budget", answer: localSuccess, change: true, repair: true,
 			delivery: true, largePatch: true, missingReviewEvidence: true, wantExit: ExitCodex},
@@ -959,6 +959,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if len(api.comments) != len(threadIDs) {
 							t.Fatalf("original inline findings = %v, want %d", api.comments, len(threadIDs))
 						}
+						if tc.exactFindingCollision && !strings.HasPrefix(api.comments[1].Body, "[high] ") {
+							t.Fatalf("duplicate reviewer finding lost its highest severity: %+v", api.comments[1])
+						}
 						if tc.coalescedExactFinding {
 							comment := api.comments[0]
 							severity := "High"
@@ -1390,12 +1393,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if workBytes(api.head) != repairedBytes {
 								if tc.coalescedExactFinding {
+									const mismatchTitle = "The committed contents do not match the required bytes"
 									outcome := reviewOutcome{Status: "findings", Findings: []reviewFinding{
-										{Severity: "Low", Path: "work.txt", Line: 1, Title: "Replace PENDING with VERIFIED"},
-										{Severity: "High", Path: "work.txt", Line: 1, Title: "Replace PENDING with VERIFIED", ExactFileContentMismatch: true},
+										{Severity: "Low", Path: "work.txt", Line: 1, Title: mismatchTitle},
+										{Severity: "High", Path: "work.txt", Line: 1, Title: mismatchTitle},
 									}}
 									if tc.unverifiedSameLine {
-										outcome.Findings[1].Severity = "Critical"
+										outcome.Findings[0].Title = "Replace PENDING with VERIFIED"
+										outcome.Findings[1] = reviewFinding{Severity: "Critical", Path: "work.txt", Line: 2,
+											Title: "Remove the extra line", ExactFileContentMismatch: true}
 										outcome.Findings = append(outcome.Findings, reviewFinding{
 											Severity: "high", Path: "work.txt", Line: 1, Title: unrelatedFinding,
 										})
@@ -1424,6 +1430,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									if tc.exactFindingCollision {
 										outcome.Findings = append(outcome.Findings, outcome.Findings[0])
 										outcome.Findings[1].Title = strings.Replace(outcome.Findings[0].Title, "142", "143", 1)
+										duplicate := outcome.Findings[0]
+										duplicate.Severity = "low"
+										outcome.Findings = append(outcome.Findings, duplicate)
 									}
 									data, err := json.Marshal(outcome)
 									return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
