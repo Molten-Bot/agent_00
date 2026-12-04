@@ -119,12 +119,13 @@ func parseResolvedWorkflowConfig(body []byte) (config.Config, error) {
 func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner execx.Runner, server *web.Server, broker *web.Broker, enqueue func(context.Context, config.Config, string, bool) (string, error), logf func(string, ...any)) error {
 	root := filepath.Dir(cfg.RuntimeConfigPath)
 	store := &workflow.Store{Path: localruntime.WorkflowStorePath(cfg.RuntimeConfigPath)}
-	if err := localruntime.EnsureRuntimeConfigWorkflowSetting(cfg.RuntimeConfigPath, cfg); err != nil {
-		return fmt.Errorf("persist Workflow setting: %w", err)
-	}
 	// Workflow creation is explicit. Upgrading must never derive definitions
 	// from legacy automation settings or library schedules.
-	if err := store.Initialize(workflow.Document{Version: workflow.Version, Workflows: []workflow.Definition{}}); err != nil {
+	if err := store.Initialize(workflow.Document{
+		Version:   workflow.Version,
+		Workflows: []workflow.Definition{},
+		Migration: workflow.DefaultEnabledMigration,
+	}); err != nil {
 		return err
 	}
 	gh := workflow.GitHub{Runner: runner, Cooldown: server.GitHubCooldown, Logf: logf}

@@ -284,24 +284,49 @@ func TestWorkflowLibraryPromptResolvesPerOccurrenceAndSurvivesSubmission(t *test
 	}
 }
 
-func TestConfigureWorkflowsPersistsDefaultBeforeCreatingStore(t *testing.T) {
+func TestConfigureWorkflowsDefaultsOnWithoutWritingRuntimeConfig(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"log_level":"info"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, _, err := loadServerBootRuntimeConfigOrDefault(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := web.NewServer("", web.NewBroker())
-	for range 2 {
-		if err := configureWorkflows(t.Context(), cfg, nil, &server, server.Broker, nil, nil); err != nil {
-			t.Fatal(err)
-		}
-		if !server.Workflows.Enabled() {
-			t.Fatal("Workflow must default to on with a preferences-only config and stay on across restarts")
-		}
+	for name, contents := range map[string]string{"missing": "", "read-only": `{"log_level":"info"}`} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if contents != "" {
+				if err := os.WriteFile(path, []byte(contents), 0o400); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, _, err := loadServerBootRuntimeConfigOrDefault(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Scheduler.MaxParallel = 17 // Simulate a one-run --parallel override.
+			server := web.NewServer("", web.NewBroker())
+			for range 2 {
+				if err := configureWorkflows(t.Context(), cfg, nil, &server, server.Broker, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				if !server.Workflows.Enabled() {
+					t.Fatal("Workflow must default to on and stay on across restarts")
+				}
+				store := server.Workflows.Store
+				doc, err := store.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				// A client can save a workflow document without the migration metadata.
+				doc.Migration = ""
+				if _, err := store.Save(doc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			data, err := os.ReadFile(path)
+			if contents == "" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("startup created a runtime config, read error = %v", err)
+				}
+			} else if err != nil || string(data) != contents {
+				t.Fatalf("startup changed the read-only config, read error = %v", err)
+			}
+		})
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
 const (
@@ -664,29 +665,16 @@ func workflowEnabledFromDoc(path string, doc map[string]any) bool {
 		return true
 	}
 	// Older versions omitted the key when paused, but could already have a workflow store.
-	_, err := os.Lstat(WorkflowStorePath(path))
-	return errors.Is(err, os.ErrNotExist)
-}
-
-// EnsureRuntimeConfigWorkflowSetting records the default before startup initializes
-// the workflow store, so a fresh store cannot be mistaken for an upgraded one.
-func EnsureRuntimeConfigWorkflowSetting(path string, initCfg InitConfig) error {
-	runtimeConfigMu.Lock()
-	defer runtimeConfigMu.Unlock()
-
-	doc, err := readRuntimeConfigDoc(path)
+	store := &workflow.Store{Path: WorkflowStorePath(path)}
+	_, err := os.Lstat(store.Path)
 	if errors.Is(err, os.ErrNotExist) {
-		doc, err = runtimeConfigBaseDoc(path, initCfg)
-	} else if err == nil {
-		if _, exists := doc["workflow_enabled"]; exists || doc == nil {
-			return nil
-		}
-		doc["workflow_enabled"] = workflowEnabledFromDoc(path, doc)
+		return true
 	}
 	if err != nil {
-		return err
+		return false
 	}
-	return writeRuntimeConfigJSON(path, doc)
+	workflows, err := store.Load()
+	return err == nil && workflows.Migration == workflow.DefaultEnabledMigration
 }
 
 func disabledRepositoriesFromDoc(doc map[string]any) []string {
