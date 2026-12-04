@@ -1422,12 +1422,6 @@ function Editor({ defaultComplexity, customEnabled }) {
           </div>
         </details>
       )}
-      <footer className="wf-footer">
-        <span>Versioned definitions · workflows.json</span>
-        <span>
-          {current?.enabled ? "Automation enabled" : "Drafts do not run"}
-        </span>
-      </footer>
     </div>
   );
 }
