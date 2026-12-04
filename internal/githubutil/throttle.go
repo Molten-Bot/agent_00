@@ -32,17 +32,39 @@ func (e *RateLimitError) Unwrap() error { return e.Cause }
 // WritePacingError reports a locally deferred write before it runs.
 type WritePacingError struct {
 	RetryAt time.Time
+	Cause   error
 }
 
 func (e *WritePacingError) Error() string {
+	if e.Cause != nil {
+		return "Local GitHub write pacing: " + e.Cause.Error() + " before command start"
+	}
 	return "Waiting for the shared GitHub write budget until " + e.RetryAt.UTC().Format(time.RFC3339Nano)
 }
+
+func (e *WritePacingError) Unwrap() error { return e.Cause }
+
+// ReadPacingError reports a read deferred by the local request coordinator.
+type ReadPacingError struct {
+	RetryAt time.Time
+	Cause   error
+}
+
+func (e *ReadPacingError) Error() string {
+	if e.Cause != nil {
+		return "Local GitHub read pacing: " + e.Cause.Error() + " before command start"
+	}
+	return "Waiting for the shared GitHub read budget until " + e.RetryAt.UTC().Format(time.RFC3339Nano)
+}
+
+func (e *ReadPacingError) Unwrap() error { return e.Cause }
 
 // Cooldown is shared by pollers using the same GitHub credentials. Pollers
 // retry on their normal ticks. Never replay a possibly mutating gh command.
 type Cooldown struct {
 	mu               sync.Mutex
 	until            time.Time
+	startedAt        time.Time
 	delay            time.Duration
 	budgets          map[string]Budget
 	primary          map[string]time.Time
@@ -76,9 +98,10 @@ type Budget struct {
 	ResetAt   time.Time `json:"resetAt"`
 }
 type RateStatus struct {
-	Core            *Budget    `json:"core,omitempty"`
-	RetryAt         *time.Time `json:"retryAt,omitempty"`
-	DiscoveryPaused bool       `json:"discoveryPaused,omitempty"`
+	Core              *Budget    `json:"core,omitempty"`
+	RetryAt           *time.Time `json:"retryAt,omitempty"`
+	CooldownStartedAt *time.Time `json:"cooldownStartedAt,omitempty"`
+	DiscoveryPaused   bool       `json:"discoveryPaused,omitempty"`
 }
 
 func (c *Cooldown) Status() RateStatus {
@@ -91,6 +114,8 @@ func (c *Cooldown) Status() RateStatus {
 	now := c.clock()
 	if until := c.deadlineLocked(""); now.Before(until) {
 		status.RetryAt = &until
+		startedAt := c.startedAt
+		status.CooldownStartedAt = &startedAt
 	}
 	if budget := c.budgets["core"]; now.Before(budget.ResetAt) {
 		status.Core = &budget
@@ -135,7 +160,9 @@ func (c *Cooldown) observe(headers http.Header) {
 	}
 	c.budgets[resource] = Budget{Remaining: remaining, Limit: limit, ResetAt: resetAt}
 	if remaining == 0 {
+		previousDeadline := c.deadlineLocked("")
 		c.pausePrimary(resource, resetAt)
+		c.recordCooldownStart(c.clock(), previousDeadline)
 	}
 }
 
@@ -157,6 +184,13 @@ func (c *Cooldown) retryAt(resource string) time.Time {
 
 func (c *Cooldown) deadlineLocked(resource string) time.Time {
 	return latestTime(c.until, latestTime(c.primary["core"], c.primary[resource]))
+}
+
+// Only a gap in the global cooldown starts a new warning.
+func (c *Cooldown) recordCooldownStart(now, previousDeadline time.Time) {
+	if !now.Before(previousDeadline) && now.Before(c.deadlineLocked("")) {
+		c.startedAt = now
+	}
 }
 
 func latestTime(a, b time.Time) time.Time {
@@ -239,7 +273,7 @@ const (
 	slowWindow      = 15 * time.Minute
 )
 
-func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, write, deferPacedWrite bool) (func(), error) {
+func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, write, deferPacedWrite, boundWriteWait bool) (func(), error) {
 	if ctx.Value(serialOwnerKey{}) == c {
 		return func() {}, nil
 	}
@@ -295,11 +329,13 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 		if deferPacedWrite && writePaced {
 			return nil, &WritePacingError{RetryAt: next}
 		}
-		if ctx.Value(requestClassKey{}) == "issue_recovery" {
-			// A command that cannot start before its deadline has not
-			// attempted GitHub work. Keep the claim's retry budget intact.
-			if deadline, ok := ctx.Deadline(); ok && !next.Before(deadline) {
-				return nil, &RateLimitError{RetryAt: next, Rejected: true}
+		if deadline, ok := ctx.Deadline(); ok && !next.Before(deadline) {
+			if boundWriteWait {
+				return nil, &WritePacingError{RetryAt: next}
+			}
+			if !write && ctx.Value(requestClassKey{}) == "issue_recovery" {
+				// Keep the claim's retry budget intact while reads are paced.
+				return nil, &ReadPacingError{RetryAt: next}
 			}
 		}
 		if err := c.Wait(ctx, next); err != nil {
@@ -313,6 +349,12 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 // between checking its precondition and sending it. Both requests are charged.
 func (c *Cooldown) RunAfterWriteSlot(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, check func(context.Context) error) (execx.Result, error) {
 	return c.run(ctx, runner, cmd, include, nil, check, false, 0)
+}
+
+// RunWriteWithTimeout bounds the local admission wait and starts a fresh timeout
+// for command execution once the write is admitted.
+func (c *Cooldown) RunWriteWithTimeout(ctx context.Context, runner execx.Runner, cmd execx.Command, include bool, timeout time.Duration) (execx.Result, error) {
+	return c.run(ctx, runner, cmd, include, nil, nil, false, timeout)
 }
 
 // RunOrDeferAfterWriteSlot returns a retry time if a write is paced.
@@ -365,8 +407,29 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 	resource := commandResource(cmd)
 	write := !IsReadCommand(cmd)
 	if trace {
-		release, err := c.acquire(ctx, cmd, discovery, write, deferPacedWrite)
+		waitCtx := ctx
+		cancelWait := func() {}
+		boundWriteWait := write && timeout > 0 && !deferPacedWrite
+		if boundWriteWait {
+			waitCtx, cancelWait = context.WithTimeout(ctx, timeout)
+		}
+		release, err := c.acquire(waitCtx, cmd, discovery, write, deferPacedWrite, boundWriteWait)
+		cancelWait()
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				// A permit held by another command has no known release time.
+				switch {
+				case boundWriteWait:
+					err = &WritePacingError{RetryAt: c.clock().Add(requestInterval), Cause: err}
+				case !write && caller == "issue_recovery":
+					// Ownership reads can contend for the same permit as writes.
+					err = &ReadPacingError{RetryAt: c.clock().Add(requestInterval), Cause: err}
+				}
+			}
+			var pacing *WritePacingError
+			if errors.As(err, &pacing) {
+				c.Logf("github event=write_pacing caller=%s retry_at=%s", caller, pacing.RetryAt.UTC().Format(time.RFC3339Nano))
+			}
 			return execx.Result{}, err
 		}
 		defer release()
@@ -548,6 +611,7 @@ func (c *Cooldown) ClassifyFailure(status int, headers http.Header, message stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.clock()
+	defer c.recordCooldownStart(now, c.deadlineLocked(""))
 	retry := headers.Get("Retry-After")
 	resetSeconds, resetErr := strconv.ParseInt(headers.Get("X-RateLimit-Reset"), 10, 64)
 	reset := time.Unix(resetSeconds, 0)

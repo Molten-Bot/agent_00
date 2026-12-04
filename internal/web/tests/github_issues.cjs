@@ -557,11 +557,12 @@ test('issue start continues across navigation and reload while GitHub admission 
     status: 202,
     json: {
       ok: true, request_id: 'deferred-task', status: 'pending',
-      retry_at: '2026-11-30T12:00:56Z', wait_reason: 'Linked branch reservation timed out.',
+      retry_at: '2026-11-30T12:00:56Z',
+      wait_reason: 'Local GitHub write pacing: context deadline exceeded before command start',
     },
   };
   await start.click();
-  await expect(status).toHaveText(/^Task queued \(deferred-task\)\. Next retry: .+\. Linked branch reservation timed out\.$/);
+  await expect(status).toHaveText(/^Task queued \(deferred-task\)\. Next retry: .+\. Local GitHub write pacing: context deadline exceeded before command start$/);
   await expect(start).toBeDisabled();
   await page.getByRole('button', { name: /Nobody owns this yet/ }).click();
   await expect(page.locator('.github-issue-detail-title')).toHaveText(unassignedIssue.title);

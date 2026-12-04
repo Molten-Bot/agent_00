@@ -24,6 +24,58 @@ func (f cliRunner) Run(ctx context.Context, cmd execx.Command) (execx.Result, er
 	return f(ctx, cmd)
 }
 
+func TestCLIWriteCancellationBeforeAndAfterPermit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Cooldown{Logf: t.Logf}
+		cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/git/refs"}}
+		release := make(chan struct{})
+		defer close(release)
+		go func() {
+			holder := cliRunner(func(context.Context, execx.Command) (execx.Result, error) {
+				<-release
+				return execx.Result{}, nil
+			})
+			_, _ = c.Run(t.Context(), holder, cmd, false)
+		}()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			write := cliRunner(func(context.Context, execx.Command) (execx.Result, error) {
+				t.Error("write started while permit was held")
+				return execx.Result{}, nil
+			})
+			_, err := c.RunWriteWithTimeout(ctx, write, cmd, false, time.Minute)
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		err := <-done
+		var paced *WritePacingError
+		if !errors.As(err, &paced) || !errors.Is(err, context.Canceled) || !paced.RetryAt.After(time.Now()) {
+			t.Fatalf("canceled permit wait = %v", err)
+		}
+	})
+
+	t.Run("during command", func(t *testing.T) {
+		c := &Cooldown{Logf: t.Logf}
+		cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/git/refs"}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		write := cliRunner(func(ctx context.Context, _ execx.Command) (execx.Result, error) {
+			cancel()
+			return execx.Result{}, ctx.Err()
+		})
+		_, err := c.RunWriteWithTimeout(ctx, write, cmd, false, time.Minute)
+		var paced *WritePacingError
+		if !errors.Is(err, context.Canceled) || errors.As(err, &paced) {
+			t.Fatalf("canceled write execution = %v", err)
+		}
+	})
+}
+
 func TestCLIThrottleSharesObservedQuotaAcrossCallers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reset := time.Now().Add(time.Minute)

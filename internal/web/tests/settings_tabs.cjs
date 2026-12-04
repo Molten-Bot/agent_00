@@ -1436,7 +1436,7 @@ test('Features separates full-width complexity and GitHub status from feature to
     await page.route('**/api/status', route => route.fulfill({
       json: {
         tasks: [], events: [], repositories: [], stats: {}, resources: {},
-        github_rate: { core: { remaining: 4711, limit: 5000, resetAt: '2026-11-29T12:31:21Z' } },
+        github_rate: { core: { remaining: 4711, limit: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString() } },
       },
     }));
   }});

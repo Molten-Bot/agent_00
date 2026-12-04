@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 )
 
 func TestBackgroundIssueStart(t *testing.T) {
@@ -316,7 +318,7 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 			if !got.OK || got.Status != "pending" || got.RequestID != "issue-"+record.ID ||
 				!got.RetryAt.Equal(record.NextAttemptAt) || !got.RetryAt.After(time.Now()) ||
 				!strings.Contains(got.WaitReason, "context deadline exceeded") || !strings.Contains(got.WaitReason, "HTTP 404") ||
-				!sawMissingRef || f.branch || len(f.submissions) != 0 {
+				!sawMissingRef || record.Failures != 1 || f.branch || len(f.submissions) != 0 {
 				t.Fatalf("deferred receipt = %+v, claim state = %q, branch = %t, submissions = %d", got, record.State, f.branch, len(f.submissions))
 			}
 			if repeat := start(false); repeat != got {
@@ -374,6 +376,122 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		s.GitHubCooldown = &githubutil.Cooldown{Logf: t.Logf}
+		s.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+			if _, err := f.submit(ctx, body); err != nil {
+				return "", err
+			}
+			return "issue-" + f.submissions[len(f.submissions)-1].GitHubIssue.Claim.ID, nil
+		}
+		hold := 2*githubIssueCommandTimeout + 10*time.Second
+		permitDone := make(chan error, 1)
+		lookups, lookupsAtTag, refWrites := 0, 0, 0
+		var releasedAt time.Time
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			args := strings.Join(cmd.Args, " ")
+			switch {
+			case strings.Contains(args, "/git/matching-refs/tags/"):
+				lookups++
+			case strings.Contains(args, "--method POST repos/acme/repo/git/tags"):
+				lookupsAtTag = lookups
+				go func() {
+					competing := githubIssueRunnerFunc(func(context.Context, execx.Command) (execx.Result, error) {
+						time.Sleep(hold)
+						releasedAt = time.Now()
+						return execx.Result{}, nil
+					})
+					write := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/other/git/refs"}}
+					_, err := s.GitHubCooldown.RunWriteWithTimeout(t.Context(), competing, write, true, 2*time.Minute)
+					permitDone <- err
+				}()
+				// Queue the competing write while the tag still holds the permit.
+				synctest.Wait()
+			case strings.Contains(args, "--method POST repos/acme/repo/git/refs"):
+				refWrites++
+				deadline, ok := ctx.Deadline()
+				if !ok || deadline.Sub(time.Now()) != githubIssueCommandTimeout || releasedAt.IsZero() {
+					t.Errorf("ref write started at %s with deadline %s, competing write finished at %s", time.Now(), deadline, releasedAt)
+				}
+				time.Sleep(20 * time.Second)
+				if err := ctx.Err(); err != nil {
+					return execx.Result{}, err
+				}
+			}
+			res, err := f.Run(ctx, cmd)
+			// Supply response headers for paginated reads with tracing enabled.
+			res.Stderr = "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+			if strings.Contains(args, "--method POST repos/acme/repo/git/tags") {
+				// Keep the permit handoff deterministic. The competing write is
+				// already queued and shared write spacing is tested separately.
+				res.Stderr = ""
+			}
+			return res, err
+		})
+		handler := s.handler(t.Context())
+		run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, f.issue, config.GitHubIssueLinkReference)
+		body, err := json.Marshal(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/local-prompt", strings.NewReader(string(body)))
+		req.Header.Set(taskSourceHeader, "github_issues")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		var receipt struct {
+			RequestID  string    `json:"request_id"`
+			Status     string    `json:"status"`
+			WaitReason string    `json:"wait_reason"`
+			RetryAt    time.Time `json:"retry_at"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &receipt); err != nil || res.Code != http.StatusAccepted {
+			t.Fatalf("manual start = %d %s, decode error = %v", res.Code, res.Body, err)
+		}
+		record := latestRecoveryRecord(t, s)
+		if receipt.Status != "pending" || receipt.RequestID != "issue-"+record.ID || !receipt.RetryAt.Equal(record.NextAttemptAt) ||
+			!receipt.RetryAt.After(time.Now()) || !strings.Contains(receipt.WaitReason, "Local GitHub write pacing: context deadline exceeded before command start") ||
+			record.Failures != 0 || record.LastRecoveryFailure == nil || record.LastRecoveryFailure.Disposition != "waiting_for_write_pacing" ||
+			lookups != lookupsAtTag || refWrites != 0 || len(f.submissions) != 0 {
+			t.Fatalf("receipt = %+v, failures = %d, recovery = %+v, lookups after tag = %d, ref writes = %d, submissions = %d",
+				receipt, record.Failures, record.LastRecoveryFailure, lookups-lookupsAtTag, refWrites, len(f.submissions))
+		}
+
+		time.Sleep(time.Until(receipt.RetryAt))
+		err = s.ReconcileIssueWork(t.Context())
+		var deferred *githubutil.ReadPacingError
+		waiting := latestRecoveryRecord(t, s)
+		if !errors.As(err, &deferred) || !errors.Is(err, context.DeadlineExceeded) ||
+			waiting.ID != record.ID || waiting.RequestID != receipt.RequestID || waiting.Failures != 0 ||
+			!waiting.NextAttemptAt.Equal(deferred.RetryAt) || !waiting.NextAttemptAt.After(time.Now()) ||
+			!strings.Contains(waiting.Error, "Local GitHub read pacing: context deadline exceeded before command start") ||
+			waiting.LastRecoveryFailure == nil || waiting.LastRecoveryFailure.Disposition != "waiting_for_read_pacing" ||
+			lookups != lookupsAtTag || refWrites != 0 || len(f.submissions) != 0 {
+			t.Fatalf("ownership lookup under contention: state=%q, failures=%d, retry=%v, lookups after tag=%d, ref writes=%d, submissions=%d, err=%v",
+				waiting.State, waiting.Failures, waiting.NextAttemptAt, lookups-lookupsAtTag, refWrites, len(f.submissions), err)
+		}
+		if err := <-permitDone; err != nil {
+			t.Fatal(err)
+		}
+
+		hold = 20 * time.Second
+		releasedAt = time.Time{}
+		if err := s.ReconcileIssueWork(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-permitDone; err != nil {
+			t.Fatal(err)
+		}
+		recovered := latestRecoveryRecord(t, s)
+		if recovered.ID != record.ID || recovered.RequestID != receipt.RequestID || recovered.Phase != "submitted" ||
+			recovered.Failures != 0 || refWrites != 1 || len(f.submissions) != 1 {
+			t.Fatalf("recovery changed the claim or task: state = %q, failures = %d, ref writes = %d, submissions = %d",
+				recovered.Phase, recovered.Failures, refWrites, len(f.submissions))
+		}
+	})
 }
 
 func TestManualIssueStartRejectsMissingBase(t *testing.T) {

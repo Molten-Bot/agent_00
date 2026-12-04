@@ -418,6 +418,10 @@ func (s Server) reserveIssueBranch(ctx context.Context, issueID, branch, sha str
 	const mutation = `mutation($issue:ID!,$name:String!,$oid:GitObjectID!){createLinkedBranch(input:{issueId:$issue,name:$name,oid:$oid}){linkedBranch{ref{name}}}}`
 	result, err := s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "graphql", "-f", "query=" + mutation, "-f", "issue=" + issueID, "-f", "name=" + branch, "-f", "oid=" + sha}})
 	if err != nil {
+		var pacing *githubutil.WritePacingError
+		if errors.As(err, &pacing) {
+			return err
+		}
 		return fmt.Errorf("reserve issue branch (ownership unconfirmed): %w", err)
 	}
 	var response struct {
@@ -497,9 +501,8 @@ func (s Server) blockIssueClaim(record localruntime.IssueClaimRecord, cause erro
 				blockIssueBranchRecovery(current, cause.Error())
 			} else if s.IssueRecovery != nil {
 				s.scheduleIssueRetry(current, cause)
-				var rate *githubutil.RateLimitError
-				if current.UnlockPending && errors.As(cause, &rate) && rate.RetryAt.After(current.NextUnlockAt) {
-					current.NextUnlockAt = rate.RetryAt
+				if retryAt := issueGitHubRetryAt(cause); current.UnlockPending && retryAt.After(current.NextUnlockAt) {
+					current.NextUnlockAt = retryAt
 				}
 			}
 			if pending := pendingIssueAdmission(*current); pending != nil {
@@ -706,6 +709,10 @@ func (s Server) publishIssueAttempt(ctx context.Context, issue *config.GitHubIss
 	}
 	_, err = s.issueJSON(ctx, "repos/"+issue.Repository+"/git/refs", map[string]string{"ref": "refs/tags/" + name, "sha": tag.SHA})
 	if err != nil {
+		var pacing *githubutil.WritePacingError
+		if errors.As(err, &pacing) {
+			return err
+		}
 		return fmt.Errorf("reserve claim attempt (may already be owned): %w", err)
 	}
 	return nil

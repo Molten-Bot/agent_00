@@ -102,11 +102,10 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 			s.issueAutomation.unlockAdmission()
 		}
 		var status issueAutomationStatus
-		var rate *githubutil.RateLimitError
 		if err != nil && !errors.Is(err, errIssueRecoveryDeferred) && ctx.Err() == nil {
 			status.addError(err)
-			if errors.As(err, &rate) {
-				s.logf("localruntime.ui status=waiting event=github_issue_recovery retry_at=%s", rate.RetryAt.UTC().Format(time.RFC3339))
+			if retryAt := issueGitHubRetryAt(err); !retryAt.IsZero() {
+				s.logf("localruntime.ui status=waiting event=github_issue_recovery retry_at=%s", retryAt.UTC().Format(time.RFC3339))
 			} else {
 				s.logf("localruntime.ui status=warn event=github_issue_recovery err=%q", status.Error)
 			}
@@ -312,10 +311,14 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 			return "", s.blockIssueClaim(record, fmt.Errorf("claim belongs to another attempt: %w", localruntime.ErrIssueOwnershipChanged))
 		}
 		if err := s.publishIssueAttempt(ctx, issue, record.ReservationSHA, record.InstanceID); err != nil {
+			var pacing *githubutil.WritePacingError
+			if errors.As(err, &pacing) {
+				return "", s.blockIssueClaim(record, err)
+			}
 			// An accepted mutation can lose its response. Confirm the exact tag.
 			check, checkErr := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
 			if checkErr != nil || check.Claim.ID != record.ID || check.InstanceID != record.InstanceID {
-				return "", s.blockIssueClaim(record, errors.Join(err, checkErr))
+				return "", s.blockIssueClaim(record, issueMutationConfirmationError(err, checkErr))
 			}
 		}
 	} else if remote.InstanceID != record.InstanceID {
@@ -327,10 +330,14 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 	}
 	if !record.BranchReserved {
 		if err := s.reserveIssueBranch(ctx, record.IssueNodeID, issue.Claim.Branch, record.ReservationSHA); err != nil {
+			var pacing *githubutil.WritePacingError
+			if errors.As(err, &pacing) {
+				return "", s.blockIssueClaim(record, err)
+			}
 			target, checkErr := s.issueClaimTarget(ctx, issue.Repository, issue.Number)
 			sha, shaErr := s.issueBranchSHA(ctx, issue.Repository, issue.Claim.Branch)
 			if checkErr != nil || shaErr != nil || target.Linked != 1 || len(target.Branches) != 1 || target.Branches[0] != issue.Claim.Branch || sha != record.ReservationSHA {
-				return "", s.blockIssueClaim(record, errors.Join(err, checkErr, shaErr))
+				return "", s.blockIssueClaim(record, issueMutationConfirmationError(err, checkErr, shaErr))
 			}
 		}
 		record.BranchReserved = true
@@ -339,6 +346,17 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 		}
 	}
 	return s.finishIssueAdmission(ctx, record, submit)
+}
+
+func issueMutationConfirmationError(mutationErr error, readErrs ...error) error {
+	confirmationErr := errors.Join(readErrs...)
+	var pacing *githubutil.ReadPacingError
+	if errors.As(confirmationErr, &pacing) {
+		// Keep the confirmation detail without letting local read pacing replace
+		// the retry policy of the mutation whose outcome is still unknown.
+		return fmt.Errorf("%w\n%s", mutationErr, confirmationErr)
+	}
+	return errors.Join(mutationErr, confirmationErr)
 }
 
 // ReconcileIssueWork checks existing claims after startup and worker teardown. It does not rely on
@@ -1218,8 +1236,7 @@ func (s Server) observeIssueChecks(ctx context.Context, record *localruntime.Iss
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		var rate *githubutil.RateLimitError
-		if !errors.Is(err, app.ErrChecksUnavailable) && !errors.As(err, &rate) {
+		if !errors.Is(err, app.ErrChecksUnavailable) && issueGitHubRetryAt(err).IsZero() {
 			return false, s.deferIssueRecord(*record, fmt.Errorf("%w: %w", errTerminalIssueCheckObservation, err))
 		}
 		s.logf("task request_id=%s stage=checks status=waiting action=check_observation_deferred reviewed_head=%q",
@@ -1630,13 +1647,28 @@ func issueRetryFailures(record localruntime.IssueClaimRecord) int {
 	return max(record.AgentAttempts, record.Failures+issueRunFailures(record))
 }
 
+func issueGitHubRetryAt(cause error) time.Time {
+	var rate *githubutil.RateLimitError
+	var writePacing *githubutil.WritePacingError
+	var readPacing *githubutil.ReadPacingError
+	switch {
+	case errors.As(cause, &rate):
+		return rate.RetryAt
+	case errors.As(cause, &writePacing):
+		return writePacing.RetryAt
+	case errors.As(cause, &readPacing):
+		return readPacing.RetryAt
+	default:
+		return time.Time{}
+	}
+}
+
 func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause error) {
 	now := time.Now().UTC()
 	record.LastRecoveryError = cause.Error()
 	record.LastRecoveryAt = now
-	var rate *githubutil.RateLimitError
-	if errors.As(cause, &rate) {
-		record.NextAttemptAt = rate.RetryAt
+	if retryAt := issueGitHubRetryAt(cause); !retryAt.IsZero() {
+		record.NextAttemptAt = retryAt
 	} else {
 		record.Failures++
 		deadline := s.IssueRecovery.Defaults().RetryDeadline(now, record.ID, issueRetryFailures(*record), cause)
@@ -1691,8 +1723,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			}
 			current.LastRecoveryError = cause.Error()
 			current.LastRecoveryAt = now
-			var rate *githubutil.RateLimitError
-			errors.As(cause, &rate)
+			retryAt := issueGitHubRetryAt(cause)
 			action := ""
 			switch {
 			case app.IsTerminalCheckAuthError(cause):
@@ -1700,7 +1731,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			case errors.Is(cause, errTerminalIssueCheckObservation):
 				action = "Resolve the GitHub check query error and use Recover / retry"
 			}
-			if rate == nil && action != "" {
+			if retryAt.IsZero() && action != "" {
 				current.State = "blocked"
 				current.Incident = issueCheckObservationIncident
 				current.Error = fmt.Sprintf("%s: %v", action, cause)
@@ -1714,8 +1745,8 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			if errors.Is(cause, app.ErrCheckAccessRetry) {
 				current.CheckAccessRetryUsed = true
 			}
-			if rate != nil {
-				current.NextAttemptAt = rate.RetryAt
+			if !retryAt.IsZero() {
+				current.NextAttemptAt = retryAt
 			} else {
 				current.Failures++
 				deadline := s.IssueRecovery.Defaults().RetryDeadline(now, current.ID, current.Failures, cause)
@@ -1917,9 +1948,8 @@ func (s Server) deferIssueUnlock(id string, cause error) error {
 	err := s.IssueClaims.Update(id, func(record *localruntime.IssueClaimRecord) error {
 		record.UnlockPending = true
 		record.UnlockError = cause.Error()
-		var rate *githubutil.RateLimitError
-		if errors.As(cause, &rate) {
-			record.NextUnlockAt = rate.RetryAt
+		if retryAt := issueGitHubRetryAt(cause); !retryAt.IsZero() {
+			record.NextUnlockAt = retryAt
 		} else {
 			record.UnlockFailures++
 			record.NextUnlockAt = s.IssueRecovery.Defaults().RetryDeadline(time.Now(), record.ID, record.UnlockFailures, cause)

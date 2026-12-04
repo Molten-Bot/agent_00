@@ -1129,8 +1129,8 @@ func TestStudioStylesKeepPromptActionsVisible(t *testing.T) {
 	if !strings.Contains(css, ".page-bottom-dock {\n  position: fixed;\n  left: 50%;\n  bottom: max(16px, env(safe-area-inset-bottom));\n  z-index: 61;\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  justify-content: center;\n  width: min-content;\n  max-width: calc(100vw - 28px);\n  transform: translateX(-50%);\n}") {
 		t.Fatalf("expected Studio mode tabs to dock at the absolute bottom center of the page")
 	}
-	if !strings.Contains(css, "--hub-content-bottom-padding: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height) + var(--hub-studio-dock-gap) + 28px);") {
-		t.Fatalf("expected Studio shell to compute bottom content clearance from floating dock stack tokens")
+	if !strings.Contains(css, "--hub-content-bottom-padding: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height) + var(--hub-notification-height) + var(--hub-studio-dock-gap) + 28px);") {
+		t.Fatalf("expected Studio shell to reserve bottom clearance for the floating dock and system notification")
 	}
 	if !strings.Contains(css, "body[data-app-display=\"studio\"] .app.dashboard-app {\n  height: 100vh;\n  height: 100dvh;\n  min-height: 0;\n  grid-template-rows: auto minmax(0, 1fr);\n}") ||
 		!strings.Contains(css, "body[data-app-display=\"studio\"] .layout,\nbody[data-app-display=\"studio\"] .right-col {\n  min-height: 0;\n  height: 100%;\n}") {
