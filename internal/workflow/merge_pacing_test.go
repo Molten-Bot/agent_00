@@ -12,9 +12,93 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 )
+
+func TestMergeRetryDuringSubmission(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		name := "discovered issue"
+		if queued {
+			name = "queued input"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				merge := definition("merge")
+				merge.Trigger = Trigger{Event: "app.prompt"}
+				merge.Merge.Enabled, merge.Merge.RequireApproval = true, false
+				issue := definition("issue")
+				issue.IncludeBacklog = true
+				e, items, _ := testEngine(t, merge, issue)
+				start := time.Now()
+				retryAt := start.Add(8 * time.Second)
+				if err := e.transaction(func(s *State) error {
+					s.Runs = append(s.Runs, Run{
+						ID: "merge", RequestID: "merge-task", Workflow: merge, Status: "waiting",
+						Item: Item{Kind: "app", Repository: merge.Repository}, PRURL: "https://github.com/acme/repo/pull/1",
+						GitHubRetryAt: retryAt, Reason: mergeWritePaced,
+					})
+					if queued {
+						s.Runs = append(s.Runs, Run{ID: "queued", Workflow: merge, Status: pendingInput, Input: &config.Config{},
+							Item: Item{Kind: "app", Repository: merge.Repository}})
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if !queued {
+					*items = []Item{{Kind: "issue", Repository: issue.Repository, Number: 2, Open: true, Labels: []string{"ready"}}}
+				}
+				e.InspectPR = func(context.Context, string, string) (Item, error) {
+					return Item{Open: true, HeadSHA: "current-head", ChecksPassed: true}, nil
+				}
+				var mergedAt time.Time
+				e.Merge = func(context.Context, Run) error {
+					mergedAt = time.Now()
+					return nil
+				}
+				started, release := make(chan Run, 1), make(chan struct{})
+				e.Submit = func(ctx context.Context, r Run) (string, error) {
+					started <- r
+					select {
+					case <-release:
+						return "new-task", nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				done := make(chan error, 1)
+				go func() { done <- e.Tick(t.Context()) }()
+				defer close(release)
+				synctest.Wait()
+				var submission Run
+				select {
+				case submission = <-started:
+				default:
+					t.Fatal("submission did not start")
+				}
+				time.Sleep(time.Until(retryAt))
+				synctest.Wait()
+				if !mergedAt.Equal(retryAt) {
+					t.Fatalf("merge ran at %v, want %v while submission is blocked", mergedAt, retryAt)
+				}
+				runs, err := e.Runs()
+				if err != nil || len(runs) != 1 || runs[0].ID != submission.ID || runs[0].Status != "dispatching" {
+					t.Fatalf("in-flight submission was changed: runs=%+v err=%v", runs, err)
+				}
+				release <- struct{}{}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				runs, err = e.Runs()
+				if err != nil || len(runs) != 1 || runs[0].ID != submission.ID || runs[0].RequestID != "new-task" || runs[0].Status != "running" {
+					t.Fatalf("submission lost its binding: runs=%+v err=%v", runs, err)
+				}
+			})
+		})
+	}
+}
 
 func TestMergeRetrySharesWriteSlots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

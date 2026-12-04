@@ -246,12 +246,25 @@ type writeReservationKey struct{}
 type writeReservation struct {
 	id      string    // Empty for a live waiter, which removes itself on exit.
 	readyAt time.Time // Earliest admission time under the request budgets.
+	active  bool      // A retry is revalidating before attempting the write.
 }
 
 // WithWriteReservation lets a deferred write claim its place on a later retry.
 // Pass an empty ID for work that must yield the reconciler to a reserved write.
 func WithWriteReservation(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, writeReservationKey{}, id)
+}
+
+// HoldWriteReservation keeps a retry's priority until it defers again or cancels.
+func (c *Cooldown) HoldWriteReservation(id string) {
+	if id == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 {
+		c.writeQueue[index].active = true
+	}
 }
 
 // CancelWriteReservation releases priority when the retry is no longer eligible.
@@ -373,7 +386,7 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 				c.notifyWriteWaitersLocked()
 			}
 			c.writeQueue = slices.DeleteFunc(c.writeQueue, func(r *writeReservation) bool {
-				return r.id != "" && !now.Before(r.readyAt.Add(writeInterval))
+				return r.id != "" && !r.active && !now.Before(r.readyAt.Add(writeInterval))
 			})
 			// A distant deadline can reflect resource-specific pacing. Keep
 			// other writes moving while they have room before the reserved slot.
@@ -394,9 +407,11 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 			}
 			if deferWrite && id != "" {
 				if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 {
-					c.writeQueue[index].readyAt = next
+					reservation := c.writeQueue[index]
+					reservation.readyAt, reservation.active = next, false
+					c.notifyWriteWaitersLocked()
 				} else {
-					c.writeQueue = append(c.writeQueue, &writeReservation{id, next})
+					c.writeQueue = append(c.writeQueue, &writeReservation{id: id, readyAt: next})
 				}
 			}
 			if waiter == nil && id == "" && !fromReconciler && !deferPacedWrite && (blocked || now.Before(next)) {
@@ -408,10 +423,10 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 					c.writeChanged = make(chan struct{})
 				}
 				changed = c.writeChanged
-				if blocker.id == "" {
+				if blocker.id == "" || blocker.active {
 					waitForTurn = true
 				} else {
-					// Leave room for preliminary reads, then expire abandoned reservations.
+					// Wake if a deferred retry never starts.
 					next = latestTime(next, blocker.readyAt.Add(writeInterval))
 				}
 			}

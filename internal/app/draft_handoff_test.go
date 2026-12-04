@@ -3854,14 +3854,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						cooldown := &githubutil.Cooldown{Logf: t.Logf}
 						delivery.MergeCooldown = cooldown
 						competingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/17/comments"}
+						waitingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/18/comments"}
 						checksPending := true
-						var checkedAt time.Time
+						var checkedAt, firstCheckedAt time.Time
 						var baseChecked, reviewChecked, threadsChecked bool
 						const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
 						traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 							switch {
 							case slices.Equal(cmd.Args, competingWrite):
 								return execx.Result{Stderr: strings.Repeat(trace, 7)}, nil
+							case slices.Equal(cmd.Args, waitingWrite):
+								if firstCheckedAt.IsZero() {
+									t.Error("competing write took the slot during merge revalidation")
+								}
+								return execx.Result{Stderr: trace}, nil
 							case slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge"):
 								deadline, ok := ctx.Deadline()
 								if checkedAt.IsZero() || !baseChecked || !reviewChecked || !threadsChecked || !ok || time.Until(deadline) != 45*time.Second {
@@ -3877,6 +3883,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							case strings.HasSuffix(cmd.Args[len(cmd.Args)-1], "statusCheckRollup,mergeStateStatus") &&
 								!strings.Contains(cmd.Args[len(cmd.Args)-1], "reviewDecision"):
 								checkedAt = time.Now()
+								if firstCheckedAt.IsZero() {
+									firstCheckedAt = checkedAt
+								}
 								if checksPending {
 									mergeChecksReady = false
 									defer func() { mergeChecksReady = true }()
@@ -3911,6 +3920,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							!checkedAt.IsZero() || merges != 0 || mergeReceipts != 0 || time.Since(start) >= 45*time.Second {
 							t.Fatalf("write pacing lost the waiting delivery: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
 						}
+						const slowInspection = 9 * time.Second
+						delivery.InspectPR = func(ctx context.Context, repo, url string) (workflow.Item, error) {
+							if !time.Now().Before(retryAt) && firstCheckedAt.IsZero() {
+								time.Sleep(slowInspection)
+							}
+							return gh.Inspect(ctx, repo, url)
+						}
+						// Start the regular ticker close enough to the retry that it
+						// cannot trigger a second attempt during this assertion.
+						time.Sleep(time.Until(retryAt) - 5*time.Second)
 						ctx, cancel := context.WithCancel(t.Context())
 						stopped := make(chan struct{})
 						go func() {
@@ -3921,16 +3940,30 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							cancel()
 							<-stopped
 						}()
-						time.Sleep(time.Until(retryAt) + 3*time.Second)
+						waiting := make(chan error, 1)
+						go func() {
+							_, err := cooldown.RunWriteWithTimeout(ctx, traced, execx.Command{Name: "gh", Args: waitingWrite}, false, 2*time.Minute)
+							waiting <- err
+						}()
+						time.Sleep(time.Until(retryAt) + slowInspection + 3*time.Second)
 						synctest.Wait()
+						select {
+						case err := <-waiting:
+							if err != nil {
+								t.Fatal(err)
+							}
+						default:
+							t.Fatal("competing write did not resume after merge checks rejected the attempt")
+						}
 						cancel()
 						<-stopped
 						runs, err = delivery.Runs()
 						if err != nil || len(runs) != 1 || runs[0].Reason != "Waiting for successful checks" ||
-							checkedAt.Before(retryAt) || checkedAt.Sub(retryAt) > time.Second || merges != 0 {
+							firstCheckedAt.Before(retryAt.Add(slowInspection)) || firstCheckedAt.Sub(retryAt.Add(slowInspection)) > time.Second || merges != 0 {
 							t.Fatalf("admitted attempt did not revalidate current checks: runs=%+v merges=%d err=%v", runs, merges, err)
 						}
 						checksPending, checkedAt = false, time.Time{}
+						time.Sleep(8 * time.Second)
 						tick()
 						if merges != 1 || mergeReceipts != 1 || draft || ready != 1 || repairs != 1 || api.posts != wantReviews {
 							t.Fatalf("admitted merge changed delivery evidence: merges=%d receipts=%d draft=%t ready=%d repairs=%d reviews=%d",

@@ -725,6 +725,10 @@ func (e *Engine) Tick(ctx context.Context) error {
 func (e *Engine) tick(ctx context.Context, retryOnly bool) error {
 	e.tickMu.Lock()
 	defer e.tickMu.Unlock()
+	return e.tickLocked(ctx, retryOnly)
+}
+
+func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 	if e.MemoryPressure != nil && e.MemoryPressure() {
 		return nil
 	}
@@ -961,7 +965,7 @@ func (e *Engine) tick(ctx context.Context, retryOnly bool) error {
 				continue
 			}
 			s.Observations[obsKey] = old
-			if err := e.submitReserved(ctx, r); err != nil {
+			if err := e.submitWhileRetryingMerges(ctx, r); err != nil {
 				if !errors.Is(err, ErrIssueAdmissionPending) {
 					return err
 				}
@@ -1087,6 +1091,42 @@ func (e *Engine) submitReserved(ctx context.Context, r Run) error {
 		return submitErr
 	}
 	return nil
+}
+
+// submitWhileRetryingMerges runs under tickMu. Only merge retries can run
+// alongside this submission, preserving discovery and admission order.
+func (e *Engine) submitWhileRetryingMerges(ctx context.Context, r Run) error {
+	at := e.nextMergeRetry()
+	if at.IsZero() {
+		return e.submitReserved(ctx, r)
+	}
+	submitted := make(chan error, 1)
+	go func() { submitted <- e.submitReserved(ctx, r) }()
+	var retryErr error
+	delay := at.Sub(e.now())
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case err := <-submitted:
+			timer.Stop()
+			return errors.Join(retryErr, err)
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(retryErr, <-submitted)
+		case <-timer.C:
+			if err := e.tickLocked(ctx, true); err != nil {
+				retryErr = errors.Join(retryErr, err)
+			}
+		}
+		at = e.nextMergeRetry()
+		if at.IsZero() {
+			return errors.Join(retryErr, <-submitted)
+		}
+		delay = at.Sub(e.now())
+		if delay <= 0 {
+			delay = time.Second
+		}
+	}
 }
 
 func (e *Engine) finishSubmission(id, request string, submitErr error) error {
@@ -1362,6 +1402,9 @@ func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w De
 	}
 	active := featureEnabled && exists && w.Enabled && e.Allowed(w.Repository) && e.Allowed(r.Item.Repository)
 	if !e.now().Before(r.GitHubRetryAt) {
+		if r.pacedMerge() && e.MergeCooldown != nil {
+			e.MergeCooldown.HoldWriteReservation(r.ID)
+		}
 		r.GitHubRetryAt = time.Time{}
 	} else if active {
 		return nil
@@ -1461,7 +1504,7 @@ func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w De
 		if reserved {
 			// Once dispatch is journaled, use the parent context so a merge
 			// retry deadline cannot turn a queued submission into a failure.
-			return e.submitReserved(submitCtx, r)
+			return e.submitWhileRetryingMerges(submitCtx, r)
 		}
 		return nil
 	}
