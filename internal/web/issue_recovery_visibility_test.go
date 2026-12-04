@@ -292,6 +292,76 @@ func TestDraftInspectionDuringGitHubCooldown(t *testing.T) {
 	}
 }
 
+func TestDraftInspectionAttributesOnlyMatchingClaim(t *testing.T) {
+	t.Parallel()
+	const repo, branch = "acme/repo", "agent00-issue-17"
+	const prURL = "https://github.com/acme/repo/pull/42"
+	for _, tt := range []struct {
+		name, base, linkedPR, detail string
+		wantOwner                    bool
+	}{
+		{"matching claim", "main", prURL, "matching issue claim", true},
+		{"other base", "release", "", "different base branch", false},
+		{"other pull request", "main", "https://github.com/acme/repo/pull/41", "different pull request", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, github := recoveryServer(t)
+			github.prs = strings.Replace(recoveryPR("open", "null", branch, "main"), `"state":"open"`, `"state":"open","draft":true`, 1)
+			run := issueRunConfig(GitHubRepo{FullName: repo, DefaultBranch: "main"}, github.issue, config.GitHubIssueLinkReference)
+			claim := &config.GitHubIssueClaim{ID: newIssueClaimID(), Branch: branch, BaseBranch: tt.base, Attempt: 2}
+			run.GitHubIssue.Claim = claim
+			record := localruntime.IssueClaimRecord{
+				ID: claim.ID, InstanceID: s.instanceID(), Run: run, PRURL: tt.linkedPR,
+				RequestID: "issue-task", State: "verifying",
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.publishIssueAttempt(t.Context(), run.GitHubIssue, "base", record.InstanceID); err != nil {
+				t.Fatal(err)
+			}
+
+			response := httptest.NewRecorder()
+			s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/issues/17/draft?repo="+repo, nil))
+			var status issueDraftStatus
+			if err := json.Unmarshal(response.Body.Bytes(), &status); response.Code != http.StatusOK || err != nil {
+				t.Fatalf("draft inspection HTTP %d = %s, decode error = %v", response.Code, response.Body, err)
+			}
+			if status.PRNumber != 42 || !strings.Contains(status.OwnerDetail, tt.detail) {
+				t.Errorf("draft identity or owner detail = %+v", status)
+			}
+			if tt.wantOwner {
+				if status.Owner != record.InstanceID || status.Attempt != claim.Attempt || status.RequestID != record.RequestID {
+					t.Errorf("matching owner missing from draft status: %+v", status)
+				}
+			} else if status.Owner != "" || status.Attempt != 0 || status.RequestID != "" || status.ClaimStatus != "" {
+				t.Errorf("unrelated claim attributed to draft: %+v", status)
+			}
+		})
+	}
+}
+
+func TestDraftContinuationKeepsVerificationWhenOnlyWatcherFailed(t *testing.T) {
+	t.Parallel()
+	const repo, prURL = "acme/repo", "https://github.com/acme/repo/pull/42"
+	now := time.Now()
+	claim := localruntime.IssueClaimRecord{ID: "claim", State: "verifying", RequestID: "issue-task"}
+	watcher := workflow.Run{
+		ID: "watcher", Status: "failed", Reason: "Review worker failed", RequestID: "pr-task",
+		Workflow: workflow.Definition{Name: "Review pull request"},
+		Item:     workflow.Item{Repository: repo, Kind: "pr", Number: 42},
+		PRURL:    prURL, GitHubRetryAt: now.Add(time.Minute),
+	}
+	var status issueDraftStatus
+	status.setClaimState(claim)
+	status.describeDraftContinuation([]workflow.Run{watcher}, nil, claim, repo, prURL, 17)
+	if status.Reason != "The retained issue claim is waiting for draft verification." ||
+		status.WorkflowRequestID != "" || status.WorkflowState != "" || !status.RetryAt.IsZero() {
+		t.Errorf("failed watcher hid the claim continuation: %+v", status)
+	}
+}
+
 func TestDraftContinuationKeepsReasonWithSelectedTask(t *testing.T) {
 	t.Parallel()
 	const repo, prURL = "acme/repo", "https://github.com/acme/repo/pull/42"

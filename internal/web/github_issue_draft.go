@@ -69,8 +69,8 @@ func (s Server) handleGitHubIssueDraft(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 	prURL := draft.issuePR(repository).URL
-	status.Owner, status.Attempt = remote.InstanceID, remote.Claim.Attempt
 	var record localruntime.IssueClaimRecord
+	claimMatchesDraft := false
 	switch {
 	case remote.Claim.ID == "":
 		status.OwnerDetail = "GitHub has no recorded issue claim for this branch."
@@ -79,30 +79,35 @@ func (s Server) handleGitHubIssueDraft(w http.ResponseWriter, r *http.Request, r
 	case remote.Claim.BaseBranch != draft.Base.Ref:
 		status.OwnerDetail = "The recorded issue claim targets a different base branch."
 	case s.IssueClaims == nil:
+		claimMatchesDraft = true
 		status.OwnerDetail = "Local issue claim storage is unavailable."
 	default:
+		claimMatchesDraft = true
 		local, err := s.IssueClaims.Load(remote.Claim.ID)
+		issue := local.Run.GitHubIssue
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			localOwner, err := s.IssueClaims.ExistingIdentity()
 			switch {
 			case err != nil:
 				status.OwnerDetail = "The matching claim and local runtime identity are unavailable. Look up the recorded owner."
-			case localOwner == status.Owner:
+			case localOwner == remote.InstanceID:
 				status.OwnerDetail = "This runtime owns the claim. Its journal entry is missing. Inspect runtime storage and recovery history."
 			default:
 				status.OwnerDetail = "The claim belongs to a different runtime. Inspect the recorded owner for issue continuation."
 			}
 		case err != nil:
 			status.OwnerDetail = "This runtime could not read the matching issue claim."
-		case local.InstanceID != remote.InstanceID || local.Run.GitHubIssue.Number != number ||
-			!strings.EqualFold(local.Run.GitHubIssue.Repository, repository) ||
-			local.Run.GitHubIssue.Claim.Branch != branch || local.Run.GitHubIssue.Claim.BaseBranch != draft.Base.Ref ||
-			local.Run.GitHubIssue.Claim.Attempt != remote.Claim.Attempt:
+		case local.InstanceID != remote.InstanceID || issue == nil || issue.Claim == nil || issue.Number != number ||
+			!strings.EqualFold(issue.Repository, repository) ||
+			issue.Claim.Branch != branch || issue.Claim.BaseBranch != draft.Base.Ref ||
+			issue.Claim.Attempt != remote.Claim.Attempt:
+			claimMatchesDraft = false
 			status.OwnerDetail = "The local claim does not match the GitHub ownership record."
 		default:
 			knownPR := s.knownIssuePR(local)
 			if knownPR != "" && !strings.EqualFold(knownPR, prURL) {
+				claimMatchesDraft = false
 				status.OwnerDetail = "The local issue claim references a different pull request."
 			} else {
 				record = local
@@ -110,6 +115,9 @@ func (s Server) handleGitHubIssueDraft(w http.ResponseWriter, r *http.Request, r
 				status.setClaimState(record)
 			}
 		}
+	}
+	if claimMatchesDraft {
+		status.Owner, status.Attempt = remote.InstanceID, remote.Claim.Attempt
 	}
 	runs, journalErr := s.draftWorkflowRuns()
 	status.describeDraftContinuation(runs, journalErr, record, repository, prURL, number)
@@ -246,10 +254,10 @@ func (status *issueDraftStatus) describeDraftContinuation(runs []workflow.Run, j
 		// Polling a failed PR can update its timestamp without resuming work.
 		independentPR := candidate.Item.Kind == "pr" && (record.RequestID == "" || candidate.RequestID != record.RequestID)
 		continues := candidate.HasContinuation()
+		if independentPR && !continues && (hold != "" || (candidate.Status == "failed" && record.ID != "")) {
+			continue
+		}
 		if hold != "" {
-			if independentPR && !continues {
-				continue
-			}
 			continues = independentPR
 		}
 		if run.ID == "" || (continues && !active) ||
