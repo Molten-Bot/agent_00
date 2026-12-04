@@ -48,8 +48,8 @@ reason “issue journal ran out of space; free space, then select Retry”.
 At 02:13 UTC, the draft inspection endpoint returned HTTP 200 for issue
 #1651 while #1663 was still a green draft on head
 `8a6e22bd09b04618b281be602989839cbeaa8d63`. It identified the original
-claim owner and attempt 2, and showed that claim blocked with the saved
-disk-space reason. In the same response, it showed an independent,
+claim owner and attempt 2. The inspecting runtime reported that the claim
+belonged to a different runtime. It also showed an independent,
 merge-enabled PR workflow, `Verify notification drawer`, running as
 `local-1796350391-000001`. Its saved reason was “Trigger and filters match”.
 The operator started this scoped continuation on #1663 after the original
