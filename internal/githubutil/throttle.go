@@ -374,9 +374,10 @@ func (c *Cooldown) endWriteRevalidationLocked(index int, now time.Time) {
 	}
 }
 
-func (c *Cooldown) expireWriteReservationsLocked(now time.Time, heldID string) {
+// expireWriteReservationsLocked reports whether merge revalidation paused expiry.
+func (c *Cooldown) expireWriteReservationsLocked(now time.Time, heldID string) (expiryPaused bool) {
 	if slices.ContainsFunc(c.writeQueue, func(r *writeReservation) bool { return !r.heldSince.IsZero() }) {
-		return
+		return true
 	}
 	for index := 0; index < len(c.writeQueue); {
 		reservation := c.writeQueue[index]
@@ -387,6 +388,7 @@ func (c *Cooldown) expireWriteReservationsLocked(now time.Time, heldID string) {
 			index++
 		}
 	}
+	return false
 }
 
 func (c *Cooldown) notifyWriteWaitersLocked() {
@@ -504,7 +506,7 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 		if write {
 			writePaced := now.Before(c.writeNext)
 			next = latestTime(next, c.writeNext)
-			c.expireWriteReservationsLocked(now, "")
+			expiryPaused := c.expireWriteReservationsLocked(now, "")
 			if retainWaiter && waiter == nil {
 				for index, reservation := range c.writeQueue {
 					if reservation.scope != scope || reservation.expiresAt.IsZero() {
@@ -572,7 +574,7 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 					c.writeChanged = make(chan struct{})
 				}
 				changed = c.writeChanged
-				if blocker.expiresAt.IsZero() || !blocker.heldSince.IsZero() {
+				if expiryPaused || blocker.expiresAt.IsZero() {
 					waitForTurn = true
 				} else {
 					// Wake if a deferred retry never starts.

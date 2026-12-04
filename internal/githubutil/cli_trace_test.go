@@ -147,16 +147,32 @@ func TestSlowMergeRevalidationPreservesEarlierRetry(t *testing.T) {
 		merge("first", true)
 		c.HoldWriteReservation("second")
 		merge("second", false)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		waiting := make(chan error, 1)
+		go func() {
+			cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "issue"}}
+			_, err := c.Run(ctx, runner, cmd, false)
+			waiting <- err
+		}()
+		synctest.Wait()
 		c.HoldWriteReservation("third")
 		time.Sleep(17 * time.Second)
+		synctest.Wait()
+		if len(writes) != 1 {
+			t.Fatalf("write bypassed the earlier reservation during revalidation: %v", writes)
+		}
 		merge("third", false)
 		c.HoldWriteReservation("second")
 		merge("second", true)
 		time.Sleep(writeInterval)
 		c.HoldWriteReservation("third")
 		merge("third", true)
-		if got := strings.Join(writes, ","); got != "first,second,third" {
-			t.Fatalf("merge order = %s", got)
+		if err := <-waiting; err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(writes, ","); got != "first,second,third,issue" {
+			t.Fatalf("write order = %s", got)
 		}
 	})
 }
