@@ -1170,7 +1170,7 @@ func (e *Engine) finishSubmission(id, request string, submitErr error) error {
 
 func sameOutcome(a, b *Outcome) bool { return reflect.DeepEqual(a, b) }
 
-func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w Definition, exists, featureEnabled bool) error {
+func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Definition, exists, featureEnabled bool) error {
 	r := original
 	if e.MergeCooldown != nil {
 		defer func() {
@@ -1504,7 +1504,7 @@ func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w De
 		if reserved {
 			// Once dispatch is journaled, use the parent context so a merge
 			// retry deadline cannot turn a queued submission into a failure.
-			return e.submitWhileRetryingMerges(submitCtx, r)
+			return e.submitWhileRetryingMerges(tickCtx, r)
 		}
 		return nil
 	}
@@ -1886,6 +1886,9 @@ func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w De
 		} else if !e.Allowed(r.Item.Repository) || !e.StillEnabled(r.Workflow) {
 			r.Reason = errMergeWorkflowPaused.Error()
 		} else if mergeErr := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			actionStarted = e.now()
 			span := tasktiming.Start(r.timingAttempt(), "merge-"+rand.Text(), tasktiming.Merge, actionStarted)
 			span.Write(e.TimingLog, r.RequestID)
@@ -1894,9 +1897,13 @@ func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w De
 				return e.Allowed(r.Item.Repository) && e.StillEnabled(r.Workflow) &&
 					(r.Item.Kind != "issue" || e.IssueTaskStopped == nil || !e.IssueTaskStopped(r.ID))
 			}
-			mergeCtx := ctx
+			// Once admitted, verification and the merge may cross the next retry deadline.
+			mergeCtx := tickCtx
 			if e.MergeCooldown != nil {
-				mergeCtx = githubutil.WithWriteReservation(ctx, r.ID)
+				mergeCtx = githubutil.WithWriteReservation(mergeCtx, r.ID)
+				if deadline, ok := ctx.Deadline(); ok {
+					mergeCtx = githubutil.WithWriteAdmissionDeadline(mergeCtx, deadline)
+				}
 			}
 			err := e.Merge(mergeCtx, attempt)
 			span.End(e.now()).Write(e.TimingLog, r.RequestID)
@@ -1905,7 +1912,7 @@ func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w De
 			if inspectState == nil {
 				return fmt.Errorf("cannot confirm interrupted merge without a pull request state lookup")
 			}
-			observed, err := inspectState(ctx, r.Item.Repository, r.PRURL)
+			observed, err := inspectState(tickCtx, r.Item.Repository, r.PRURL)
 			if err != nil {
 				return err
 			}
@@ -1984,9 +1991,9 @@ func (e *Engine) reconcileRun(ctx, submitCtx context.Context, original Run, w De
 				}
 			}
 			if e.InspectPRState != nil {
-				observed, _ = inspectState(ctx, r.Item.Repository, r.PRURL)
+				observed, _ = inspectState(tickCtx, r.Item.Repository, r.PRURL)
 			} else if r.Item.Kind == "issue" && inspectState != nil {
-				observed, _ = inspectState(ctx, r.Item.Repository, r.PRURL)
+				observed, _ = inspectState(tickCtx, r.Item.Repository, r.PRURL)
 			}
 			if observed.Merged || e.InspectPRState == nil {
 				mergedPR, mergedByApp = observed, true

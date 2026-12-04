@@ -3855,18 +3855,23 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						delivery.MergeCooldown = cooldown
 						competingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/17/comments"}
 						waitingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/18/comments"}
+						followingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/19/comments"}
 						checksPending := true
 						var checkedAt, firstCheckedAt time.Time
 						var baseChecked, reviewChecked, threadsChecked bool
+						followingWritten := false
 						const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
 						traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 							switch {
 							case slices.Equal(cmd.Args, competingWrite):
 								return execx.Result{Stderr: strings.Repeat(trace, 7)}, nil
 							case slices.Equal(cmd.Args, waitingWrite):
-								if firstCheckedAt.IsZero() {
-									t.Error("competing write took the slot during merge revalidation")
+								if firstCheckedAt.IsZero() || !followingWritten {
+									t.Error("competing write overtook a reserved retry")
 								}
+								return execx.Result{Stderr: trace}, nil
+							case slices.Equal(cmd.Args, followingWrite):
+								followingWritten = true
 								return execx.Result{Stderr: trace}, nil
 							case slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge"):
 								deadline, ok := ctx.Deadline()
@@ -3920,6 +3925,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							!checkedAt.IsZero() || merges != 0 || mergeReceipts != 0 || time.Since(start) >= 45*time.Second {
 							t.Fatalf("write pacing lost the waiting delivery: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
 						}
+						followingCtx := githubutil.WithWriteReservation(t.Context(), "following-retry")
+						followingCmd := execx.Command{Name: "gh", Args: followingWrite}
+						var pacing *githubutil.WritePacingError
+						if _, err := cooldown.RunOrDeferAfterWriteSlot(followingCtx, traced, followingCmd, false, nil, time.Minute); !errors.As(err, &pacing) || !pacing.RetryAt.Equal(retryAt) {
+							t.Fatalf("second retry did not reserve the same deadline: %v", err)
+						}
 						const slowInspection = 9 * time.Second
 						delivery.InspectPR = func(ctx context.Context, repo, url string) (workflow.Item, error) {
 							if !time.Now().Before(retryAt) && firstCheckedAt.IsZero() {
@@ -3946,6 +3957,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							waiting <- err
 						}()
 						time.Sleep(time.Until(retryAt) + slowInspection + 3*time.Second)
+						synctest.Wait()
+						// The first retry yielded after its checks failed. The
+						// second reservation must still precede the ordinary write.
+						cooldown.HoldWriteReservation("following-retry")
+						if _, err := cooldown.RunOrDeferAfterWriteSlot(followingCtx, traced, followingCmd, false, nil, time.Minute); err != nil {
+							t.Fatal(err)
+						}
+						cooldown.CancelWriteReservation("following-retry")
+						time.Sleep(8 * time.Second)
 						synctest.Wait()
 						select {
 						case err := <-waiting:

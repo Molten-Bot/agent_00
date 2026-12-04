@@ -112,9 +112,11 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		retryAt := start.Add(8 * time.Second)
 		const inspectDuration = 250 * time.Millisecond
 		const verifyDuration = 500 * time.Millisecond
+		const firstRevalidationDelay = 9 * time.Second
 		inspectionStarted := make(chan time.Time, 1)
 		inspectionYielded := make(chan time.Time, 1)
 		slowInspection := true
+		firstRevalidation := true
 		e.InspectPR = func(ctx context.Context, _ string, url string) (Item, error) {
 			if url == "https://github.com/acme/repo/pull/5" {
 				if slowInspection {
@@ -132,6 +134,10 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 			if !time.Now().Before(retryAt) {
 				// A competing write can reach admission before these reads finish.
 				time.Sleep(inspectDuration)
+				if firstRevalidation && url == "https://github.com/acme/repo/pull/1" {
+					firstRevalidation = false
+					time.Sleep(firstRevalidationDelay)
+				}
 			}
 			return Item{Open: true, HeadSHA: "reviewed-head", ChecksPassed: true}, nil
 		}
@@ -249,7 +255,7 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		default:
 			t.Fatal("unrelated inspection did not yield at the retry deadline")
 		}
-		time.Sleep(33 * time.Second)
+		time.Sleep(33*time.Second + firstRevalidationDelay)
 		synctest.Wait()
 		if err := <-competing; err != nil {
 			t.Fatal(err)
@@ -259,7 +265,7 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 			t.Fatalf("write order = %v", order)
 		}
 		for i, id := range []string{"first", "second", "later"} {
-			want := retryAt.Add(time.Duration(i)*8*time.Second + time.Duration(i+1)*(inspectDuration+verifyDuration))
+			want := retryAt.Add(firstRevalidationDelay + time.Duration(i)*8*time.Second + time.Duration(i+1)*(inspectDuration+verifyDuration))
 			if id == "later" {
 				want = want.Add(8 * time.Second)
 			}
@@ -296,6 +302,83 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		_, times, counts = observed()
 		if counts["quota"] != 1 || !times["quota"].Equal(quotaReset.Add(inspectDuration+verifyDuration)) {
 			t.Fatalf("merge failed to resume after cooldown: writes=%v receipts=%v", times, counts)
+		}
+	})
+}
+
+func TestMergeRetryDeadlineDoesNotCancelAdmittedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := definition("merge")
+		w.Trigger = Trigger{Event: "app.prompt"}
+		w.Merge.Enabled, w.Merge.RequireApproval = true, false
+		e, _, _ := testEngine(t, w)
+		cooldown := &githubutil.Cooldown{Logf: t.Logf}
+		e.MergeCooldown = cooldown
+		start := time.Now()
+		if err := e.transaction(func(s *State) error {
+			s.Runs = []Run{
+				{ID: "first", RequestID: "first", Workflow: w, Status: "waiting",
+					Item: Item{Kind: "app", Repository: w.Repository}, PRURL: "https://github.com/acme/repo/pull/1"},
+				{ID: "second", RequestID: "second", Workflow: w, Status: "waiting",
+					Item: Item{Kind: "app", Repository: w.Repository}, PRURL: "https://github.com/acme/repo/pull/2",
+					GitHubRetryAt: start.Add(time.Second), Reason: mergeWritePaced},
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		firstAccepted := false
+		e.InspectPR = func(_ context.Context, _, url string) (Item, error) {
+			merged := firstAccepted && url == "https://github.com/acme/repo/pull/1"
+			return Item{Open: !merged, Merged: merged, HeadSHA: "current-head", ChecksPassed: true}, nil
+		}
+		var writes []string
+		var receipts []string
+		e.InspectPRState = func(ctx context.Context, _, _ string) (Item, error) {
+			if err := ctx.Err(); err != nil {
+				return Item{}, err
+			}
+			return Item{Merged: true, MergedAt: time.Now()}, nil
+		}
+		e.Merge = func(ctx context.Context, r Run) error {
+			cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", r.ID}}
+			runner := fakeRunner(func(ctx context.Context, _ execx.Command) (execx.Result, error) {
+				writes = append(writes, r.ID)
+				if r.ID == "first" {
+					firstAccepted = true
+					select {
+					case <-time.After(2 * time.Second):
+					case <-ctx.Done():
+						return execx.Result{}, ctx.Err()
+					}
+				}
+				return execx.Result{Stderr: "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+			})
+			_, err := cooldown.RunOrDeferAfterWriteSlot(ctx, runner, cmd, false, nil, time.Minute)
+			return err
+		}
+		e.RecordMerge = func(r Run, _ time.Time) error {
+			if r.AppMerge == nil || r.AppMerge.PendingVerification || r.MergeRequested {
+				t.Errorf("merge %s did not record a confirmed app receipt on the admitted attempt", r.ID)
+			}
+			receipts = append(receipts, r.ID)
+			return nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			e.Run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-stopped
+		}()
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		want := []string{"first", "second"}
+		if !slices.Equal(writes, want) || !slices.Equal(receipts, want) {
+			t.Fatalf("writes=%v receipts=%v, want %v for both", writes, receipts, want)
 		}
 	})
 }
