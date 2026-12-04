@@ -2739,7 +2739,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if status == "start" {
 					line = fmt.Sprintf("task status=start request_id=%s pr_url=%s", taskID, prURL)
 				}
-				return probeDraftHandoffSnapshot(t, delivery.StatePath, record, line)
+				return probeDraftHandoffSnapshot(t, delivery.StatePath, record, line, api.head)
 			}
 			run := func(ctx context.Context) Result {
 				timingCtx := tasktiming.WithRecorder(ctx, taskID, timingAttempt, func() time.Time { return now }, logTiming)
@@ -4275,13 +4275,14 @@ func inspectPreparedReviewPatch(t *testing.T, ctx context.Context, reviewer exec
 
 // The app fixture owns the scripted GitHub and workflow state. The web test
 // reads each snapshot while this request holds the fixture at the transition.
-func probeDraftHandoffSnapshot(t *testing.T, statePath string, record localruntime.IssueClaimRecord, line string) *config.Config {
+func probeDraftHandoffSnapshot(t *testing.T, statePath string, record localruntime.IssueClaimRecord, line, head string) *config.Config {
 	t.Helper()
 	body, err := json.Marshal(struct {
 		StatePath string
 		Record    localruntime.IssueClaimRecord
 		Line      string
-	}{statePath, record, line})
+		Head      string
+	}{statePath, record, line, head})
 	if err != nil {
 		t.Fatal(err)
 	}

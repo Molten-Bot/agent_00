@@ -190,6 +190,64 @@ async function openIssue(t, issue, {
   return page;
 }
 
+test('issue details can inspect the owner and hold for a draft absent from Current Work', async t => {
+  const page = await openIssue(t, assignedIssue, { touch: true });
+  const consoleErrors = [];
+  page.on('console', message => {
+    if (message.type() === 'error' && !message.text().startsWith('Failed to load resource:')) {
+      consoleErrors.push(message.text());
+    }
+  });
+  let cooldown = false;
+  await page.route('**/api/github/issues/7/draft?*', route => {
+    assert.equal(route.request().method(), 'GET');
+    assert.equal(new URL(route.request().url()).searchParams.get('repo'), 'example/project');
+    return route.fulfill({ json: {
+      prNumber: 42,
+      head: '0123456789abcdef',
+      owner: 'example-runtime',
+      attempt: 2,
+      ownerDetail: "The matching issue claim is in this runtime's journal.",
+      claimStatus: 'verifying',
+      requestId: 'issue-task-7',
+      workflow: 'Issue delivery',
+      workflowState: 'awaiting_review',
+      mergeEnabled: true,
+      reason: 'Waiting for unresolved review threads',
+      ...(cooldown ? {
+        head: undefined,
+        githubRetryAt: '2026-12-03T19:40:00Z',
+        ownerDetail: "GitHub cooldown is active. Claim ownership is from this runtime's journal.",
+        workflowRequestId: 'pr-task-42',
+      } : {}),
+    } });
+  });
+  await page.getByRole('button', { name: 'Inspect draft continuation' }).click();
+  await expect(page.getByRole('link', { name: 'Draft PR #42' })).toHaveAttribute('href', 'https://github.com/example/project/pull/42');
+  await expect(page.getByText('Claim owner example-runtime (attempt 2)')).toBeVisible();
+  await expect(page.getByText('Claim verifying · task issue-task-7')).toBeVisible();
+  await expect(page.getByText('Workflow Issue delivery · awaiting review · automatic merge enabled in captured policy')).toBeVisible();
+  await expect(page.getByText('Waiting for unresolved review threads')).toBeVisible();
+  cooldown = true;
+  await page.route('**/api/github/issues/7?*', route => route.fulfill({
+    status: 429,
+    headers: { 'Retry-After': 'Thu, 03 Dec 2026 19:40:00 GMT' },
+    json: { error: 'GitHub rate limit reached.' },
+  }));
+  await page.locator('#github-issues-list .github-issue-list-item').first().click();
+  await expect(page.locator('#github-issues-status')).toHaveText('GitHub rate limit reached.');
+  await expect(page.getByRole('heading', { name: `#7 ${assignedIssue.title}` })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Start task', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Inspect draft continuation' }).click();
+  await expect(page.getByRole('link', { name: 'Saved PR #42' })).toHaveAttribute('href', 'https://github.com/example/project/pull/42');
+  await expect(page.getByText('Claim owner example-runtime (attempt 2)')).toBeVisible();
+  await expect(page.getByText('Waiting for unresolved review threads')).toBeVisible();
+  await expect(page.getByText(/GitHub cooldown until/)).toBeVisible();
+  await expect(page.getByText('Workflow Issue delivery · awaiting review · automatic merge enabled in captured policy · task pr-task-42')).toBeVisible();
+  await expect(page.getByText(/Current head/)).toHaveCount(0);
+  assert.deepEqual(consoleErrors, []);
+});
+
 test('repository activity refresh preserves the open issue even when repositories reorder', async t => {
   const otherRepo = { ...projectRepo, name: 'other', full_name: 'example/other', pushed_at: commentedAt };
   let repos = [otherRepo, { ...projectRepo, pushed_at: createdAt }];
