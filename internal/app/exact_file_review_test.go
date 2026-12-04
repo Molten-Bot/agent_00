@@ -77,6 +77,59 @@ func TestExactFilePolicyOverridesRelativeRepair(t *testing.T) {
 	}
 }
 
+func TestMatchesExactFileFindingDirective(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		title, expected string
+		matches         bool
+	}{
+		{"Set line 1 to VERIFIED", "VERIFIED\n", true},
+		{"The first line must remain `VERIFIED`.", "VERIFIED\n", true},
+		{"The file must contain VERIFIED.", "VERIFIED\n", true},
+		{"Write work.txt with exactly VERIFIED and LF.", "VERIFIED\n", true},
+		{"Write work.txt with exactly VERIFIED and CRLF.", "VERIFIED\n", false},
+		{"Write work.txt with exactly VERIFIED and LF. Remove the executable bit.", "VERIFIED\n", false},
+		{"The file must remain executable.", "executable\n", false},
+		{"Add the required final newline", "VERIFIED\n", false},
+		{"The first line must contain `VER`.", "VERIFIED\n", false},
+		{"Set line 1 to verified", "VERIFIED\n", false},
+		{"Change line 1 to `two  spaces`", "two  spaces\n", true},
+		{"Change line 1 to `two spaces`", "two  spaces\n", false},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			mismatch := exactFileMismatch{finding: reviewFinding{Path: "work.txt", Line: 1}, expected: tc.expected}
+			finding := reviewFinding{Path: "work.txt", Line: 1, Title: tc.title}
+			if got := matchesExactFileFinding(mismatch, finding, ""); got != tc.matches {
+				t.Fatalf("matchesExactFileFinding = %t, want %t", got, tc.matches)
+			}
+		})
+	}
+}
+
+func TestMatchesExactFileFindingDirectiveInTargetSubdir(t *testing.T) {
+	t.Parallel()
+	mismatch := exactFileMismatch{
+		finding:  reviewFinding{Path: "docs/work.txt", Line: 1},
+		expected: "VERIFIED\n",
+	}
+	for _, tc := range []struct {
+		title   string
+		matches bool
+	}{
+		{"Write work.txt with exactly VERIFIED and LF.", true},
+		{"Write docs/work.txt with exactly VERIFIED and LF.", true},
+		{"Write other/work.txt with exactly VERIFIED and LF.", false},
+		{"Write work.txt with exactly VERIFIED and CRLF.", false},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			finding := reviewFinding{Path: "docs/work.txt", Line: 1, Title: tc.title}
+			if got := matchesExactFileFinding(mismatch, finding, "docs"); got != tc.matches {
+				t.Fatalf("matchesExactFileFinding = %t, want %t", got, tc.matches)
+			}
+		})
+	}
+}
+
 func TestFilterVerifiedExactFileFindings(t *testing.T) {
 	t.Parallel()
 	verified := []exactFileRequirement{{name: "docs/work.txt", expected: "VERIFIED\n"}}

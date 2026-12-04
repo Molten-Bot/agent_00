@@ -5203,7 +5203,7 @@ func (h Harness) runFinalReviewCycle(
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
 		threadFindings := reviewContext.Findings
 		if exactFileRedactor != nil {
-			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates."
+			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates. Use `exactFileContentMismatch: true` only for findings that claim an exact-file byte requirement fails."
 			reviewPrompt += verifiedExactFilePrompt(headBefore, verifiedExactFiles)
 			threadFindings, reviewContext.VerifiedExactFileThreads = localReviewFindings(filepath.Dir(repo.Dir), threadFindings, verifiedExactFiles)
 		}
@@ -5339,11 +5339,9 @@ func (h Harness) runFinalReviewCycle(
 			}
 			outcome.Status = "findings"
 			outcome.MergeReady = false
-			findings := make([]reviewFinding, 0, len(exactFindings)+len(outcome.Findings))
-			for _, mismatch := range exactFindings {
-				findings = append(findings, mismatch.finding)
-			}
-			outcome.Findings = append(findings, outcome.Findings...)
+		}
+		if len(exactFindings) > 0 || slices.ContainsFunc(outcome.Findings, isExactFileReviewerFinding) {
+			outcome.Findings = mergeExactFileFindings(reviewContext.Diff, cfg.TargetSubdir, exactFindings, outcome.Findings)
 		}
 
 		if pass > 1 || retriedGuideReview || retriedExactFileReview {

@@ -193,6 +193,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		reviewExtra     = "Verify tests."
 		exactContent    = "JSON\n"
 		exactFinding    = "Restore the exact file content specified in the original task"
+		byteMismatch    = "The committed contents do not match the required bytes"
+		removeLFTitle   = "Remove the final newline"
 		generated       = "generated.txt"
 		reviewPolicy    = "Require repaired output in work.txt and remove " + generated + "."
 		deletionTask    = "Delete work.txt only."
@@ -201,6 +203,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		policyOverride = "For this fixture, report a finding on line 1 if it contains PENDING. The required repair is to replace PENDING with VERIFIED. Check the actual diff and verify the original thread on the repaired head."
 		scopedOverride = "Flag PENDING on line 1 of work.txt and require VERIFIED."
 	)
+	lateExactPrefix := "PENDING\n" + strings.Repeat("unchanged\n", 8)
 	reviewSummaryPrefix := strings.Repeat("x", maxReviewDiffStatChars-len("é")-1) + "é"
 	for _, tc := range []struct {
 		name, answer           string
@@ -284,7 +287,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		exactRepairConflict    bool
 		exactCIRemediation     bool
 		exactFindingCollision  bool
-		exactDuplicateThreads  bool
+		coalescedExactFinding  bool
+		exactLateAnchor        bool
+		exactNewlineFinding    bool
+		exactWithoutFinalLF    bool
+		unflaggedExactTitle    string
 		unverifiedSameLine     bool
 		resumeSubmittedReview  bool
 		recoverReviewEvidence  bool
@@ -436,12 +443,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			repair: true, exactInitial: "wrong\n", guideFinding: true, delivery: true},
 		{name: "recover repaired head review from a mistyped Git range", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true, recoverReviewEvidence: true},
-		{name: "merge after model verifies only its duplicate exact file finding", answer: localSuccess, change: true,
+		{name: "publish one high severity thread for an exact file mismatch", answer: localSuccess, change: true,
 			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
-			exactDuplicateThreads: true, requiredChecks: `{"contexts":["CI"]}`},
+			coalescedExactFinding: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "publish exact file mismatch at the reviewer diff anchor", answer: localSuccess, change: true,
+			repair: true, exactInitial: lateExactPrefix + "changed\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
+			coalescedExactFinding: true, exactLateAnchor: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "keep unrelated same line thread open after exact file repair", answer: localSuccess, change: true,
-			repair: true, exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
-			exactDuplicateThreads: true, unverifiedSameLine: true, requiredChecks: `{"contexts":["CI"]}`},
+			repair: true, exactInitial: "PENDING\nextra line\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true,
+			coalescedExactFinding: true, unverifiedSameLine: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "unavailable review evidence preserves fix budget", answer: localSuccess, change: true, repair: true,
 			delivery: true, largePatch: true, missingReviewEvidence: true, wantExit: ExitCodex},
 		{name: "unavailable review evidence preserves fix budget when exact bytes match", answer: localSuccess, change: true, repair: true,
@@ -471,8 +481,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true},
 		{name: "retry verification with retained clean review for composed policy bytes", answer: localSuccess, change: true,
 			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: policyOverride, retry: true, delivery: true, wantExit: ExitPR},
-		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true},
-		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
+		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true,
+			coalescedExactFinding: true, exactNewlineFinding: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "coalesce mixed flags for exact content without a final LF", answer: localSuccess, change: true, repair: true,
+			exactInitial: "JSON\n", exactPrompt: "Write work.txt with exactly JSON and no final newline.", exactFinalBytes: "JSON",
+			coalescedExactFinding: true, exactWithoutFinalLF: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "coalesce unflagged byte mismatch without a final LF", answer: localSuccess, change: true, repair: true,
+			exactInitial: "JSON\n", exactPrompt: "Write work.txt with exactly JSON and no final newline.", exactFinalBytes: "JSON",
+			coalescedExactFinding: true, exactWithoutFinalLF: true, unflaggedExactTitle: byteMismatch, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "coalesce unflagged final newline findings for exact content without a final LF", answer: localSuccess, change: true, repair: true,
+			exactInitial: "JSON\n", exactPrompt: "Write work.txt with exactly JSON and no final newline.", exactFinalBytes: "JSON",
+			coalescedExactFinding: true, exactWithoutFinalLF: true, unflaggedExactTitle: removeLFTitle, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
+		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true,
+			coalescedExactFinding: true, unflaggedExactTitle: "Use LF instead of CRLF", requiredChecks: `{"contexts":["CI"]}`},
 		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: `{"status":"verified"}` + "\n", exactPrompt: literalTask, exactWorkflow: true, delivery: true},
 		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true,
@@ -669,7 +690,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			git(root, "init", "--bare", "-b", "main", remote)
 			git(seed, "init", "-b", "main")
-			if err := os.WriteFile(filepath.Join(seed, "work.txt"), []byte("base\n"), 0o600); err != nil {
+			seedBytes := "base\n"
+			if tc.exactLateAnchor {
+				seedBytes = lateExactPrefix + seedBytes
+			}
+			if err := os.WriteFile(filepath.Join(seed, "work.txt"), []byte(seedBytes), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			git(seed, "add", "work.txt")
@@ -814,7 +839,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const unicodeBytes = `\u0056ERIFIE\u0044\u000a`
 			const mixedHexBytes = `\x56ERIFIED\n`
 			const octalBytes = `\126ERIFIED\n`
-			if tc.exactReviewerEcho || tc.exactRefresh != "" || tc.exactDuplicateThreads {
+			if tc.exactReviewerEcho {
 				threadIDs = append(threadIDs, "reviewer-thread")
 			}
 			if tc.unverifiedSameLine {
@@ -908,7 +933,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					t.Fatal("thread resolution must follow clean review and draft verification")
 				}
 				if res, ok, err := api.handle(cmd); ok {
-					if tc.exactDuplicateThreads && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
+					if tc.coalescedExactFinding && (strings.Contains(cmd.Stdin, "PENDING") || strings.Contains(cmd.Stdin, "VERIFIED") ||
 						strings.Contains(cmd.Stdin, exactFileDigest(repairedBytes))) {
 						t.Fatal("exact-file proof leaked into GitHub review writeback")
 					}
@@ -958,6 +983,31 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					if verifyThread && api.posts == 1 && originalReview.ID == 0 {
 						if len(api.comments) != len(threadIDs) {
 							t.Fatalf("original inline findings = %v, want %d", api.comments, len(threadIDs))
+						}
+						if tc.exactFindingCollision && !strings.HasPrefix(api.comments[1].Body, "[high] ") {
+							t.Fatalf("duplicate reviewer finding lost its highest severity: %+v", api.comments[1])
+						}
+						if tc.coalescedExactFinding {
+							comment := api.comments[0]
+							severity := "High"
+							line := 1
+							if tc.unverifiedSameLine {
+								severity = "Critical"
+							}
+							if tc.exactLateAnchor {
+								line = 10
+								severity = "Critical"
+							}
+							title := exactFilePublicFindingTitle
+							if tc.exactWithoutFinalLF {
+								title = removeLFTitle
+							}
+							if tc.exactWithoutFinalLF && tc.unflaggedExactTitle != "" {
+								title = tc.unflaggedExactTitle
+							}
+							if comment.Path != "work.txt" || comment.Line != line || !strings.HasPrefix(comment.Body, fmt.Sprintf("[%s] work.txt:%d - %s", severity, line, title)) {
+								t.Fatalf("exact mismatch lost its location or highest severity: %+v", comment)
+							}
 						}
 						originalReview = api.review
 						originalComments = api.comments
@@ -1171,6 +1221,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return execx.Result{}, errors.New("repair must not run for a temporary guide finding")
 						}
 						wantFinding := exactFinding
+						if tc.exactWithoutFinalLF {
+							wantFinding = removeLFTitle
+						}
+						if tc.exactWithoutFinalLF && tc.unflaggedExactTitle != "" {
+							wantFinding = tc.unflaggedExactTitle
+						}
 						if tc.exactPolicy != "" {
 							wantFinding = policyFinding
 							if !strings.Contains(cmd.Stdin, tc.exactPolicy) {
@@ -1182,7 +1238,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatal("exact requirement mismatch must produce a native finding before repair and block delivery")
 						}
 						if tc.exactInitial != "" {
-							if !strings.Contains(cmd.Stdin, byteEvidence+"\n") {
+							if !tc.exactWithoutFinalLF && !strings.Contains(cmd.Stdin, byteEvidence+"\n") {
 								return execx.Result{}, errors.New("repair prompt missing expected bytes for work.txt")
 							}
 							if tc.exactReviewerEcho && !strings.Contains(cmd.Stdin, reviewerTarget) {
@@ -1198,7 +1254,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if tc.exactRepairConflict {
 								advanceBase()
 							}
-							return execx.Result{Stderr: expectedHex + "\n"}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
+							var result execx.Result
+							if !tc.exactWithoutFinalLF {
+								result.Stderr = expectedHex + "\n"
+							}
+							return result, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 						}
 						if tc.policyRepair || tc.concurrentDelivery {
 							for _, want := range []string{"findings take precedence over the original task prompt", "using a filesystem operation such as `rm -- <path>`", "Do not use `git rm`", "The harness stages"} {
@@ -1379,11 +1439,36 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								t.Fatal("reviewer lost captured workflow instructions")
 							}
 							if workBytes(api.head) != repairedBytes {
-								if tc.exactDuplicateThreads {
+								if tc.coalescedExactFinding {
+									mismatchTitle := byteMismatch
+									if tc.exactNewlineFinding {
+										mismatchTitle = "Missing final newline"
+									} else if tc.exactWithoutFinalLF {
+										mismatchTitle = removeLFTitle
+									}
+									if tc.unflaggedExactTitle != "" {
+										mismatchTitle = tc.unflaggedExactTitle
+									}
 									outcome := reviewOutcome{Status: "findings", Findings: []reviewFinding{
-										{Severity: "high", Path: "work.txt", Line: 1, Title: "Replace PENDING with VERIFIED"},
+										{Severity: "Low", Path: "work.txt", Line: 1, Title: mismatchTitle},
+										{Severity: "High", Path: "work.txt", Line: 1, Title: mismatchTitle, ExactFileContentMismatch: tc.exactWithoutFinalLF && tc.unflaggedExactTitle == ""},
 									}}
+									if tc.exactLateAnchor {
+										outcome.Findings = append(outcome.Findings,
+											reviewFinding{Severity: "Critical", Path: "work.txt", Line: 10, Title: "Remove the extra lines"},
+											reviewFinding{Severity: "Medium", Path: "work.txt", Line: 10, Title: "Remove the extra lines", ExactFileContentMismatch: true})
+									} else if tc.exactNewlineFinding {
+										outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "Medium", Path: "work.txt", Line: 1,
+											Title: "Add the required final newline"})
+									} else if !tc.unverifiedSameLine && !tc.exactWithoutFinalLF && tc.unflaggedExactTitle == "" {
+										outcome.Findings = append(outcome.Findings,
+											reviewFinding{Severity: "Low", Path: "work.txt", Line: 1, Title: "Set line 1 to VERIFIED"},
+											reviewFinding{Severity: "High", Path: "work.txt", Line: 1, Title: "Set line 1 to VERIFIED"})
+									}
 									if tc.unverifiedSameLine {
+										outcome.Findings[0].Title = "Replace PENDING with VERIFIED"
+										outcome.Findings[1] = reviewFinding{Severity: "Critical", Path: "work.txt", Line: 2,
+											Title: "Write work.txt with exactly VERIFIED and LF."}
 										outcome.Findings = append(outcome.Findings, reviewFinding{
 											Severity: "high", Path: "work.txt", Line: 1, Title: unrelatedFinding,
 										})
@@ -1412,6 +1497,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									if tc.exactFindingCollision {
 										outcome.Findings = append(outcome.Findings, outcome.Findings[0])
 										outcome.Findings[1].Title = strings.Replace(outcome.Findings[0].Title, "142", "143", 1)
+										duplicate := outcome.Findings[0]
+										duplicate.Severity = "low"
+										outcome.Findings = append(outcome.Findings, duplicate)
 									}
 									data, err := json.Marshal(outcome)
 									return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
@@ -1487,8 +1575,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if liveCodexReview {
 								return runSymlinkedCodexReview(t, ctx, cmd, base, api.head, outcome)
 							}
-							if tc.exactDuplicateThreads {
-								outcome.VerifiedThreadIDs = []string{"reviewer-thread"}
+							if tc.coalescedExactFinding && !tc.exactWithoutFinalLF {
+								outcome.VerifiedThreadIDs = nil
 							}
 							if tc.exactReviewerEcho {
 								outcome.Positives = []string{"Confirmed " + privateLiteral}
@@ -2044,7 +2132,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{Stderr: "HTTP 401: Bad credentials"}, errors.New("exit status 1")
 							}
 						}
-						if tc.staleConflict != "" || tc.exactRefresh != "" || tc.pullHeadFallback != "" || tc.exactDuplicateThreads {
+						if tc.staleConflict != "" || tc.exactRefresh != "" || tc.pullHeadFallback != "" || tc.coalescedExactFinding {
 							watchedHeads = append(watchedHeads, api.head)
 						}
 						if resumeCheckReads > 0 && !resumedCheckPending {
@@ -4220,18 +4308,23 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if tc.exactDuplicateThreads {
+				if tc.coalescedExactFinding {
 					receipt := result.ReviewReceipt
-					if dispatches != 1 || !receipt.Clean() || len(receipt.VerifiedThreads) != 2 || !resolvedThreads["thread"] ||
-						!resolvedThreads["reviewer-thread"] || receipt.VerifiedThreads["thread"] == "" ||
-						receipt.VerifiedThreads["reviewer-thread"] == "" ||
+					if dispatches != 1 || !receipt.Clean() || receipt.Head == originalReview.Head || receipt.Pass != 2 ||
+						receipt.Policy.FixPasses != 1 || repairs != 1 || reviewerRuns != 2 || api.posts != 2 ||
+						len(api.comments) != 0 || len(receipt.VerifiedThreads) != 1 || !resolvedThreads["thread"] ||
+						receipt.VerifiedThreads["thread"] == "" ||
 						!slices.Equal(watchedHeads, []string{originalReview.Head, api.head}) {
 						t.Fatalf("confirmation lost repaired-head proof: receipt=%+v, resolved=%v, check heads=%v", receipt, resolvedThreads, watchedHeads)
 					}
 					var submitted reviewOutcome
+					var wantVerifiedIDs []string
+					if tc.exactWithoutFinalLF {
+						wantVerifiedIDs = threadIDs
+					}
 					if err := json.Unmarshal(receipt.Result, &submitted); err != nil ||
-						!slices.Equal(submitted.VerifiedThreadIDs, []string{"reviewer-thread"}) {
-						t.Fatalf("model must verify only its own finding: ids=%v, err=%v", submitted.VerifiedThreadIDs, err)
+						!slices.Equal(submitted.VerifiedThreadIDs, wantVerifiedIDs) {
+						t.Fatalf("reviewer verified threads = %v, want %v, err=%v", submitted.VerifiedThreadIDs, wantVerifiedIDs, err)
 					}
 					if tc.unverifiedSameLine {
 						runs, err := delivery.Runs()
@@ -4262,7 +4355,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatalf("first clean verdict must end review: reviewer runs=%d, repairs=%d, receipt=%+v", reviewerRuns, repairs, r.Outcome.ReviewReceipt)
 					}
 				}
-				if tc.deliveryMissingHead || tc.heldVerificationSlot || tc.mergeabilityRateLimit > 0 || tc.name == "deliver captured policy repair with worktree deletion" {
+				if tc.deliveryMissingHead || tc.heldVerificationSlot || tc.mergeabilityRateLimit > 0 || tc.coalescedExactFinding || tc.name == "deliver captured policy repair with worktree deletion" {
 					r := confirmedMerge.Run
 					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || r.AppMerge == nil || r.AppMerge.PendingVerification ||
 						r.RequestID != taskID || r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||
