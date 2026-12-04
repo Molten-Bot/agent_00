@@ -151,6 +151,7 @@ func (s Server) writeDraftLookupFailure(w http.ResponseWriter, repository, branc
 	}
 	runs, journalErr := s.draftWorkflowRuns()
 	var record localruntime.IssueClaimRecord
+	pendingAttempt := 0
 	ambiguous := false
 	// Match explicit local PR links only. A claim or run for the issue alone
 	// cannot tell us which PR exists on the reserved branch.
@@ -178,6 +179,13 @@ func (s Server) writeDraftLookupFailure(w http.ResponseWriter, repository, branc
 				!matchPR(s.knownIssuePR(candidate)) {
 				continue
 			}
+			// Durable retries can inherit the PR link before publishing their claim tag.
+			// Legacy records only reached submission after publishing the tag.
+			legacySubmitted := candidate.Version == 0 && (candidate.Phase == "submitting" || candidate.Phase == "submitted")
+			if !candidate.RemoteRecorded && !legacySubmitted {
+				pendingAttempt = max(pendingAttempt, issue.Claim.Attempt)
+				continue
+			}
 			if record.ID == "" || issue.Claim.Attempt > record.Run.GitHubIssue.Claim.Attempt {
 				record = candidate
 			}
@@ -199,6 +207,9 @@ func (s Server) writeDraftLookupFailure(w http.ResponseWriter, repository, branc
 		status.Owner, status.Attempt = record.InstanceID, record.Run.GitHubIssue.Claim.Attempt
 		status.OwnerDetail = "GitHub cooldown is active. Claim ownership is from this runtime's journal."
 		status.setClaimState(record)
+	}
+	if pendingAttempt > status.Attempt {
+		status.OwnerDetail += fmt.Sprintf(" Claim publication for local attempt %d is unconfirmed.", pendingAttempt)
 	}
 	status.describeDraftContinuation(runs, journalErr, record, repository, prURL, number)
 	writeJSON(w, http.StatusOK, status)

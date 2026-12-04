@@ -40,20 +40,33 @@ recorded hold “Waiting for GitHub quota” and retry time 00:27:18 UTC.
 That retry time had already passed at inspection. The read-only
 inspection left the draft and its workflow intact.
 
+A later read-only inspection found #1663 still open as a draft at
+`8a6e22bd09b04618b281be602989839cbeaa8d63`. It matched attempt 2 on
+the same runtime and request. The claim was blocked with the saved
+reason “issue journal ran out of space; free space, then select Retry”.
+
 [PR timeline](https://github.com/Molten-Bot/agent_00/pull/1663)
 
-PR #1664 was a second green draft on the same runtime, linked to open
-issue #1650. The live runtime continued request
-`issue-d5a20a88f74e76f859f73ab61df3e3cb` on that same PR under
-`Implement issues` with eight review cycles, a Standard reviewer,
-automatic squash merge, and no human approval requirement.
+PR #1664 was a green draft linked to open issue #1650. For that same PR,
+inspection of GitHub tag `agent00-issue-1650-claim-1` and the local claim
+journal identifies attempt 1 on runtime `2f815ca5221007805302f5525925300c`
+and request `issue-d5a20a88f74e76f859f73ab61df3e3cb`. The runtime's
+workflow transition log records the pre-merge hold for that request.
+The captured `Implement issues` workflow used eight review cycles, a
+Standard reviewer, automatic squash merge, and no human approval.
+The saved live pre-merge HTTP response covers #1663.
 
 | UTC | Evidence |
 | --- | --- |
 | 00:18:16 | Native review `6181029856` recorded a clean verdict on final head `62c7efad91d2edcf085f257dd44e30189875bcd6`. All four checks passed on that head. |
+| 00:19:46–00:27:40 | The workflow recorded `awaiting_review` with reason `github_rate_limit`. The same request resumed review when the GitHub wait ended. |
 | 00:29:37 | The claim journal recorded completed draft verification and its verification timestamp. |
 | 00:33:28 | GitHub recorded the PR moving to ready for review. All three review threads were resolved by the final inspection. |
 | 00:34:56 | GitHub recorded the merge. The same claim reached `merged` and recorded `prMergedByApp: true` with the matching merge timestamp. Issue #1650 closed one second later. |
+
+The offline `TestClaimedIssueReviewRecoveryVisibility` fixture checks the
+HTTP owner and hold while a draft is open, then verifies that the same
+task and PR reach the app's merge receipt.
 
 [PR timeline](https://github.com/Molten-Bot/agent_00/pull/1664) ·
 [Clean review](https://github.com/Molten-Bot/agent_00/pull/1664#pullrequestreview-6181029856)

@@ -209,14 +209,20 @@ func TestDraftInspectionDuringGitHubCooldown(t *testing.T) {
 	const repo, branch = "acme/repo", "agent00-issue-17"
 	const prURL = "https://github.com/acme/repo/pull/42"
 	for _, tt := range []struct {
-		name        string
-		freshDraft  bool
-		saveClaim   bool
-		saveReceipt bool
+		name         string
+		freshDraft   bool
+		saveClaim    bool
+		saveReceipt  bool
+		pendingRetry bool
+		legacy       bool
 	}{
 		{name: "claim and workflow", saveClaim: true, saveReceipt: true},
 		{name: "claim alone", saveClaim: true},
 		{name: "workflow alone", saveReceipt: true},
+		{name: "pending retry with recorded claim", saveClaim: true, pendingRetry: true},
+		{name: "pending retry without recorded claim", pendingRetry: true},
+		{name: "legacy retry with recorded claim", saveClaim: true, pendingRetry: true, legacy: true},
+		{name: "live draft with pending retry", freshDraft: true, saveClaim: true, pendingRetry: true},
 		{name: "live draft before claim lookup is rate limited", freshDraft: true, saveClaim: true, saveReceipt: true},
 		{name: "no evidence"},
 	} {
@@ -233,10 +239,29 @@ func TestDraftInspectionDuringGitHubCooldown(t *testing.T) {
 			run := issueRunConfig(GitHubRepo{FullName: repo, DefaultBranch: "main"}, github.issue, config.GitHubIssueLinkReference)
 			claimID := newIssueClaimID()
 			run.GitHubIssue.Claim = &config.GitHubIssueClaim{ID: claimID, Branch: branch, BaseBranch: "main", Attempt: 2}
-			record := localruntime.IssueClaimRecord{ID: claimID, InstanceID: s.instanceID(), Run: run, PRURL: prURL,
-				RequestID: "issue-task", State: "verifying"}
+			record := localruntime.IssueClaimRecord{Version: 2, RemoteRecorded: true, ID: claimID, InstanceID: s.instanceID(), Run: run, PRURL: prURL,
+				RequestID: "issue-task", Phase: "submitted", State: "verifying"}
+			if tt.legacy {
+				record.Version, record.RemoteRecorded = 0, false
+			}
 			if tt.saveClaim {
 				if err := s.IssueClaims.Save(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.pendingRetry {
+				retry := record
+				retry.ID = newIssueClaimID()
+				retry.RemoteRecorded = false
+				retry.BranchReserved = true
+				retry.Phase, retry.State = "blocked", "retry_wait"
+				retry.Incident = "admission"
+				retry.NextAttemptAt = now.Add(10 * time.Minute)
+				retryIssue, retryClaim := *run.GitHubIssue, *run.GitHubIssue.Claim
+				retryClaim.ID, retryClaim.Attempt = retry.ID, 3
+				retryIssue.Claim = &retryClaim
+				retry.Run.GitHubIssue = &retryIssue
+				if err := s.IssueClaims.Save(retry); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -264,7 +289,7 @@ func TestDraftInspectionDuringGitHubCooldown(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/issues/17/draft?repo="+repo, nil))
-			if !tt.saveClaim && !tt.saveReceipt {
+			if !tt.saveClaim && !tt.saveReceipt && !tt.pendingRetry {
 				if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != now.Add(10*time.Minute).Format(http.TimeFormat) {
 					t.Fatalf("draft inspection HTTP %d = %s, Retry-After = %q", response.Code, response.Body, response.Header().Get("Retry-After"))
 				}
@@ -275,6 +300,9 @@ func TestDraftInspectionDuringGitHubCooldown(t *testing.T) {
 				t.Fatalf("draft inspection HTTP %d = %s, decode error = %v", response.Code, response.Body, err)
 			}
 			wantReason := "The retained issue claim is waiting for draft verification."
+			if !tt.saveClaim {
+				wantReason = "No matching workflow continuation is recorded here."
+			}
 			if tt.saveReceipt {
 				wantReason = reason
 			}
@@ -285,8 +313,11 @@ func TestDraftInspectionDuringGitHubCooldown(t *testing.T) {
 			if tt.saveClaim && (status.Owner != record.InstanceID || status.Attempt != 2 || status.RequestID != record.RequestID || status.ClaimStatus != "verifying") {
 				t.Errorf("saved claim missing from draft status = %+v", status)
 			}
-			if !tt.saveClaim && status.Owner != "" {
-				t.Errorf("workflow receipt attributed claim ownership: %+v", status)
+			if !tt.saveClaim && (status.Owner != "" || status.Attempt != 0 || status.RequestID != "" || status.ClaimStatus != "") {
+				t.Errorf("unconfirmed claim attributed ownership: %+v", status)
+			}
+			if strings.Contains(status.OwnerDetail, "publication for local attempt 3 is unconfirmed") != tt.pendingRetry {
+				t.Errorf("pending claim publication detail = %q", status.OwnerDetail)
 			}
 		})
 	}
