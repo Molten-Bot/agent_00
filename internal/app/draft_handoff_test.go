@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
+	"github.com/Molten-Bot/agent_00/internal/agentruntime/testsupport"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
@@ -245,6 +246,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		filesTruncated         bool
 		largePatch             bool
 		multibyteReviewSummary bool
+		symlinkCodexLauncher   bool
 		advanceBaseOnRetry     bool
 		staleConflict          string
 		conflictBaseCurrent    bool
@@ -410,7 +412,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "deliver clean review without CI", answer: localSuccess, change: true, delivery: true, noCI: true},
 		{name: "deliver by observing an operator merge", answer: localSuccess, change: true, delivery: true, operatorMerge: true},
 		{name: "deliver repair after head propagation", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true},
-		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true, multibyteReviewSummary: true},
+		{name: "deliver captured policy repair with worktree deletion", answer: localSuccess, change: true, repair: true, policyRepair: true, delivery: true,
+			multibyteReviewSummary: true, symlinkCodexLauncher: true},
 		{name: "repair bare JSON literal with local byte evidence before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: "{}\n", exactPrompt: "Create work.txt containing exactly JSON and a newline. The final byte must be ASCII 10. Make no other changes.",
 			exactWorkflow: true, exactReviewerEcho: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
@@ -600,6 +603,34 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			appRestarted := false
 
 			root := t.TempDir()
+			var codexExecutable string
+			liveCodexReview := tc.symlinkCodexLauncher && os.Getenv("HARNESS_TEST_CODEX_SANDBOX") == "1"
+			if liveCodexReview {
+				codexExecutable = testsupport.InstallSymlinkedCodex(t)
+				t.Setenv("HOME", t.TempDir())
+			} else if tc.symlinkCodexLauncher {
+				install := t.TempDir()
+				launcherDir := filepath.Join(install, "launchers", "bin")
+				releaseDir := filepath.Join(install, "release", "bin")
+				for _, dir := range []string{launcherDir, releaseDir} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				executable := filepath.Join(releaseDir, "codex")
+				if err := os.WriteFile(executable, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				codexExecutable, err = filepath.EvalSymlinks(executable)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(codexExecutable, filepath.Join(launcherDir, "codex")); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", launcherDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
 			remote := filepath.Join(root, "remote.git")
 			seed := filepath.Join(root, "seed")
 			if err := os.Mkdir(seed, 0o700); err != nil {
@@ -1313,6 +1344,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if strings.Contains(cmd.Stdin, "+PENDING\n") || strings.Contains(cmd.Stdin, "+++ b/"+generated) {
 								t.Fatal("unrepaired content reached the confirmation review")
 							}
+							if tc.symlinkCodexLauncher {
+								if !strings.Contains(args, strconv.Quote(codexExecutable)+`="read"`) ||
+									!strings.Contains(args, "network={enabled=false}") || strings.Contains(args, `="write"`) {
+									t.Fatal("repaired-head review lacks a read-only sandbox with access to the Codex executable")
+								}
+							}
 						}
 						if tc.exactInitial != "" {
 							for _, want := range []string{indentedPromptBlock(tc.exactPrompt, ""), "compare the required bytes with the committed bytes", "report material mismatches as actionable findings"} {
@@ -1430,6 +1467,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, errors.New("confirmation review lost the original reviewer finding")
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
+							if liveCodexReview {
+								return runSymlinkedCodexReview(t, ctx, cmd, base, api.head, outcome)
+							}
 							if tc.exactDuplicateThreads {
 								outcome.VerifiedThreadIDs = []string{"reviewer-thread"}
 							}

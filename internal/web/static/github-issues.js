@@ -1015,11 +1015,14 @@
       disabled.hidden = true;
       browser.hidden = false;
       stage = "repositories";
-      const cached = window.RepositoryVisibility?.repositories();
-      const response = cached ? { repos: cached } : await requestJSON("/api/github/repos", { cache: "no-store" });
-      if (sequence !== initializationSequence) return;
-      const available = Array.isArray(response.repos) ? response.repos : [];
-      repositories = window.RepositoryVisibility?.repositories() ?? window.RepositoryVisibility?.filter(available) ?? available;
+      const available = window.RepositoryVisibility.repositories();
+      if (available === null) {
+        if (window.RepositoryVisibility.status().error) {
+          setStatus("Unable to load repositories. Check repository access in Settings.", "error");
+        }
+        return;
+      }
+      repositories = available;
       repoSelect.replaceChildren();
       const placeholder = document.createElement("option");
       placeholder.value = "";

@@ -132,9 +132,8 @@ const jsonOptions = (method, value) => ({
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(value),
 });
-function repositoryDiscoveryError(error) {
-  const message = error.message;
-  if (error.status === 429 || /rate limit|too many requests|\b(?:HTTP |status=)429\b/i.test(message)) {
+function repositoryDiscoveryError(message) {
+  if (/rate limit|too many requests|\b(?:HTTP |status=)429\b/i.test(message)) {
     const retryAt = message.match(/\bretry at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b/i)?.[1];
     return retryAt && Number.isFinite(Date.parse(retryAt))
       ? `GitHub rate limited repository discovery. Retry after ${retryAt.replace("T", " ").replace("Z", " UTC")}.`
@@ -142,6 +141,17 @@ function repositoryDiscoveryError(error) {
   }
   return "Unable to discover GitHub repositories. Retry or check repository access in Settings.";
 }
+
+function repositoryCatalog() {
+  const visibility = window.RepositoryVisibility;
+  const { loading, error } = visibility.status();
+  return {
+    repos: visibility.repositories() ?? [],
+    loading,
+    error: error ? repositoryDiscoveryError(error) : "",
+  };
+}
+
 const autosaveDelay = 400;
 // Browsers limit the combined body size of outstanding keepalive requests.
 const canKeepAlive = (body) => new TextEncoder().encode(body).length <= 64 * 1024;
@@ -313,10 +323,8 @@ function Editor({ defaultComplexity, customEnabled }) {
     setEditor(latest.current);
   }, []);
   const { doc, current, savedSettings } = editor;
+  const [{ repos, loading: reposLoading, error: reposError }, setRepositoryCatalog] = useState(repositoryCatalog);
   const [repo, setRepo] = useState(""),
-    [repos, setRepos] = useState([]),
-    [reposLoading, setReposLoading] = useState(true),
-    [reposError, setReposError] = useState(""),
     [libraryTasks, setLibraryTasks] = useState([]),
     [scheduleStatuses, setScheduleStatuses] = useState([]),
     [selection, setSelection] = useState("trigger"),
@@ -327,7 +335,6 @@ function Editor({ defaultComplexity, customEnabled }) {
     [saving, setSaving] = useState(false),
     [templatesOpen, setTemplatesOpen] = useState(null);
   const fitView = useRef(null);
-  const reposRequestPending = useRef(false);
   const [dragging, setDragging] = useState(false);
   const settings = current && workflowSettings(current);
   const dirty = !!current && settings !== savedSettings;
@@ -388,40 +395,19 @@ function Editor({ defaultComplexity, customEnabled }) {
       setTemplatesOpen(open => open ?? (loaded !== null && !loaded.workflows?.length));
     }
   }
-  async function loadRepos() {
-    if (reposRequestPending.current) return;
-    reposRequestPending.current = true;
-    setReposLoading(true);
-    try {
-      const data = await api("/api/github/repos", { cache: "no-store" });
-      if (data.ok === false) throw new Error(data.error || "Repository discovery failed");
-      const visibility = window.RepositoryVisibility;
-      const discovered = data.repos ?? [];
-      setRepos(visibility?.filter(discovered) ?? discovered);
-      setReposError("");
-    } catch (e) {
-      setReposError(repositoryDiscoveryError(e));
-    } finally {
-      reposRequestPending.current = false;
-      setReposLoading(false);
-    }
-  }
   useEffect(() => {
     reload();
     api("/api/library")
       .then((data) => setLibraryTasks(data.tasks || []))
       .catch((e) => setNotice(e.message));
-    loadRepos();
-    const refreshRepositories = () => {
-      const enabled = window.RepositoryVisibility?.repositories();
-      if (enabled !== null && enabled !== undefined) {
-        setRepos(enabled);
-      } else {
-        void loadRepos();
-      }
-    };
+    const refreshRepositories = () => setRepositoryCatalog(repositoryCatalog());
     window.addEventListener("repository-visibility-changed", refreshRepositories);
-    return () => window.removeEventListener("repository-visibility-changed", refreshRepositories);
+    window.addEventListener("repository-catalog-status-changed", refreshRepositories);
+    refreshRepositories();
+    return () => {
+      window.removeEventListener("repository-visibility-changed", refreshRepositories);
+      window.removeEventListener("repository-catalog-status-changed", refreshRepositories);
+    };
   }, []);
   useEffect(() => {
     const refresh = () => {
@@ -851,7 +837,7 @@ function Editor({ defaultComplexity, customEnabled }) {
             value={repo}
             loading={reposLoading}
             error={reposError}
-            onRetry={loadRepos}
+            onRetry={() => window.RepositoryVisibility.retry()}
             onAutoSelect={current ? undefined : selectDefaultRepository}
             onChange={changeRepository}
           />
