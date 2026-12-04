@@ -547,7 +547,7 @@
       addText(meta, "span", "", "·");
       addTimestamp(addText(meta, "span", "", "updated "), issue.updatedAt);
       addIssueLabels(meta, issue.labels);
-      button.addEventListener("click", () => void loadIssue(issue.number));
+      button.addEventListener("click", () => void loadIssue(issue));
       item.appendChild(button);
       issueList.appendChild(item);
     }
@@ -904,9 +904,10 @@
     actions.querySelector(".prompt-actions-end").prepend(button);
   }
 
-  async function loadIssue(number) {
+  async function loadIssue(issue) {
     const repo = selectedRepository();
     if (!repo) return;
+    const { number } = issue;
     const generation = ++requestGeneration;
     selectedIssueNumber = number;
     loadingIssueNumber = number;
@@ -924,6 +925,15 @@
     } catch (error) {
       if (generation === requestGeneration) {
         loadingIssueNumber = null;
+        if (error.status === 429) {
+          selectedIssue = null;
+          detail.replaceChildren();
+          const header = addText(detail, "header", "github-issue-detail-header", "");
+          addText(header, "h2", "github-issue-detail-title", `#${number} ${issue.title || "Untitled issue"}`);
+          if (String(issue.state).toLowerCase() === "open") {
+            renderDraftInspection(addText(detail, "div", "github-issue-detail-body", ""), issue, repo);
+          }
+        }
         renderIssueList(currentIssues);
         setStatus(error.message || "Unable to load issue.", "error");
         track("github_issue_load_failed", issueAnalyticsParams(repo));

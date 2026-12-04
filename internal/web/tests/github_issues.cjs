@@ -229,8 +229,19 @@ test('issue details can inspect the owner and hold for a draft absent from Curre
   await expect(page.getByText('Workflow Issue delivery · awaiting review · automatic merge enabled in captured policy')).toBeVisible();
   await expect(page.getByText('Waiting for unresolved review threads')).toBeVisible();
   cooldown = true;
+  await page.route('**/api/github/issues/7?*', route => route.fulfill({
+    status: 429,
+    headers: { 'Retry-After': 'Thu, 03 Dec 2026 19:40:00 GMT' },
+    json: { error: 'GitHub rate limit reached.' },
+  }));
+  await page.locator('#github-issues-list .github-issue-list-item').first().click();
+  await expect(page.locator('#github-issues-status')).toHaveText('GitHub rate limit reached.');
+  await expect(page.getByRole('heading', { name: `#7 ${assignedIssue.title}` })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Start task', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Inspect draft continuation' }).click();
   await expect(page.getByRole('link', { name: 'Saved PR #42' })).toHaveAttribute('href', 'https://github.com/example/project/pull/42');
+  await expect(page.getByText('Claim owner example-runtime (attempt 2)')).toBeVisible();
+  await expect(page.getByText('Waiting for unresolved review threads')).toBeVisible();
   await expect(page.getByText(/GitHub cooldown until/)).toBeVisible();
   await expect(page.getByText('Workflow Issue delivery · awaiting review · automatic merge enabled in captured policy · task pr-task-42')).toBeVisible();
   await expect(page.getByText(/Current head/)).toHaveCount(0);
