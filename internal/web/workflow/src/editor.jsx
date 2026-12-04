@@ -328,6 +328,7 @@ function Editor({ defaultComplexity, customEnabled }) {
     [libraryTasks, setLibraryTasks] = useState([]),
     [scheduleStatuses, setScheduleStatuses] = useState([]),
     [selection, setSelection] = useState("trigger"),
+    [editingName, setEditingName] = useState(false),
     [notice, setNotice] = useState(""),
     [saveError, setSaveError] = useState(""),
     [preview, setPreview] = useState(null),
@@ -344,6 +345,7 @@ function Editor({ defaultComplexity, customEnabled }) {
       current: definition,
       savedSettings: saved ? workflowSettings(definition) : null,
     });
+    setEditingName(false);
     setPreview(null);
     setSaveError("");
     setNotice("");
@@ -422,7 +424,10 @@ function Editor({ defaultComplexity, customEnabled }) {
   const flushAutosave = useEffectEvent(() => { void flush(); });
   useEffect(() => {
     const handler = (e) => {
-      if (e.detail !== "workflow") flushAutosave();
+      if (e.detail !== "workflow") {
+        setEditingName(false);
+        flushAutosave();
+      }
     };
     window.addEventListener("workflow-display", handler);
     return () => window.removeEventListener("workflow-display", handler);
@@ -749,6 +754,7 @@ function Editor({ defaultComplexity, customEnabled }) {
   const canvasWorkflow = current && effectiveCycles !== current.reviewCycles
     ? { ...current, reviewCycles: effectiveCycles }
     : current;
+  const workflowName = current?.name.trim() || "Untitled workflow";
   const message = incomplete || saveError || notice;
   return (
     <div className="wf-editor">
@@ -762,15 +768,26 @@ function Editor({ defaultComplexity, customEnabled }) {
           </span>
         </div>
         <div className="prompt-titlebar-actions wf-header-actions">
-          {current && (
+          {current && (editingName ? (
             <input
               className="prompt-control wf-name"
               aria-label="Workflow name"
               value={current.name}
               maxLength={100}
+              autoFocus
               onChange={(e) => edit({ name: e.target.value })}
+              onBlur={() => setEditingName(false)}
             />
-          )}
+          ) : (
+            <button
+              type="button"
+              className="wf-name"
+              aria-label={`Edit workflow name: ${workflowName}`}
+              onClick={() => setEditingName(true)}
+            >
+              {workflowName}
+            </button>
+          ))}
           {current && (
             <span className="wf-save-state" role="status">
               {incomplete ? "Incomplete" : saving ? "Saving…" : dirty ? "Unsaved changes" : ""}

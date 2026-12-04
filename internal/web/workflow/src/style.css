@@ -7,9 +7,11 @@
 .wf-editor :is(button,input,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .wf-editor button svg { flex: 0 0 auto; }
 .wf-editor h2 { margin: 9px 0; font-size: 15px; font-weight: 600; line-height: 1.35; }
-.wf-name { width: min(240px, 100%); min-width: 0; }
+.wf-editor .wf-name { width: 240px; max-width: 100%; min-width: 0; min-height: 32px; padding: 0 8px; color: var(--text); font: inherit; font-weight: 600; }
+.wf-editor button.wf-name { display: block; border-color: transparent; background: transparent; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-editor button.wf-name:hover { text-decoration: underline; }
 .wf-header-actions { flex: 0 1 auto; min-width: 0; justify-content: flex-end; column-gap: clamp(4px, 1vw, 10px); text-transform: none; }
-.wf-header-actions > button { flex-shrink: 0; white-space: nowrap; }
+.wf-header-actions > button:not(.wf-name) { flex-shrink: 0; white-space: nowrap; }
 .wf-save-state { font-size: 10px; color: var(--muted); white-space: nowrap; }
 .wf-save-state:empty { position: absolute; }
 .wf-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
