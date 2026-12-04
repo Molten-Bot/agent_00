@@ -167,6 +167,41 @@ for (const conflictDuringWrite of [false,true]) {
  });
 }
 
+test('Discarding rejected defaults lets other Settings edits save', async t => {
+ const {page,getDocument,setDocument}=await openEditor(t);
+ const savedDefaults={reviewCycles:1,reviewAgent:{complexity:'standard'}};
+ setDocument({...getDocument(),defaultExecution:savedDefaults});
+ let defaultsWrites=0;
+ await page.route('**/api/workflows', route => {
+  if (route.request().method()!=='PUT') return route.fallback();
+  defaultsWrites++;
+  return route.fulfill({status:400,json:{error:'Library task is unavailable.'}});
+ });
+
+ await page.locator('#settings-open').click();
+ await page.getByRole('tab',{name:'Features'}).click();
+ const passes=page.getByRole('slider',{name:'Default Review passes',exact:true});
+ const reviewer=page.getByLabel('Default reviewer complexity');
+ const taskComplexity=page.getByRole('slider',{name:'Default task complexity'});
+ await page.getByRole('button',{name:'4 passes',exact:true}).click();
+ await reviewer.selectOption('easy');
+ await taskComplexity.press('End');
+ await page.getByRole('tab',{name:'Repositories'}).click();
+
+ const close=page.locator('#review-settings-close');
+ await close.click();
+ await page.getByText('Library task is unavailable.',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'Discard default execution changes'}).click();
+ assert.equal(await passes.inputValue(),'1');
+ assert.equal(await reviewer.inputValue(),'standard');
+ const savedSettings=page.waitForResponse(response=>response.url().endsWith('/api/review-settings')&&response.request().method()==='POST');
+ await close.click();
+ await page.locator('#settings-gate').waitFor({state:'hidden'});
+ assert.equal((await (await savedSettings).json()).settings.default_complexity,'advanced');
+ assert.equal(defaultsWrites,1);
+ assert.deepEqual(getDocument().defaultExecution,savedDefaults);
+});
+
 async function selectRepository(page, repository) {
  const owner = repository.split('/')[0];
  const owners = page.getByRole('group', {name:'Organizations & people',exact:true});

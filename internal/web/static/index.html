@@ -808,6 +808,7 @@
                 <option value="advanced">Advanced</option>
               </select>
               <button id="settings-reload-default-execution" class="prompt-action-button" type="button" hidden>Reload saved defaults</button>
+              <button id="settings-discard-default-execution" class="prompt-action-button" type="button" hidden>Discard default execution changes</button>
             </div>
             <label class="selectable-option">
               <input class="sr-only" id="review-settings-default-library" type="checkbox" checked>
@@ -2233,6 +2234,7 @@
     const defaultReviewPasses = document.getElementById("settings-default-review-passes");
     const defaultReviewer = document.getElementById("settings-default-reviewer");
     const reloadDefaultExecution = document.getElementById("settings-reload-default-execution");
+    const discardDefaultExecution = document.getElementById("settings-discard-default-execution");
     let savedDefaultExecution;
     let defaultReviewCycles;
     let defaultExecutionLoad;
@@ -3093,6 +3095,7 @@
       const disabled = state.settingsBusy || !state.settingsLoaded || !savedDefaultExecution;
       defaultReviewer.disabled = disabled;
       reloadDefaultExecution.disabled = disabled;
+      discardDefaultExecution.disabled = disabled;
       window.renderDefaultReviewPasses(defaultReviewPasses, defaultReviewCycles, disabled, (cycles) => {
         defaultReviewCycles = cycles;
         renderDefaultExecutionSettings();
@@ -3106,6 +3109,7 @@
       defaultReviewer.value = policy.reviewAgent.complexity;
       defaultExecutionSettings.hidden = false;
       reloadDefaultExecution.hidden = true;
+      discardDefaultExecution.hidden = true;
       renderDefaultExecutionSettings();
     }
 
@@ -3127,6 +3131,12 @@
       window.dispatchEvent(new CustomEvent("workflow-document-refreshed", { detail: doc }));
     }
 
+    discardDefaultExecution.addEventListener("click", () => {
+      applyDefaultExecutionSettings(savedDefaultExecution);
+      setReviewSettingsStatus("", "Default execution changes discarded. Other edits will be saved on close.");
+      defaultReviewer.focus();
+    });
+
     reloadDefaultExecution.addEventListener("click", async () => {
       setSettingsBusy(true);
       try {
@@ -3145,8 +3155,7 @@
     function checkDefaultExecutionConflict(doc) {
       if (JSON.stringify(doc.defaultExecution) === JSON.stringify(savedDefaultExecution)) return;
       reloadDefaultExecution.hidden = false;
-      setSettingsTab("automation");
-      throw new Error("Default execution changed elsewhere. Reload saved defaults to continue.");
+      throw new Error("Default execution changed elsewhere. Reload saved defaults or discard your changes.");
     }
 
     async function saveDefaultExecutionSettings() {
@@ -3255,7 +3264,13 @@
         await window.CommitSigningSettings?.saveOnClose();
         // A failed initial read must never replace saved settings with defaults.
         if (!state.settingsLoaded) { setSettingsOpen(false); return; }
-        await saveDefaultExecutionSettings();
+        try {
+          await saveDefaultExecutionSettings();
+        } catch (error) {
+          discardDefaultExecution.hidden = false;
+          setSettingsTab("automation");
+          throw error;
+        }
         trackAnalyticsEvent("review_settings_save_started", { tab: state.settingsTab });
         const response = await fetch("/api/review-settings", {
           method: "POST",
