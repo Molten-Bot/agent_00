@@ -481,7 +481,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactInitial: "VERIFIED\n", exactPrompt: policyTask, exactPolicy: policyOverride, retry: true, delivery: true, wantExit: ExitPR},
 		{name: "repair missing LF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON", delivery: true,
 			coalescedExactFinding: true, exactNewlineFinding: true, requiredChecks: `{"contexts":["CI"]}`},
-		{name: "coalesce flagged mismatch for exact content without a final LF", answer: localSuccess, change: true, repair: true,
+		{name: "coalesce mixed flags for exact content without a final LF", answer: localSuccess, change: true, repair: true,
 			exactInitial: "JSON\n", exactPrompt: "Write work.txt with exactly JSON and no final newline.", exactFinalBytes: "JSON",
 			coalescedExactFinding: true, exactWithoutFinalLF: true, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
 		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
@@ -1431,7 +1431,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 										mismatchTitle = removeLFTitle
 									}
 									outcome := reviewOutcome{Status: "findings", Findings: []reviewFinding{
-										{Severity: "Low", Path: "work.txt", Line: 1, Title: mismatchTitle, ExactFileContentMismatch: tc.exactWithoutFinalLF},
+										{Severity: "Low", Path: "work.txt", Line: 1, Title: mismatchTitle},
 										{Severity: "High", Path: "work.txt", Line: 1, Title: mismatchTitle, ExactFileContentMismatch: tc.exactWithoutFinalLF},
 									}}
 									if tc.exactLateAnchor {
