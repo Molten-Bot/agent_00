@@ -42,6 +42,15 @@ async function openEditor(t,viewport={width:1280,height:900},initialSettings={wo
  return route.continue()});
  await page.goto(baseURL+'/#workflow');await page.locator('#workflow-title').waitFor();return {page,repositoryRequests,getDocument:()=>doc,setDocument:value=>{doc=value},onSave:handler=>{beforeSave=handler}};
 }
+function workflowNameDisplay(page) {
+ return page.getByRole('button',{name:/^Edit workflow name:/});
+}
+async function fillWorkflowName(page, value) {
+ await workflowNameDisplay(page).click();
+ const input=page.getByRole('textbox',{name:'Workflow name'});
+ await input.fill(value);
+ return input;
+}
 async function waitForSaved(page) {
  await page.locator('.wf-save-state:empty').waitFor({state:'attached'});
 }
@@ -202,7 +211,7 @@ test('Agent task updates its SVG when the active harness changes',async t=>{
  const {page}=await openEditor(t,undefined,undefined,()=>authRequests++===0 ? {...ready,harness:'codex'} : auth);
  await selectRepository(page,'acme/repo');
  await page.getByRole('button',{name:'Implement issues',exact:true}).click();
- await page.getByLabel('Workflow name').fill('Keep this draft');
+ await fillWorkflowName(page, 'Keep this draft');
  const logo=page.locator('[data-id="task"] .wf-icon img');
  const expectLogo=async name=>{
   const src=`/static/logos/${name}.svg`;
@@ -216,7 +225,7 @@ test('Agent task updates its SVG when the active harness changes',async t=>{
 });
 test('multiple persistent workflows, disabled drafts, policy editing, activation and pause',async t=>{const {page,getDocument}=await openEditor(t);
  await selectRepository(page, 'acme/repo');await page.getByRole('button',{name:'Implement issues',exact:true}).click();await page.locator('.wf-node').first().waitFor();assert.equal(await page.locator('.wf-node').count(),4);
- await page.getByLabel('Workflow name').fill('Implement ready issues');await waitForSaved(page);assert.equal(getDocument().workflows[0].enabled,false);
+ await fillWorkflowName(page, 'Implement ready issues');await waitForSaved(page);assert.equal(getDocument().workflows[0].enabled,false);
  const pausedCard=page.getByRole('button',{name:'Implement ready issues, acme/repo, Paused',exact:true});
  const runningCard=page.getByRole('button',{name:'Implement ready issues, acme/repo, Running',exact:true});
  const header=page.locator('.wf-editor .panel-header');
@@ -230,7 +239,7 @@ test('multiple persistent workflows, disabled drafts, policy editing, activation
  await pause.locator('svg.lucide-pause').waitFor();
  assert.equal(await header.getByText(/^(Enabled|Disabled|Saved draft)$/).count(),0);
  assert.equal(getDocument().workflows[0].enabled,true);
- await page.getByLabel('Workflow name').fill('Enabled issue workflow');
+ await fillWorkflowName(page, 'Enabled issue workflow');
  await waitForSaved(page);
  assert.equal(getDocument().workflows[0].name,'Enabled issue workflow');
  await page.getByRole('button',{name:'Pause',exact:true}).click();
@@ -296,8 +305,7 @@ test('navigation saves valid edits and leaves incomplete changes at the last sav
  await selectRepository(page,'acme/repo');
  await page.getByRole('button',{name:'Implement issues',exact:true}).click();
  await waitForSaved(page);
- const name=page.getByLabel('Workflow name');
- await name.fill(navigationName);
+ await fillWorkflowName(page, navigationName);
  await page.evaluate(()=>{location.hash='studio-builder'});
  await page.locator('#workflow-display').waitFor({state:'hidden'});
  await page.locator('#workflow-dock-link').click();
@@ -318,7 +326,7 @@ test('navigation saves valid edits and leaves incomplete changes at the last sav
  await page.locator('[data-id="filters"]').click();
  assert.equal(await page.getByRole('button',{name:'Remove rule',exact:true}).count(),0);
 
- await name.fill(reloadName);
+ await fillWorkflowName(page, reloadName);
  await page.reload();
  await selectRepository(page,'acme/repo');
  await page.getByRole('button',{name:new RegExp(reloadName)}).waitFor();
@@ -333,7 +341,7 @@ test('autosave refreshes the document revision and retries after a concurrent sa
  const workflow = getDocument().workflows[0];
  const revision = getDocument().revision;
  setDocument({...getDocument(),revision:revision+1});
- await page.getByLabel('Workflow name').fill('Retried after concurrent save');
+ await fillWorkflowName(page, 'Retried after concurrent save');
  await waitForSaved(page);
  assert.equal(getDocument().revision,revision+2);
  assert.equal(getDocument().workflows.find(w=>w.id===workflow.id).name,'Retried after concurrent save');
@@ -363,8 +371,7 @@ test('autosave keeps newer edits while an earlier revision is in flight', async 
  let finishSave;
  const saving=new Promise(resolve=>{finishSave=resolve});
  onSave(next=>next.workflows[0].name==='First edit' ? saving : undefined);
- const name=page.getByLabel('Workflow name');
- await name.fill('First edit');
+ const name=await fillWorkflowName(page, 'First edit');
  try {
   await page.locator('.wf-save-state').filter({hasText:/^Saving…$/}).waitFor();
   await name.fill('Latest edit');
@@ -492,7 +499,7 @@ test('editing a scheduled workflow and focusing its slider preserve the legacy c
  const amount=page.getByRole('slider',{name:'Repeat every (days)',exact:true});
  assert.equal(await amount.inputValue(),'7');
  assert.equal(await page.getByText('10 (saved)',{exact:true}).isVisible(),true);
- await page.getByLabel('Workflow name').fill('Renamed scheduled workflow');
+ await fillWorkflowName(page, 'Renamed scheduled workflow');
  await waitForSaved(page);
  assert.equal(getDocument().workflows[0].trigger.intervalHours,10*24);
  const revision=getDocument().revision;
@@ -734,8 +741,8 @@ test('dragging a workflow node keeps nodes and edges visible', async t => {
  await page.keyboard.press('ArrowRight');
  assert.equal(await saveDraft.isDisabled(),true,'keyboard position changes do not clear the pointer drag guard');
  const draggedTransform=await node.evaluate(el=>el.style.transform);
- const name=page.getByLabel('Workflow name');
- await name.focus();
+ await workflowNameDisplay(page).press('Enter');
+ const name=page.getByRole('textbox',{name:'Workflow name'});
  await page.keyboard.press('End');
  await page.keyboard.type(' updated');
  assert.match(await name.inputValue(),/ updated$/);
@@ -753,10 +760,10 @@ test('dragging a workflow node keeps nodes and edges visible', async t => {
 test('switching workflows by keyboard during a drag leaves the new workflow untouched', async t => {
  const {page,getDocument}=await openEditor(t,{width:1600,height:1050});
  await selectRepository(page,'acme/repo');
- const name=page.getByLabel('Workflow name');
+ const name=workflowNameDisplay(page);
  for (const [template, title] of [['Assigned issues','First workflow'],['Prompt submission','Second workflow']]) {
   await page.getByRole('button',{name:template,exact:true}).click();
-  await name.fill(title);
+  await fillWorkflowName(page, title);
   await waitForSaved(page);
 
  }
@@ -776,14 +783,14 @@ test('switching workflows by keyboard during a drag leaves the new workflow unto
  const second=page.getByRole('button',{name:/Second workflow/});
  await second.focus();
  await page.keyboard.press('Enter');
- assert.equal(await name.inputValue(),'First workflow','switching is blocked while the pointer drag is active');
+ assert.equal(await name.textContent(),'First workflow','switching is blocked while the pointer drag is active');
  assert.match(await page.locator('.wf-notice').textContent(),/Finish moving the workflow/);
  await page.mouse.move(x+120,y,{steps:4});
  await page.mouse.up();
- assert.equal(await name.inputValue(),'First workflow');
+ assert.equal(await name.textContent(),'First workflow');
  assert.notEqual(await node.evaluate(position),firstPosition);
  await second.click();
- assert.equal(await name.inputValue(),'Second workflow');
+ assert.equal(await name.textContent(),'Second workflow');
  assert.deepEqual(getDocument().workflows.find(w=>w.id===savedSecond.id),savedSecond);
 });
 
@@ -815,7 +822,7 @@ test('workflow save and activation controls cannot interrupt a node drag', async
   await page.mouse.up();
 
   assert.equal(getDocument().revision,revision);
-  await page.getByLabel("Workflow name").fill("Moved "+previousX);
+  await fillWorkflowName(page, "Moved "+previousX);
   await waitForSaved(page);
   assert.ok(getDocument().workflows[0].positions.task.x>previousX);
   if (toggle===enable) {
@@ -841,7 +848,7 @@ test('a pending workflow save prevents starting a drag', async t => {
   await node.hover();
   const position=await node.evaluate(el=>el.style.transform);
 
-  await page.getByLabel("Workflow name").fill("Pending save");
+  await fillWorkflowName(page, "Pending save");
   await page.getByText("Saving…",{exact:true}).waitFor();
   const box=await node.boundingBox();
   const x=box.x+box.width/2, y=box.y+box.height/2;
@@ -904,7 +911,7 @@ test('layout changes stay local until a workflow settings edit', async t => {
  await horizontal.click();
  await page.waitForTimeout(600);
  assert.equal(getDocument().revision,initialRevision);
- await page.getByLabel('Workflow name').fill('Horizontal workflow');
+ await fillWorkflowName(page, 'Horizontal workflow');
  await waitForSaved(page);
  const horizontalPositions=structuredClone(getDocument().workflows[0].positions);
  const steps=['repository','trigger','filters','task','review','merge'];
@@ -919,7 +926,7 @@ test('layout changes stay local until a workflow settings edit', async t => {
  assert.equal(await page.locator('[data-id="task"] .react-flow__handle-left').count(),1);
  assert.deepEqual(getDocument().workflows[0].positions,horizontalPositions);
  await vertical.click();
- await page.getByLabel('Workflow name').fill('Vertical workflow');
+ await fillWorkflowName(page, 'Vertical workflow');
  await waitForSaved(page);
  const positions=getDocument().workflows[0].positions;
  const verticalPositions=steps.map(step=>positions[step]);
@@ -1057,7 +1064,7 @@ test('Workflow templates default to open only when there are no saved workflows'
  assert.equal(await page.getByText('WORKFLOW TEMPLATES',{exact:true}).isVisible(),true);
  await show.click();
  await template.click();
- assert.equal(await page.getByLabel('Workflow name').inputValue(),'Implement issues');
+ assert.equal(await workflowNameDisplay(page).textContent(),'Implement issues');
  await waitForSaved(page);
  assert.equal(await hide.getAttribute('aria-expanded'),'true');
 
@@ -1072,6 +1079,38 @@ test('Workflow templates default to open only when there are no saved workflows'
  assert.equal(await hide.getAttribute('aria-expanded'),'true');
 });
 
+test('Workflow name displays as text until activated and returns to text on blur', async t => {
+ const {page,getDocument}=await openEditor(t);
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues',exact:true}).click();
+ await waitForSaved(page);
+ const display=workflowNameDisplay(page);
+ const input=page.getByRole('textbox',{name:'Workflow name'});
+ const errors=[];
+ page.on('console',message=>{if(message.type()==='error')errors.push(message.text())});
+
+ assert.equal(await display.textContent(),'Implement issues');
+ assert.equal(await input.count(),0);
+ const titleBounds=await display.boundingBox();
+ await display.click();
+ assert.equal(await input.inputValue(),'Implement issues');
+ assert.equal(await input.evaluate(el=>el===document.activeElement),true);
+ assert.deepEqual(await input.boundingBox(),titleBounds);
+ await input.fill('Issues Delivery');
+ await page.locator('#workflow-title').click();
+ assert.equal(await display.textContent(),'Issues Delivery');
+ assert.equal(await input.count(),0);
+ await waitForSaved(page);
+ assert.equal(getDocument().workflows[0].name,'Issues Delivery');
+
+ await display.press('Enter');
+ assert.equal(await input.inputValue(),'Issues Delivery');
+ await page.keyboard.press('Tab');
+ assert.equal(await display.textContent(),'Issues Delivery');
+ assert.equal(await input.count(),0);
+ assert.deepEqual(errors,[]);
+});
+
 test('Workflow header actions stay on one row at narrow desktop widths', async t => {
  const {page}=await openEditor(t,{width:720,height:900});
  await selectRepository(page,'acme/repo');
@@ -1082,7 +1121,7 @@ test('Workflow header actions stay on one row at narrow desktop widths', async t
   await page.setViewportSize({width,height:900});
   const panel=await header.boundingBox();
   const boxes=await Promise.all((await actions.all()).map(action=>action.boundingBox()));
-  assert.equal(boxes.length,5);
+  assert.equal(boxes.length,6);
   assert.ok(boxes.every(box=>Math.abs(box.y+box.height/2-(boxes[0].y+boxes[0].height/2))<1));
   assert.ok(boxes.every(box=>box.x>=panel.x && box.x+box.width<=panel.x+panel.width));
  }
@@ -1095,8 +1134,7 @@ test('Workflow uses the terminal fullscreen shell and preserves the draft on exi
  const restore=page.locator('#task-fullscreen-close');
  await selectRepository(page,'acme/repo');
  await page.getByRole('button',{name:'Implement issues',exact:true}).click();
- const workflowName=page.getByRole('textbox',{name:'Workflow name'});
- await workflowName.fill('Unsaved workflow');
+ await fillWorkflowName(page, 'Unsaved workflow');
  const defaultSize=await panel.boundingBox();
 
  await maximize.click();
@@ -1127,7 +1165,7 @@ test('Workflow uses the terminal fullscreen shell and preserves the draft on exi
  await page.locator('#workflow-dock-link').click();
  await maximize.waitFor();
  assert.deepEqual(await panel.boundingBox(),defaultSize);
- assert.equal(await workflowName.inputValue(),'Unsaved workflow');
+ assert.equal(await workflowNameDisplay(page).textContent(),'Unsaved workflow');
 });
 
 test('Workflow uses the same Studio panel and titlebar styles', async t => {
@@ -1221,11 +1259,12 @@ test('workflow links open the saved definition directly', async t => {
  const {page,getDocument}=await openEditor(t);
  await selectRepository(page,'acme/repo');
  await page.getByRole('button',{name:'Implement issues',exact:true}).click();
- await page.getByLabel('Workflow name').fill('Linked issue workflow');
+ await fillWorkflowName(page, 'Linked issue workflow');
  await waitForSaved(page);
  const saved = getDocument().workflows[0];
  await page.goto(`${baseURL}/#workflow/${encodeURIComponent(saved.id)}`);
  await page.reload();
- await page.getByLabel('Workflow name').waitFor();
- assert.equal(await page.getByLabel('Workflow name').inputValue(), 'Linked issue workflow');
+ const name=workflowNameDisplay(page);
+ await name.waitFor();
+ assert.equal(await name.textContent(), 'Linked issue workflow');
 });
