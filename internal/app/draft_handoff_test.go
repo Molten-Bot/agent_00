@@ -492,7 +492,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "coalesce unflagged final newline findings for exact content without a final LF", answer: localSuccess, change: true, repair: true,
 			exactInitial: "JSON\n", exactPrompt: "Write work.txt with exactly JSON and no final newline.", exactFinalBytes: "JSON",
 			coalescedExactFinding: true, exactWithoutFinalLF: true, unflaggedExactTitle: removeLFTitle, delivery: true, requiredChecks: `{"contexts":["CI"]}`},
-		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true},
+		{name: "repair CRLF before merge", answer: localSuccess, change: true, repair: true, exactInitial: "JSON\r\n", exactPrompt: bareTask, delivery: true,
+			coalescedExactFinding: true, unflaggedExactTitle: "Use LF instead of CRLF", requiredChecks: `{"contexts":["CI"]}`},
 		{name: "repair quoted literal with workflow instructions before merge", answer: localSuccess, change: true, repair: true,
 			exactInitial: `{"status":"verified"}` + "\n", exactPrompt: literalTask, exactWorkflow: true, delivery: true},
 		{name: "deliver exact task content with a single clean review", answer: localSuccess, change: true,
@@ -1001,7 +1002,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if tc.exactWithoutFinalLF {
 								title = removeLFTitle
 							}
-							if tc.unflaggedExactTitle != "" {
+							if tc.exactWithoutFinalLF && tc.unflaggedExactTitle != "" {
 								title = tc.unflaggedExactTitle
 							}
 							if comment.Path != "work.txt" || comment.Line != line || !strings.HasPrefix(comment.Body, fmt.Sprintf("[%s] work.txt:%d - %s", severity, line, title)) {
@@ -1459,7 +1460,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 									} else if tc.exactNewlineFinding {
 										outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "Medium", Path: "work.txt", Line: 1,
 											Title: "Add the required final newline"})
-									} else if !tc.unverifiedSameLine && !tc.exactWithoutFinalLF {
+									} else if !tc.unverifiedSameLine && !tc.exactWithoutFinalLF && tc.unflaggedExactTitle == "" {
 										outcome.Findings = append(outcome.Findings,
 											reviewFinding{Severity: "Low", Path: "work.txt", Line: 1, Title: "Set line 1 to VERIFIED"},
 											reviewFinding{Severity: "High", Path: "work.txt", Line: 1, Title: "Set line 1 to VERIFIED"})

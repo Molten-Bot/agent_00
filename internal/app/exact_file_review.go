@@ -45,8 +45,16 @@ type exactFileRequirement struct {
 type exactFileMismatch struct {
 	finding        reviewFinding
 	expected       string
-	missingFinalLF bool
+	endingMismatch exactEndingMismatch
 }
+
+type exactEndingMismatch uint8
+
+const (
+	exactEndingUnconfirmed exactEndingMismatch = iota
+	exactMissingLF
+	exactCRLFInsteadOfLF
+)
 
 type exactFileReviewScope uint8
 
@@ -279,7 +287,7 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 			overridden = true
 			title = exactFilePolicyFindingTitle
 		}
-		matches, missingFinalLF, err := h.exactFileMatches(ctx, repo, head, name, expected)
+		matches, endingMismatch, err := h.exactFileMatches(ctx, repo, head, name, expected)
 		if err != nil {
 			return nil, nil, exactFileReviewUnchanged, err
 		}
@@ -289,7 +297,7 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 			findings = append(findings, exactFileMismatch{
 				finding:        reviewFinding{Severity: "High", Path: name, Line: 1, Title: title, exactFileDigest: exactFileDigest(expected)},
 				expected:       expected,
-				missingFinalLF: missingFinalLF,
+				endingMismatch: endingMismatch,
 			})
 		}
 	}
@@ -402,7 +410,10 @@ func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding, 
 	if normalized == mismatch.finding.Title || isExactFileByteMismatchTitle(title) {
 		return true
 	}
-	if mismatch.missingFinalLF && exactFileAddEndingTitle.MatchString(normalized) {
+	if mismatch.endingMismatch == exactMissingLF && exactFileAddEndingTitle.MatchString(normalized) {
+		return true
+	}
+	if mismatch.endingMismatch == exactCRLFInsteadOfLF && strings.EqualFold(strings.TrimSuffix(normalized, "."), "Use LF instead of CRLF") {
 		return true
 	}
 	// An explicit whole-file directive describes the bytes regardless of its diff anchor.
@@ -780,29 +791,44 @@ func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, req
 	return outcome
 }
 
-func (h Harness) exactFileMatches(ctx context.Context, repo repoWorkspace, head, name, expected string) (matches, missingFinalLF bool, err error) {
+func (h Harness) exactFileMatches(ctx context.Context, repo repoWorkspace, head, name, expected string) (bool, exactEndingMismatch, error) {
 	// Compare Git object IDs so checkout filters and worktree files cannot affect
 	// the result. Neither the expected literal nor the blob enters command logs.
 	entry, err := h.runCommand(ctx, "review", gitCommand(repo.Dir, "--no-replace-objects", "ls-tree",
 		"--full-tree", head, "--", ":(literal)"+name))
 	if err != nil {
-		return false, false, fmt.Errorf("inspect exact file requirement for %q: %w", name, err)
+		return false, exactEndingUnconfirmed, fmt.Errorf("inspect exact file requirement for %q: %w", name, err)
 	}
 	// Standard ls-tree records use "mode type object\tpath".
 	metadata, _, ok := strings.Cut(entry.Stdout, "\t")
 	fields := strings.Fields(metadata)
 	if !ok || len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
-		return false, false, nil
+		return false, exactEndingUnconfirmed, nil
 	}
-	matches, err = h.exactFileBlobMatches(ctx, repo, name, fields[2], expected)
+	matches, err := h.exactFileBlobMatches(ctx, repo, name, fields[2], expected)
 	withoutLF, requiresLF := strings.CutSuffix(expected, "\n")
 	if err != nil || matches || !requiresLF {
-		return matches, false, err
+		return matches, exactEndingUnconfirmed, err
 	}
 	// Confirm that adding LF alone satisfies the requirement before folding in
 	// an unflagged newline finding.
-	missingFinalLF, err = h.exactFileBlobMatches(ctx, repo, name, fields[2], withoutLF)
-	return false, missingFinalLF, err
+	missingFinalLF, err := h.exactFileBlobMatches(ctx, repo, name, fields[2], withoutLF)
+	if err != nil {
+		return false, exactEndingUnconfirmed, err
+	}
+	if missingFinalLF {
+		return false, exactMissingLF, nil
+	}
+	if !strings.HasSuffix(withoutLF, "\r") {
+		crlf, err := h.exactFileBlobMatches(ctx, repo, name, fields[2], withoutLF+"\r\n")
+		if err != nil {
+			return false, exactEndingUnconfirmed, err
+		}
+		if crlf {
+			return false, exactCRLFInsteadOfLF, nil
+		}
+	}
+	return false, exactEndingUnconfirmed, nil
 }
 
 func (h Harness) exactFileBlobMatches(ctx context.Context, repo repoWorkspace, name, blob, expected string) (bool, error) {
