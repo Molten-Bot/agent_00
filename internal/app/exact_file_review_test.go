@@ -90,6 +90,7 @@ func TestMatchesExactFileFindingDirective(t *testing.T) {
 		{"Write work.txt with exactly VERIFIED and CRLF.", "VERIFIED\n", false},
 		{"Write work.txt with exactly VERIFIED and LF. Remove the executable bit.", "VERIFIED\n", false},
 		{"The file must remain executable.", "executable\n", false},
+		{"Add the required final newline", "VERIFIED\n", false},
 		{"The first line must contain `VER`.", "VERIFIED\n", false},
 		{"Set line 1 to verified", "VERIFIED\n", false},
 		{"Change line 1 to `two  spaces`", "two  spaces\n", true},

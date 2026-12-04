@@ -43,8 +43,9 @@ type exactFileRequirement struct {
 
 // exactFileMismatch keeps the expected bytes out of the published finding and receipt.
 type exactFileMismatch struct {
-	finding  reviewFinding
-	expected string
+	finding        reviewFinding
+	expected       string
+	missingFinalLF bool
 }
 
 type exactFileReviewScope uint8
@@ -278,7 +279,7 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 			overridden = true
 			title = exactFilePolicyFindingTitle
 		}
-		matches, err := h.exactFileMatches(ctx, repo, head, name, expected)
+		matches, missingFinalLF, err := h.exactFileMatches(ctx, repo, head, name, expected)
 		if err != nil {
 			return nil, nil, exactFileReviewUnchanged, err
 		}
@@ -286,8 +287,9 @@ func (h Harness) exactFileFindings(ctx context.Context, repo repoWorkspace, head
 			verified = append(verified, exactFileRequirement{name: name, expected: expected})
 		} else {
 			findings = append(findings, exactFileMismatch{
-				finding:  reviewFinding{Severity: "High", Path: name, Line: 1, Title: title, exactFileDigest: exactFileDigest(expected)},
-				expected: expected,
+				finding:        reviewFinding{Severity: "High", Path: name, Line: 1, Title: title, exactFileDigest: exactFileDigest(expected)},
+				expected:       expected,
+				missingFinalLF: missingFinalLF,
 			})
 		}
 	}
@@ -369,14 +371,17 @@ func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) 
 	if finding.ExactFileContentMismatch {
 		return true
 	}
-	if finding.Line != mismatch.finding.Line {
-		return false
-	}
 	title := strings.TrimSpace(finding.Title)
 	normalized := normalizeReviewWhitespace(title)
 	if normalized == mismatch.finding.Title || normalized == exactFilePublicFindingTitle ||
 		strings.EqualFold(strings.TrimSuffix(normalized, "."), "The committed contents do not match the required bytes") {
 		return true
+	}
+	if mismatch.missingFinalLF && exactFileAddEndingTitle.MatchString(normalized) {
+		return true
+	}
+	if finding.Line != mismatch.finding.Line {
+		return false
 	}
 	// Match literal directives while preserving whitespace and case in the payload.
 	literal := strings.TrimRight(mismatch.expected, "\r\n")
@@ -424,6 +429,7 @@ var exactFileFirstLineRequirementTitle = regexp.MustCompile("(?i)^(?:line 1|the 
 var exactFileWholeFileRequirementTitle = regexp.MustCompile("(?i)^the (?:file|content) must (be|remain|contain) (?:the )?(?:`([^`]*)`|\"([^\"]*)\"|([a-z0-9_-]+))(?: marker)?" + exactFileTitleEnd)
 var exactFileDeleteTitle = regexp.MustCompile("(?i)^(?:delete|remove) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+?)" + exactFileTitleEnd)
 var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|the (?:line|file|content|marker) must (?:be|remain|contain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
+var exactFileAddEndingTitle = regexp.MustCompile(`(?i)^add (?:the |a )?(?:required )?(?:final |trailing )newline(?: at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 var exactFileRemoveEndingTitle = regexp.MustCompile(`(?i)^(?:remove|strip|drop|omit) (?:the |a )?(?:final |trailing )?newline(?: from the file| at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 
 func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, taskRequirements []exactFileRequirement) bool {
@@ -747,21 +753,29 @@ func redactExactFileReview(outcome reviewOutcome, redact *exactFileRedactor, req
 	return outcome
 }
 
-func (h Harness) exactFileMatches(ctx context.Context, repo repoWorkspace, head, name, expected string) (bool, error) {
+func (h Harness) exactFileMatches(ctx context.Context, repo repoWorkspace, head, name, expected string) (matches, missingFinalLF bool, err error) {
 	// Compare Git object IDs so checkout filters and worktree files cannot affect
 	// the result. Neither the expected literal nor the blob enters command logs.
 	entry, err := h.runCommand(ctx, "review", gitCommand(repo.Dir, "--no-replace-objects", "ls-tree",
 		"--full-tree", head, "--", ":(literal)"+name))
 	if err != nil {
-		return false, fmt.Errorf("inspect exact file requirement for %q: %w", name, err)
+		return false, false, fmt.Errorf("inspect exact file requirement for %q: %w", name, err)
 	}
 	// Standard ls-tree records use "mode type object\tpath".
 	metadata, _, ok := strings.Cut(entry.Stdout, "\t")
 	fields := strings.Fields(metadata)
-	if ok && len(fields) == 3 && fields[1] == "blob" && (fields[0] == "100644" || fields[0] == "100755") {
-		return h.exactFileBlobMatches(ctx, repo, name, fields[2], expected)
+	if !ok || len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+		return false, false, nil
 	}
-	return false, nil
+	matches, err = h.exactFileBlobMatches(ctx, repo, name, fields[2], expected)
+	withoutLF, requiresLF := strings.CutSuffix(expected, "\n")
+	if err != nil || matches || !requiresLF {
+		return matches, false, err
+	}
+	// Confirm that adding LF alone satisfies the requirement before folding in
+	// an unflagged newline finding.
+	missingFinalLF, err = h.exactFileBlobMatches(ctx, repo, name, fields[2], withoutLF)
+	return false, missingFinalLF, err
 }
 
 func (h Harness) exactFileBlobMatches(ctx context.Context, repo repoWorkspace, name, blob, expected string) (bool, error) {
