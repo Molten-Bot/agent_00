@@ -524,7 +524,7 @@ func (e *Engine) logRun(r Run, event string, finishedAt, mergedAt time.Time) {
 		reason = "approval_pending"
 	case "Waiting for pull request head commit":
 		reason = "head_missing"
-	case "Head changed after merge eligibility; a new review is required":
+	case "Head changed after merge eligibility; a new review is required", githubutil.ErrReviewHeadChanged.Error():
 		reason = "head_changed"
 	case githubutil.ErrReviewBaseChanged.Error():
 		reason = "draft_base_refresh"
@@ -1168,10 +1168,10 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		r.Reason = "Waiting for GitHub quota. " + rate.Error()
 		return true
 	}
-	refreshDraftReview := func() error {
+	refreshDraftReview := func(reason string) error {
 		outcome := *r.Outcome
 		outcome.Status = OutcomeReviewPending
-		outcome.Reason = githubutil.ErrReviewBaseChanged.Error()
+		outcome.Reason = reason
 		outcome.ReviewReceipt = nil
 		outcome.PendingReviewGate = nil
 		outcome.DraftReviewRefresh = true
@@ -1507,7 +1507,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 	}
 	if pendingReview {
 		if r.Item.Kind == "app" && r.Outcome.DraftReviewRefresh {
-			return refreshDraftReview()
+			return refreshDraftReview(r.Outcome.Reason)
 		}
 		if !exists {
 			r.Status, r.Reason = "completed", "Originating workflow removed before review resumed"
@@ -1558,7 +1558,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		}
 		if err := checkDraftReviewBase(i, receipt); err != nil {
 			if errors.Is(err, githubutil.ErrReviewBaseChanged) {
-				return refreshDraftReview()
+				return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
 			}
 			if !waitForQuota(err) {
 				r.Reason = "Review writeback pending: " + err.Error()
@@ -1566,6 +1566,9 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			return finish()
 		}
 		if i.HeadSHA != receipt.Head {
+			if i.HeadSHA != "" && r.isDraftHandoff(receipt) {
+				return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
+			}
 			r.Reason = "Head changed after merge eligibility; a new review is required"
 			return finish()
 		}
@@ -1588,7 +1591,9 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		r.Outcome = &outcome
 		switch {
 		case errors.Is(err, githubutil.ErrReviewBaseChanged) && r.isDraftHandoff(receipt):
-			return refreshDraftReview()
+			return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
+		case errors.Is(err, githubutil.ErrReviewHeadChanged) && r.isDraftHandoff(receipt):
+			return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
 		case errors.Is(err, githubutil.ErrReviewInterrupted) && r.Item.Kind == "issue":
 			r.Status, r.Reason = "merged", observedIssueMergeReason
 		case errors.Is(err, githubutil.ErrReviewInterrupted):
@@ -1652,6 +1657,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Status, r.Reason = "merged", observedIssueMergeReason
 			return finish()
 		}
+		draftHandoff := false
 		if i.Open && reviewRequired {
 			receipt := r.cleanReviewReceipt(r.Outcome)
 			if receipt == nil {
@@ -1661,9 +1667,10 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				r.Reason = "Waiting for a submitted clean review on the current pull request head"
 				return finish()
 			}
+			draftHandoff = r.isDraftHandoff(receipt)
 			if err := checkDraftReviewBase(i, receipt); err != nil {
 				if errors.Is(err, githubutil.ErrReviewBaseChanged) {
-					return refreshDraftReview()
+					return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
 				}
 				if !waitForQuota(err) {
 					r.Reason = "Merge blocked: " + err.Error()
@@ -1690,6 +1697,9 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Status = "completed"
 			r.Reason = "Pull request closed"
 		} else if reviewRequired && i.HeadSHA != "" && i.HeadSHA != r.MergeHead {
+			if draftHandoff {
+				return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
+			}
 			r.Status = awaitingReview
 			r.Reason = "Head changed after merge eligibility; a new review is required"
 		} else if i.Draft {
@@ -1737,9 +1747,12 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			} else {
 				r.Reason = externalMergeReason
 			}
-		} else if errors.Is(mergeErr, githubutil.ErrReviewBaseChanged) && r.isDraftHandoff(r.cleanReviewReceipt(r.Outcome)) {
-			return refreshDraftReview()
+		} else if errors.Is(mergeErr, githubutil.ErrReviewBaseChanged) && draftHandoff {
+			return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
 		} else if errors.Is(mergeErr, githubutil.ErrReviewHeadChanged) {
+			if draftHandoff {
+				return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
+			}
 			r.Status = "failed"
 			if reviewRequired {
 				r.Status = awaitingReview

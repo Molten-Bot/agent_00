@@ -5387,7 +5387,8 @@ func (h Harness) runFinalReviewCycle(
 			reviewContext.ReplacesGuideReview = true
 			goto retryReviewPublication
 		}
-		if receipt.Clean() {
+		clean := receipt.Clean()
+		if clean {
 			repo.ReviewReceipt = &receipt
 			repo.ReviewSanitize = reviewContext.GitHubTokenEnvSanitized
 			repo.ReviewedPatch = patch
@@ -5403,8 +5404,11 @@ func (h Harness) runFinalReviewCycle(
 			repo.RelDir,
 			repo.PRURL,
 		)
-		if len(submittedOutcome.Findings) == 0 {
+		if clean {
 			return ExitSuccess, "", nil
+		}
+		if len(submittedOutcome.Findings) == 0 {
+			return ExitPR, "review", fmt.Errorf("submitted review pass %d has neither a clean receipt nor actionable findings", pass)
 		}
 		if pass > h.FinalReviewPasses {
 			return ExitSuccess, "review", fmt.Errorf("%w after exhausting %d fix pass(es); leaving pull request in draft for human review", errFinalReviewFindingsRemain, h.FinalReviewPasses)
@@ -5649,6 +5653,7 @@ func finalReviewPrompt(originalPrompt, reviewInstructions, preparedContext strin
 	}
 	return strings.TrimSpace(fmt.Sprintf(
 		"%s\n\nPost-task review pass %d/%d. Review the current pull request independently. Start with the prepared diff and current-head check results. Run additional checks only to resolve a specific open question. Return the verdict as soon as the acceptance criteria and relevant risks have been checked. Verify previously reported code findings against the current head before declaring the result clean. Follow the bundled review skill as the controlling review standard and return its structured outcome.\n\n"+
+			"A clean verdict completes review for the inspected head. Remaining fix passes are available only for actionable findings.\n\n"+
 			"Scope note: this cycle reviews file-content changes on the existing pull request branch. The harness exclusively owns branch selection, base synchronization, merges, rebases, cherry-picks, commits, pushes, PR creation/target, and commit-message/co-author mechanics. Never report ancestry, branch freshness, commit topology, or any other issue whose only repair requires changing Git metadata or history. Omit such issues instead of asking the repair agent to perform them. Focus findings on code correctness, tests, and task completeness that can be fixed by editing working-tree files. If a structured finding nevertheless requires a branch or history change, set `requiresBranchHistoryChange` to true so the harness will not send it to a file-repair pass.\n\n"+
 			"%sTreat explicit, verifiable requirements in the original task prompt as acceptance criteria on every pass, subject to any captured review instructions. Verify them against the current PR head even when CI passes. "+
 			"For exact file content or output, compare the required bytes with the committed bytes or observed output, including literal text, whitespace, line endings, and any required final newline. Use the complete diff or inspect the committed content if the supplied excerpt is insufficient. "+

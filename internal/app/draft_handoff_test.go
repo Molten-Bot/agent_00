@@ -495,6 +495,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "refresh repaired draft after concurrent delivery", answer: localSuccess, change: true, repair: true, delivery: true, concurrentDelivery: true},
 		{name: "refresh repaired draft while GitHub recomputes mergeability", answer: localSuccess, change: true, repair: true, delivery: true, concurrentDelivery: true, unknownMergeability: true},
 		{name: "refresh when the base moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "waiting"},
+		{name: "refresh when the head moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "head waiting"},
+		{name: "refresh when the head moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "head readiness"},
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
 		{name: "reject restored implementation literal on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
 			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "contradiction"},
@@ -721,7 +723,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const missingGuidePath = ".agent00-agents-123.md"
 			const missingGuideTitle = "Add the required missing file"
 			var merged, mergeChecksReady, refreshedDelivery bool
-			verifyThread := (tc.appRestart != "" && tc.repair) || tc.concurrentDelivery || tc.deliveryRefresh == "readiness" || tc.policyRepair || tc.staleConflict != "" ||
+			verifyThread := (tc.appRestart != "" && tc.repair) || tc.concurrentDelivery || tc.deliveryRefresh == "readiness" ||
+				tc.deliveryRefresh == "head readiness" || tc.policyRepair || tc.staleConflict != "" ||
 				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" ||
 				tc.mergeabilityRateLimit > 0 || (tc.exactInitial != "" && tc.repair)
 			workspaceHeld := true
@@ -3724,6 +3727,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					legacy.Base, legacy.BaseBranch = "", ""
 					outcome.ReviewReceipt = &legacy
 				}
+				advanceDeliveryHead := func() {
+					git(seed, "fetch", remote, branch)
+					git(seed, "checkout", "-B", branch, "FETCH_HEAD")
+					git(seed, "commit", "--allow-empty", "-m", "advance reviewed head")
+					git(seed, "push", remote, branch)
+					api.head = git(remote, "rev-parse", branch)
+					git(remote, "update-ref", "refs/pull/42/head", api.head)
+					retainedHead = api.head
+				}
+				if tc.deliveryRefresh == "head readiness" {
+					advanceDeliveryHead()
+				}
 				if tc.deliveryRefresh == "readiness" {
 					finish := delivery.FinishReview
 					delivery.FinishReview = func(ctx context.Context, receipt githubutil.ReviewReceipt, gate *githubutil.PendingReviewGate) error {
@@ -3834,6 +3849,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					})
 				}
 				if tc.deliveryRefresh != "" {
+					if tc.deliveryRefresh == "head waiting" {
+						advanceDeliveryHead()
+					}
 					if tc.deliveryRefresh == "waiting" || tc.deliveryRefresh == "legacy" {
 						advanceBase()
 						liveBase = base
@@ -3892,7 +3910,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						runs[0].Outcome == nil || runs[0].Outcome.Status != workflow.OutcomeReviewPending ||
 						!runs[0].Outcome.DraftReviewRefresh || runs[0].Outcome.ReviewReceipt != nil ||
 						runs[0].Outcome.PendingReviewGate != nil || runs[0].MergeHead != "" || merges != 0 || mergeReceipts != 0 {
-						t.Fatalf("stale base passed the gate or lost its task: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
+						t.Fatalf("stale review passed the gate or lost its task: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
 					}
 					if tc.deliveryRefresh == "readiness" {
 						const successor = "review-recovery"
@@ -3948,7 +3966,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						recovered.ReviewReceipt.Pass != result.ReviewReceipt.Pass || recovered.ReviewReceipt.Policy != result.ReviewReceipt.Policy ||
 						implementations != 1 || creates != 1 || reviewerRuns != wantRefreshedReviewerRuns || verifications != 2 ||
 						(tc.repair && repairs != 1) {
-						t.Fatalf("base refresh lost task, review or repair budget: result=%+v, reviews=%d, verifications=%d, ready=%d, repairs=%d",
+						t.Fatalf("review refresh lost task, review or repair budget: result=%+v, reviews=%d, verifications=%d, ready=%d, repairs=%d",
 							recovered, reviewerRuns, verifications, ready, repairs)
 					}
 					outcome.ReviewReceipt, outcome.PendingReviewGate = recovered.ReviewReceipt, recovered.PendingReviewGate
@@ -4007,6 +4025,17 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if dispatches != 1 || merges != wantMerges || mergeReceipts != wantReceipts {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
+				}
+				if tc.name == "deliver clean review" || strings.HasPrefix(tc.deliveryRefresh, "head ") {
+					r := confirmedMerge.Run
+					if !confirmedMerge.ByApp || r.AppMerge == nil || r.AppMerge.PendingVerification || r.RequestID != taskID ||
+						r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||
+						r.Outcome.ReviewReceipt.Head != api.head || draft || ready == 0 {
+						t.Fatalf("missing clean-head delivery evidence: run=%+v, draft=%t, ready=%d", r, draft, ready)
+					}
+					if tc.name == "deliver clean review" && (reviewerRuns != 1 || repairs != 0 || r.Outcome.ReviewReceipt.Policy.FixPasses != 10) {
+						t.Fatalf("first clean verdict must end review: reviewer runs=%d, repairs=%d, receipt=%+v", reviewerRuns, repairs, r.Outcome.ReviewReceipt)
+					}
 				}
 				if tc.heldVerificationSlot || tc.mergeabilityRateLimit > 0 || tc.name == "deliver captured policy repair with worktree deletion" {
 					r := confirmedMerge.Run

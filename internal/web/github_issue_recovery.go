@@ -1636,7 +1636,8 @@ func isDraftReviewRefresh(record localruntime.IssueClaimRecord) bool {
 		return false
 	}
 	switch strings.TrimPrefix(record.RunError, "pr_verification: ") {
-	case githubutil.ErrReviewBaseChanged.Error(), app.ErrDraftBaseChanged.Error(), app.ErrDraftBaseMetadataPending.Error(), app.ErrDraftConflictPending.Error():
+	case githubutil.ErrReviewHeadChanged.Error(), githubutil.ErrReviewBaseChanged.Error(),
+		app.ErrDraftBaseChanged.Error(), app.ErrDraftBaseMetadataPending.Error(), app.ErrDraftConflictPending.Error():
 		return true
 	default:
 		return false

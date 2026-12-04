@@ -974,7 +974,7 @@ func TestIssueRecoveryRetriesUnlockAndAdmissionAfterRestart(t *testing.T) {
 
 func TestLabeledIssueDraftVerificationRetryKeepsWorkflowPolicy(t *testing.T) {
 	t.Parallel()
-	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "legacy receipt", "worker stale base", "worker stale PR metadata", "worker ambiguous conflict", "stale base without saved prompt"} {
+	for _, outcome := range []string{"error", "completed", workflow.OutcomeReviewPending, "stale base", "stale head", "legacy receipt", "worker stale base", "worker stale PR metadata", "worker ambiguous conflict", "stale base without saved prompt"} {
 		t.Run(outcome, func(t *testing.T) {
 			testLabeledIssueDraftVerificationRetry(t, outcome)
 		})
@@ -2512,7 +2512,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		t.Fatal(err)
 	}
 	missingPrompt := outcome == "stale base without saved prompt"
-	refresh := outcome == "stale base" || outcome == "legacy receipt" || missingPrompt
+	refresh := outcome == "stale base" || outcome == "stale head" || outcome == "legacy receipt" || missingPrompt
 	workerRefresh := outcome == "worker stale base" || outcome == "worker stale PR metadata" || outcome == "worker ambiguous conflict"
 	workerOutcome := outcome
 	if refresh {
@@ -2576,6 +2576,8 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		taskOutcome.ReviewReceipt.Policy.Complexity = execution.ReviewAgent.Complexity
 		if outcome != "legacy receipt" {
 			taskOutcome.ReviewReceipt.Base, taskOutcome.ReviewReceipt.BaseBranch = "old-base", "main"
+		}
+		if outcome == "stale base" || missingPrompt {
 			engine.CheckReviewBase = func(context.Context, githubutil.ReviewReceipt) error {
 				return githubutil.ErrReviewBaseChanged
 			}
@@ -2592,8 +2594,12 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 		t.Fatal(err)
 	}
 	merges := 0
+	head := "reviewed-head"
+	if outcome == "stale head" {
+		head = "new-head"
+	}
 	engine.InspectPR = func(context.Context, string, string) (workflow.Item, error) {
-		return workflow.Item{Open: true, ChecksPassed: true, HeadSHA: "reviewed-head"}, nil
+		return workflow.Item{Open: true, ChecksPassed: true, HeadSHA: head}, nil
 	}
 	engine.Merge = func(context.Context, workflow.Run) error { merges++; return nil }
 	if err := engine.Tick(t.Context()); err != nil || merges != 0 {
@@ -2653,7 +2659,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	if refresh {
 		if err != nil || !isDraftReviewRefresh(retained) || retry.ResumePRURL != prURL ||
 			current.PriorRunFailures != previous.PriorRunFailures || !retained.VerifiedAt.IsZero() {
-			t.Fatalf("base refresh did not invalidate the prior attempt and retry immediately: %+v, %v", retained, err)
+			t.Fatalf("review refresh did not invalidate the prior attempt and retry immediately: %+v, %v", retained, err)
 		}
 	} else if err != nil || retained.Outcome != previous.Outcome || retained.RunError != previous.RunError || current.PriorRunFailures != issueRunFailures(retained) {
 		t.Fatalf("verification retry lost the prior attempt outcome: %+v, %v", retained, err)
@@ -2677,6 +2683,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	}
 	engine.CheckReviewBase = nil
 	receipt := recoveredWorkflowReview(*w, prURL)
+	receipt.Head = head
 	receipt.Base, receipt.BaseBranch = "current-base", "main"
 	if err := engine.Complete(retry.EventID, workflow.Outcome{Status: "succeeded", PRURL: prURL, ReviewRequired: true, ReviewReceipt: receipt}); err != nil {
 		t.Fatal(err)
