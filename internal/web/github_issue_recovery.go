@@ -784,6 +784,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		return s.IssueClaims.Save(record)
 	}
 	record.ProcessGroups = nil
+	record.ProcessSandboxes = nil
 	record.ProcessUncertain = false
 	now := time.Now()
 	if record.UnlockPending && now.Before(record.NextUnlockAt) {
@@ -1501,11 +1502,7 @@ func (s Server) finishMergedIssue(ctx context.Context, record localruntime.Issue
 		s.cancelMergedIssueWorker(record.RequestID)
 	}
 	if markMerged || record.ExecutionAgentAttempts != nil || record.LabelAdded || record.UnlockPending {
-		check := s.issueMergeProcessCheck
-		if check == nil {
-			check = localruntime.IssueMergeProcessesQuiesced
-		}
-		if quiesced, err := check(record); err != nil || !quiesced {
+		if quiesced, err := s.issueProcessProbe.MergeProcessesQuiesced(record); err != nil || !quiesced {
 			return err
 		}
 	}

@@ -7,41 +7,81 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-func issueOrphanedSandboxGroups(record IssueClaimRecord) (bool, error) {
-	proc := os.DirFS("/proc")
-	bootID, err := fs.ReadFile(proc, "sys/kernel/random/boot_id")
+func (p IssueProcessProbe) orphanedSandboxGroups(record IssueClaimRecord) (bool, error) {
+	bootID, err := fs.ReadFile(p.Proc, "sys/kernel/random/boot_id")
 	if err != nil || record.ProcessBootID == "" || strings.TrimSpace(string(bootID)) != record.ProcessBootID {
 		return false, nil
 	}
-	// Saved group IDs and procfs must refer to the same PID namespace.
-	self, err := fs.ReadLink(proc, "self")
-	if err != nil || self != strconv.Itoa(os.Getpid()) {
+	namespace := issueProcessNamespace(p.Proc)
+	if namespace == "" {
 		return false, nil
 	}
-	uptime, err := fs.ReadFile(proc, "uptime")
-	fields := strings.Fields(string(uptime))
-	if err != nil || len(fields) == 0 {
-		return false, nil
-	}
-	elapsed, err := time.ParseDuration(fields[0] + "s")
-	if err != nil || elapsed <= 0 {
-		return false, nil
-	}
-	bootedAt := time.Now().Add(-elapsed)
 	var liveGroups []int
 	for _, group := range record.ProcessGroups {
-		alive, err := processGroupAlive(group)
-		if err != nil || group <= 1 {
+		if group <= 1 {
+			return false, nil
+		}
+		alive, err := p.GroupAlive(group)
+		if err != nil {
 			return false, err
 		}
 		if alive {
+			if record.ProcessSandboxes[group].PIDNamespace != namespace {
+				return false, nil
+			}
 			liveGroups = append(liveGroups, group)
 		}
 	}
-	return onlyOrphanedIssueSandboxes(proc, liveGroups, bootedAt, record.StoppedAt), nil
+	return onlyOrphanedIssueSandboxes(p.Proc, liveGroups, record.ProcessSandboxes), nil
+}
+
+func issueProcessNamespace(proc fs.FS) string {
+	// Group IDs from waitid/kill must match the procfs PID namespace.
+	self, err := fs.ReadLink(proc, "self")
+	if err != nil || self != strconv.Itoa(os.Getpid()) {
+		return ""
+	}
+	namespace, err := fs.ReadLink(proc, path.Join(self, "ns/pid"))
+	if err != nil {
+		return ""
+	}
+	return namespace
+}
+
+func issueGroupSandbox(group int) IssueSandboxProcess {
+	return observeIssueGroupSandbox(os.DirFS("/proc"), group)
+}
+
+func observeIssueGroupSandbox(proc fs.FS, group int) IssueSandboxProcess {
+	namespace := issueProcessNamespace(proc)
+	if namespace == "" {
+		return IssueSandboxProcess{}
+	}
+	leaderPID := strconv.Itoa(group)
+	processes, err := readIssueProcesses(proc)
+	leader := processes[leaderPID]
+	// The unreaped leader pins the group ID throughout the scan.
+	if err != nil || leader.state != "Z" || leader.group != group {
+		return IssueSandboxProcess{}
+	}
+	var sandbox IssueSandboxProcess
+	for pid, info := range processes {
+		if pid == leaderPID || info.group != group || info.startTicks <= 0 {
+			continue
+		}
+		exe, err := fs.ReadLink(proc, path.Join(pid, "exe"))
+		if err == nil && path.Base(exe) == "bwrap" {
+			if sandbox.PID != "" {
+				return IssueSandboxProcess{}
+			}
+			sandbox = IssueSandboxProcess{PID: pid, StartTicks: info.startTicks, PIDNamespace: namespace}
+		}
+	}
+	return sandbox
 }
 
 type issueProcess struct {
@@ -70,20 +110,12 @@ func readIssueProcess(proc fs.FS, pid string) (issueProcess, error) {
 	return issueProcess{fields[0], fields[1], group, fields[17], start}, errors.Join(groupErr, startErr)
 }
 
-func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, bootedAt, stoppedAt time.Time) bool {
-	if len(groups) == 0 {
-		return true
-	}
+func readIssueProcesses(proc fs.FS) (map[string]issueProcess, error) {
 	entries, err := fs.ReadDir(proc, ".")
 	if err != nil {
-		return false
+		return nil, err
 	}
-	members := make(map[int]string, len(groups))
-	for _, group := range groups {
-		members[group] = ""
-	}
-	parents := make(map[string]bool)
-	processes := make(map[string]issueProcess)
+	processes := make(map[string]issueProcess, len(entries))
 	for _, entry := range entries {
 		pid := entry.Name()
 		if _, err := strconv.Atoi(pid); err != nil || !entry.IsDir() {
@@ -94,10 +126,28 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, bootedAt, stoppedAt ti
 			continue
 		}
 		if err != nil {
-			return false
+			return nil, err
 		}
-		parents[info.parent] = true
 		processes[pid] = info
+	}
+	return processes, nil
+}
+
+func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, sandboxes map[int]IssueSandboxProcess) bool {
+	if len(groups) == 0 {
+		return true
+	}
+	processes, err := readIssueProcesses(proc)
+	if err != nil {
+		return false
+	}
+	members := make(map[int]string, len(groups))
+	for _, group := range groups {
+		members[group] = ""
+	}
+	parents := make(map[string]bool)
+	for pid, info := range processes {
+		parents[info.parent] = true
 		if member, tracked := members[info.group]; tracked {
 			if member != "" {
 				return false
@@ -108,11 +158,9 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, bootedAt, stoppedAt ti
 	for group, pid := range members {
 		_, leaderPresent := processes[strconv.Itoa(group)]
 		info := processes[pid]
-		// Linux exports start time in hundredths of a second on Go's
-		// Linux architectures. Include the tick to bound rounding.
-		const tick = time.Second / 100
+		sandbox := sandboxes[group]
 		if pid == "" || leaderPresent || parents[pid] || info.state != "S" || info.threads != "1" ||
-			info.startTicks <= 0 || info.startTicks >= int64(stoppedAt.Sub(bootedAt)/tick) {
+			sandbox.PID != pid || info.startTicks <= 0 || info.startTicks != sandbox.StartTicks {
 			return false
 		}
 		if info.parent != "1" {
@@ -125,7 +173,11 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, bootedAt, stoppedAt ti
 		if err != nil || path.Base(exe) != "bwrap" {
 			return false
 		}
-		// A sandbox with a payload in another group also remains protected.
+		// Check monitor phase before checking children. Setup can block with
+		// no children, but the monitor only waits and propagates exit status.
+		if !issueSandboxMonitoring(proc, pid) {
+			return false
+		}
 		children, err := fs.ReadFile(proc, path.Join(pid, "task", pid, "children"))
 		if err != nil || strings.TrimSpace(string(children)) != "" {
 			return false
@@ -135,4 +187,38 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, bootedAt, stoppedAt ti
 		}
 	}
 	return true
+}
+
+func issueSandboxMonitoring(proc fs.FS, pid string) bool {
+	// Bubblewrap creates its close-on-exec SIGCHLD signalfd in monitor_child,
+	// after releasing the sandbox child. An inherited descriptor cannot
+	// supply that evidence because exec closes it.
+	dir := path.Join(pid, "fdinfo")
+	fds, err := fs.ReadDir(proc, dir)
+	if err != nil {
+		return false
+	}
+	for _, fd := range fds {
+		data, err := fs.ReadFile(proc, path.Join(dir, fd.Name()))
+		if err != nil {
+			return false
+		}
+		var flags, mask uint64
+		for line := range strings.SplitSeq(string(data), "\n") {
+			key, value, _ := strings.Cut(line, ":")
+			switch key {
+			case "flags":
+				flags, err = strconv.ParseUint(strings.TrimSpace(value), 8, 64)
+			case "sigmask":
+				mask, err = strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+			}
+			if err != nil {
+				return false
+			}
+		}
+		if flags&(unix.O_CLOEXEC|unix.O_NONBLOCK) == unix.O_CLOEXEC|unix.O_NONBLOCK && mask == 1<<(unix.SIGCHLD-1) {
+			return true
+		}
+	}
+	return false
 }

@@ -3,11 +3,14 @@ package localruntime
 import (
 	"fmt"
 	"io/fs"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
@@ -24,6 +27,10 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 	link := func(target string) *fstest.MapFile {
 		return &fstest.MapFile{Mode: fs.ModeSymlink, Data: []byte(target)}
 	}
+	const namespace = "pid:[4026531836]"
+	self := strconv.Itoa(os.Getpid())
+	monitor := &fstest.MapFile{Data: fmt.Appendf(nil, "flags:\t%#o\nsigmask:\t%x\n",
+		unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_RDWR, 1<<(unix.SIGCHLD-1))}
 	for _, tc := range []struct {
 		name    string
 		changes fstest.MapFS
@@ -40,18 +47,36 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 		{name: "other executable", changes: fstest.MapFS{"43/exe": link("/usr/bin/codex")}},
 		{name: "running sandbox", changes: fstest.MapFS{"43/stat": stat(43, 11, 42, "R", 1, 100)}},
 		{name: "multithreaded survivor", changes: fstest.MapFS{"43/stat": stat(43, 11, 42, "S", 2, 100)}},
-		{name: "started after completion", changes: fstest.MapFS{"43/stat": stat(43, 11, 42, "S", 1, 300)}},
+		{name: "childless prelaunch sandbox", changes: fstest.MapFS{"43/fdinfo/4": nil}},
+		{name: "inherited signalfd", changes: fstest.MapFS{"43/fdinfo/4": {Data: fmt.Appendf(nil, "flags:\t%#o\nsigmask:\t%x\n",
+			unix.O_NONBLOCK|unix.O_RDWR, 1<<(unix.SIGCHLD-1))}}},
+		{name: "reused group with reused member PID", changes: fstest.MapFS{"43/stat": stat(43, 11, 42, "S", 1, 150)}},
+		{name: "reused group with different member PID", changes: fstest.MapFS{
+			"43/stat": nil, "44/stat": stat(44, 11, 42, "S", 1, 150), "44/exe": link("/usr/bin/bwrap"),
+			"44/fdinfo/4": monitor, "44/task/44/children": {},
+		}},
+		{name: "different PID namespace", changes: fstest.MapFS{self + "/ns/pid": link("pid:[4026531837]")}},
 		{name: "missing process information", changes: fstest.MapFS{"43/task/43/children": nil}},
 		{name: "missing group", changes: fstest.MapFS{"43/stat": nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := fstest.MapFS{
-				"11/stat":             stat(11, 1, 11, "S", 1, 30),
-				"11/exe":              link("/usr/lib/systemd/systemd"),
-				"43/stat":             stat(43, 11, 42, "S", 1, 100),
-				"43/exe":              link("/usr/bin/bwrap"),
-				"43/task/43/children": {},
+				"11/stat":                   stat(11, 1, 11, "S", 1, 30),
+				"11/exe":                    link("/usr/lib/systemd/systemd"),
+				"43/stat":                   stat(43, 11, 42, "S", 1, 100),
+				"43/exe":                    link("/usr/bin/bwrap"),
+				"43/task/43/children":       {},
+				"43/fdinfo/4":               monitor,
+				"sys/kernel/random/boot_id": {Data: []byte("fixture-boot\n")},
+				"self":                      link(self),
+				self + "/ns/pid":            link(namespace),
 			}
+			proc["42/stat"] = stat(42, os.Getpid(), 42, "Z", 1, 50)
+			sandbox := observeIssueGroupSandbox(proc, 42)
+			if sandbox != (IssueSandboxProcess{PID: "43", StartTicks: 100, PIDNamespace: namespace}) {
+				t.Fatalf("snapshot before reaping group leader = %+v", sandbox)
+			}
+			delete(proc, "42/stat")
 			for name, file := range tc.changes {
 				if file == nil {
 					delete(proc, name)
@@ -59,9 +84,16 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 					proc[name] = file
 				}
 			}
-			booted := time.Unix(1000, 0)
-			if got := onlyOrphanedIssueSandboxes(proc, []int{42}, booted, booted.Add(2*time.Second)); got != tc.want {
-				t.Fatalf("sandbox quiesced = %t, want %t", got, tc.want)
+			probe := IssueProcessProbe{Proc: proc, GroupAlive: func(int) (bool, error) { return true, nil }}
+			record := IssueClaimRecord{
+				State: IssueStateMerged, StoppedAt: time.Now(), ProcessBootID: "fixture-boot", ProcessGroups: []int{42},
+			}
+			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got {
+				t.Fatalf("group without captured identity quiesced = %t, err = %v", got, err)
+			}
+			record.ProcessSandboxes = map[int]IssueSandboxProcess{42: sandbox}
+			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got != tc.want {
+				t.Fatalf("sandbox quiesced = %t, err = %v, want %t", got, err, tc.want)
 			}
 		})
 	}

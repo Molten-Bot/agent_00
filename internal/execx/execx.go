@@ -35,8 +35,10 @@ type Command struct {
 	OmitOutputLogs bool
 	// Started persists process identity before execution is acknowledged. A
 	// failure terminates the process group. Exited runs after Wait completes.
-	Started     func(int) error
-	Exited      func(int)
+	Started func(int) error
+	Exited  func(int)
+	// BeforeReap runs on Linux after the child exits, while its PID is still reserved.
+	BeforeReap  func(int)
 	StartFailed func()
 }
 
@@ -128,6 +130,9 @@ func runWithStream(ctx context.Context, cmd Command, handler StreamLineHandler) 
 			case <-done:
 			}
 		}()
+		if startErr == nil && cmd.BeforeReap != nil {
+			beforeProcessReap(c.Process.Pid, cmd.BeforeReap)
+		}
 		err = c.Wait()
 		close(done)
 		<-watcherDone

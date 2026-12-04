@@ -75,6 +75,8 @@ type IssueClaimRecord struct {
 	NoChangeEvidence bool          `json:"noChangeEvidence,omitempty"`
 	Control          string        `json:"control,omitempty"`
 
+	ProcessSandboxes map[int]IssueSandboxProcess `json:"processSandboxes,omitempty"`
+
 	MergeCompletedAt  time.Time `json:"prMergeCompletedAt,omitzero"`
 	WorkflowStartedAt time.Time `json:"workflowStartedAt,omitzero"`
 

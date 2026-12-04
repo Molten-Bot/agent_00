@@ -2,6 +2,10 @@
 
 package localruntime
 
-func issueOrphanedSandboxGroups(IssueClaimRecord) (bool, error) {
+func (IssueProcessProbe) orphanedSandboxGroups(IssueClaimRecord) (bool, error) {
 	return false, nil
+}
+
+func issueGroupSandbox(int) IssueSandboxProcess {
+	return IssueSandboxProcess{}
 }
