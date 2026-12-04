@@ -504,6 +504,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "keep default readiness pending without a head", answer: localSuccess, change: true, defaultGateHeadLag: "persistent", wantExit: ExitPR},
 		{name: "keep default readiness pending without a trusted policy head", answer: localSuccess, change: true, defaultGateHeadLag: "trusted policy", wantExit: ExitPR},
 		{name: "require fresh review after trusted policy head changes", answer: localSuccess, change: true, defaultGateHeadLag: "trusted policy changed", wantExit: ExitPR},
+		{name: "require fresh review after readiness check rollup head changes", answer: localSuccess, change: true, defaultGateHeadLag: "check rollup changed", wantExit: ExitPR},
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
 		{name: "reject restored implementation literal on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
 			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "contradiction"},
@@ -1806,6 +1807,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: "[]"}, nil
 					case strings.HasPrefix(args, "api graphql -f id=PR_id "):
+						if tc.defaultGateHeadLag == "check rollup changed" && gateHeadReads > 0 {
+							return execx.Result{Stdout: checkRollupPageJSON(branch, "new-head", "new-head", "["+greenCI+"]", false, "")}, nil
+						}
 						if tc.missingRollup && (api.posts == 0 || evidenceReads > 0 || verifications > 0) ||
 							tc.wantEvidenceError == `required check "CI" is missing` && api.posts > 0 {
 							return execx.Result{Stdout: checkRollupPageJSON(branch, api.head, api.head, "[]", false, "")}, nil
@@ -2984,12 +2988,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
 			}
 			if tc.defaultGateHeadLag != "" {
-				if tc.defaultGateHeadLag == "trusted policy changed" {
+				if tc.defaultGateHeadLag == "trusted policy changed" || tc.defaultGateHeadLag == "check rollup changed" {
 					if !errors.Is(result.Err, ErrReviewHeadChanged) || result.ReviewReceipt != nil ||
 						result.PRURL != prURL || implementations != 1 || creates != 1 || reviewerRuns != 1 ||
 						api.posts != 1 || repairs != 0 || verifications != 1 || merges != 0 || ready != 0 ||
 						gateHeadReads != 1 || !draft || result.PRVerificationPassed {
-						t.Fatalf("head movement during policy verification must invalidate the review and keep the existing draft: %+v", result)
+						t.Fatalf("head movement during readiness must invalidate the review and keep the existing draft: %+v", result)
 					}
 					return
 				}

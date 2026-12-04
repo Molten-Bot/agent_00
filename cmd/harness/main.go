@@ -847,6 +847,8 @@ func runServer(args []string) int {
 				var rate *githubutil.RateLimitError
 				if outcome.State == "error" && (errors.Is(outcome.Result.Err, app.ErrReviewPending) || errors.Is(outcome.Result.Err, app.ErrReviewHeadChanged) || errors.As(outcome.Result.Err, &rate)) {
 					reviewOutcome.Status = workflow.OutcomeReviewPending
+					reviewOutcome.DraftReviewRefresh = isAppWorkflowInput(runCfg) && reviewOutcome.PRURL != "" &&
+						errors.Is(outcome.Result.Err, app.ErrReviewHeadChanged)
 				}
 				checksInterrupted := issueWork != nil && issueWork.record.Outcome == localruntime.IssueChecksPending &&
 					outcome.State == "error" && runCtx.Err() != nil
