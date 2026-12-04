@@ -537,3 +537,58 @@ func TestReviewFilesystemPreservesToolAndImageReadsWithoutRootMount(t *testing.T
 		t.Fatalf("unexpected review permissions: %s", filesystem)
 	}
 }
+
+func TestCodexReviewReadsSymlinkedExecutable(t *testing.T) {
+	root := t.TempDir()
+	launcherDir := filepath.Join(root, "launchers", "bin")
+	releaseDir := filepath.Join(root, "releases", "bin")
+	releaseChild := filepath.Join(releaseDir, "child")
+	repo := filepath.Join(root, "task", "repo")
+	for _, dir := range []string{launcherDir, releaseChild, repo} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	executable := filepath.Join(releaseDir, "codex")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(launcherDir, "codex")
+	if err := os.Symlink(executable, launcher); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(releaseChild, filepath.Join(repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	relativeLauncher, err := filepath.Rel(repo, launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", launcherDir)
+	throughSymlink := strings.Join([]string{"link", "..", "codex"}, string(filepath.Separator))
+	for _, command := range []string{"codex", launcher, relativeLauncher, throughSymlink} {
+		rt, err := Resolve(HarnessCodex, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd, err := rt.BuildCommand(repo, "review", RunOptions{
+			WorkspaceDir: filepath.Dir(repo), DisallowedTools: []string{"Write"},
+			Env: []string{"PATH=/usr/bin"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Join(cmd.Args, " ")
+		if cmd.Name != command || !strings.Contains(args, `"`+executable+`"="read"`) {
+			t.Fatalf("review command %q lacks executable read access: %s", cmd.Name, args)
+		}
+		if strings.Contains(args, `"`+filepath.Dir(executable)+`"=`) ||
+			strings.Contains(args, `="write"`) || !strings.Contains(args, "network={enabled=false}") {
+			t.Fatalf("unexpected review permissions: %s", args)
+		}
+	}
+}

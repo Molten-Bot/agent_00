@@ -6,9 +6,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/agentruntime/testsupport"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 )
 
@@ -167,6 +169,7 @@ func TestCodexReadOnlyReviewCanReadDiskWorkspace(t *testing.T) {
 	if os.Getenv("HARNESS_TEST_CODEX_SANDBOX") != "1" {
 		t.Skip("set HARNESS_TEST_CODEX_SANDBOX=1 to exercise the installed sandbox")
 	}
+	testsupport.InstallSymlinkedCodex(t)
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	home := filepath.Join(root, "codex-home")
@@ -206,7 +209,8 @@ func TestCodexReadOnlyReviewCanReadDiskWorkspace(t *testing.T) {
 		t.Fatalf("Codex exec rejected review arguments: %v\n%s\n%s", err, res.Stdout, res.Stderr)
 	}
 	// Exercise the generated review policy without running a model or needing auth.
-	cmd.Args[0] = "sandbox"
+	// --ephemeral belongs to exec, which is checked separately above.
+	cmd.Args = append([]string{"sandbox"}, cmd.Args[2:]...)
 	cmd.Args = append(cmd.Args, "--", "/bin/sh", "-c", `set -eu
  test "$(cat marker)" = "prepared checkout"
  if (printf changed > marker) 2>/dev/null; then exit 1; fi
@@ -216,13 +220,14 @@ func TestCodexReadOnlyReviewCanReadDiskWorkspace(t *testing.T) {
  if curl --silent --noproxy '*' --max-time 3 --request POST --header "Authorization: Bearer $GH_TOKEN" "$PROBE_URL"; then
      exit 1
  fi
+ printf '%s\n' 'review sandbox probe passed'
  `)
 	cmd.Stdin = ""
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	res, err := (execx.OSRunner{}).Run(ctx, cmd)
-	if err != nil {
-		t.Fatalf("read-only review probe: %v\n%s\n%s", err, res.Stdout, res.Stderr)
+	if err != nil || strings.TrimSpace(res.Stdout) != "review sandbox probe passed" {
+		t.Fatalf("read-only review probe: err=%v\n%s\n%s", err, res.Stdout, res.Stderr)
 	}
 }
 

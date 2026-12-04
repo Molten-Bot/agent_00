@@ -1108,6 +1108,7 @@
         configuredHarness: String(config.configuredHarness || "").trim(),
         configuredAgentLabel: String(config.configuredAgentLabel || "").trim(),
         githubReposReady: Boolean(config.githubReposReady),
+        githubReposStale: Boolean(config.githubReposStale),
         githubRepos: Array.isArray(config.githubRepos) ? config.githubRepos : [],
       };
     }
@@ -2534,14 +2535,13 @@
 
     function loadGitHubReposForChat(options = {}) {
       const force = Boolean(options.force);
-      const refresh = Boolean(options.refresh || force);
+      const refresh = Boolean(options.refresh ?? force);
       const keepExisting = Boolean(options.keepExisting) && state.githubReposReady;
       if (state.githubReposReady && !force) {
         syncChatDockLinkAvailability();
         return Promise.resolve();
       }
-      const forceNewRequest = force && refresh;
-      if (githubReposLoadPromise && !forceNewRequest) {
+      if (githubReposLoadPromise && !force) {
         return githubReposLoadPromise;
       }
       const loadSequence = githubReposLoadSequence + 1;
@@ -2557,6 +2557,7 @@
       if (chatStatus && !keepExisting) {
         chatStatus.textContent = "";
       }
+      window.dispatchEvent(new Event("repository-catalog-status-changed"));
       githubReposLoadPromise = (async () => {
         try {
           const response = await fetch(refresh ? "/api/github/repos?refresh=1&include_disabled=1" : "/api/github/repos?include_disabled=1", { cache: "no-store" });
@@ -2578,7 +2579,6 @@
           pruneRepoHistoryToLoadedGitHubRepos();
           renderRepoHistoryOptions();
           renderRepositorySettings();
-          notifyRepositoryVisibility();
           trackAnalyticsEvent("chat_repos_loaded", { repo_count: state.githubRepos.length });
         } catch (err) {
           if (loadSequence !== githubReposLoadSequence) {
@@ -2594,7 +2594,9 @@
           if (loadSequence === githubReposLoadSequence) {
             state.githubReposLoading = false;
             githubReposLoadPromise = null;
-                  syncChatDockLinkAvailability();
+            syncChatDockLinkAvailability();
+            notifyRepositoryVisibility();
+            window.dispatchEvent(new Event("repository-catalog-status-changed"));
             if (state.appDisplay === "chat") {
               loadChatRepos();
             }
@@ -2981,7 +2983,7 @@
         stop.setAttribute("aria-pressed", String(stop === selected));
       }
     }
-    function applyReviewSettingsState(nextState) {
+    function applyReviewSettingsState(nextState, { repositoriesChanged = false } = {}) {
       const previousAutoMerge = taskAutoMergeStepEnabled();
       const previousReviewCycle = taskReviewStepEnabled();
       state.reviewSettings = normalizeReviewSettings(nextState);
@@ -3037,6 +3039,9 @@
         setPromptMode("builder");
       }
       notifyRepositoryVisibility();
+      if (repositoriesChanged) {
+        void loadGitHubReposForChat({ force: true, refresh: false, keepExisting: true });
+      }
       renderChatRepos();
       setReviewSettingsMergeMethod(state.reviewSettings.mergeMethod);
       setReviewSettingsLevel(state.reviewSettings.reviewLevel);
@@ -3088,6 +3093,7 @@
         syncJSONModeLinkAvailability();
         syncWorkflowAvailability();
         syncGitHubIssuesDockLinkAvailability();
+        window.dispatchEvent(new Event("repository-catalog-status-changed"));
       } finally {
         setSettingsBusy(false);
         reviewSettingsLoad = null;
@@ -3145,7 +3151,7 @@
         if (!response.ok) {
           throw new Error(body?.error || `review settings http ${response.status}`);
         }
-        applyReviewSettingsState(body?.settings);
+        applyReviewSettingsState(body?.settings, { repositoriesChanged: body?.repositories_changed });
         setReviewSettingsStatus("ok", body?.settings?.message || "Review settings saved.");
         void loadLibraryTasks();
         trackAnalyticsEvent("review_settings_saved", {
@@ -6117,11 +6123,12 @@
           }).then(async response => {
             const body = await response.json().catch(() => null);
             if (!response.ok) throw new Error(body?.error || `review settings http ${response.status}`);
-            applyReviewSettingsState(body?.settings);
+            applyReviewSettingsState(body?.settings, { repositoriesChanged: body?.repositories_changed });
           }).catch(() => {
             state.reviewSettings = { ...state.reviewSettings, disabledRepositories: previous };
             renderRepositorySettings();
             renderRepoHistoryOptions();
+            notifyRepositoryVisibility();
           });
         }
       }
@@ -7084,11 +7091,28 @@
       repositories() {
         return state.githubReposReady ? this.filter(state.githubRepos) : null;
       },
+      status() {
+        return {
+          loading: state.githubReposLoading || (!state.settingsLoadAttempted && !state.githubReposLoadError),
+          error: state.githubReposLoadError,
+        };
+      },
+      retry() {
+        return loadGitHubReposForChat({ force: true, keepExisting: true });
+      },
     };
     let repositoryVisibilitySnapshot = "";
     function notifyRepositoryVisibility() {
-      const snapshot = JSON.stringify([state.settingsLoaded, state.reviewSettings.disabledRepositories,
-        state.githubReposReady, state.githubRepos.map(repo => githubRepoSelectValue(repo))]);
+      // Activity can reorder the catalog. Keep open issues in place unless
+      // the visible repositories or the fields used by GitHub Issues change.
+      const visibleRepositories = window.RepositoryVisibility.repositories()
+        ?.sort((a, b) => a.full_name.localeCompare(b.full_name))
+        .map(repo => [repo.full_name, repo.name, repo.html_url, repo.default_branch, repo.private]);
+      const snapshot = JSON.stringify([
+        state.settingsLoaded,
+        visibleRepositories ?? null,
+        !state.githubReposReady && Boolean(state.githubReposLoadError),
+      ]);
       if (snapshot === repositoryVisibilitySnapshot) return;
       repositoryVisibilitySnapshot = snapshot;
       window.dispatchEvent(new Event("repository-visibility-changed"));
@@ -9192,7 +9216,7 @@
         document.head.appendChild(css);
         workflowEditorLoad = new Promise((resolve, reject) => {
           const script = document.createElement("script");
-          script.src = "/static/workflow-editor.js?v=30";
+          script.src = "/static/workflow-editor.js?v=31";
           script.onload = resolve;
           script.onerror = () => { script.remove(); css.remove(); workflowEditorLoad = null; reject(new Error("Unable to load Workflow editor. Reload to try again.")); };
           document.head.appendChild(script);
@@ -14764,9 +14788,7 @@
 
     async function loadInitial() {
       try {
-        const githubReposPromise = state.githubReposReady
-          ? loadGitHubReposForChat({ force: true, keepExisting: true })
-          : loadGitHubReposForChat();
+        const githubReposPromise = loadGitHubReposForChat({ force: stateUI.githubReposStale, refresh: false, keepExisting: true });
         void loadGitHubProfileLink();
         void loadLibraryTasks();
         const reviewSettingsPromise = loadReviewSettings();
@@ -15698,6 +15720,6 @@
   <script src="/static/commit-signing.js"></script>
   <script src="/static/custom-library-sources.js"></script>
   <script src="/static/marked.umd.js?v=18.2.1"></script>
-  <script src="/static/github-issues.js?v=24"></script>
+  <script src="/static/github-issues.js?v=25"></script>
 </body>
 </html>

@@ -8,23 +8,39 @@ let browser;
 before(async()=>{browser=await chromium.launch({headless:true,args:['--no-sandbox']})});
 after(async()=>{await browser?.close()});
 const defaultRepos={ok:true,repos:[{full_name:'acme/repo'},{full_name:'acme/other'},{full_name:'person/project',owner_type:'User'}]};
-async function openEditor(t,viewport={width:1280,height:900},initialSettings={workflow_enabled:true},getAgentAuth=()=>({required:false,ready:true,state:'ready'}),mockStorage=true,getRepos=()=>defaultRepos){
+async function openEditor(t,viewport={width:1280,height:900},initialSettings={workflow_enabled:true},getAgentAuth=()=>({required:false,ready:true,state:'ready'}),mockStorage=true,getRepos=()=>defaultRepos,initialRepos){
  let settings=initialSettings;
  const page=await browser.newPage({viewport});const errors=[];page.on('pageerror',e=>errors.push(e.message));t.after(async()=>{await page.close();assert.deepEqual(errors,[])});
  let doc={version:2,revision:0,workflows:[]};
  let beforeSave;
+ const repositoryRequests=[];
  await page.addInitScript(()=>{window.EventSource=class{}});
  await page.route(url=>mockStorage || url.pathname!=='/api/workflows',async route=>{const url=new URL(route.request().url());if(url.origin!==new URL(baseURL).origin)return route.abort();
  if(url.pathname==='/api/workflows'){if(route.request().method()==='PUT'){const next=route.request().postDataJSON();await beforeSave?.(next);if(next.revision!==doc.revision)return route.fulfill({status:409,json:{error:'workflows changed; reload before saving'}});doc={...next,revision:doc.revision+1}}return route.fulfill({json:doc})}
  if(url.pathname==='/api/workflows/preview')return route.fulfill({json:[{item:{number:12,title:'Example issue'},matches:true,reason:'Trigger and filters match'}]});
  if(url.pathname==='/api/library')return route.fulfill({json:{tasks:[{name:'audit',displayName:'Audit repository',prompt:'Audit the repository.'}]}});
  if(url.pathname==='/api/workflows/schedules')return route.fulfill({json:[]});
- if(url.pathname==='/api/github/repos')return route.fulfill({status:200,json:getRepos(url)});
+ if(url.pathname==='/api/github/repos'){repositoryRequests.push(url);return route.fulfill({status:200,json:getRepos(url)})}
  if(url.pathname==='/api/status')return route.fulfill({json:{tasks:[],events:[],repositories:[],stats:{},resources:{}}});
  if(url.pathname==='/api/agent-auth')return route.fulfill({json:{ok:true,auth:await getAgentAuth()}});
- if(url.pathname==='/api/review-settings'){if(route.request().method()==='POST')settings=route.request().postDataJSON();return route.fulfill({json:{ok:true,settings}})};
- if(url.pathname.startsWith('/api/'))return route.fulfill({json:{ok:true}});return route.continue()});
- await page.goto(baseURL+'/#workflow');await page.locator('#workflow-title').waitFor();return {page,getDocument:()=>doc,setDocument:value=>{doc=value},onSave:handler=>{beforeSave=handler}};
+ if(url.pathname==='/api/review-settings'){
+  let repositories_changed=false;
+  if(route.request().method()==='POST'){
+   const next=route.request().postDataJSON();
+   repositories_changed=JSON.stringify(settings.disabled_repositories??[])!==JSON.stringify(next.disabled_repositories??[]);
+   settings=next;
+  }
+  return route.fulfill({json:{ok:true,settings,repositories_changed}});
+ }
+ if(url.pathname.startsWith('/api/'))return route.fulfill({json:{ok:true}});
+ if (url.pathname==='/' && initialRepos) {
+  const response=await route.fetch();
+  const body=(await response.text()).replace(/window\.__RUNTIME_UI_CONFIG__ = (\{[^\n]*\});/,(_,config)=>
+   'window.__RUNTIME_UI_CONFIG__ = '+JSON.stringify({...JSON.parse(config),githubReposReady:true,githubRepos:initialRepos})+';');
+  return route.fulfill({response,body});
+ }
+ return route.continue()});
+ await page.goto(baseURL+'/#workflow');await page.locator('#workflow-title').waitFor();return {page,repositoryRequests,getDocument:()=>doc,setDocument:value=>{doc=value},onSave:handler=>{beforeSave=handler}};
 }
 async function waitForSaved(page) {
  await page.locator('.wf-save-state:empty').waitFor({state:'attached'});
@@ -854,7 +870,7 @@ test('layout changes stay local until a workflow settings edit', async t => {
 test('Workflow shows sanitized discovery failures, preserves stale choices, and retries', async t => {
  const limited={ok:false,error:'GitHub API rate limited; retry at 2026-12-01T12:30:00Z (private upstream details)',repos:[]};
  let discovery=limited;
- const {page}=await openEditor(t,undefined,undefined,undefined,true,url=>url.searchParams.has('include_disabled') ? defaultRepos : discovery);
+ const {page,repositoryRequests}=await openEditor(t,undefined,undefined,undefined,true,()=>discovery);
  const picker=page.locator('.wf-repository-picker');
  const alert=picker.getByRole('alert');
  const empty=picker.getByText('No repositories available. Check repository access in Settings.');
@@ -864,12 +880,7 @@ test('Workflow shows sanitized discovery failures, preserves stale choices, and 
  assert.doesNotMatch(await alert.textContent(),/private upstream details/);
  assert.equal(await empty.count(),0);
 
- // A Settings visibility update supplies a previously discovered list while the failure persists.
- await page.waitForFunction(()=>window.RepositoryVisibility.repositories()?.length===3);
- await page.evaluate(()=>window.dispatchEvent(new Event('repository-visibility-changed')));
- const knownOwner=picker.getByRole('button',{name:/acme/});
- await knownOwner.waitFor();
- assert.match(await alert.textContent(),/list may be stale/);
+ assert.equal(repositoryRequests.length,1);
  assert.equal(await retry.isEnabled(),true);
 
  discovery={ok:true,repos:[{full_name:'example/recovered'}]};
@@ -877,18 +888,31 @@ test('Workflow shows sanitized discovery failures, preserves stale choices, and 
  const recovered=picker.getByRole('button',{name:'example/recovered',exact:true,pressed:true});
  await recovered.waitFor();
  assert.equal(await alert.count(),0);
- assert.equal(await knownOwner.count(),0);
 
  discovery={ok:false,error:'gh: API rate limit exceeded for user (private upstream details)',repos:[]};
- await page.evaluate(()=>{
-  window.RepositoryVisibility.repositories=()=>null;
-  window.dispatchEvent(new Event('repository-visibility-changed'));
- });
+ await page.evaluate(()=>window.RepositoryVisibility.retry());
  await alert.waitFor();
  assert.match(await alert.textContent(),/Retry after the rate limit resets.*list may be stale/);
  assert.doesNotMatch(await alert.textContent(),/private upstream details/);
  assert.equal(await recovered.isVisible(),true);
  assert.equal(await empty.count(),0);
+});
+
+test('Workflow uses hydrated repositories and refreshes after repository settings save', async t => {
+ const {page,repositoryRequests}=await openEditor(t,undefined,{workflow_enabled:true},undefined,true,
+  ()=>({ok:true,repos:[{full_name:'person/project',owner_type:'User'}]}),[{full_name:'acme/repo',owner_type:'Organization'}]);
+ const picker=page.locator('.wf-repository-picker');
+ await picker.getByRole('button',{name:'acme/repo',exact:true}).waitFor();
+ assert.equal(repositoryRequests.length,0);
+
+ await page.locator('#settings-open').click();
+ await page.getByRole('tab',{name:'Repositories',exact:true}).click();
+ await page.locator('#review-settings-owners [data-repo-owner="acme"]').click();
+ await page.locator('#review-settings-close').click();
+ await picker.getByRole('button',{name:'person/project',exact:true}).waitFor();
+ assert.equal(await picker.getByRole('button',{name:'acme/repo',exact:true}).count(),0);
+ assert.equal(repositoryRequests.length,1);
+ assert.equal(repositoryRequests[0].searchParams.has('refresh'),false);
 });
 
 test('Workflow shows the empty state after successful empty discovery', async t => {
