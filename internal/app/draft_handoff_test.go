@@ -1224,7 +1224,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if tc.exactWithoutFinalLF {
 							wantFinding = removeLFTitle
 						}
-						if tc.unflaggedExactTitle != "" {
+						if tc.exactWithoutFinalLF && tc.unflaggedExactTitle != "" {
 							wantFinding = tc.unflaggedExactTitle
 						}
 						if tc.exactPolicy != "" {
