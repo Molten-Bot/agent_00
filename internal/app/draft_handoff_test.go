@@ -503,6 +503,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "retry default readiness with the same clean review", answer: localSuccess, change: true, defaultGateHeadLag: "transient"},
 		{name: "keep default readiness pending without a head", answer: localSuccess, change: true, defaultGateHeadLag: "persistent", wantExit: ExitPR},
 		{name: "keep default readiness pending without a trusted policy head", answer: localSuccess, change: true, defaultGateHeadLag: "trusted policy", wantExit: ExitPR},
+		{name: "require fresh review after trusted policy head changes", answer: localSuccess, change: true, defaultGateHeadLag: "trusted policy changed", wantExit: ExitPR},
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
 		{name: "reject restored implementation literal on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
 			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "contradiction"},
@@ -609,7 +610,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			branch := branch
 			appRestarted := false
-			if tc.defaultGateHeadLag == "trusted policy" {
+			if strings.HasPrefix(tc.defaultGateHeadLag, "trusted policy") {
 				t.Setenv("HARNESS_REVIEW_CHECK_REPOSITORIES", "acme/repo")
 				t.Setenv("HARNESS_REVIEW_CHECK_APP_ID", "456")
 			}
@@ -1567,6 +1568,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: fmt.Sprintf(`{"ref":"refs/heads/main","object":{"sha":%q}}`, published)}, nil
 					case tc.defaultGateHeadLag == "trusted policy" && strings.HasSuffix(args, "--json state,headRefOid,baseRefName"):
 						return execx.Result{Stdout: `{"state":"OPEN","baseRefName":"main"}`}, nil
+					case tc.defaultGateHeadLag == "trusted policy changed" && strings.HasSuffix(args, "--json state,headRefOid,baseRefName"):
+						return execx.Result{Stdout: `{"state":"OPEN","headRefOid":"new-head","baseRefName":"main"}`}, nil
 					case strings.HasSuffix(args, "--json state,headRefOid,reviewDecision,baseRefName"):
 						gateHeadReads++
 						if omitGateHead || tc.defaultGateHeadLag == "persistent" || (tc.defaultGateHeadLag == "transient" && gateHeadReads == 1) {
@@ -2981,6 +2984,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
 			}
 			if tc.defaultGateHeadLag != "" {
+				if tc.defaultGateHeadLag == "trusted policy changed" {
+					if !errors.Is(result.Err, ErrReviewHeadChanged) || result.ReviewReceipt != nil ||
+						result.PRURL != prURL || implementations != 1 || creates != 1 || reviewerRuns != 1 ||
+						api.posts != 1 || repairs != 0 || verifications != 1 || merges != 0 || ready != 0 ||
+						gateHeadReads != 1 || !draft || result.PRVerificationPassed {
+						t.Fatalf("head movement during policy verification must invalidate the review and keep the existing draft: %+v", result)
+					}
+					return
+				}
 				receipt := result.ReviewReceipt
 				if receipt == nil || !receipt.Clean() || receipt.Head != api.head || receipt.Pass != 1 ||
 					receipt.Policy.FixPasses != 10 || result.PRURL != prURL || implementations != 1 || creates != 1 ||

@@ -1556,6 +1556,17 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			r.Reason = "Waiting for a submitted clean review on the current pull request head"
 			return finish()
 		}
+		refreshReview := func() error {
+			if r.isDraftHandoff(receipt) {
+				return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
+			}
+			outcome := *r.Outcome
+			outcome.Status = OutcomeReviewPending
+			outcome.Reason = "Head changed after merge eligibility; a new review is required"
+			outcome.PendingReviewGate = nil
+			r.Outcome, r.MergeHead, r.Reason = &outcome, "", outcome.Reason
+			return finish()
+		}
 		if err := checkDraftReviewBase(i, receipt); err != nil {
 			if errors.Is(err, githubutil.ErrReviewBaseChanged) {
 				return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
@@ -1570,11 +1581,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			return finish()
 		}
 		if i.HeadSHA != receipt.Head {
-			if r.isDraftHandoff(receipt) {
-				return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
-			}
-			r.Reason = "Head changed after merge eligibility; a new review is required"
-			return finish()
+			return refreshReview()
 		}
 		if !e.StillEnabled(r.Workflow) {
 			r.Reason = "Review writeback paused: workflow changed or was disabled"
@@ -1596,8 +1603,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		switch {
 		case errors.Is(err, githubutil.ErrReviewBaseChanged) && r.isDraftHandoff(receipt):
 			return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
-		case errors.Is(err, githubutil.ErrReviewHeadChanged) && r.isDraftHandoff(receipt):
-			return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
+		case errors.Is(err, githubutil.ErrReviewHeadChanged):
+			return refreshReview()
 		case errors.Is(err, githubutil.ErrReviewHeadUnavailable):
 			r.Reason = "Waiting for pull request head commit"
 		case errors.Is(err, githubutil.ErrReviewInterrupted) && r.Item.Kind == "issue":

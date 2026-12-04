@@ -469,7 +469,10 @@ func VerifyReviewCheckRules(ctx context.Context, gh ReviewCommand, appID int64, 
 	if pr.State == "OPEN" && pr.HeadRefOID == "" {
 		return ErrReviewHeadUnavailable
 	}
-	if pr.State != "OPEN" || pr.HeadRefOID != receipt.Head || pr.BaseRefName == "" {
+	if pr.State == "OPEN" && pr.HeadRefOID != receipt.Head {
+		return ErrReviewHeadChanged
+	}
+	if pr.State != "OPEN" || pr.BaseRefName == "" {
 		return fmt.Errorf("pull request changed before review policy verification")
 	}
 	raw, err = readActiveBranchRules(ctx, gh, repo, pr.BaseRefName)
