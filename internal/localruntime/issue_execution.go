@@ -258,6 +258,15 @@ func (p IssueProcessProbe) stopped(record IssueClaimRecord) (bool, error) {
 	if record.ProcessUncertain {
 		return false, fmt.Errorf("subprocess start was interrupted; termination requires explicit confirmation")
 	}
+	// ESRCH only proves absence in the caller's PID namespace.
+	if len(record.ProcessSandboxes) != 0 {
+		namespace := issueProcessNamespace(p.Proc)
+		for _, group := range record.ProcessGroups {
+			if sandbox, ok := record.ProcessSandboxes[group]; ok && (namespace == "" || sandbox.PIDNamespace != namespace) {
+				return false, nil
+			}
+		}
+	}
 	for _, pid := range record.ProcessGroups {
 		alive, err := p.GroupAlive(pid)
 		if err != nil {

@@ -10,6 +10,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/workspace"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,6 +29,7 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 		return &fstest.MapFile{Mode: fs.ModeSymlink, Data: []byte(target)}
 	}
 	const namespace = "pid:[4026531836]"
+	const workspaceDir = "/var/lib/harness/task-workspace"
 	self := strconv.Itoa(os.Getpid())
 	monitor := &fstest.MapFile{Data: fmt.Appendf(nil, "flags:\t%#o\nsigmask:\t%x\n",
 		unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_RDWR, 1<<(unix.SIGCHLD-1))}
@@ -35,9 +37,12 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 		name    string
 		changes fstest.MapFS
 		want    bool
+		legacy  bool
 	}{
-		{name: "sleeping orphan adopted by user systemd", want: true},
-		{name: "orphan adopted by init", changes: fstest.MapFS{"43/stat": stat(43, 1, 42, "S", 1, 100)}, want: true},
+		{name: "sleeping orphan adopted by user systemd", want: true, legacy: true},
+		{name: "orphan adopted by init", changes: fstest.MapFS{"43/stat": stat(43, 1, 42, "S", 1, 100)}, want: true, legacy: true},
+		{name: "different workspace", changes: fstest.MapFS{"43/environ": {Data: []byte("AGENT00_AGENT_IO_DIR=" + workspaceDir + "-other/" + workspace.AgentIODirName + "\x00")}}, want: true},
+		{name: "unreadable workspace evidence", changes: fstest.MapFS{"43/environ": nil}, want: true},
 		{name: "live group leader", changes: fstest.MapFS{"42/stat": stat(42, 1, 42, "S", 1, 50)}},
 		{name: "pid reused outside group", changes: fstest.MapFS{"42/stat": stat(42, 1, 50, "S", 1, 350)}},
 		{name: "live peer", changes: fstest.MapFS{"44/stat": stat(44, 1, 42, "S", 1, 120)}},
@@ -50,12 +55,14 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 		{name: "childless prelaunch sandbox", changes: fstest.MapFS{"43/fdinfo/4": nil}},
 		{name: "inherited signalfd", changes: fstest.MapFS{"43/fdinfo/4": {Data: fmt.Appendf(nil, "flags:\t%#o\nsigmask:\t%x\n",
 			unix.O_NONBLOCK|unix.O_RDWR, 1<<(unix.SIGCHLD-1))}}},
-		{name: "reused group with reused member PID", changes: fstest.MapFS{"43/stat": stat(43, 11, 42, "S", 1, 150)}},
+		{name: "reused group with reused member PID", changes: fstest.MapFS{
+			"43/stat": stat(43, 11, 42, "S", 1, 150), "43/environ": nil,
+		}},
 		{name: "reused group with different member PID", changes: fstest.MapFS{
 			"43/stat": nil, "44/stat": stat(44, 11, 42, "S", 1, 150), "44/exe": link("/usr/bin/bwrap"),
 			"44/fdinfo/4": monitor, "44/task/44/children": {},
 		}},
-		{name: "different PID namespace", changes: fstest.MapFS{self + "/ns/pid": link("pid:[4026531837]")}},
+		{name: "different PID namespace", changes: fstest.MapFS{self + "/ns/pid": link("pid:[4026531837]"), "43/environ": nil}},
 		{name: "missing process information", changes: fstest.MapFS{"43/task/43/children": nil}},
 		{name: "missing group", changes: fstest.MapFS{"43/stat": nil}},
 	} {
@@ -65,6 +72,7 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 				"11/exe":                    link("/usr/lib/systemd/systemd"),
 				"43/stat":                   stat(43, 11, 42, "S", 1, 100),
 				"43/exe":                    link("/usr/bin/bwrap"),
+				"43/environ":                {Data: []byte("TMPDIR=/tmp\x00AGENT00_AGENT_IO_DIR=" + workspaceDir + "/" + workspace.AgentIODirName + "\x00")},
 				"43/task/43/children":       {},
 				"43/fdinfo/4":               monitor,
 				"sys/kernel/random/boot_id": {Data: []byte("fixture-boot\n")},
@@ -87,13 +95,54 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 			probe := IssueProcessProbe{Proc: proc, GroupAlive: func(int) (bool, error) { return true, nil }}
 			record := IssueClaimRecord{
 				State: IssueStateMerged, StoppedAt: time.Now(), ProcessBootID: "fixture-boot", ProcessGroups: []int{42},
+				WorkspaceDir: workspaceDir,
 			}
-			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got {
-				t.Fatalf("group without captured identity quiesced = %t, err = %v", got, err)
+			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got != tc.legacy {
+				t.Fatalf("legacy group quiesced = %t, err = %v, want %t", got, err, tc.legacy)
 			}
 			record.ProcessSandboxes = map[int]IssueSandboxProcess{42: sandbox}
 			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got != tc.want {
 				t.Fatalf("sandbox quiesced = %t, err = %v, want %t", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestIssueMergeProcessesChecksNamespaceBeforeAbsentGroup(t *testing.T) {
+	t.Parallel()
+	self := strconv.Itoa(os.Getpid())
+	const namespace = "pid:[4026531836]"
+	for _, tc := range []struct {
+		name, currentNamespace, bootID string
+		wantStopped, wantProbe         bool
+	}{
+		{name: "same namespace", currentNamespace: namespace, bootID: "fixture-boot", wantStopped: true, wantProbe: true},
+		{name: "different namespace", currentNamespace: "pid:[4026531837]", bootID: "fixture-boot"},
+		{name: "missing namespace", bootID: "fixture-boot"},
+		{name: "different boot", currentNamespace: "pid:[4026531837]", bootID: "new-boot", wantStopped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := fstest.MapFS{
+				"self":                      {Mode: fs.ModeSymlink, Data: []byte(self)},
+				"sys/kernel/random/boot_id": {Data: []byte(tc.bootID)},
+			}
+			if tc.currentNamespace != "" {
+				proc[self+"/ns/pid"] = &fstest.MapFile{Mode: fs.ModeSymlink, Data: []byte(tc.currentNamespace)}
+			}
+			var probed bool
+			probe := IssueProcessProbe{
+				Proc: proc,
+				GroupAlive: func(int) (bool, error) {
+					probed = true
+					return false, nil
+				},
+			}
+			record := IssueClaimRecord{
+				State: IssueStateMerged, StoppedAt: time.Now(), ProcessBootID: "fixture-boot", ProcessGroups: []int{42},
+				ProcessSandboxes: map[int]IssueSandboxProcess{42: {PID: "43", StartTicks: 100, PIDNamespace: namespace}},
+			}
+			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got != tc.wantStopped || probed != tc.wantProbe {
+				t.Fatalf("quiesced = %t, probed = %t, err = %v, want quiesced = %t, probed = %t", got, probed, err, tc.wantStopped, tc.wantProbe)
 			}
 		})
 	}

@@ -1,13 +1,16 @@
 package localruntime
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/Molten-Bot/agent_00/internal/workspace"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,18 +28,18 @@ func (p IssueProcessProbe) orphanedSandboxGroups(record IssueClaimRecord) (bool,
 		if group <= 1 {
 			return false, nil
 		}
+		if sandbox, ok := record.ProcessSandboxes[group]; ok && sandbox.PIDNamespace != namespace {
+			return false, nil
+		}
 		alive, err := p.GroupAlive(group)
 		if err != nil {
 			return false, err
 		}
 		if alive {
-			if record.ProcessSandboxes[group].PIDNamespace != namespace {
-				return false, nil
-			}
 			liveGroups = append(liveGroups, group)
 		}
 	}
-	return onlyOrphanedIssueSandboxes(p.Proc, liveGroups, record.ProcessSandboxes), nil
+	return onlyOrphanedIssueSandboxes(p.Proc, liveGroups, record), nil
 }
 
 func issueProcessNamespace(proc fs.FS) string {
@@ -133,7 +136,7 @@ func readIssueProcesses(proc fs.FS) (map[string]issueProcess, error) {
 	return processes, nil
 }
 
-func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, sandboxes map[int]IssueSandboxProcess) bool {
+func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, record IssueClaimRecord) bool {
 	if len(groups) == 0 {
 		return true
 	}
@@ -158,9 +161,7 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, sandboxes map[int]Issu
 	for group, pid := range members {
 		_, leaderPresent := processes[strconv.Itoa(group)]
 		info := processes[pid]
-		sandbox := sandboxes[group]
-		if pid == "" || leaderPresent || parents[pid] || info.state != "S" || info.threads != "1" ||
-			sandbox.PID != pid || info.startTicks <= 0 || info.startTicks != sandbox.StartTicks {
+		if pid == "" || leaderPresent || parents[pid] || info.state != "S" || info.threads != "1" || info.startTicks <= 0 {
 			return false
 		}
 		if info.parent != "1" {
@@ -171,6 +172,13 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, sandboxes map[int]Issu
 		}
 		exe, err := fs.ReadLink(proc, path.Join(pid, "exe"))
 		if err != nil || path.Base(exe) != "bwrap" {
+			return false
+		}
+		if sandbox, ok := record.ProcessSandboxes[group]; ok {
+			if sandbox.PID != pid || info.startTicks != sandbox.StartTicks {
+				return false
+			}
+		} else if !legacyIssueSandboxMatchesWorkspace(proc, pid, record.WorkspaceDir) {
 			return false
 		}
 		// Check monitor phase before checking children. Setup can block with
@@ -187,6 +195,25 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, sandboxes map[int]Issu
 		}
 	}
 	return true
+}
+
+func legacyIssueSandboxMatchesWorkspace(proc fs.FS, pid, dir string) bool {
+	// Legacy claims lack a pre-reap snapshot. The inherited per-run agent IO
+	// directory ties the monitor to the claim even if the group ID was reused.
+	if !filepath.IsAbs(dir) {
+		return false
+	}
+	env, err := fs.ReadFile(proc, path.Join(pid, "environ"))
+	if err != nil {
+		return false
+	}
+	want := []byte("AGENT00_AGENT_IO_DIR=" + filepath.Join(dir, workspace.AgentIODirName))
+	for entry := range bytes.SplitSeq(env, []byte{0}) {
+		if bytes.Equal(entry, want) {
+			return true
+		}
+	}
+	return false
 }
 
 func issueSandboxMonitoring(proc fs.FS, pid string) bool {

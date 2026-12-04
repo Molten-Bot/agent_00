@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
+	"github.com/Molten-Bot/agent_00/internal/workspace"
 	"golang.org/x/sys/unix"
 )
 
@@ -57,6 +57,7 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 	record.PRURL = pr.URL
 	record.ReviewHead = run.MergeHead
 	record.CompletedPRVerification = "Verify the repaired draft."
+	record.WorkspaceDir = t.TempDir()
 	const (
 		group     = 42
 		pid       = "43"
@@ -65,9 +66,6 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 	)
 	record.ProcessGroups = []int{group}
 	record.ProcessBootID = bootID
-	record.ProcessSandboxes = map[int]localruntime.IssueSandboxProcess{
-		group: {PID: pid, StartTicks: 100, PIDNamespace: namespace},
-	}
 	record.Run.Workflow.EventID = run.ID
 	run.RequestID = record.RequestID
 	if err := s.IssueClaims.BeginExecution(record); err != nil {
@@ -86,6 +84,7 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 		self + "/ns/pid":                   {Mode: fs.ModeSymlink, Data: []byte(namespace)},
 		pid + "/stat":                      {Data: []byte("43 (bwrap) S 1 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 100\n")},
 		pid + "/exe":                       {Mode: fs.ModeSymlink, Data: []byte("/usr/bin/bwrap")},
+		pid + "/environ":                   {Data: []byte("AGENT00_AGENT_IO_DIR=" + filepath.Join(record.WorkspaceDir, workspace.AgentIODirName) + "\x00")},
 		pid + "/task/" + pid + "/children": {},
 		pid + "/fdinfo/3":                  {Data: []byte("flags:\t02000000\n")},
 	}
@@ -117,7 +116,7 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 		!got.PRMergedByApp || !got.Fulfilled() || !got.PRMergedAt.Equal(pr.MergedAt) ||
 		!got.MergeCompletedAt.Equal(run.MergeCompletionTime()) || !got.StoppedAt.Equal(record.StoppedAt) ||
 		got.ReviewHead != record.ReviewHead || got.CompletedPRVerification != record.CompletedPRVerification ||
-		!slices.Equal(got.ProcessGroups, record.ProcessGroups) || !maps.Equal(got.ProcessSandboxes, record.ProcessSandboxes) ||
+		!slices.Equal(got.ProcessGroups, record.ProcessGroups) || len(got.ProcessSandboxes) != 0 ||
 		got.ExecutionAgentAttempts != nil ||
 		got.LabelAdded || got.UnlockPending || f.deletes != 1 || len(f.submissions) != 1 ||
 		githubIssueHasAnyLabel(f.issue, []string{record.Run.GitHubIssue.Claim.ExclusionLabel}) {
