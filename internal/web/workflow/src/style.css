@@ -79,9 +79,6 @@
 .wf-inspector-empty p { color: var(--muted); font-size: 11px; line-height: 1.7; }
 .wf-key-hint { font-size: 10px; color: var(--muted); margin: 22px 0; }
 .wf-key-hint kbd { border: 1px solid var(--border); padding: 3px 6px; border-radius: 4px; margin-right: 5px; }
-.wf-footer { display: flex; justify-content: space-between; gap: 10px; padding: 10px 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 10px; flex-shrink: 0; }
-.wf-footer > span:first-child { display: flex; align-items: center; gap: 7px; }
-.wf-footer .wf-dot { color: var(--warn); }
 .wf-notice { position: absolute; top: 48px; left: 18px; right: 18px; z-index: 5; padding: 12px 14px; background: var(--bg-elevated); border: 1px solid var(--good); border-radius: 9px; box-shadow: 0 8px 25px #0002; max-height: 50%; overflow: auto; font-size: 12px; }
 .wf-notice-error { border-color: var(--warn); }
 .wf-notice > div { display: flex; align-items: center; gap: 8px; color: var(--good); }
