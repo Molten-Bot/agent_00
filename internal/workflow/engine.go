@@ -754,6 +754,11 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 	s, err := e.load()
 	var runs []Run
 	for _, r := range s.Runs {
+		// A checkpointed merge only has local receipt work left. Honor its
+		// retry delay on normal discovery ticks as well as retry-only ticks.
+		if r.mergeRetry() && (r.ObservedMerge != nil || r.AppMerge != nil && !r.AppMerge.PendingVerification) && e.now().Before(r.GitHubRetryAt) {
+			continue
+		}
 		if !e.submitting[r.ID] && r.needsReconciliation() && (!retryOnly || r.mergeRetry() && !e.now().Before(r.GitHubRetryAt)) {
 			runs = append(runs, r)
 		}
@@ -810,6 +815,21 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 		cancel()
 		if err != nil && !errors.Is(err, yieldErr) {
 			errs = append(errs, err)
+			if due && yieldErr == nil {
+				// Receipt persistence can fail after the merge was confirmed.
+				// Give other runs a turn while preserving this run's checkpoint.
+				backoffErr := e.transaction(func(state *State) error {
+					current := state.run(r.ID)
+					if current == nil || !current.mergeRetry() || !current.GitHubRetryAt.Equal(r.GitHubRetryAt) {
+						return errJournalUnchanged
+					}
+					current.GitHubRetryAt = e.now().Add(30 * time.Second)
+					return nil
+				})
+				if backoffErr != nil {
+					errs = append(errs, backoffErr)
+				}
+			}
 		}
 		if yieldErr != nil {
 			if ctx.Err() == nil {

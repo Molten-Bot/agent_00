@@ -639,3 +639,47 @@ func TestMergeRetryResumesRequestedDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestMergeReceiptFailureAllowsOtherDueRuns(t *testing.T) {
+	w := definition("merge")
+	w.Merge.Enabled = true
+	e, _, _ := testEngine(t, w)
+	now := time.Now()
+	e.Now = func() time.Time { return now }
+	if err := e.transaction(func(s *State) error {
+		for _, id := range []string{"first", "second"} {
+			s.Runs = append(s.Runs, Run{ID: id, RequestID: id, Workflow: w, Status: "waiting", Item: Item{Kind: "issue", Repository: w.Repository}, PRURL: "https://github.com/acme/repo/pull/1", GitHubRetryAt: now, ObservedMerge: &mergeReceipt{MergedAt: now}})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var receipts []string
+	failure := errors.New("receipt unavailable")
+	e.RecordIssueMerge = func(r Run, _ Item, _ bool) error {
+		receipts = append(receipts, r.ID)
+		if r.ID == "first" && len(receipts) == 1 {
+			return failure
+		}
+		return nil
+	}
+	if err := e.tick(t.Context(), true); !errors.Is(err, failure) {
+		t.Fatalf("first retry = %v", err)
+	}
+	if !slices.Equal(receipts, []string{"first", "second"}) {
+		t.Fatalf("receipt attempts = %v", receipts)
+	}
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(receipts) != 2 {
+		t.Fatalf("early receipt retry: %v", receipts)
+	}
+	now = now.Add(30 * time.Second)
+	if err := e.tick(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(receipts, []string{"first", "second", "first"}) {
+		t.Fatalf("receipt retries = %v", receipts)
+	}
+}
