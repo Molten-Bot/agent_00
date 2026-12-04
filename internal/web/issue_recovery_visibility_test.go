@@ -265,8 +265,10 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 			}
 			status = inspect(restarted)
 			if status.PRNumber != 42 || status.Owner != record.InstanceID || status.RequestID != "" ||
-				status.WorkflowState != "" || !strings.Contains(status.OwnerDetail, "different runtime") {
-				t.Errorf("draft on another runtime has misleading claim evidence: %+v", status)
+				status.ClaimStatus != "" || !strings.Contains(status.OwnerDetail, "different runtime") ||
+				status.WorkflowState != "awaiting_review" || status.MergeEnabled == nil || !*status.MergeEnabled ||
+				!strings.Contains(status.Reason, "waiting for pull request metadata") {
+				t.Errorf("draft on another runtime lost its linked workflow receipt or misreported claim evidence: %+v", status)
 			}
 			ownerJSON, _ := json.Marshal(record.InstanceID)
 			if err := os.WriteFile(filepath.Join(restarted.IssueClaims.Root, "instance"), ownerJSON, 0o600); err != nil {
@@ -274,8 +276,10 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 			}
 			status = inspect(restarted)
 			if status.Owner != record.InstanceID || status.RequestID != "" ||
-				!strings.Contains(status.OwnerDetail, "This runtime owns the claim. Its journal entry is missing.") {
-				t.Errorf("missing local claim is indistinguishable from another runtime: %+v", status)
+				!strings.Contains(status.OwnerDetail, "This runtime owns the claim. Its journal entry is missing.") ||
+				status.WorkflowState != "awaiting_review" || status.MergeEnabled == nil || !*status.MergeEnabled ||
+				!strings.Contains(status.Reason, "waiting for pull request metadata") {
+				t.Errorf("missing local claim hid the owner detail or linked workflow receipt: %+v", status)
 			}
 			// The workflow may have retired after the worker failed, while the
 			// claim still holds the draft and the next retry.

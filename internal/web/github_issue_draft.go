@@ -130,9 +130,16 @@ func (status *issueDraftStatus) describeDraftContinuation(engine *workflow.Engin
 				linkedPR := candidate.LinkedPRURL()
 				switch candidate.Item.Kind {
 				case "issue":
-					if policy == nil || candidate.ID != policy.EventID || candidate.Workflow.ID != policy.ID ||
-						candidate.RequestID != record.RequestID ||
-						candidate.Item.Number != number || (linkedPR != "" && !strings.EqualFold(linkedPR, prURL)) {
+					if candidate.Item.Number != number || (linkedPR != "" && !strings.EqualFold(linkedPR, prURL)) {
+						continue
+					}
+					if policy == nil {
+						// Without a matching claim, the receipt must identify the draft itself.
+						if linkedPR == "" {
+							continue
+						}
+					} else if candidate.ID != policy.EventID || candidate.Workflow.ID != policy.ID ||
+						candidate.RequestID != record.RequestID {
 						continue
 					}
 				case "pr":
