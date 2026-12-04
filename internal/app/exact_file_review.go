@@ -340,7 +340,7 @@ func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, review
 			if !anchored[location{name, findings[i].Line}] && anchored[location{name, finding.Line}] {
 				findings[i].Line = finding.Line
 			}
-		} else if i >= 0 {
+		} else if i >= 0 || finding.ExactFileContentMismatch {
 			// Without a confirmed match, only coalesce identical reviewer evidence.
 			key := finding
 			key.Severity = ""
@@ -429,7 +429,7 @@ var exactFileFirstLineRequirementTitle = regexp.MustCompile("(?i)^(?:line 1|the 
 var exactFileWholeFileRequirementTitle = regexp.MustCompile("(?i)^the (?:file|content) must (be|remain|contain) (?:the )?(?:`([^`]*)`|\"([^\"]*)\"|([a-z0-9_-]+))(?: marker)?" + exactFileTitleEnd)
 var exactFileDeleteTitle = regexp.MustCompile("(?i)^(?:delete|remove) (?:the file )?(`[a-z0-9_./-]+`|[a-z0-9_./-]+?)" + exactFileTitleEnd)
 var exactFileRestoreTitle = regexp.MustCompile("(?i)^(?:restore|revert to|the (?:line|file|content|marker) must (?:be|remain|contain)) (?:the )?(`[^`]+`|\"[^\"]+\"|[a-z0-9_-]+)(?: marker)?" + exactFileTitleEnd)
-var exactFileAddEndingTitle = regexp.MustCompile(`(?i)^add (?:the |a )?(?:required )?(?:final |trailing )newline(?: at (?:EOF|the end of the file))?` + exactFileTitleEnd)
+var exactFileAddEndingTitle = regexp.MustCompile(`(?i)^(?:add|missing) (?:the |a )?(?:required )?(?:final |trailing )newline(?: at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 var exactFileRemoveEndingTitle = regexp.MustCompile(`(?i)^(?:remove|strip|drop|omit) (?:the |a )?(?:final |trailing )?newline(?: from the file| at (?:EOF|the end of the file))?` + exactFileTitleEnd)
 
 func contradictsVerifiedFile(finding reviewFinding, file exactFileRequirement, taskRequirements []exactFileRequirement) bool {
