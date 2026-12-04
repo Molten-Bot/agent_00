@@ -987,6 +987,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							if tc.exactLateAnchor {
 								line = 10
+								severity = "Critical"
 							}
 							title := exactFilePublicFindingTitle
 							if tc.exactWithoutFinalLF {
@@ -1435,8 +1436,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 										{Severity: "High", Path: "work.txt", Line: 1, Title: mismatchTitle, ExactFileContentMismatch: tc.exactWithoutFinalLF},
 									}}
 									if tc.exactLateAnchor {
-										outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "Medium", Path: "work.txt", Line: 10,
-											Title: "Remove the extra lines", ExactFileContentMismatch: true})
+										outcome.Findings = append(outcome.Findings,
+											reviewFinding{Severity: "Critical", Path: "work.txt", Line: 10, Title: "Remove the extra lines"},
+											reviewFinding{Severity: "Medium", Path: "work.txt", Line: 10, Title: "Remove the extra lines", ExactFileContentMismatch: true})
 									} else if tc.exactNewlineFinding {
 										outcome.Findings = append(outcome.Findings, reviewFinding{Severity: "Medium", Path: "work.txt", Line: 1,
 											Title: "Add the required final newline"})

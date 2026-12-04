@@ -335,13 +335,18 @@ func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, review
 		return finding
 	}
 	reviewerIndexes := make(map[reviewFinding]int)
-	// Register flagged evidence before counting any unflagged copies.
+	// Identical reviewer evidence shares the flag before matching the harness finding.
 	for _, finding := range reviewerFindings {
 		if finding.ExactFileContentMismatch {
 			reviewerIndexes[reviewerKey(finding)] = -1
 		}
 	}
 	for _, finding := range reviewerFindings {
+		key := reviewerKey(finding)
+		index, tracked := reviewerIndexes[key]
+		if tracked && index == -1 {
+			finding.ExactFileContentMismatch = true
+		}
 		name := path.Clean(strings.TrimSpace(finding.Path))
 		i := slices.IndexFunc(mismatches, func(mismatch exactFileMismatch) bool {
 			return mismatch.finding.Path == name
@@ -353,11 +358,8 @@ func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, review
 			}
 		} else {
 			// Without a confirmed match, only coalesce identical reviewer evidence.
-			key := reviewerKey(finding)
-			index, tracked := reviewerIndexes[key]
 			if tracked && index >= 0 {
 				i = index
-				findings[i].ExactFileContentMismatch = findings[i].ExactFileContentMismatch || finding.ExactFileContentMismatch
 			} else if tracked || i >= 0 {
 				reviewerIndexes[key] = len(findings)
 				i = -1
