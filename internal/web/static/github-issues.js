@@ -691,7 +691,8 @@
         const status = await requestJSON(`/api/github/issues/${encodeURIComponent(issue.number)}/draft?${query}`, { cache: "no-store" });
         result.replaceChildren();
         if (status.prNumber) {
-          const link = addText(result, "a", "", `Draft PR #${status.prNumber}`);
+          const label = status.githubRetryAt && !status.head ? "Saved PR" : "Draft PR";
+          const link = addText(result, "a", "", `${label} #${status.prNumber}`);
           link.href = `https://github.com/${repo.full_name}/pull/${status.prNumber}`;
           link.target = "_blank";
           link.rel = "noopener noreferrer";
@@ -703,9 +704,11 @@
         if (status.workflow) {
           const workflowState = status.workflowState ? ` · ${status.workflowState.replaceAll("_", " ")}` : "";
           const mergePolicy = typeof status.mergeEnabled === "boolean" ? ` · automatic merge ${status.mergeEnabled ? "enabled" : "disabled"} in captured policy` : "";
-          addText(result, "p", "", `Workflow ${status.workflow}${workflowState}${mergePolicy}`);
+          const task = status.workflowRequestId ? ` · task ${status.workflowRequestId}` : "";
+          addText(result, "p", "", `Workflow ${status.workflow}${workflowState}${mergePolicy}${task}`);
         }
         addText(result, "p", "", status.reason);
+        if (status.githubRetryAt) addText(result, "p", "", `GitHub cooldown until ${new Date(status.githubRetryAt).toLocaleString()}`);
         if (status.retryAt) addText(result, "p", "", `Retry scheduled for ${new Date(status.retryAt).toLocaleString()}`);
       } catch (error) {
         result.textContent = `Could not inspect draft continuation. ${error.message || "Request failed."}`;

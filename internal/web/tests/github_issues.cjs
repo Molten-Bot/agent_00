@@ -198,6 +198,7 @@ test('issue details can inspect the owner and hold for a draft absent from Curre
       consoleErrors.push(message.text());
     }
   });
+  let cooldown = false;
   await page.route('**/api/github/issues/7/draft?*', route => {
     assert.equal(route.request().method(), 'GET');
     assert.equal(new URL(route.request().url()).searchParams.get('repo'), 'example/project');
@@ -213,6 +214,12 @@ test('issue details can inspect the owner and hold for a draft absent from Curre
       workflowState: 'awaiting_review',
       mergeEnabled: true,
       reason: 'Waiting for unresolved review threads',
+      ...(cooldown ? {
+        head: undefined,
+        githubRetryAt: '2026-12-03T19:40:00Z',
+        ownerDetail: "GitHub cooldown is active. Claim ownership is from this runtime's journal.",
+        workflowRequestId: 'pr-task-42',
+      } : {}),
     } });
   });
   await page.getByRole('button', { name: 'Inspect draft continuation' }).click();
@@ -221,6 +228,12 @@ test('issue details can inspect the owner and hold for a draft absent from Curre
   await expect(page.getByText('Claim verifying · task issue-task-7')).toBeVisible();
   await expect(page.getByText('Workflow Issue delivery · awaiting review · automatic merge enabled in captured policy')).toBeVisible();
   await expect(page.getByText('Waiting for unresolved review threads')).toBeVisible();
+  cooldown = true;
+  await page.getByRole('button', { name: 'Inspect draft continuation' }).click();
+  await expect(page.getByRole('link', { name: 'Saved PR #42' })).toHaveAttribute('href', 'https://github.com/example/project/pull/42');
+  await expect(page.getByText(/GitHub cooldown until/)).toBeVisible();
+  await expect(page.getByText('Workflow Issue delivery · awaiting review · automatic merge enabled in captured policy · task pr-task-42')).toBeVisible();
+  await expect(page.getByText(/Current head/)).toHaveCount(0);
   assert.deepEqual(consoleErrors, []);
 });
 

@@ -16,7 +16,9 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/stringsx"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
 
@@ -188,24 +190,158 @@ func TestDraftContinuationPrefersActiveRunOverFailedWatcher(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			journal, err := json.Marshal(map[string]any{
-				"version": 2, "observations": map[string]any{}, "baselines": map[string]bool{}, "runs": tt.runs,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
 			engine := &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "workflow-state.json")}
-			if err := os.WriteFile(engine.StatePath, journal, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			saveDraftWorkflowRuns(t, engine, tt.runs)
 			var status issueDraftStatus
-			status.describeDraftContinuation(engine, localruntime.IssueClaimRecord{}, repo, prURL, 17)
+			runs, err := engine.Runs()
+			status.describeDraftContinuation(runs, err, localruntime.IssueClaimRecord{}, repo, prURL, 17)
 			if status.Workflow != tt.want.Workflow.Name || status.WorkflowState != tt.want.Status ||
 				status.Reason != tt.want.Reason || status.MergeEnabled == nil || *status.MergeEnabled != tt.want.Workflow.Merge.Enabled ||
 				!status.RetryAt.Equal(tt.want.GitHubRetryAt) {
 				t.Errorf("draft status = %+v, want continuation from %s", status, tt.want.ID)
 			}
 		})
+	}
+}
+
+func TestDraftInspectionDuringGitHubCooldown(t *testing.T) {
+	t.Parallel()
+	const repo, branch = "acme/repo", "agent00-issue-17"
+	const prURL = "https://github.com/acme/repo/pull/42"
+	for _, tt := range []struct {
+		name        string
+		freshDraft  bool
+		saveClaim   bool
+		saveReceipt bool
+	}{
+		{name: "claim and workflow", saveClaim: true, saveReceipt: true},
+		{name: "claim alone", saveClaim: true},
+		{name: "workflow alone", saveReceipt: true},
+		{name: "live draft before claim lookup is rate limited", freshDraft: true, saveClaim: true, saveReceipt: true},
+		{name: "no evidence"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, github := recoveryServer(t)
+			now := time.Now().UTC().Truncate(time.Second)
+			cooldown := &githubutil.Cooldown{Now: func() time.Time { return now }}
+			s.GitHubCooldown = cooldown
+			rateLimit := func() error {
+				return cooldown.ClassifyFailure(http.StatusTooManyRequests, http.Header{"Retry-After": {"600"}}, "", errors.New("rate limited"))
+			}
+
+			run := issueRunConfig(GitHubRepo{FullName: repo, DefaultBranch: "main"}, github.issue, config.GitHubIssueLinkReference)
+			claimID := newIssueClaimID()
+			run.GitHubIssue.Claim = &config.GitHubIssueClaim{ID: claimID, Branch: branch, BaseBranch: "main", Attempt: 2}
+			record := localruntime.IssueClaimRecord{ID: claimID, InstanceID: s.instanceID(), Run: run, PRURL: prURL,
+				RequestID: "issue-task", State: "verifying"}
+			if tt.saveClaim {
+				if err := s.IssueClaims.Save(record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const reason = "Waiting for draft verification"
+			if tt.saveReceipt {
+				saved := workflow.Run{ID: "delivery", Status: "awaiting_review", Reason: reason, PRURL: prURL,
+					Item: workflow.Item{Kind: "issue", Repository: repo, Number: 17}}
+				saveDraftWorkflowRuns(t, s.Workflows, []workflow.Run{saved})
+			}
+			if !tt.freshDraft {
+				rateLimit()
+			}
+			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				switch {
+				case tt.freshDraft && strings.Contains(strings.Join(cmd.Args, " "), "/pulls?"):
+					body := strings.Replace(recoveryPR("open", "null", branch, "main"), `"state":"open"`, `"state":"open","draft":true`, 1)
+					return execx.Result{Stdout: body}, nil
+				case tt.freshDraft && strings.Contains(strings.Join(cmd.Args, " "), "/git/matching-refs/"):
+					return execx.Result{}, rateLimit()
+				default:
+					t.Errorf("unexpected GitHub request during cooldown: %v", cmd.Args)
+					return execx.Result{}, errors.New("unexpected GitHub request")
+				}
+			})
+
+			response := httptest.NewRecorder()
+			s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/issues/17/draft?repo="+repo, nil))
+			if !tt.saveClaim && !tt.saveReceipt {
+				if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != now.Add(10*time.Minute).Format(http.TimeFormat) {
+					t.Fatalf("draft inspection HTTP %d = %s, Retry-After = %q", response.Code, response.Body, response.Header().Get("Retry-After"))
+				}
+				return
+			}
+			var status issueDraftStatus
+			if err := json.Unmarshal(response.Body.Bytes(), &status); response.Code != http.StatusOK || err != nil {
+				t.Fatalf("draft inspection HTTP %d = %s, decode error = %v", response.Code, response.Body, err)
+			}
+			wantReason := "The retained issue claim is waiting for draft verification."
+			if tt.saveReceipt {
+				wantReason = reason
+			}
+			if status.PRNumber != 42 || status.Reason != wantReason || !status.GitHubRetryAt.Equal(now.Add(10*time.Minute)) ||
+				!status.RetryAt.IsZero() || (status.Head == "existing-commits") != tt.freshDraft {
+				t.Errorf("draft status = %+v", status)
+			}
+			if tt.saveClaim && (status.Owner != record.InstanceID || status.Attempt != 2 || status.RequestID != record.RequestID || status.ClaimStatus != "verifying") {
+				t.Errorf("saved claim missing from draft status = %+v", status)
+			}
+			if !tt.saveClaim && status.Owner != "" {
+				t.Errorf("workflow receipt attributed claim ownership: %+v", status)
+			}
+		})
+	}
+}
+
+func TestDraftContinuationKeepsReasonWithSelectedTask(t *testing.T) {
+	t.Parallel()
+	const repo, prURL = "acme/repo", "https://github.com/acme/repo/pull/42"
+	now := time.Now()
+	claimRun := workflow.Run{ID: "issue-event", RequestID: "issue-task", Status: "awaiting_review", UpdatedAt: now.Add(time.Minute),
+		Workflow: workflow.Definition{ID: "issue-delivery", Name: "Deliver issue"},
+		Item:     workflow.Item{Kind: "issue", Repository: repo, Number: 17}, PRURL: prURL}
+	prRun := workflow.Run{ID: "pr-event", RequestID: "pr-task", Status: "waiting", Reason: "Waiting for current-head checks",
+		Workflow: workflow.Definition{Name: "Review PR"}, Item: workflow.Item{Kind: "pr", Repository: repo}, PRURL: prURL}
+	prRun.Workflow.Merge.Enabled = true
+	for _, claim := range []localruntime.IssueClaimRecord{
+		{Control: "stopped"},
+		{State: "blocked", PRRecoveryBlocker: "Issue repair blocked"},
+		{State: "retry_wait", Error: "Issue repair retry", NextAttemptAt: now.Add(time.Hour)},
+	} {
+		t.Run(stringsx.FirstNonEmpty(claim.Control, claim.State), func(t *testing.T) {
+			t.Parallel()
+			claim.RequestID = claimRun.RequestID
+			claim.Run.Workflow = &config.WorkflowRunConfig{ID: claimRun.Workflow.ID, EventID: claimRun.ID}
+			var status issueDraftStatus
+			status.setClaimState(claim)
+			status.describeDraftContinuation([]workflow.Run{claimRun, prRun}, nil, claim, repo, prURL, 17)
+			if status.Workflow != prRun.Workflow.Name || status.WorkflowState != prRun.Status ||
+				status.RequestID != claimRun.RequestID || status.WorkflowRequestID != prRun.RequestID ||
+				status.MergeEnabled == nil || !*status.MergeEnabled || status.Reason != prRun.Reason || !status.RetryAt.IsZero() {
+				t.Errorf("independent PR workflow inherited the claim hold or retry: %+v", status)
+			}
+
+			watcher := prRun
+			watcher.Status, watcher.UpdatedAt = "failed", now.Add(2*time.Minute)
+			status = issueDraftStatus{}
+			status.setClaimState(claim)
+			status.describeDraftContinuation([]workflow.Run{claimRun, watcher}, nil, claim, repo, prURL, 17)
+			if status.Workflow != claimRun.Workflow.Name || status.Reason != draftClaimHold(claim) || !status.RetryAt.Equal(claim.NextAttemptAt) {
+				t.Errorf("failed watcher hid the claim hold: %+v", status)
+			}
+		})
+	}
+}
+
+func saveDraftWorkflowRuns(t *testing.T, engine *workflow.Engine, runs []workflow.Run) {
+	t.Helper()
+	journal, err := json.Marshal(map[string]any{
+		"version": 2, "observations": map[string]any{}, "baselines": map[string]bool{}, "runs": runs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(engine.StatePath, journal, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
