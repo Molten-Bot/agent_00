@@ -67,6 +67,7 @@ type IssueClaimRecord struct {
 	PriorRunFailures int           `json:"priorRunFailures,omitempty"`
 	IssueNodeID      string        `json:"issueNodeId,omitempty"`
 	ReservationSHA   string        `json:"reservationSha,omitempty"`
+	AttemptTagSHA    string        `json:"attemptTagSha,omitempty"`
 	RemoteRecorded   bool          `json:"remoteRecorded,omitempty"`
 	BranchReserved   bool          `json:"branchReserved,omitempty"`
 	ProcessGroups    []int         `json:"processGroups,omitempty"`

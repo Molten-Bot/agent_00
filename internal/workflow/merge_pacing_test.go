@@ -402,6 +402,134 @@ func TestMergeRetryDeadlineDoesNotCancelAdmittedWrite(t *testing.T) {
 	})
 }
 
+func TestMergePreflightYieldsToNewRetryDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := definition("merge")
+		w.Trigger = Trigger{Event: "app.prompt"}
+		w.Merge.Enabled, w.Merge.RequireApproval = true, false
+		e, _, _ := testEngine(t, w)
+		cooldown := &githubutil.Cooldown{Logf: t.Logf}
+		e.MergeCooldown = cooldown
+		const slot = 8 * time.Second
+		command := func(id string) execx.Command {
+			return execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", id}}
+		}
+		var writes []string
+		runner := fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			writes = append(writes, cmd.Args[3])
+			return execx.Result{Stderr: "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+		})
+		e.Merge = func(ctx context.Context, r Run) error {
+			_, err := cooldown.RunOrDeferAfterWriteSlot(ctx, runner, command(r.ID), false, nil, time.Minute)
+			return err
+		}
+		start := time.Now()
+		if _, err := cooldown.Run(t.Context(), runner, command("seed"), false); err != nil {
+			t.Fatal(err)
+		}
+		const thirdPR = "https://github.com/acme/repo/pull/3"
+		var yielded time.Time
+		e.InspectPR = func(ctx context.Context, _, url string) (Item, error) {
+			if url == thirdPR && time.Now().Equal(start.Add(slot)) {
+				select {
+				case <-ctx.Done():
+					yielded = time.Now()
+					return Item{}, ctx.Err()
+				case <-time.After(3 * slot):
+				}
+			}
+			return Item{Open: true, HeadSHA: "current-head", ChecksPassed: true}, nil
+		}
+		if err := e.transaction(func(s *State) error {
+			for i, id := range []string{"first", "second", "third"} {
+				s.Runs = append(s.Runs, Run{
+					ID: id, RequestID: id, Workflow: w, Status: "waiting",
+					Item: Item{Kind: "app", Repository: w.Repository}, PRURL: fmt.Sprintf("https://github.com/acme/repo/pull/%d", i+1),
+				})
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(t, e)
+		time.Sleep(time.Until(start.Add(slot)))
+		tick(t, e)
+		if !yielded.Equal(start.Add(2*slot)) || !slices.Equal(writes, []string{"seed", "first"}) {
+			t.Fatalf("third preflight yielded at %v, writes=%v", yielded, writes)
+		}
+		tick(t, e)
+		time.Sleep(time.Until(start.Add(3 * slot)))
+		tick(t, e)
+		if !slices.Equal(writes, []string{"seed", "first", "second", "third"}) {
+			t.Fatalf("writes=%v", writes)
+		}
+		for _, id := range []string{"first", "second", "third"} {
+			if receipt, ok, err := e.AppMerge(id); err != nil || !ok || receipt.ActivationID != id {
+				t.Fatalf("missing merge receipt for %s: %+v, %v", id, receipt, err)
+			}
+		}
+	})
+}
+
+func TestReviewWritebackReleasesSkippedReadyReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := definition("review")
+		w.Task.Kind, w.Trigger.Event = "review", "pr.opened"
+		e, _, _ := testEngine(t, w)
+		cooldown := &githubutil.Cooldown{Logf: t.Logf}
+		e.MergeCooldown = cooldown
+		const prURL = "https://github.com/acme/repo/pull/42"
+		receipt := fixtureReviewReceipt(w, prURL)
+		if err := e.transaction(func(s *State) error {
+			s.Runs = []Run{{ID: "review-run", RequestID: "review-task", Workflow: w,
+				Item: Item{Kind: "pr", Repository: w.Repository}, Status: awaitingReview, PRURL: prURL,
+				Outcome: &Outcome{Status: "succeeded", ReviewReceipt: receipt, PendingReviewGate: &githubutil.PendingReviewGate{MarkReady: true}}}}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		runner := fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			if slices.Contains(cmd.Args, "ready") {
+				t.Error("skipped mark-ready reached GitHub")
+			}
+			return execx.Result{Stderr: "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+		})
+		write := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/issues/1/comments"}}
+		if _, err := cooldown.Run(t.Context(), runner, write, false); err != nil {
+			t.Fatal(err)
+		}
+		mergeCtx := githubutil.WithWriteReservation(t.Context(), "other-merge")
+		_, err := cooldown.RunOrDeferAfterWriteSlot(mergeCtx, runner, write, false, nil, time.Minute)
+		var pacing *githubutil.WritePacingError
+		if !errors.As(err, &pacing) {
+			t.Fatalf("expected a paced merge reservation, got %v", err)
+		}
+		draft := true
+		e.InspectPR = func(context.Context, string, string) (Item, error) {
+			return Item{Open: true, Draft: draft, HeadSHA: receipt.Head}, nil
+		}
+		e.FinishReview = func(ctx context.Context, _ githubutil.ReviewReceipt, gate *githubutil.PendingReviewGate) error {
+			if !gate.MarkReady {
+				return nil
+			}
+			_, err := cooldown.Run(ctx, runner, execx.Command{Name: "gh", Args: []string{"pr", "ready", prURL}}, false)
+			return err
+		}
+		tick(t, e)
+		runs, err := e.Runs()
+		if err != nil || len(runs) != 1 || !runs[0].GitHubRetryAt.Equal(pacing.RetryAt) {
+			t.Fatalf("expected deferred mark-ready: runs=%+v err=%v", runs, err)
+		}
+		cooldown.CancelWriteReservation("other-merge")
+		draft = false
+		time.Sleep(time.Until(pacing.RetryAt))
+		tick(t, e)
+		if _, err := cooldown.RunWriteWithTimeout(t.Context(), runner, write, false, time.Second); err != nil {
+			t.Fatalf("parked mark-ready blocked a subsequent write: %v", err)
+		}
+	})
+}
+
 func TestMergeRetryResumesRequestedDiscovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		merge := definition("merge")

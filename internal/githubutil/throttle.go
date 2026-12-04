@@ -243,11 +243,12 @@ type requestClassKey struct{}
 type serialOwnerKey struct{}
 type cliTraceKey struct{}
 type writeReservationKey struct{}
-type writeRetryKey struct{}
+type writeRetryScopeKey struct{}
 type writeAdmissionDeadlineKey struct{}
 
 type writeReservation struct {
 	id        string // Workflow merge ID.
+	scope     string // Workflow review gate that owns an ordinary retry.
 	retryKey  [sha256.Size]byte
 	readyAt   time.Time // Earliest admission time under the request budgets.
 	expiresAt time.Time // Zero while an ordinary waiter is attached.
@@ -260,10 +261,22 @@ func WithWriteReservation(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, writeReservationKey{}, id)
 }
 
-// WithWriteRetryKey identifies a write sequence that restarts from its first
-// command on retry, even if a later command was the one that yielded.
-func WithWriteRetryKey(ctx context.Context, key string) context.Context {
-	return context.WithValue(ctx, writeRetryKey{}, key)
+// WithWriteRetryScope lets a revalidated gate replace a skipped parked command.
+// Only one command per scope can be awaiting admission on each coordinator.
+func WithWriteRetryScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, writeRetryScopeKey{}, scope)
+}
+
+// CancelParkedWrites releases a gate's priority after it stops retrying.
+func (c *Cooldown) CancelParkedWrites(scope string) {
+	if c == nil || scope == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removeWriteReservationLocked(slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool {
+		return r.scope == scope && !r.expiresAt.IsZero()
+	}))
 }
 
 // WithWriteAdmissionDeadline lets a deferred write yield while waiting for
@@ -413,17 +426,14 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 	c.mu.Unlock()
 	release := func() { <-c.serial }
 	id, fromReconciler := ctx.Value(writeReservationKey{}).(string)
+	scope, _ := ctx.Value(writeRetryScopeKey{}).(string)
 	var retryKey [sha256.Size]byte
 	retainWaiter := write && id == "" && (fromReconciler || boundWriteWait)
 	if retainWaiter {
 		// Keep command arguments and input (possibly private) out of queue entries.
-		if key, ok := ctx.Value(writeRetryKey{}).(string); ok {
-			retryKey = sha256.Sum256([]byte(key))
-		} else {
-			h := sha256.New()
-			fmt.Fprintf(h, "%q %q %q %q", cmd.Dir, cmd.Name, cmd.Args, cmd.Stdin)
-			h.Sum(retryKey[:0])
-		}
+		h := sha256.New()
+		fmt.Fprintf(h, "%q %q %q %q", cmd.Dir, cmd.Name, cmd.Args, cmd.Stdin)
+		h.Sum(retryKey[:0])
 	}
 	var waiter *writeReservation
 	var parked bool
@@ -479,11 +489,18 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 			next = latestTime(next, c.writeNext)
 			c.expireWriteReservationsLocked(now, "")
 			if retainWaiter && waiter == nil {
-				for _, reservation := range c.writeQueue {
-					if reservation.retryKey == retryKey && !reservation.expiresAt.IsZero() {
+				for index, reservation := range c.writeQueue {
+					if reservation.scope != scope || reservation.expiresAt.IsZero() {
+						continue
+					}
+					if reservation.retryKey == retryKey {
 						waiter = reservation
 						waiter.expiresAt = time.Time{}
 						c.notifyWriteWaitersLocked()
+						break
+					}
+					if scope != "" {
+						c.removeWriteReservationLocked(index)
 						break
 					}
 				}
@@ -527,7 +544,7 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 				}
 			}
 			if waiter == nil && id == "" && !deferPacedWrite && (blocked || now.Before(next)) {
-				waiter = &writeReservation{readyAt: next, retryKey: retryKey}
+				waiter = &writeReservation{readyAt: next, retryKey: retryKey, scope: scope}
 				c.writeQueue = append(c.writeQueue, waiter)
 			}
 			if deferWrite && retainWaiter {

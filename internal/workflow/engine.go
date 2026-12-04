@@ -711,13 +711,17 @@ func (r Run) mergeRetry() bool {
 }
 
 func (e *Engine) nextMergeRetry() time.Time {
+	return e.nextMergeRetryMatching(nil)
+}
+
+func (e *Engine) nextMergeRetryMatching(match func(Run) bool) time.Time {
 	if e.MemoryPressure != nil && e.MemoryPressure() {
 		return time.Time{}
 	}
 	var earliest time.Time
 	runs, _ := e.Runs()
 	for _, r := range runs {
-		if r.mergeRetry() && (earliest.IsZero() || r.GitHubRetryAt.Before(earliest)) {
+		if r.mergeRetry() && (match == nil || match(r)) && (earliest.IsZero() || r.GitHubRetryAt.Before(earliest)) {
 			earliest = r.GitHubRetryAt
 		}
 	}
@@ -776,26 +780,31 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 		}
 	})
 	var errs []error
+	attempted := make(map[string]bool)
 	for _, r := range runs {
 		if ctx.Err() != nil || e.MemoryPressure != nil && e.MemoryPressure() {
 			return errors.Join(errs...)
 		}
-		// A run earlier in this tick may have just reserved a merge slot.
-		// Bound unrelated reconciliation before it starts another GitHub call.
+		// A merge already attempted in this tick may now have a new deadline.
+		// Bound preflight even for a due merge when another retry must resume.
 		runCtx := ctx
 		cancel := func() {}
-		if !r.mergeRetry() || e.now().Before(r.GitHubRetryAt) {
-			if at := e.nextMergeRetry(); !at.IsZero() {
-				delay := at.Sub(e.now())
-				if delay <= 0 {
-					e.RequestScan()
-					return errors.Join(errs...)
-				}
-				runCtx, cancel = context.WithTimeout(ctx, delay)
+		now := e.now()
+		due := r.mergeRetry() && !now.Before(r.GitHubRetryAt)
+		at := e.nextMergeRetryMatching(func(other Run) bool {
+			return !due || other.ID != r.ID && (attempted[other.ID] || other.GitHubRetryAt.After(now))
+		})
+		if !at.IsZero() {
+			delay := at.Sub(e.now())
+			if delay <= 0 {
+				e.RequestScan()
+				return errors.Join(errs...)
 			}
+			runCtx, cancel = context.WithTimeout(ctx, delay)
 		}
 		w, exists := definitions[r.Workflow.ID]
-		err := e.reconcileRun(runCtx, ctx, r, w, exists, featureEnabled)
+		err := e.reconcileRun(runCtx, ctx, r, w, exists, featureEnabled, at)
+		attempted[r.ID] = true
 		yieldErr := runCtx.Err()
 		cancel()
 		if err != nil && !errors.Is(err, yieldErr) {
@@ -1185,13 +1194,23 @@ func (e *Engine) finishSubmission(id, request string, submitErr error) error {
 
 func sameOutcome(a, b *Outcome) bool { return reflect.DeepEqual(a, b) }
 
-func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Definition, exists, featureEnabled bool) error {
+func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Definition, exists, featureEnabled bool, yieldAt time.Time) error {
 	r := original
 	retryNotDue := false
 	quotaWait := false
+	mergeYielded := false
+	reviewWriteDeferred := false
 	if e.MergeCooldown != nil {
 		defer func() {
+			gateAbandoned := terminal(r.Status) || r.Outcome == nil || r.Outcome.PendingReviewGate == nil
+			if original.Outcome != nil && original.Outcome.PendingReviewGate != nil &&
+				(gateAbandoned || !retryNotDue && !reviewWriteDeferred && ctx.Err() == nil) {
+				e.MergeCooldown.CancelParkedWrites(r.ID)
+				e.MergeCooldown.ReviewInstallation().CancelParkedWrites(r.ID)
+			}
 			switch {
+			case mergeYielded:
+				e.MergeCooldown.DelayWriteReservation(r.ID, r.GitHubRetryAt)
 			case retryNotDue || r.pacedMerge():
 			case quotaWait && r.mergeRetry() && r.AppMerge == nil:
 				e.MergeCooldown.DelayWriteReservation(r.ID, r.GitHubRetryAt)
@@ -1768,8 +1787,10 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 		gate.MarkReady = gate.MarkReady && i.Draft
 		actionStarted = e.now()
 		reviewCtx := tasktiming.WithRecorder(ctx, r.RequestID, r.timingAttempt(), e.now, e.TimingLog)
+		reviewCtx = githubutil.WithWriteRetryScope(reviewCtx, r.ID)
 		tasktiming.Set(reviewCtx, tasktiming.Review)
 		err = e.FinishReview(reviewCtx, *receipt, &gate)
+		reviewWriteDeferred = errors.Is(err, context.DeadlineExceeded)
 		tasktiming.Set(reviewCtx, "")
 		outcome := *r.Outcome
 		outcome.PendingReviewGate = &gate
@@ -1801,6 +1822,7 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 			r.Reason = "Waiting for requested changes"
 		case waitForQuota(err):
 		case errors.As(err, &pacing):
+			reviewWriteDeferred = true
 			r.GitHubRetryAt = pacing.RetryAt
 			r.Reason = "Review writeback pending: " + pacing.Error()
 		case err != nil:
@@ -1832,6 +1854,16 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 		r.Reason = "Merge paused: workflow feature, workflow, or repository is disabled"
 	}
 	if waiting && active {
+		yieldMergePreflight := func() error {
+			if original.mergeRetry() && !yieldAt.IsZero() && tickCtx.Err() == nil {
+				mergeYielded = true
+				r.GitHubRetryAt = yieldAt
+			}
+			if err := finish(); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
 		appID, policyErr := githubutil.RequiredReviewCheckApp(r.Item.Repository)
 		if policyErr != nil {
 			r.Reason = policyErr.Error()
@@ -1839,6 +1871,9 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 		}
 		reviewRequired := r.requiresReview() || appID > 0
 		i, inspectErr := e.InspectPR(ctx, r.Item.Repository, r.PRURL)
+		if ctx.Err() != nil {
+			return yieldMergePreflight()
+		}
 		if inspectErr != nil {
 			waitForQuota(inspectErr)
 			return errors.Join(inspectErr, finish())
@@ -1873,6 +1908,9 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 		r.Status = "waiting"
 		if !reviewRequired && r.MergeHead == "" && i.HeadSHA != "" {
 			r.MergeHead = i.HeadSHA
+		}
+		if ctx.Err() != nil {
+			return yieldMergePreflight()
 		}
 		if err := commit(time.Time{}); err != nil {
 			return err
@@ -1996,6 +2034,9 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 				r.Reason = "Waiting for GitHub to confirm the app merge"
 			}
 		} else if mergeErr != nil {
+			if ctx.Err() != nil && errors.Is(mergeErr, ctx.Err()) {
+				return yieldMergePreflight()
+			}
 			var pacing *githubutil.WritePacingError
 			if errors.As(mergeErr, &pacing) {
 				r.GitHubRetryAt, r.Reason = pacing.RetryAt, mergeWritePaced
