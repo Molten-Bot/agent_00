@@ -118,6 +118,7 @@ func (status *issueDraftStatus) describeDraftContinuation(engine *workflow.Engin
 		status.Workflow = policy.Name
 	}
 	var run workflow.Run
+	active := false
 	journalUnavailable := false
 	if engine != nil {
 		runs, err := engine.Runs()
@@ -149,8 +150,11 @@ func (status *issueDraftStatus) describeDraftContinuation(engine *workflow.Engin
 				default:
 					continue
 				}
-				if run.ID == "" || candidate.UpdatedAt.After(run.UpdatedAt) {
-					run = candidate
+				// Polling a failed PR can update its timestamp without resuming work.
+				continues := candidate.HasContinuation()
+				if run.ID == "" || (continues && !active) ||
+					(continues == active && candidate.UpdatedAt.After(run.UpdatedAt)) {
+					run, active = candidate, continues
 				}
 			}
 		}

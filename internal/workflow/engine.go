@@ -1860,7 +1860,12 @@ func terminal(status string) bool {
 }
 
 func (r Run) needsReconciliation() bool {
-	return !terminal(r.Status) || r.hasFailedPendingReview() || r.watchesFailedPR()
+	return r.HasContinuation() || r.watchesFailedPR()
+}
+
+// HasContinuation reports whether the run has work left beyond observing a failed PR.
+func (r Run) HasContinuation() bool {
+	return !terminal(r.Status) || r.hasFailedPendingReview()
 }
 
 func (r Run) watchesFailedPR() bool {

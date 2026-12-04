@@ -26,3 +26,34 @@ is exercised by the offline handoff fixture.
 
 [Issue report](https://github.com/Molten-Bot/agent_00/issues/1652) ·
 [PR timeline](https://github.com/Molten-Bot/agent_00/pull/1648)
+
+## Live verification on December 4, 2026
+
+PR #1663 was an open draft linked to open issue #1651. All four checks
+passed on head `bd73cae593fdbd44c85bb9eb5b9611c0e1ad0487`, and six review
+threads remained unresolved. A local server running the draft inspection
+handler against GitHub and the live journals returned HTTP 200. It matched
+attempt 1 to runtime `2f815ca5221007805302f5525925300c` and request
+`issue-09dfd783d075db6c4eef0a63c516467b`. It showed the merge-enabled
+`Implement issues` workflow in `check_verification_pending` with the
+recorded hold “Waiting for GitHub quota” and retry time 00:27:18 UTC.
+That retry time had already passed at inspection. The read-only
+inspection left the draft and its workflow intact.
+
+[PR timeline](https://github.com/Molten-Bot/agent_00/pull/1663)
+
+PR #1664 was a second green draft on the same runtime, linked to open
+issue #1650. The live runtime continued request
+`issue-d5a20a88f74e76f859f73ab61df3e3cb` on that same PR under
+`Implement issues` with eight review cycles, a Standard reviewer,
+automatic squash merge, and no human approval requirement.
+
+| UTC | Evidence |
+| --- | --- |
+| 00:18:16 | Native review `6181029856` recorded a clean verdict on final head `62c7efad91d2edcf085f257dd44e30189875bcd6`. All four checks passed on that head. |
+| 00:29:37 | The claim journal recorded completed draft verification and its verification timestamp. |
+| 00:33:28 | GitHub recorded the PR moving to ready for review. All three review threads were resolved by the final inspection. |
+| 00:34:56 | GitHub recorded the merge. The same claim reached `merged` and recorded `prMergedByApp: true` with the matching merge timestamp. Issue #1650 closed one second later. |
+
+[PR timeline](https://github.com/Molten-Bot/agent_00/pull/1664) ·
+[Clean review](https://github.com/Molten-Bot/agent_00/pull/1664#pullrequestreview-6181029856)

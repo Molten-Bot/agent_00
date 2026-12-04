@@ -155,6 +155,60 @@ func TestIssueClaimSetupVisibleAfterRecoveryLookupFailure(t *testing.T) {
 	}
 }
 
+func TestDraftContinuationPrefersActiveRunOverFailedWatcher(t *testing.T) {
+	t.Parallel()
+	const repo = "acme/repo"
+	const prURL = "https://github.com/acme/repo/pull/42"
+	now := time.Now().UTC()
+	continuation := workflow.Run{
+		ID: "issue-run", Status: "awaiting_review", Reason: "Waiting for draft verification",
+		Workflow: workflow.Definition{Name: "Deliver issue"},
+		Item:     workflow.Item{Repository: repo, Kind: "issue", Number: 17},
+		PRURL:    prURL, UpdatedAt: now,
+	}
+	continuation.Workflow.Merge.Enabled = true
+	watcher := workflow.Run{
+		ID: "watcher", Status: "failed", Reason: "Review worker failed",
+		Workflow: workflow.Definition{Name: "Review pull request"},
+		Item:     workflow.Item{Repository: repo, Kind: "pr", Number: 42},
+		PRURL:    prURL, UpdatedAt: now.Add(time.Minute), GitHubRetryAt: now.Add(2 * time.Minute),
+	}
+	pendingReview := continuation
+	pendingReview.Status = "failed"
+	pendingReview.Outcome = &workflow.Outcome{Status: workflow.OutcomeReviewPending}
+	for _, tt := range []struct {
+		name string
+		runs []workflow.Run
+		want workflow.Run
+	}{
+		{"newer watcher", []workflow.Run{continuation, watcher}, continuation},
+		{"watcher listed first", []workflow.Run{watcher, continuation}, continuation},
+		{"failed activation with pending review", []workflow.Run{pendingReview, watcher}, pendingReview},
+		{"watcher only", []workflow.Run{watcher}, watcher},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			journal, err := json.Marshal(map[string]any{
+				"version": 2, "observations": map[string]any{}, "baselines": map[string]bool{}, "runs": tt.runs,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := &workflow.Engine{StatePath: filepath.Join(t.TempDir(), "workflow-state.json")}
+			if err := os.WriteFile(engine.StatePath, journal, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var status issueDraftStatus
+			status.describeDraftContinuation(engine, localruntime.IssueClaimRecord{}, repo, prURL, 17)
+			if status.Workflow != tt.want.Workflow.Name || status.WorkflowState != tt.want.Status ||
+				status.Reason != tt.want.Reason || status.MergeEnabled == nil || *status.MergeEnabled != tt.want.Workflow.Merge.Enabled ||
+				!status.RetryAt.Equal(tt.want.GitHubRetryAt) {
+				t.Errorf("draft status = %+v, want continuation from %s", status, tt.want.ID)
+			}
+		})
+	}
+}
+
 func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 	s, github := recoveryServer(t)
 	wantStatuses := []string{"running", "running", "queued", "queued", "queued", "running", "merged"}
