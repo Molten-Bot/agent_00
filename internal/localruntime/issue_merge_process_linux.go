@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 	"golang.org/x/sys/unix"
@@ -40,9 +41,13 @@ func (p IssueProcessProbe) orphanedSandboxGroups(record IssueClaimRecord) (bool,
 			return false, err
 		}
 		if alive {
+			if savedNamespace == "" && record.LegacyProcessStopConfirmed {
+				return false, nil
+			}
 			liveGroups = append(liveGroups, group)
-		} else if savedNamespace == "" {
-			// A legacy group with unknown namespace needs positive ownership evidence.
+		} else if savedNamespace == "" && !record.LegacyProcessStopConfirmed {
+			// ESRCH cannot settle a legacy group in an unknown namespace.
+			// The operator must verify termination in the worker's namespace.
 			return false, nil
 		}
 	}
@@ -185,7 +190,7 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, record IssueClaimRecor
 			if sandbox.PID != pid || info.startTicks != sandbox.StartTicks {
 				return false
 			}
-		} else if !legacyIssueSandboxMatchesWorkspace(proc, pid, record.WorkspaceDir) {
+		} else if !legacyIssueSandboxMatchesClaim(proc, pid, info.startTicks, record) {
 			return false
 		}
 		// Check monitor phase before checking children. Setup can block with
@@ -204,10 +209,14 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, record IssueClaimRecor
 	return true
 }
 
-func legacyIssueSandboxMatchesWorkspace(proc fs.FS, pid, dir string) bool {
-	// Legacy claims lack a pre-reap snapshot. The inherited per-run agent IO
-	// directory ties the monitor to the claim even if the group ID was reused.
-	dir = strings.TrimSpace(dir)
+func legacyIssueSandboxMatchesClaim(proc fs.FS, pid string, startTicks int64, record IssueClaimRecord) bool {
+	// Retries can reuse the workspace. The monitor must also have started
+	// during this claim's worker lifetime.
+	if record.StartedAt.IsZero() || !record.StoppedAt.After(record.StartedAt) ||
+		!issueProcessStartedDuring(proc, startTicks, record.StartedAt, record.StoppedAt) {
+		return false
+	}
+	dir := strings.TrimSpace(record.WorkspaceDir)
 	if dir == "" {
 		return false
 	}
@@ -224,6 +233,31 @@ func legacyIssueSandboxMatchesWorkspace(proc fs.FS, pid, dir string) bool {
 		if bytes.Equal(entry, want) {
 			return true
 		}
+	}
+	return false
+}
+
+func issueProcessStartedDuring(proc fs.FS, ticks int64, started, stopped time.Time) bool {
+	// Linux exposes starttime in hundredths of a second on supported Go
+	// architectures. Allow for truncation in both starttime and btime by
+	// requiring the entire possible start interval to fit.
+	const ticksPerSecond = 100
+	const tick = time.Second / ticksPerSecond
+	stat, err := fs.ReadFile(proc, "stat")
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(stat), "\n") {
+		value, ok := strings.CutPrefix(line, "btime ")
+		if !ok {
+			continue
+		}
+		boot, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || boot <= 0 {
+			return false
+		}
+		earliest := time.Unix(boot+ticks/ticksPerSecond, (ticks%ticksPerSecond)*int64(tick))
+		return !earliest.Before(started) && !earliest.Add(time.Second+tick).After(stopped)
 	}
 	return false
 }

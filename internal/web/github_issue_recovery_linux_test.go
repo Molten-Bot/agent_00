@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
@@ -54,6 +55,7 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 	s, f := recoveryServer(t)
 	reconcileOrAdmitTestIssue(ctx, s)
 	record := completeRecoveryRecord(t, s, "completed", 1)
+	record.StartedAt = record.StoppedAt.Add(-time.Minute)
 	record.PRURL = pr.URL
 	record.ReviewHead = run.MergeHead
 	record.CompletedPRVerification = "Verify the repaired draft."
@@ -88,6 +90,7 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 	self := strconv.Itoa(os.Getpid())
 	proc := fstest.MapFS{
 		"sys/kernel/random/boot_id":        {Data: []byte(bootID + "\n")},
+		"stat":                             {Data: fmt.Appendf(nil, "btime %d\n", record.StartedAt.Unix())},
 		"self":                             {Mode: fs.ModeSymlink, Data: []byte(self)},
 		self + "/ns/pid":                   {Mode: fs.ModeSymlink, Data: []byte(namespace)},
 		pid + "/stat":                      {Data: []byte("43 (bwrap) S 1 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 100\n")},
@@ -141,5 +144,61 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 	if len(snapshot.Tasks) != 1 || snapshot.Tasks[0].RequestID != record.RequestID ||
 		snapshot.Tasks[0].Status != "merged" || len(snapshot.Releases) != 1 {
 		t.Fatalf("expected one terminal merged task and release: tasks=%+v releases=%+v", snapshot.Tasks, snapshot.Releases)
+	}
+}
+
+func TestMergedIssueConfirmsAbsentLegacyWorkerThroughRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, f := recoveryServer(t)
+	reconcileOrAdmitTestIssue(ctx, s)
+	record := completeRecoveryRecord(t, s, "completed", 1)
+	record.PRURL = "https://github.com/acme/repo/pull/42"
+	record.ProcessGroups = []int{42}
+	record.ProcessBootID = "fixture-boot"
+	if err := s.IssueClaims.BeginExecution(record); err != nil {
+		t.Fatal(err)
+	}
+	pr := issuePullRequest{URL: record.PRURL, Merged: true, MergedAt: time.Now().UTC()}
+	if err := s.saveMergedIssuePR(record, pr, "", true); err != nil {
+		t.Fatal(err)
+	}
+	f.issue.State = "CLOSED"
+	self := strconv.Itoa(os.Getpid())
+	alive := true
+	s.issueProcessProbe = localruntime.IssueProcessProbe{
+		Proc: fstest.MapFS{
+			"sys/kernel/random/boot_id": {Data: []byte("fixture-boot\n")},
+			"self":                      {Mode: fs.ModeSymlink, Data: []byte(self)},
+			self + "/ns/pid":            {Mode: fs.ModeSymlink, Data: []byte("pid:[4026531836]")},
+		},
+		GroupAlive: func(int) (bool, error) { return alive, nil },
+	}
+	if response := retryIssue(t, s, record.ID, true); response.Code != http.StatusConflict {
+		t.Fatalf("live group confirmation: HTTP %d, %s", response.Code, response.Body.String())
+	}
+	alive = false
+	if err := s.ReconcileIssueWork(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reserve := filepath.Join(s.IssueClaims.Root, ".storage-reserve-"+record.ID)
+	if _, err := os.Stat(reserve); err != nil || f.deletes != 0 || latestRecoveryRecord(t, s).LegacyProcessStopConfirmed {
+		t.Fatalf("cleanup without confirmation: reserve=%v, label removals=%d", err, f.deletes)
+	}
+	if response := retryIssue(t, s, record.ID, false); response.Code != http.StatusConflict {
+		t.Fatalf("missing confirmation: HTTP %d, %s", response.Code, response.Body.String())
+	}
+	if response := retryIssue(t, s, record.ID, true); response.Code != http.StatusOK {
+		t.Fatalf("absent legacy group confirmation: HTTP %d, %s", response.Code, response.Body.String())
+	}
+	got := latestRecoveryRecord(t, s)
+	if !got.LegacyProcessStopConfirmed || !got.PRMergedByApp || !got.PRMergedAt.Equal(pr.MergedAt) ||
+		!got.StoppedAt.Equal(record.StoppedAt) || !slices.Equal(got.ProcessGroups, record.ProcessGroups) ||
+		got.LabelAdded || got.UnlockPending || got.ExecutionAgentAttempts != nil ||
+		f.deletes != 1 || len(f.submissions) != 1 {
+		t.Fatalf("merged claim cleanup lost evidence or left reservations: %+v, label removals=%d, dispatches=%d", got, f.deletes, len(f.submissions))
+	}
+	if _, err := os.Stat(reserve); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("execution reserve after cleanup: %v", err)
 	}
 }

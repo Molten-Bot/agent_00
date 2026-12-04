@@ -917,6 +917,20 @@ func (s Server) handleIssueAutomationRetry(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, 409, fmt.Errorf("claim changed; refresh before retrying"))
 		return
 	}
+	if s.IssueRecovery != nil && s.IssueClaims != nil && remote.Claim.ID != "" {
+		record, err := s.IssueClaims.Load(remote.Claim.ID)
+		if err == nil && record.Version == 2 && record.PRMerged() && record.InstanceID == remote.InstanceID &&
+			record.Run.GitHubIssue.Number == request.Number && strings.EqualFold(record.Run.GitHubIssue.Repository, repository) &&
+			len(record.ProcessGroups) != 0 && record.ProcessPIDNamespace == "" &&
+			(record.LabelAdded || record.UnlockPending || record.ExecutionAgentAttempts != nil) {
+			if status, err := s.confirmMergedIssueWorkerStopped(r.Context(), record); err != nil {
+				writeJSONError(w, githubErrorStatus(w, status, err), err)
+			} else {
+				writeJSON(w, status, map[string]any{"ok": true, "request_id": record.RequestID, "prUrl": record.PRURL})
+			}
+			return
+		}
+	}
 	submit := s.issueRetrySubmitter()
 	result, status, err := s.recoverIssueClaimWithRun(r.Context(), repository, request.Number, remote, submit, false, nil)
 	if err != nil {

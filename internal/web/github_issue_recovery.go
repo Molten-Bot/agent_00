@@ -1487,6 +1487,42 @@ func (s Server) saveMergedIssuePR(record localruntime.IssueClaimRecord, pr issue
 	return err
 }
 
+func (s Server) confirmMergedIssueWorkerStopped(ctx context.Context, record localruntime.IssueClaimRecord) (int, error) {
+	lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+	if err != nil {
+		return http.StatusServiceUnavailable, err
+	}
+	if lock == nil {
+		return http.StatusConflict, errors.New("stop the active worker and its subprocesses before confirming termination")
+	}
+	defer lock.Close()
+	record, err = s.IssueClaims.Load(record.ID)
+	if err != nil {
+		return http.StatusServiceUnavailable, err
+	}
+	if !record.PRMerged() {
+		return http.StatusConflict, errors.New("issue task pull request merge is not confirmed")
+	}
+	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
+		return http.StatusConflict, err
+	}
+	record.LegacyProcessStopConfirmed = true
+	quiesced, err := s.issueProcessProbe.MergeProcessesQuiesced(record)
+	if err != nil {
+		return http.StatusConflict, err
+	}
+	if !quiesced {
+		return http.StatusConflict, errors.New("worker termination is not confirmed; inspect subprocesses in the worker's PID namespace")
+	}
+	if err := s.IssueClaims.Save(record); err != nil {
+		return http.StatusServiceUnavailable, err
+	}
+	if err := s.finishMergedIssue(ctx, record); err != nil {
+		return http.StatusBadGateway, err
+	}
+	return http.StatusOK, nil
+}
+
 func (s Server) finishMergedIssue(ctx context.Context, record localruntime.IssueClaimRecord) (err error) {
 	if s.Workflows != nil && record.Run.Workflow != nil && !record.Run.Workflow.IsDefaultExecution() {
 		defer func() {

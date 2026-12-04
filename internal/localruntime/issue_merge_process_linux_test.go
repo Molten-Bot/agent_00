@@ -66,17 +66,23 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 	}
 	const namespace = "pid:[4026531836]"
 	const workspaceDir = "/var/lib/harness/task-workspace"
+	const bootTime = 1700000000
 	self := strconv.Itoa(os.Getpid())
 	monitor := &fstest.MapFile{Data: fmt.Appendf(nil, "flags:\t%#o\nsigmask:\t%x\n",
 		unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_RDWR, 1<<(unix.SIGCHLD-1))}
 	for _, tc := range []struct {
-		name    string
-		changes fstest.MapFS
-		want    bool
-		legacy  bool
+		name             string
+		changes          fstest.MapFS
+		want             bool
+		legacy           bool
+		started, stopped time.Time
 	}{
 		{name: "sleeping orphan adopted by user systemd", want: true, legacy: true},
 		{name: "orphan adopted by init", changes: fstest.MapFS{"43/stat": stat(43, 1, 42, "S", 1, 100)}, want: true, legacy: true},
+		{name: "same workspace reused from earlier attempt", started: time.Unix(bootTime+3, 0), stopped: time.Unix(bootTime+5, 0), want: true},
+		{name: "same workspace reused by later attempt", started: time.Unix(bootTime, 0), stopped: time.Unix(bootTime+1, 0), want: true},
+		{name: "start time overlaps stop boundary", started: time.Unix(bootTime, 0), stopped: time.Unix(bootTime+2, 0), want: true},
+		{name: "missing boot time", changes: fstest.MapFS{"stat": nil}, want: true},
 		{name: "different workspace", changes: fstest.MapFS{"43/environ": {Data: []byte("AGENT00_AGENT_IO_DIR=" + workspaceDir + "-other/" + workspace.AgentIODirName + "\x00")}}, want: true},
 		{name: "unreadable workspace evidence", changes: fstest.MapFS{"43/environ": nil}, want: true},
 		{name: "live group leader", changes: fstest.MapFS{"42/stat": stat(42, 1, 42, "S", 1, 50)}},
@@ -111,6 +117,7 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 				"43/environ":                {Data: []byte("TMPDIR=/tmp\x00AGENT00_AGENT_IO_DIR=" + workspaceDir + "/" + workspace.AgentIODirName + "\x00")},
 				"43/task/43/children":       {},
 				"43/fdinfo/4":               monitor,
+				"stat":                      {Data: fmt.Appendf(nil, "btime %d\n", bootTime)},
 				"sys/kernel/random/boot_id": {Data: []byte("fixture-boot\n")},
 				"self":                      link(self),
 				self + "/ns/pid":            link(namespace),
@@ -129,8 +136,12 @@ func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 				}
 			}
 			probe := IssueProcessProbe{Proc: proc, GroupAlive: func(int) (bool, error) { return true, nil }}
+			started, stopped := tc.started, tc.stopped
+			if started.IsZero() {
+				started, stopped = time.Unix(bootTime, 0), time.Unix(bootTime+5, 0)
+			}
 			record := IssueClaimRecord{
-				State: IssueStateMerged, StoppedAt: time.Now(), ProcessBootID: "fixture-boot", ProcessGroups: []int{42},
+				State: IssueStateMerged, StartedAt: started, StoppedAt: stopped, ProcessBootID: "fixture-boot", ProcessGroups: []int{42},
 				WorkspaceDir: workspaceDir,
 			}
 			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got != tc.legacy {
@@ -150,7 +161,7 @@ func TestIssueMergeProcessesChecksNamespaceBeforeAbsentGroup(t *testing.T) {
 	const namespace = "pid:[4026531836]"
 	for _, tc := range []struct {
 		name, currentNamespace, bootID string
-		legacy, snapshot               bool
+		legacy, snapshot, confirmed    bool
 		wantStopped, wantProbe         bool
 	}{
 		{name: "same namespace", currentNamespace: namespace, bootID: "fixture-boot", wantStopped: true, wantProbe: true},
@@ -160,6 +171,8 @@ func TestIssueMergeProcessesChecksNamespaceBeforeAbsentGroup(t *testing.T) {
 		{name: "legacy snapshot in same namespace", currentNamespace: namespace, bootID: "fixture-boot", legacy: true, snapshot: true, wantStopped: true, wantProbe: true},
 		{name: "legacy snapshot in different namespace", currentNamespace: "pid:[4026531837]", bootID: "fixture-boot", legacy: true, snapshot: true},
 		{name: "legacy group without namespace", currentNamespace: namespace, bootID: "fixture-boot", legacy: true, wantProbe: true},
+		{name: "confirmed legacy group without namespace", currentNamespace: namespace, bootID: "fixture-boot", legacy: true, confirmed: true, wantStopped: true, wantProbe: true},
+		{name: "confirmation cannot override saved namespace", currentNamespace: "pid:[4026531837]", bootID: "fixture-boot", legacy: true, snapshot: true, confirmed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := fstest.MapFS{
@@ -179,6 +192,7 @@ func TestIssueMergeProcessesChecksNamespaceBeforeAbsentGroup(t *testing.T) {
 			}
 			record := IssueClaimRecord{
 				State: IssueStateMerged, StoppedAt: time.Now(), ProcessBootID: "fixture-boot", ProcessGroups: []int{42},
+				LegacyProcessStopConfirmed: tc.confirmed,
 			}
 			if !tc.legacy {
 				record.ProcessPIDNamespace = namespace
