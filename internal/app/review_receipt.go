@@ -663,17 +663,35 @@ func (h Harness) completeCleanReviewGate(ctx context.Context, cfg config.Config,
 		repo.PendingReviewGate = &gate
 		return nil
 	}
-	for h.WaitForGitHub && !h.ResumeIssueWorkspace && errors.As(err, &rate) {
-		h.logf("stage=review status=waiting action=github_rate_limit retry_at=%s", rate.RetryAt.UTC().Format(time.RFC3339))
-		if waitErr := waitForGitHubCooldown(ctx, h.GitHubCooldown, rate.RetryAt); waitErr != nil {
-			return errors.Join(err, waitErr)
+	// Default execution has no workflow activation to resume the receipt.
+	// Retry the gate here while GitHub's head metadata catches up.
+	const maxHeadRetries = 5
+	sleep := h.Sleep
+	if sleep == nil {
+		sleep = sleepWithContext
+	}
+	for headRetries := 0; ; {
+		switch {
+		case h.WaitForGitHub && !h.ResumeIssueWorkspace && errors.As(err, &rate):
+			h.logf("stage=review status=waiting action=github_rate_limit retry_at=%s", rate.RetryAt.UTC().Format(time.RFC3339))
+			if waitErr := waitForGitHubCooldown(ctx, h.GitHubCooldown, rate.RetryAt); waitErr != nil {
+				return errors.Join(err, waitErr)
+			}
+		case cfg.Workflow.IsDefaultExecution() && errors.Is(err, githubutil.ErrReviewHeadUnavailable) && headRetries < maxHeadRetries:
+			headRetries++
+			h.logf("stage=review status=retry action=wait_for_review_head attempt=%d", headRetries)
+			if waitErr := sleep(ctx, 2*time.Second); waitErr != nil {
+				return waitErr
+			}
+		default:
+			if managed && !errors.Is(err, ErrReviewPending) && (errors.Is(err, githubutil.ErrReviewThreadsPending) ||
+				errors.Is(err, githubutil.ErrReviewChangesRequested) || errors.Is(err, githubutil.ErrReviewHeadUnavailable)) {
+				return errors.Join(ErrReviewPending, err)
+			}
+			return err
 		}
 		err = gateHarness.resumeReviewGate(ctx, *repo, receipt, &gate)
 	}
-	if managed && (errors.Is(err, githubutil.ErrReviewThreadsPending) || errors.Is(err, githubutil.ErrReviewChangesRequested)) {
-		return errors.Join(ErrReviewPending, err)
-	}
-	return err
 }
 
 // ResumeReviewGate finishes a journaled workflow review without its checkout.

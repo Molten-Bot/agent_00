@@ -263,6 +263,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		unknownMergeability    bool
 		deliveryRefresh        string
 		deliveryMissingHead    bool
+		defaultGateHeadLag     string
 		mergedAtReview         string
 		repair                 bool
 		guideFinding           bool
@@ -499,6 +500,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "refresh when the head moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "head waiting"},
 		{name: "refresh when the head moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "head readiness"},
 		{name: "preserve review while delivery head is missing", answer: localSuccess, change: true, delivery: true, repair: true, deliveryMissingHead: true},
+		{name: "retry default readiness with the same clean review", answer: localSuccess, change: true, defaultGateHeadLag: "transient"},
+		{name: "keep default readiness pending without a head", answer: localSuccess, change: true, defaultGateHeadLag: "persistent", wantExit: ExitPR},
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
 		{name: "reject restored implementation literal on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
 			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "contradiction"},
@@ -726,6 +729,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const missingGuideTitle = "Add the required missing file"
 			var merged, mergeChecksReady, refreshedDelivery bool
 			var omitGateHead bool
+			var gateHeadReads int
 			verifyThread := (tc.appRestart != "" && tc.repair) || tc.concurrentDelivery || tc.deliveryRefresh == "readiness" ||
 				tc.deliveryRefresh == "head readiness" || tc.deliveryMissingHead || tc.policyRepair || tc.staleConflict != "" ||
 				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" ||
@@ -1557,7 +1561,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"ref":"refs/heads/main","object":{"sha":%q}}`, published)}, nil
 					case strings.HasSuffix(args, "--json state,headRefOid,reviewDecision,baseRefName"):
-						if omitGateHead {
+						gateHeadReads++
+						if omitGateHead || tc.defaultGateHeadLag == "persistent" || (tc.defaultGateHeadLag == "transient" && gateHeadReads == 1) {
 							return execx.Result{Stdout: `{"state":"OPEN","reviewDecision":null,"baseRefName":"main"}`}, nil
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"state":"OPEN","headRefOid":%q,"reviewDecision":null,"baseRefName":"main"}`, api.head)}, nil
@@ -2470,6 +2475,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.repair {
 				h.FinalReviewPasses = 1
 			}
+			if tc.defaultGateHeadLag != "" {
+				policy := workflow.ExecutionPolicy{ReviewCycles: 10, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy"}}
+				cfg.Workflow = policy.Snapshot()
+				h.FinalReviewPasses = policy.ReviewCycles
+			}
 			if tc.timeoutSnapshot != "" {
 				cfg.Workflow = &config.WorkflowRunConfig{ID: "delivery", EventID: "delivery-event",
 					ReviewCycles: 1, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy"}}
@@ -2962,6 +2972,24 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			}
 			if result.ExitCode != tc.wantExit {
 				t.Fatalf("issue run exit = %d, want %d, repair head reads = %d: %v", result.ExitCode, tc.wantExit, repairHeadReads, result.Err)
+			}
+			if tc.defaultGateHeadLag != "" {
+				receipt := result.ReviewReceipt
+				if receipt == nil || !receipt.Clean() || receipt.Head != api.head || receipt.Pass != 1 ||
+					receipt.Policy.FixPasses != 10 || result.PRURL != prURL || implementations != 1 || creates != 1 ||
+					reviewerRuns != 1 || api.posts != 1 || repairs != 0 || verifications != 1 || merges != 0 {
+					t.Fatalf("readiness lost clean review or repeated work: reviews=%d posts=%d repairs=%d result=%+v", reviewerRuns, api.posts, repairs, result)
+				}
+				if tc.defaultGateHeadLag == "persistent" {
+					if !errors.Is(result.Err, ErrReviewPending) || !errors.Is(result.Err, githubutil.ErrReviewHeadUnavailable) ||
+						gateHeadReads != 6 || !draft || ready != 0 || result.PRVerificationPassed {
+						t.Fatalf("missing head must leave the original draft pending: reads=%d ready=%d result=%+v", gateHeadReads, ready, result)
+					}
+					return
+				}
+				if waits != 1 || ready != 1 || draft {
+					t.Fatalf("readiness should resume with the original clean receipt: waits=%d ready=%d result=%+v", waits, ready, result)
+				}
 			}
 			if tc.pullHeadFallback != "" && tc.wantExit != ExitSuccess {
 				var wantError string
