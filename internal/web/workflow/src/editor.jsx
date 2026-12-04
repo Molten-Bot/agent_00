@@ -954,13 +954,7 @@ function Editor({ defaultComplexity, customEnabled }) {
           )}
           {current && <div className="wf-composition">
             <span className="wf-section-label">COMPOSE STEPS</span>
-            {current.task.kind !== "review" && <Toggle label={defaultCycles ? "Custom review budget" : "Review step"} value={current.reviewCycles > 0} onChange={(enabled) => { updateReviewCycles(enabled ? defaultCycles || 1 : 0); setSelection(enabled || defaultCycles ? "review" : "task"); }} />}
-            {current.task.kind !== "review" && doc?.defaultExecution && (
-              <p className="wf-muted">
-                Effective fix passes {effectiveCycles}.
-                Turning off custom cycles inherits the global fix-pass budget.
-              </p>
-            )}
+            {!defaultCycles && current.task.kind !== "review" && <Toggle label="Review step" value={current.reviewCycles > 0} onChange={(enabled) => { updateReviewCycles(enabled ? 1 : 0); setSelection(enabled ? "review" : "task"); }} />}
             <Toggle label="Merge step" value={current.merge.enabled} onChange={(enabled) => { updateMerge("enabled", enabled); setSelection(enabled ? "merge" : "task"); }} />
           </div>}
 
