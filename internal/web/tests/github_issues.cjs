@@ -141,11 +141,15 @@ test('blocked issue output survives restart and follows its attempt through retr
   assert.deepEqual(await page.evaluate(() => state.snapshot.tasks[0].issue_attempts[0].logs), [log]);
 });
 
+const projectRepo = { name: 'project', full_name: 'example/project', private: false, default_branch: 'main' };
+
 // openIssue loads the Studio issues panel in a known timezone and opens issue,
 // so every rendered timestamp is the viewer's local time for a fixed instant.
 // Avatars are the one request that leaves the app's origin: serving them is
 // the normal case, aborting them is the offline case the initials cover.
-async function openIssue(t, issue, { timezoneId = 'Asia/Tokyo', touch = false, avatars = false, onRequest = () => {} } = {}) {
+async function openIssue(t, issue, {
+  timezoneId = 'Asia/Tokyo', touch = false, avatars = false, onRequest = () => {}, repositories = () => [projectRepo],
+} = {}) {
   const viewport = touch ? { width: 430, height: 932 } : { width: 1280, height: 900 };
   const page = await browser.newPage({ viewport, timezoneId, locale: 'en-US', isMobile: touch, hasTouch: touch });
   page.setDefaultTimeout(10000);
@@ -165,7 +169,7 @@ async function openIssue(t, issue, { timezoneId = 'Asia/Tokyo', touch = false, a
     if (url.pathname === '/api/status') json = { tasks: [], events: [], repositories: [], stats: {}, resources: {} };
     if (url.pathname === '/api/agent-auth') json.auth = { required: false, ready: true, harness: 'codex', state: 'ready' };
     if (url.pathname === '/api/review-settings') json.settings = { review_level: 'off', github_issues_enabled: true, github_issue_link_mode: 'reference' };
-    if (url.pathname === '/api/github/repos') json.repos = [{ name: 'project', full_name: 'example/project', private: false, default_branch: 'main' }];
+    if (url.pathname === '/api/github/repos') json.repos = repositories();
     if (url.pathname === '/api/github/issues') json.issues = [issue];
     if (url.pathname === `/api/github/issues/${issue.number}`) {
       json.issue = {
@@ -185,6 +189,27 @@ async function openIssue(t, issue, { timezoneId = 'Asia/Tokyo', touch = false, a
   await page.locator('.github-issue-detail-header .github-issue-metadata').waitFor();
   return page;
 }
+
+test('repository activity refresh preserves the open issue even when repositories reorder', async t => {
+  const otherRepo = { ...projectRepo, name: 'other', full_name: 'example/other', pushed_at: commentedAt };
+  let repos = [otherRepo, { ...projectRepo, pushed_at: createdAt }];
+  let issueListRequests = 0;
+  const page = await openIssue(t, assignedIssue, {
+    repositories: () => repos,
+    onRequest: url => { if (url.pathname === '/api/github/issues') issueListRequests++; },
+  });
+  const initialRequests = issueListRequests;
+  repos = [{ ...projectRepo, pushed_at: updatedAt }, otherRepo];
+  const refreshedPushTime = await page.evaluate(async () => {
+    await window.RepositoryVisibility.retry();
+    await window.initGitHubIssuesPanel();
+    return window.RepositoryVisibility.repositories().find(repo => repo.full_name === 'example/project').pushed_at;
+  });
+  assert.equal(refreshedPushTime, updatedAt);
+  assert.equal(issueListRequests, initialRequests);
+  await expect(page.locator('#github-issues-repo')).toHaveValue('example/project');
+  await expect(page.locator('#github-issue-detail .github-issue-body')).toHaveText('Example description.');
+});
 
 test('assignees and timestamps lead the issue header instead of trailing the description', async t => {
   const page = await openIssue(t, assignedIssue);

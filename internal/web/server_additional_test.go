@@ -638,6 +638,11 @@ func TestSettingsTabbarRenderedLayoutMatchesPlaywrightSpec(t *testing.T) {
 	requireBrowserTooling(t, "rendered-layout check")
 
 	srv := NewServer("", nil)
+	// Each repository picker case supplies its own browser fixture. Keep
+	// unmocked requests from hydrating later cases with ambient GitHub data.
+	srv.ResolveGitHubRepos = func(context.Context) ([]GitHubRepo, error) {
+		return nil, errors.New("repository discovery is stubbed per browser case")
+	}
 	srv.Workflows = &workflow.Engine{Store: &workflow.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}}
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
