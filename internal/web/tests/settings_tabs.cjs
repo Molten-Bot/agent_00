@@ -1368,7 +1368,7 @@ for (const viewport of [{ width: 1280, height: 1100 }, { width: 430, height: 932
 
 
 test('Workflow is on by default and the default editor stays available after opting out', async t => {
-  const { page, writes } = await openSettings(t, { initialSettings: { ...defaults, workflow_enabled: undefined }, configurePage: async page => {
+  const { page, writes } = await openSettings(t, { initialSettings: { ...defaults, workflow_enabled: true }, configurePage: async page => {
     await page.route('**/api/status', route => route.fulfill({ json: { tasks: [], events: [], repositories: [], stats: {}, resources: {} } }));
   }});
   assert.equal(await page.locator('#workflow-dock-link').isVisible(), true);

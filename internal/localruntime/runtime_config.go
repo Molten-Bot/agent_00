@@ -598,9 +598,12 @@ func githubIssueExclusionLabelFromDoc(doc map[string]any) string {
 func LoadRuntimeConfigUISettings(path string) (RuntimeConfigUISettings, error) {
 	var loadErr error
 	var doc map[string]any
-	if path = strings.TrimSpace(path); path != "" {
+	path = strings.TrimSpace(path)
+	newConfig := path == ""
+	if !newConfig {
 		doc, loadErr = readRuntimeConfigDoc(path)
 		if errors.Is(loadErr, os.ErrNotExist) {
+			newConfig = true
 			loadErr = nil
 		}
 	}
@@ -628,13 +631,14 @@ func LoadRuntimeConfigUISettings(path string) (RuntimeConfigUISettings, error) {
 		}
 		complexity = value
 	}
-	workflowEnabled := doc["workflow_enabled"]
+	// Older versions removed workflow_enabled when the operator paused it.
+	workflowEnabled := newConfig || doc["workflow_enabled"] == true
 	return RuntimeConfigUISettings{
 		DefaultComplexity:                  complexity,
 		GitHubIssueRepositories:            repositories,
 		DefaultLibraryEnabled:              defaultLibraryEnabledFromDoc(doc),
 		ChatEnabled:                        chatEnabledFromDoc(doc),
-		WorkflowEnabled:                    workflowEnabled == nil || workflowEnabled == true,
+		WorkflowEnabled:                    loadErr == nil && workflowEnabled,
 		JSONEnabled:                        jsonEnabledFromDoc(doc),
 		GitHubIssuesEnabled:                githubIssuesEnabledFromDoc(doc),
 		GitHubIssueLinkMode:                githubIssueLinkModeFromDoc(doc),
@@ -1278,6 +1282,7 @@ func runtimeConfigBaseDoc(initCfg InitConfig) (map[string]any, error) {
 	if err := json.Unmarshal(encoded, &doc); err != nil {
 		return nil, fmt.Errorf("decode runtime config base: %w", err)
 	}
+	doc["workflow_enabled"] = true
 	return doc, nil
 }
 

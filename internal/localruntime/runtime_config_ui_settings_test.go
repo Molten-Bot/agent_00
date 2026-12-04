@@ -23,7 +23,7 @@ func TestReadRuntimeConfigUISettingsMatchesIndividualReaders(t *testing.T) {
 		"missing":    filepath.Join(dir, "missing.json"),
 		"invalid":    write("invalid.json", "{"),
 		"null":       write("null.json", "null"),
-		"defaults":   write("defaults.json", "{}"),
+		"legacy":     write("legacy.json", "{}"),
 		"custom": write("custom.json", `{
 			"default_library_enabled": false,
 			"chat_enabled": true,
@@ -43,7 +43,7 @@ func TestReadRuntimeConfigUISettingsMatchesIndividualReaders(t *testing.T) {
 			DefaultComplexity:                  "standard",
 			DefaultLibraryEnabled:              ReadRuntimeConfigDefaultLibraryEnabled(path),
 			ChatEnabled:                        ReadRuntimeConfigChatEnabled(path),
-			WorkflowEnabled:                    name != "custom",
+			WorkflowEnabled:                    name == "empty path" || name == "missing",
 			JSONEnabled:                        ReadRuntimeConfigJSONEnabled(path),
 			GitHubIssuesEnabled:                ReadRuntimeConfigGitHubIssuesEnabled(path),
 			GitHubIssueLinkMode:                ReadRuntimeConfigGitHubIssueLinkMode(path),
