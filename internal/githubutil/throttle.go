@@ -275,6 +275,23 @@ func (c *Cooldown) HoldWriteReservation(id string) {
 	}
 }
 
+// DelayWriteReservation keeps an existing retry in place while it waits for quota.
+func (c *Cooldown) DelayWriteReservation(id string, retryAt time.Time) {
+	if id == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 {
+		reservation := c.writeQueue[index]
+		if reservation.active {
+			c.endWriteRevalidationLocked(index, c.clock())
+		}
+		reservation.readyAt, reservation.expiresAt = retryAt, retryAt.Add(writeInterval)
+		c.notifyWriteWaitersLocked()
+	}
+}
+
 // CancelWriteReservation releases priority when the retry is no longer eligible.
 func (c *Cooldown) CancelWriteReservation(id string) {
 	if c == nil || id == "" {

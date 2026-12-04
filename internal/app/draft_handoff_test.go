@@ -4055,10 +4055,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if err != nil || len(waiting) != 1 || !waiting[0].GitHubRetryAt.Equal(start.Add(8*time.Second)) {
 								t.Fatalf("expected saved merge retry deadline: runs=%+v err=%v", waiting, err)
 							}
+							quotaReset := time.Now().Add(20 * time.Second)
+							cooldown.ClassifyFailure(http.StatusTooManyRequests, http.Header{"Retry-After": {"20"}}, "", nil)
 							time.Sleep(9 * time.Second)
 							synctest.Wait()
+							waiting, err = delivery.Runs()
+							if err != nil || len(waiting) != 1 || waiting[0].Status != "waiting" || !waiting[0].GitHubRetryAt.Equal(quotaReset) {
+								t.Fatalf("expected paced delivery to wait for quota: runs=%+v err=%v", waiting, err)
+							}
+							time.Sleep(time.Until(quotaReset) + time.Second)
+							synctest.Wait()
 							if !moved {
-								t.Fatal("merge did not retry after the write slot opened")
+								t.Fatal("merge did not retry after quota reset")
 							}
 						})
 					} else if err := delivery.Tick(t.Context()); err != nil {

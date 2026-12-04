@@ -297,11 +297,27 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		if err != nil || len(runs) != 1 || !runs[0].GitHubRetryAt.Equal(quotaReset) || counts["quota"] != 0 {
 			t.Fatalf("paced merge bypassed cooldown: runs=%+v err=%v", runs, err)
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(time.Until(quotaReset))
+		go func() {
+			_, err := cooldown.RunWriteWithTimeout(ctx, runner, command("after-quota"), false, time.Minute)
+			competing <- err
+		}()
+		time.Sleep(9 * time.Second)
 		synctest.Wait()
-		_, times, counts = observed()
+		select {
+		case err := <-competing:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("competing write did not resume after cooldown and merge")
+		}
+		order, times, counts = observed()
 		if counts["quota"] != 1 || !times["quota"].Equal(quotaReset.Add(inspectDuration+verifyDuration)) {
 			t.Fatalf("merge failed to resume after cooldown: writes=%v receipts=%v", times, counts)
+		}
+		if !slices.Equal(order[len(order)-2:], []string{"quota", "after-quota"}) || times["after-quota"].Sub(times["quota"]) != 8*time.Second {
+			t.Fatalf("write order or pacing changed after cooldown: order=%v times=%v", order, times)
 		}
 	})
 }
@@ -379,6 +395,64 @@ func TestMergeRetryDeadlineDoesNotCancelAdmittedWrite(t *testing.T) {
 		want := []string{"first", "second"}
 		if !slices.Equal(writes, want) || !slices.Equal(receipts, want) {
 			t.Fatalf("writes=%v receipts=%v, want %v for both", writes, receipts, want)
+		}
+	})
+}
+
+func TestMergeRetryResumesRequestedDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		merge := definition("merge")
+		merge.Trigger = Trigger{Event: "app.prompt"}
+		merge.Merge.Enabled, merge.Merge.RequireApproval = true, false
+		e, _, _ := testEngine(t, merge, definition("discovery"))
+		start := time.Now()
+		retryAt := start.Add(8 * time.Second)
+		var events []string
+		e.Fetch = func(ctx context.Context, _ string, _ ScanNeeds) ([]Item, error) {
+			if time.Now().Equal(start.Add(time.Second)) {
+				events = append(events, "requested scan")
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			events = append(events, "scan")
+			return nil, nil
+		}
+		e.InspectPR = func(context.Context, string, string) (Item, error) {
+			return Item{Open: true, HeadSHA: "current-head", ChecksPassed: true}, nil
+		}
+		e.Merge = func(context.Context, Run) error {
+			events = append(events, "merge")
+			return nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			e.Run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-stopped
+		}()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if err := e.transaction(func(s *State) error {
+			s.Runs = append(s.Runs, Run{
+				ID: "merge", RequestID: "merge-task", Workflow: merge, Status: "waiting",
+				Item: Item{Kind: "app", Repository: merge.Repository}, PRURL: "https://github.com/acme/repo/pull/1",
+				GitHubRetryAt: retryAt, Reason: mergeWritePaced,
+			})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.RequestScan()
+		synctest.Wait()
+		time.Sleep(time.Until(retryAt))
+		synctest.Wait()
+		want := []string{"scan", "requested scan", "merge", "scan"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("events = %v, want %v by retry deadline", events, want)
 		}
 	})
 }

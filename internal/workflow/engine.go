@@ -662,7 +662,6 @@ func (e *Engine) Run(ctx context.Context) {
 	retry := time.NewTimer(0)
 	retry.Stop()
 	defer retry.Stop()
-	wake := e.wakeChannel()
 	retryOnly := false
 	for ctx.Err() == nil {
 		if err := e.tick(ctx, retryOnly); err != nil && e.Logf != nil {
@@ -673,12 +672,19 @@ func (e *Engine) Run(ctx context.Context) {
 				e.Logf("workflow status=error err=%q", err)
 			}
 		}
+		wake := e.wakeChannel()
 		var retryWake <-chan time.Time
 		if at := e.nextMergeRetry(); !at.IsZero() {
 			// Back off if an overdue retry could not advance the journal.
 			delay := at.Sub(e.now())
-			if delay <= 0 && retryOnly {
+			if delay <= 0 {
+				if !retryOnly {
+					retryOnly = true
+					continue
+				}
 				delay = time.Second
+				// Keep discovery queued until the overdue retry advances.
+				wake = nil
 			}
 			retry.Reset(delay)
 			retryWake = retry.C
@@ -782,6 +788,7 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 			if at := e.nextMergeRetry(); !at.IsZero() {
 				delay := at.Sub(e.now())
 				if delay <= 0 {
+					e.RequestScan()
 					return errors.Join(errs...)
 				}
 				runCtx, cancel = context.WithTimeout(ctx, delay)
@@ -795,6 +802,9 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 			errs = append(errs, err)
 		}
 		if yieldErr != nil {
+			if ctx.Err() == nil {
+				e.RequestScan()
+			}
 			return errors.Join(errs...)
 		}
 	}
@@ -807,7 +817,12 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 	if at := e.nextMergeRetry(); !at.IsZero() {
 		var cancel context.CancelFunc
 		scanCtx, cancel = context.WithTimeout(ctx, at.Sub(e.now()))
-		defer cancel()
+		defer func() {
+			if scanCtx.Err() != nil && ctx.Err() == nil {
+				e.RequestScan()
+			}
+			cancel()
+		}()
 	}
 	type snapshot struct {
 		items []Item
@@ -1172,9 +1187,15 @@ func sameOutcome(a, b *Outcome) bool { return reflect.DeepEqual(a, b) }
 
 func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Definition, exists, featureEnabled bool) error {
 	r := original
+	retryNotDue := false
+	quotaWait := false
 	if e.MergeCooldown != nil {
 		defer func() {
-			if !r.pacedMerge() {
+			switch {
+			case retryNotDue || r.pacedMerge():
+			case quotaWait && r.mergeRetry() && r.AppMerge == nil:
+				e.MergeCooldown.DelayWriteReservation(r.ID, r.GitHubRetryAt)
+			default:
 				e.MergeCooldown.CancelWriteReservation(r.ID)
 			}
 		}()
@@ -1310,6 +1331,7 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 		if !errors.As(err, &rate) {
 			return false
 		}
+		quotaWait = true
 		r.GitHubRetryAt = rate.RetryAt
 		r.Reason = "Waiting for GitHub quota. " + rate.Error()
 		return true
@@ -1402,11 +1424,12 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 	}
 	active := featureEnabled && exists && w.Enabled && e.Allowed(w.Repository) && e.Allowed(r.Item.Repository)
 	if !e.now().Before(r.GitHubRetryAt) {
-		if r.pacedMerge() && e.MergeCooldown != nil {
+		if r.mergeRetry() && e.MergeCooldown != nil {
 			e.MergeCooldown.HoldWriteReservation(r.ID)
 		}
 		r.GitHubRetryAt = time.Time{}
 	} else if active {
+		retryNotDue = true
 		return nil
 	}
 	if r.MergeRequested {
