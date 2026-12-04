@@ -43,7 +43,7 @@ func initialExecutionPolicy() *ExecutionPolicy {
 
 func (p *ExecutionPolicy) Validate() error {
 	if p == nil {
-		return fmt.Errorf("default execution policy is missing; configure it in Workflow")
+		return fmt.Errorf("default execution policy is missing; check Settings → Features")
 	}
 	if p.ReviewCycles < 1 || p.ReviewCycles > 10 {
 		return fmt.Errorf("default execution policy requires between 1 and 10 review fix passes")

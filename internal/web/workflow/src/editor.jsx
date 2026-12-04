@@ -324,11 +324,36 @@ function Editor({ defaultComplexity, customEnabled }) {
     setEditor(latest.current);
   }, []);
   const { doc, current, savedSettings } = editor;
+  const [settingsExecution, setSettingsExecution] = useState(null);
+  useEffect(() => {
+    const onRefresh = async (event) => {
+      const updated = event.detail;
+      setSettingsExecution(updated);
+      if (write.current) await write.current.result;
+      const { doc, current, savedSettings } = latest.current;
+      if (updated.revision <= (doc?.revision ?? -1)) return;
+
+      const base = doc?.workflows.find((workflow) => workflow.id === current?.id);
+      const saved = updated.workflows.find((workflow) => workflow.id === current?.id);
+      if (JSON.stringify(base) === JSON.stringify(saved)) {
+        updateEditor({ doc: updated });
+      } else if (current && workflowSettings(current) === savedSettings) {
+        updateEditor({ doc: updated, current: saved ?? null, savedSettings: saved ? workflowSettings(saved) : null });
+        setPreview(null);
+      }
+      // Keep a conflicting draft on its original revision so it cannot overwrite the saved workflow.
+    };
+    window.addEventListener("workflow-document-refreshed", onRefresh);
+    return () => window.removeEventListener("workflow-document-refreshed", onRefresh);
+  }, [updateEditor]);
+  const defaultExecution = settingsExecution && settingsExecution.revision > (doc?.revision ?? -1)
+    ? settingsExecution.defaultExecution : doc?.defaultExecution;
   const [{ repos, loading: reposLoading, error: reposError }, setRepositoryCatalog] = useState(repositoryCatalog);
   const [repo, setRepo] = useState(""),
     [libraryTasks, setLibraryTasks] = useState([]),
     [scheduleStatuses, setScheduleStatuses] = useState([]),
     [selection, setSelection] = useState("trigger"),
+    [editingName, setEditingName] = useState(false),
     [notice, setNotice] = useState(""),
     [saveError, setSaveError] = useState(""),
     [preview, setPreview] = useState(null),
@@ -345,6 +370,7 @@ function Editor({ defaultComplexity, customEnabled }) {
       current: definition,
       savedSettings: saved ? workflowSettings(definition) : null,
     });
+    setEditingName(false);
     setPreview(null);
     setSaveError("");
     setNotice("");
@@ -362,6 +388,7 @@ function Editor({ defaultComplexity, customEnabled }) {
   async function reload() {
     try {
       let d = await api("/api/workflows");
+      if (d.revision < (latest.current.doc?.revision ?? -1)) d = latest.current.doc;
       updateEditor({ doc: d });
       let pending;
       try {
@@ -388,7 +415,7 @@ function Editor({ defaultComplexity, customEnabled }) {
           }
         }
       }
-      updateEditor({ doc: d });
+      if (d.revision >= latest.current.doc.revision) updateEditor({ doc: d });
     } catch (e) {
       setNotice(e.message);
     } finally {
@@ -423,7 +450,10 @@ function Editor({ defaultComplexity, customEnabled }) {
   const flushAutosave = useEffectEvent(() => { void flush(); });
   useEffect(() => {
     const handler = (e) => {
-      if (e.detail !== "workflow") flushAutosave();
+      if (e.detail !== "workflow") {
+        setEditingName(false);
+        flushAutosave();
+      }
     };
     window.addEventListener("workflow-display", handler);
     return () => window.removeEventListener("workflow-display", handler);
@@ -647,23 +677,6 @@ function Editor({ defaultComplexity, customEnabled }) {
       }
     }
   }
-  async function saveDefaultExecution(event) {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const existing = doc.defaultExecution;
-    const defaultExecution = {
-      reviewCycles: Number(fields.get("fixPasses")),
-      reviewAgent: { ...existing.reviewAgent, complexity: fields.get("reviewer") },
-    };
-    if (!await flush()) return;
-    if (JSON.stringify(latest.current.doc.defaultExecution) !== JSON.stringify(existing)) {
-      setSaveError("Default execution changed elsewhere. Reload before saving.");
-      return;
-    }
-    await writeDocument({ ...latest.current.doc, defaultExecution }, null, () => {
-      setNotice("Default execution saved.");
-    }).result;
-  }
   function toggleEnabled() {
     if (!write.current) saveDefinition({ ...latest.current.current, enabled: !current.enabled }, true);
   }
@@ -745,11 +758,12 @@ function Editor({ defaultComplexity, customEnabled }) {
         "linkedIssue",
       ];
   const templatesLabel = templatesOpen ? "Hide workflow templates" : "Show workflow templates";
-  const defaultCycles = doc?.defaultExecution?.reviewCycles ?? 0;
+  const defaultCycles = defaultExecution?.reviewCycles ?? 0;
   const effectiveCycles = current ? Math.max(current.reviewCycles, defaultCycles) : 0;
   const canvasWorkflow = current && effectiveCycles !== current.reviewCycles
     ? { ...current, reviewCycles: effectiveCycles }
     : current;
+  const workflowName = current?.name.trim() || "Untitled workflow";
   const message = incomplete || saveError || notice;
   return (
     <div className="wf-editor">
@@ -763,15 +777,26 @@ function Editor({ defaultComplexity, customEnabled }) {
           </span>
         </div>
         <div className="prompt-titlebar-actions wf-header-actions">
-          {current && (
+          {current && (editingName ? (
             <input
               className="prompt-control wf-name"
               aria-label="Workflow name"
               value={current.name}
               maxLength={100}
+              autoFocus
               onChange={(e) => edit({ name: e.target.value })}
+              onBlur={() => setEditingName(false)}
             />
-          )}
+          ) : (
+            <button
+              type="button"
+              className="wf-name"
+              aria-label={`Edit workflow name: ${workflowName}`}
+              onClick={() => setEditingName(true)}
+            >
+              {workflowName}
+            </button>
+          ))}
           {current && (
             <span className="wf-save-state" role="status">
               {incomplete ? "Incomplete" : saving ? "Saving…" : dirty ? "Unsaved changes" : ""}
@@ -812,25 +837,6 @@ function Editor({ defaultComplexity, customEnabled }) {
       </header>
       <div className="wf-workspace">
         <aside className="wf-palette" aria-label="Repository workflows">
-          {doc?.defaultExecution && (
-            <details className="wf-default-execution">
-              <summary>Default execution</summary>
-              <p className="wf-muted">Applies to Prompt, Chat, JSON, Library, and manual GitHub Issue starts. Custom workflows can raise these minimums.</p>
-              <form key={JSON.stringify(doc.defaultExecution)} onSubmit={saveDefaultExecution}>
-                <Field label="Default review fix passes">
-                  <input type="number" name="fixPasses" min={1} max={10} step={1} required defaultValue={doc.defaultExecution.reviewCycles} />
-                </Field>
-                <Field label="Default reviewer complexity">
-                  <select name="reviewer" defaultValue={doc.defaultExecution.reviewAgent.complexity}>
-                    <option value="easy">Easy</option>
-                    <option value="standard">Standard</option>
-                    <option value="advanced">Advanced</option>
-                  </select>
-                </Field>
-                <button type="submit" className="wf-primary" disabled={saving}>Save default execution</button>
-              </form>
-            </details>
-          )}
           <div className="wf-section-label">REPOSITORY</div>
           {!customEnabled && <p className="wf-muted">Custom execution is paused in Settings.</p>}
           <RepositoryPicker
@@ -1334,12 +1340,12 @@ function Editor({ defaultComplexity, customEnabled }) {
                   <h2>Review agent</h2>
                   <ComplexitySlider
                     label="Review complexity"
-                    inheritedLabel={doc?.defaultExecution ? "Use default reviewer" : "Use agent task complexity"}
+                    inheritedLabel={defaultExecution ? "Use default reviewer" : "Use agent task complexity"}
                     value={current.reviewAgent?.complexity}
-                    defaultComplexity={doc?.defaultExecution?.reviewAgent.complexity || current.task.complexity || defaultComplexity}
+                    defaultComplexity={defaultExecution?.reviewAgent.complexity || current.task.complexity || defaultComplexity}
                     onChange={(value) => updateReviewAgent("complexity", value)}
                   />
-                  {doc?.defaultExecution && <p className="wf-muted">The reviewer runs at the higher of the default and custom complexity.</p>}
+                  {defaultExecution && <p className="wf-muted">The reviewer runs at the higher of the default and custom complexity.</p>}
                   <Field label="Review prompt">
                     <select
                       aria-label="Review prompt"
@@ -1416,12 +1422,6 @@ function Editor({ defaultComplexity, customEnabled }) {
           </div>
         </details>
       )}
-      <footer className="wf-footer">
-        <span>Versioned definitions · workflows.json</span>
-        <span>
-          {current?.enabled ? "Automation enabled" : "Drafts do not run"}
-        </span>
-      </footer>
     </div>
   );
 }
@@ -1432,6 +1432,11 @@ function localDateInput(value) {
     .slice(0, 16);
 }
 let root;
+let defaultReviewPassesRoot;
+window.renderDefaultReviewPasses = (container, value, disabled, onChange) => {
+  defaultReviewPassesRoot ??= createRoot(container);
+  defaultReviewPassesRoot.render(<ReviewPasses isDefault value={value} disabled={disabled} onChange={onChange} />);
+};
 let renderedAgentLogoURL;
 let renderedDefaultComplexity;
 let renderedCustomEnabled;

@@ -7,9 +7,11 @@
 .wf-editor :is(button,input,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .wf-editor button svg { flex: 0 0 auto; }
 .wf-editor h2 { margin: 9px 0; font-size: 15px; font-weight: 600; line-height: 1.35; }
-.wf-name { width: min(240px, 100%); min-width: 0; }
+.wf-editor .wf-name { width: 240px; max-width: 100%; min-width: 0; min-height: 32px; padding: 0 8px; color: var(--text); font: inherit; font-weight: 600; }
+.wf-editor button.wf-name { display: block; border-color: transparent; background: transparent; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-editor button.wf-name:hover { text-decoration: underline; }
 .wf-header-actions { flex: 0 1 auto; min-width: 0; justify-content: flex-end; column-gap: clamp(4px, 1vw, 10px); text-transform: none; }
-.wf-header-actions > button { flex-shrink: 0; white-space: nowrap; }
+.wf-header-actions > button:not(.wf-name) { flex-shrink: 0; white-space: nowrap; }
 .wf-save-state { font-size: 10px; color: var(--muted); white-space: nowrap; }
 .wf-save-state:empty { position: absolute; }
 .wf-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
@@ -17,8 +19,6 @@
 .wf-editor button.wf-primary:hover { filter: brightness(1.12); }
 .wf-workspace { display: grid; grid-template-columns: 205px minmax(0,1fr) 248px; flex: 1; min-height: 0; }
 .wf-palette { padding: 24px 14px; border-right: 1px solid var(--border); overflow: auto; }
-.wf-default-execution { margin-bottom: 20px; padding: 10px; border: 1px solid var(--border); border-radius: 7px; }
-.wf-default-execution summary { cursor: pointer; font-size: 12px; font-weight: 600; }
 .wf-section-label { font-size: 9px; letter-spacing: 0.1em; font-weight: 600; color: var(--muted); }
 .wf-muted { font-size: 11px; color: var(--muted); line-height: 1.65; margin: 8px 0 16px; }
 .wf-search { display: flex; align-items: center; gap: 7px; border: 1px solid var(--border); border-radius: 6px; padding: 8px; color: var(--muted); margin: 20px 0 12px; }
@@ -77,9 +77,6 @@
 .wf-inspector-empty p { color: var(--muted); font-size: 11px; line-height: 1.7; }
 .wf-key-hint { font-size: 10px; color: var(--muted); margin: 22px 0; }
 .wf-key-hint kbd { border: 1px solid var(--border); padding: 3px 6px; border-radius: 4px; margin-right: 5px; }
-.wf-footer { display: flex; justify-content: space-between; gap: 10px; padding: 10px 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 10px; flex-shrink: 0; }
-.wf-footer > span:first-child { display: flex; align-items: center; gap: 7px; }
-.wf-footer .wf-dot { color: var(--warn); }
 .wf-notice { position: absolute; top: 48px; left: 18px; right: 18px; z-index: 5; padding: 12px 14px; background: var(--bg-elevated); border: 1px solid var(--good); border-radius: 9px; box-shadow: 0 8px 25px #0002; max-height: 50%; overflow: auto; font-size: 12px; }
 .wf-notice-error { border-color: var(--warn); }
 .wf-notice > div { display: flex; align-items: center; gap: 8px; color: var(--good); }
@@ -128,10 +125,10 @@
 .wf-task-cap strong { color: var(--text); font-variant-numeric: tabular-nums; }
 :is(.wf-review-slider, .wf-merge-slider, .wf-match-slider) { margin: 20px 0; }
 :is(.wf-review-slider, .wf-merge-slider, .wf-match-slider) > label { color: var(--text-soft); font-size: 11px; }
-.wf-editor :is(.wf-review-slider, .wf-merge-slider, .wf-match-slider, .wf-task-cap) input[type="range"] { display: block; width: 100%; height: 32px; margin: 0; padding: 0; accent-color: var(--accent); cursor: ew-resize; }
+.wf-review-slider input[type="range"], .wf-editor :is(.wf-merge-slider, .wf-match-slider, .wf-task-cap) input[type="range"] { display: block; width: 100%; height: 32px; margin: 0; padding: 0; accent-color: var(--accent); cursor: ew-resize; }
 :is(.wf-review-stops, .wf-merge-stops, .wf-match-stops) { display: flex; justify-content: space-between; gap: 2px; }
-.wf-editor :is(.wf-review-stops, .wf-merge-stops, .wf-match-stops) button { flex: 1; padding: 6px 2px; min-width: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-soft); }
-.wf-editor :is(.wf-review-stops, .wf-merge-stops, .wf-match-stops) button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+:is(.wf-editor, #settings-default-execution) .wf-review-stops button, .wf-editor :is(.wf-merge-stops, .wf-match-stops) button { flex: 1; padding: 6px 2px; min-width: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-soft); }
+:is(.wf-editor, #settings-default-execution) .wf-review-stops button[aria-pressed="true"], .wf-editor :is(.wf-merge-stops, .wf-match-stops) button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .wf-editor .wf-merge-slider input[type="range"] { width: calc(66.67% + 16px); margin-inline: auto; }
 .wf-editor .wf-match-slider input[type="range"] { width: calc(50% + 16px); margin-inline: auto; }
 .wf-editor .wf-merge-stops button { flex-direction: column; gap: 5px; }

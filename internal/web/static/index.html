@@ -16,7 +16,7 @@
   <script id="d3-script" defer src="https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"></script>
   <script src="/static/site-header.js"></script>
   <script src="/static/task-asset-preview.js?v=4"></script>
-  <link rel="stylesheet" href="/static/style.css?v=27">
+  <link rel="stylesheet" href="/static/style.css?v=28">
 </head>
 <body>
   <svg class="settings-icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
@@ -798,6 +798,17 @@
                 <button type="button" data-complexity="standard" aria-label="Standard" title="Standard" aria-pressed="true"><i data-lucide="brain" aria-hidden="true"></i></button>
                 <button type="button" data-complexity="advanced" aria-label="Advanced" title="Advanced" aria-pressed="false"><i data-lucide="sparkles" aria-hidden="true"></i></button>
               </div>
+            </div>
+            <div id="settings-default-execution" hidden>
+              <div id="settings-default-review-passes"></div>
+              <label for="settings-default-reviewer">Default reviewer complexity</label>
+              <select id="settings-default-reviewer" disabled>
+                <option value="easy">Easy</option>
+                <option value="standard">Standard</option>
+                <option value="advanced">Advanced</option>
+              </select>
+              <button id="settings-reload-default-execution" class="prompt-action-button" type="button" hidden>Reload saved defaults</button>
+              <button id="settings-discard-default-execution" class="prompt-action-button" type="button" hidden>Discard default execution changes</button>
             </div>
             <label class="selectable-option">
               <input class="sr-only" id="review-settings-default-library" type="checkbox" checked>
@@ -2219,9 +2230,18 @@
     const reviewSettingsChatEnabled = document.getElementById("review-settings-chat-enabled");
     const defaultComplexitySlider = document.getElementById("settings-default-complexity");
     const defaultComplexityStops = Array.from(defaultComplexitySlider.parentElement.querySelectorAll("[data-complexity]"));
+    const defaultExecutionSettings = document.getElementById("settings-default-execution");
+    const defaultReviewPasses = document.getElementById("settings-default-review-passes");
+    const defaultReviewer = document.getElementById("settings-default-reviewer");
+    const reloadDefaultExecution = document.getElementById("settings-reload-default-execution");
+    const discardDefaultExecution = document.getElementById("settings-discard-default-execution");
+    let savedDefaultExecution;
+    let defaultReviewCycles;
+    let defaultExecutionLoad;
     const complexityIcons = { easy: "rabbit", standard: "brain", advanced: "sparkles" };
     const reviewSettingsWorkflowEnabled = document.getElementById("review-settings-workflow-enabled");
     const workflowDisplay = document.getElementById("workflow-display");
+    let workflowEditorMounted = false;
     const reviewSettingsJSONEnabled = document.getElementById("review-settings-json-enabled");
     const reviewSettingsRepositories = document.getElementById("review-settings-repositories");
     const reviewSettingsOwners = document.getElementById("review-settings-owners");
@@ -2314,7 +2334,7 @@
 
     function syncWorkflowAvailability() {
       const link = document.getElementById("workflow-dock-link");
-      const enabled = link?.hasAttribute("data-default-execution-editor") || state.reviewSettings?.workflowEnabled === true;
+      const enabled = link?.hasAttribute("data-workflow-store") || state.reviewSettings?.workflowEnabled === true;
       link?.classList.toggle("hidden", !enabled);
       link?.setAttribute("aria-disabled", String(!enabled));
       if (enabled) link?.removeAttribute("tabindex");
@@ -3005,7 +3025,9 @@
         reviewSettingsJSONEnabled.checked = state.reviewSettings.jsonEnabled;
       }
       setDefaultComplexity(state.reviewSettings.defaultComplexity);
-      window.mountWorkflowEditor?.(taskAgentLogoURL(), state.reviewSettings.defaultComplexity, state.reviewSettings.workflowEnabled);
+      if (workflowEditorMounted) {
+        window.mountWorkflowEditor(taskAgentLogoURL(), state.reviewSettings.defaultComplexity, state.reviewSettings.workflowEnabled);
+      }
       reviewSettingsWorkflowEnabled.checked = state.reviewSettings.workflowEnabled;
       renderRepositorySettings();
       renderRepoHistoryOptions();
@@ -3054,6 +3076,112 @@
       ) {
         renderTasks(state.snapshot);
         renderFullscreenTasks(state.snapshot);
+      }
+    }
+
+    async function requestWorkflowDocument(options) {
+      const response = await fetch("/api/workflows", { cache: "no-store", ...options });
+      const body = await response.json();
+      if (!response.ok) {
+        const error = new Error(body.error || `Workflow settings failed with ${response.status}.`);
+        error.status = response.status;
+        throw error;
+      }
+      return body;
+    }
+
+    function renderDefaultExecutionSettings() {
+      if (defaultExecutionSettings.hidden) return;
+      const disabled = state.settingsBusy || !state.settingsLoaded || !savedDefaultExecution;
+      defaultReviewer.disabled = disabled;
+      reloadDefaultExecution.disabled = disabled;
+      discardDefaultExecution.disabled = disabled;
+      window.renderDefaultReviewPasses(defaultReviewPasses, defaultReviewCycles, disabled, (cycles) => {
+        defaultReviewCycles = cycles;
+        renderDefaultExecutionSettings();
+        setReviewSettingsStatus("", "Changes will be saved on close.");
+      });
+    }
+
+    function applyDefaultExecutionSettings(policy) {
+      savedDefaultExecution = policy;
+      defaultReviewCycles = policy.reviewCycles;
+      defaultReviewer.value = policy.reviewAgent.complexity;
+      defaultExecutionSettings.hidden = false;
+      reloadDefaultExecution.hidden = true;
+      discardDefaultExecution.hidden = true;
+      renderDefaultExecutionSettings();
+    }
+
+    function loadDefaultExecutionSettings() {
+      if (!document.getElementById("workflow-dock-link")?.hasAttribute("data-workflow-store") || defaultExecutionLoad) return;
+      savedDefaultExecution = null;
+      renderDefaultExecutionSettings();
+      defaultExecutionLoad = Promise.all([requestWorkflowDocument(), loadWorkflowAssets()])
+        .then(([doc]) => {
+          if (doc.defaultExecution) applyDefaultExecutionSettings(doc.defaultExecution);
+        })
+        .catch(error => {
+          if (state.settingsOpen) setReviewSettingsStatus("error", error.message);
+        })
+        .finally(() => { defaultExecutionLoad = null; });
+    }
+
+    function publishWorkflowDocument(doc) {
+      window.dispatchEvent(new CustomEvent("workflow-document-refreshed", { detail: doc }));
+    }
+
+    discardDefaultExecution.addEventListener("click", () => {
+      applyDefaultExecutionSettings(savedDefaultExecution);
+      setReviewSettingsStatus("", "Default execution changes discarded. Other edits will be saved on close.");
+      defaultReviewer.focus();
+    });
+
+    reloadDefaultExecution.addEventListener("click", async () => {
+      setSettingsBusy(true);
+      try {
+        const doc = await requestWorkflowDocument();
+        applyDefaultExecutionSettings(doc.defaultExecution);
+        publishWorkflowDocument(doc);
+        setReviewSettingsStatus("", "Saved defaults reloaded. Other edits will be saved on close.");
+      } catch (error) {
+        setReviewSettingsStatus("error", error.message);
+      } finally {
+        setSettingsBusy(false);
+        if (reloadDefaultExecution.hidden) defaultReviewer.focus();
+      }
+    });
+
+    function checkDefaultExecutionConflict(doc) {
+      if (JSON.stringify(doc.defaultExecution) === JSON.stringify(savedDefaultExecution)) return;
+      reloadDefaultExecution.hidden = false;
+      throw new Error("Default execution changed elsewhere. Reload saved defaults or discard your changes.");
+    }
+
+    async function saveDefaultExecutionSettings() {
+      if (!savedDefaultExecution || (
+        savedDefaultExecution.reviewCycles === defaultReviewCycles &&
+        savedDefaultExecution.reviewAgent.complexity === defaultReviewer.value
+      )) return;
+      const doc = await requestWorkflowDocument();
+      checkDefaultExecutionConflict(doc);
+      try {
+        const saved = await requestWorkflowDocument({
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...doc,
+            defaultExecution: {
+              reviewCycles: defaultReviewCycles,
+              reviewAgent: { ...savedDefaultExecution.reviewAgent, complexity: defaultReviewer.value },
+            },
+          }),
+        });
+        applyDefaultExecutionSettings(saved.defaultExecution);
+        publishWorkflowDocument(saved);
+      } catch (error) {
+        if (error.status === 409) checkDefaultExecutionConflict(await requestWorkflowDocument());
+        throw error;
       }
     }
 
@@ -3139,6 +3267,13 @@
         await window.CommitSigningSettings?.saveOnClose();
         // A failed initial read must never replace saved settings with defaults.
         if (!state.settingsLoaded) { setSettingsOpen(false); return; }
+        try {
+          await saveDefaultExecutionSettings();
+        } catch (error) {
+          discardDefaultExecution.hidden = false;
+          setSettingsTab("automation");
+          throw error;
+        }
         trackAnalyticsEvent("review_settings_save_started", { tab: state.settingsTab });
         const response = await fetch("/api/review-settings", {
           method: "POST",
@@ -3604,7 +3739,9 @@
           configuredAgentLabel: state.ui.configuredAgentLabel,
         }, state.agentAuth);
       }
-      window.mountWorkflowEditor?.(taskAgentLogoURL(), state.reviewSettings.defaultComplexity, state.reviewSettings.workflowEnabled);
+      if (workflowEditorMounted) {
+        window.mountWorkflowEditor(taskAgentLogoURL(), state.reviewSettings.defaultComplexity, state.reviewSettings.workflowEnabled);
+      }
     }
 
     function setAgentAuthVerifyPending(pending) {
@@ -9211,22 +9348,27 @@
     }
 
     let workflowEditorLoad;
-    function loadWorkflowEditor() {
+    function loadWorkflowAssets() {
       if (!workflowEditorLoad) {
         const css = document.createElement("link");
         css.rel = "stylesheet";
-        css.href = "/static/workflow-editor.css?v=18";
+        css.href = "/static/workflow-editor.css?v=21";
         document.head.appendChild(css);
         workflowEditorLoad = new Promise((resolve, reject) => {
           const script = document.createElement("script");
-          script.src = "/static/workflow-editor.js?v=31";
+          script.src = "/static/workflow-editor.js?v=34";
           script.onload = resolve;
           script.onerror = () => { script.remove(); css.remove(); workflowEditorLoad = null; reject(new Error("Unable to load Workflow editor. Reload to try again.")); };
           document.head.appendChild(script);
         });
       }
-      return workflowEditorLoad.then(() => {
+      return workflowEditorLoad;
+    }
+
+    function loadWorkflowEditor() {
+      return loadWorkflowAssets().then(() => {
         window.mountWorkflowEditor(taskAgentLogoURL(), state.reviewSettings.defaultComplexity, state.reviewSettings.workflowEnabled);
+        workflowEditorMounted = true;
         window.dispatchEvent(new CustomEvent("workflow-display", { detail: "workflow" }));
       }).catch(error => {
         document.getElementById("workflow-editor-root").textContent = error.message;
@@ -9252,7 +9394,7 @@
         });
         mode = "studio";
       }
-      if (mode === "workflow" && !document.getElementById("workflow-dock-link")?.hasAttribute("data-default-execution-editor") && state.reviewSettings?.workflowEnabled !== true) {
+      if (mode === "workflow" && !document.getElementById("workflow-dock-link")?.hasAttribute("data-workflow-store") && state.reviewSettings?.workflowEnabled !== true) {
         mode = "studio";
       }
       if (mode !== "workflow" && state.workflowFullscreenTrigger) {
@@ -15323,6 +15465,7 @@
       if (!open) window.dispatchEvent(new Event("commit-signing-close"));
       if (open) {
         void loadReviewSettings();
+        loadDefaultExecutionSettings();
         window.dispatchEvent(new Event("commit-signing-open"));
         window.dispatchEvent(new Event("custom-library-sources-open"));
         setReviewSettingsStatus("", "");
@@ -15344,6 +15487,7 @@
         if (control) control.disabled = Boolean(busy) || !state.settingsLoaded;
       }
       reviewSettingsForm.setAttribute("aria-busy", String(Boolean(busy)));
+      renderDefaultExecutionSettings();
     }
     document.getElementById("settings-open")?.addEventListener("click", (event) => {
       event.preventDefault();
@@ -15388,7 +15532,7 @@
     if (reviewSettingsForm) {
       reviewSettingsForm.addEventListener("submit", submitReviewSettings);
     }
-    for (const control of [reviewSettingsAutoMerge, reviewSettingsDeleteMergedBranches, reviewSettingsDefaultLibrary, reviewSettingsChatEnabled, reviewSettingsJSONEnabled, reviewSettingsWorkflowEnabled,
+    for (const control of [defaultReviewer, reviewSettingsAutoMerge, reviewSettingsDeleteMergedBranches, reviewSettingsDefaultLibrary, reviewSettingsChatEnabled, reviewSettingsJSONEnabled, reviewSettingsWorkflowEnabled,
       reviewSettingsGitHubIssuesEnabled, issueAutomationRepositoryEnabled, reviewSettingsGitHubIssuesAutoStartAssigned, reviewSettingsGitHubIssuesAutoStartOnlyAssigned, reviewSettingsGitHubIssuesAutoStartLabels, reviewSettingsGitHubIssuesExclusionLabel, reviewSettingsAssignCreator, ...reviewSettingsGitHubIssuesLinkModeOptions]) {
       control?.addEventListener("change", () => setReviewSettingsStatus("", "Changes will be saved on close."));
     }

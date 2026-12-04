@@ -540,7 +540,7 @@ func (s Server) injectBottomDockComponent(ctx context.Context, data []byte) []by
 		githubIssuesEnabled = settingsErr == nil && settings.GitHubIssuesEnabled
 	}
 	if s.Workflows != nil {
-		dock = bytes.Replace(dock, []byte(`id="workflow-dock-link" class="prompt-mode-link site-dock-link hidden"`), []byte(`id="workflow-dock-link" data-default-execution-editor class="prompt-mode-link site-dock-link"`), 1)
+		dock = bytes.Replace(dock, []byte(`id="workflow-dock-link" class="prompt-mode-link site-dock-link hidden"`), []byte(`id="workflow-dock-link" data-workflow-store class="prompt-mode-link site-dock-link"`), 1)
 	} else if workflowEnabled {
 		dock = bytes.Replace(dock, []byte(`id="workflow-dock-link" class="prompt-mode-link site-dock-link hidden"`), []byte(`id="workflow-dock-link" class="prompt-mode-link site-dock-link"`), 1)
 	}
