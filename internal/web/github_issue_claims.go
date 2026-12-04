@@ -692,22 +692,35 @@ type issueAttemptMetadata struct {
 
 func issueAttemptPrefix(number int) string { return fmt.Sprintf("agent00-issue-%d-claim-", number) }
 
-func (s Server) publishIssueAttempt(ctx context.Context, issue *config.GitHubIssueConfig, sha, instanceID string) error {
+func (s Server) createIssueAttemptTag(ctx context.Context, issue *config.GitHubIssueConfig, sha, instanceID string) (string, error) {
 	claim := issue.Claim
 	name := issueAttemptPrefix(issue.Number) + strconv.Itoa(claim.Attempt)
 	message, _ := json.Marshal(issueAttemptMetadata{Claim: *claim, InstanceID: instanceID})
 	result, err := s.issueJSON(ctx, "repos/"+issue.Repository+"/git/tags", map[string]string{"tag": name, "message": string(message), "object": sha, "type": "commit"})
 	if err != nil {
-		return fmt.Errorf("create claim attempt record: %w", err)
+		return "", fmt.Errorf("create claim attempt record: %w", err)
 	}
 	var tag struct{ SHA string }
 	if err = json.Unmarshal([]byte(result.Stdout), &tag); err != nil {
-		return err
+		return "", err
 	}
 	if tag.SHA == "" {
-		return fmt.Errorf("GitHub returned no claim attempt object")
+		return "", fmt.Errorf("GitHub returned no claim attempt object")
 	}
-	_, err = s.issueJSON(ctx, "repos/"+issue.Repository+"/git/refs", map[string]string{"ref": "refs/tags/" + name, "sha": tag.SHA})
+	return tag.SHA, nil
+}
+
+func (s Server) publishIssueAttempt(ctx context.Context, issue *config.GitHubIssueConfig, sha, instanceID string) error {
+	tagSHA, err := s.createIssueAttemptTag(ctx, issue, sha, instanceID)
+	if err != nil {
+		return err
+	}
+	return s.publishIssueAttemptRef(ctx, issue, tagSHA)
+}
+
+func (s Server) publishIssueAttemptRef(ctx context.Context, issue *config.GitHubIssueConfig, tagSHA string) error {
+	name := issueAttemptPrefix(issue.Number) + strconv.Itoa(issue.Claim.Attempt)
+	_, err := s.issueJSON(ctx, "repos/"+issue.Repository+"/git/refs", map[string]string{"ref": "refs/tags/" + name, "sha": tagSHA})
 	if err != nil {
 		var pacing *githubutil.WritePacingError
 		if errors.As(err, &pacing) {

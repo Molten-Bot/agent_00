@@ -3847,29 +3847,52 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						delivery.Now = time.Now
 						merge, inspect, inspectState := delivery.Merge, delivery.InspectPR, delivery.InspectPRState
+						checkBase, logWorkflow := delivery.CheckReviewBase, delivery.Logf
 						defer func() {
 							delivery.Merge, delivery.InspectPR, delivery.InspectPRState, delivery.Now = merge, inspect, inspectState, nil
+							delivery.CheckReviewBase, delivery.Logf = checkBase, logWorkflow
+							delivery.MergeCooldown = nil
 						}()
 						cooldown := &githubutil.Cooldown{Logf: t.Logf}
+						delivery.MergeCooldown = cooldown
 						competingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/17/comments"}
-						checksPending, checked, baseChecked := true, false, false
+						waitingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/18/comments"}
+						followingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/19/comments"}
+						checksPending := true
+						var checkedAt, firstCheckedAt time.Time
+						var baseChecked, reviewChecked, threadsChecked bool
+						followingWritten := false
 						const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
 						traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 							switch {
 							case slices.Equal(cmd.Args, competingWrite):
 								return execx.Result{Stderr: strings.Repeat(trace, 7)}, nil
+							case slices.Equal(cmd.Args, waitingWrite):
+								if firstCheckedAt.IsZero() || !followingWritten {
+									t.Error("competing write overtook a reserved retry")
+								}
+								return execx.Result{Stderr: trace}, nil
+							case slices.Equal(cmd.Args, followingWrite):
+								followingWritten = true
+								return execx.Result{Stderr: trace}, nil
 							case slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge"):
 								deadline, ok := ctx.Deadline()
-								if !checked || !baseChecked || !ok || time.Until(deadline) != 45*time.Second {
+								if checkedAt.IsZero() || !baseChecked || !reviewChecked || !threadsChecked || !ok || time.Until(deadline) != 45*time.Second {
 									t.Fatal("admitted write lacks fresh gates or its full execution deadline")
 								}
 							case slices.Contains(cmd.Args, "repos/acme/repo/git/ref/heads/main"):
 								baseChecked = true
 							case len(cmd.Args) == 2 && strings.Contains(cmd.Args[1], "/reviews?"):
+								reviewChecked = !checkedAt.IsZero()
 								cmd.Args = []string{"api", "--paginate", cmd.Args[1]}
+							case strings.Contains(strings.Join(cmd.Args, " "), "reviewThreads(first:100"):
+								threadsChecked = true
 							case strings.HasSuffix(cmd.Args[len(cmd.Args)-1], "statusCheckRollup,mergeStateStatus") &&
 								!strings.Contains(cmd.Args[len(cmd.Args)-1], "reviewDecision"):
-								checked = true
+								checkedAt = time.Now()
+								if firstCheckedAt.IsZero() {
+									firstCheckedAt = checkedAt
+								}
 								if checksPending {
 									mergeChecksReady = false
 									defer func() { mergeChecksReady = true }()
@@ -3901,21 +3924,119 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							runs[0].Outcome == nil || runs[0].Outcome.ReviewReceipt == nil ||
 							runs[0].Outcome.ReviewReceipt.ReviewID != result.ReviewReceipt.ReviewID ||
 							runs[0].Outcome.ReviewReceipt.Pass != 2 || runs[0].Outcome.ReviewReceipt.Policy.FixPasses != 1 ||
-							checked || merges != 0 || mergeReceipts != 0 || time.Since(start) >= 45*time.Second {
+							!checkedAt.IsZero() || merges != 0 || mergeReceipts != 0 || time.Since(start) >= 45*time.Second {
 							t.Fatalf("write pacing lost the waiting delivery: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
 						}
-						time.Sleep(time.Until(retryAt) - time.Second)
-						tick()
-						if checked || merges != 0 {
-							t.Fatal("merge retried before the write slot")
+						followingCtx := githubutil.WithWriteReservation(t.Context(), "following-retry")
+						followingCmd := execx.Command{Name: "gh", Args: followingWrite}
+						var pacing *githubutil.WritePacingError
+						if _, err := cooldown.RunOrDeferAfterWriteSlot(followingCtx, traced, followingCmd, false, nil, time.Minute); !errors.As(err, &pacing) || !pacing.RetryAt.Equal(retryAt) {
+							t.Fatalf("second retry did not reserve the same deadline: %v", err)
 						}
-						time.Sleep(time.Second)
-						tick()
+						const slowBaseRead = 9 * time.Second
+						const otherPR = "https://github.com/acme/repo/pull/43"
+						otherRetryAt := retryAt.Add(2 * time.Second)
+						// Seed a retry for a second PR that closed while waiting for its slot.
+						journal, err := os.ReadFile(delivery.StatePath)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var state workflow.State
+						if err := json.Unmarshal(journal, &state); err != nil {
+							t.Fatal(err)
+						}
+						state.Runs = append(state.Runs, workflow.Run{
+							ID: "closed-pr", Workflow: activation.Workflow, Status: "waiting", Reason: runs[0].Reason,
+							Item:  workflow.Item{Kind: "pr", Repository: "acme/repo", Number: 43},
+							PRURL: otherPR, GitHubRetryAt: otherRetryAt,
+						})
+						journal, err = json.Marshal(state)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(delivery.StatePath, journal, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						delivery.InspectPR = func(ctx context.Context, repo, url string) (workflow.Item, error) {
+							if url == otherPR {
+								return workflow.Item{}, nil
+							}
+							return gh.Inspect(ctx, repo, url)
+						}
+						var baseReadYielded time.Time
+						checksRejected := false
+						delivery.Logf = func(format string, args ...any) {
+							if strings.Contains(fmt.Sprintf(format, args...), "reason=checks_pending") {
+								checksRejected = true
+							}
+						}
+						delivery.CheckReviewBase = func(ctx context.Context, receipt githubutil.ReviewReceipt) error {
+							if !time.Now().Before(retryAt) && firstCheckedAt.IsZero() {
+								select {
+								case <-ctx.Done():
+									baseReadYielded = time.Now()
+									return ctx.Err()
+								case <-time.After(time.Until(retryAt.Add(slowBaseRead))):
+								}
+							}
+							return checkBase(ctx, receipt)
+						}
+						// Start the regular ticker close enough to the retry that it
+						// cannot trigger a second attempt during this assertion.
+						time.Sleep(time.Until(retryAt) - 5*time.Second)
+						ctx, cancel := context.WithCancel(t.Context())
+						stopped := make(chan struct{})
+						go func() {
+							defer close(stopped)
+							delivery.Run(ctx)
+						}()
+						defer func() {
+							cancel()
+							<-stopped
+						}()
+						waiting := make(chan error, 1)
+						go func() {
+							_, err := cooldown.RunWriteWithTimeout(ctx, traced, execx.Command{Name: "gh", Args: waitingWrite}, false, 2*time.Minute)
+							waiting <- err
+						}()
+						time.Sleep(time.Until(otherRetryAt) + time.Second)
+						synctest.Wait()
 						runs, err = delivery.Runs()
-						if err != nil || len(runs) != 1 || runs[0].Reason != "Waiting for successful checks" || !checked || merges != 0 {
-							t.Fatalf("admitted attempt did not revalidate current checks: runs=%+v merges=%d err=%v", runs, merges, err)
+						if err != nil || len(runs) != 2 || runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
+							runs[0].Reason != "Waiting for the shared GitHub write budget" || !runs[0].GitHubRetryAt.Equal(otherRetryAt) ||
+							!baseReadYielded.Equal(otherRetryAt) {
+							t.Fatalf("live-base read did not retain the paced task at %v: yielded=%v runs=%+v err=%v", otherRetryAt, baseReadYielded, runs, err)
 						}
-						checksPending, checked = false, false
+						time.Sleep(time.Until(retryAt.Add(slowBaseRead + 3*time.Second)))
+						synctest.Wait()
+						if !checksRejected || firstCheckedAt.Before(retryAt.Add(slowBaseRead)) || firstCheckedAt.Sub(retryAt.Add(slowBaseRead)) > time.Second || merges != 0 {
+							t.Fatalf("admitted attempt did not revalidate current checks: checked at %v, merges=%d", firstCheckedAt, merges)
+						}
+						// The first retry yielded after its checks failed. The
+						// second reservation must still precede the ordinary write.
+						cooldown.HoldWriteReservation("following-retry")
+						if _, err := cooldown.RunOrDeferAfterWriteSlot(followingCtx, traced, followingCmd, false, nil, time.Minute); err != nil {
+							t.Fatal(err)
+						}
+						cooldown.CancelWriteReservation("following-retry")
+						time.Sleep(8 * time.Second)
+						synctest.Wait()
+						select {
+						case err := <-waiting:
+							if err != nil {
+								t.Fatal(err)
+							}
+						default:
+							t.Fatal("competing write did not resume after merge checks rejected the attempt")
+						}
+						cancel()
+						<-stopped
+						runs, err = delivery.Runs()
+						if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID {
+							t.Fatalf("merge queue lost the original delivery: runs=%+v err=%v", runs, err)
+						}
+						checksPending, checkedAt = false, time.Time{}
+						time.Sleep(8 * time.Second)
 						tick()
 						if merges != 1 || mergeReceipts != 1 || draft || ready != 1 || repairs != 1 || api.posts != wantReviews {
 							t.Fatalf("admitted merge changed delivery evidence: merges=%d receipts=%d draft=%t ready=%d repairs=%d reviews=%d",
@@ -3936,48 +4057,72 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					}
 					if tc.deliveryRefresh == "paced merge" {
 						mergeChecksReady = true
-						delivery.Merge = func(_ context.Context, run workflow.Run) (err error) {
-							synctest.Test(t, func(t *testing.T) {
-								start := time.Now()
-								moved := false
-								seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/fixture"}}
-								traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
-									const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
-									if slices.Equal(cmd.Args, seed.Args) {
-										return execx.Result{Stderr: trace}, nil
-									}
-									if !refreshedDelivery && !moved && time.Since(start) >= 4*time.Second {
-										advanceBase()
-										liveBase = base
-										moved = true
-									}
-									if moved && slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge") {
-										t.Error("merge write reached GitHub after the reviewed base advanced")
-										return execx.Result{}, errors.New("stale merge write")
-									}
-									if len(cmd.Args) == 2 && strings.Contains(cmd.Args[1], "/reviews?") {
-										cmd.Args = []string{"api", "--paginate", cmd.Args[1]}
-									}
-									result, err := runner.Run(ctx, cmd)
-									result.Stderr += trace
-									return result, err
-								})
-								cooldown := &githubutil.Cooldown{Logf: t.Logf}
-								if _, err := cooldown.Run(t.Context(), traced, seed, false); err != nil {
-									t.Fatal(err)
+						synctest.Test(t, func(t *testing.T) {
+							merge := delivery.Merge
+							delivery.Now = time.Now
+							defer func() {
+								delivery.Merge, delivery.Now, delivery.MergeCooldown = merge, nil, nil
+							}()
+							start := time.Now()
+							moved := false
+							seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/fixture"}}
+							traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+								const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+								if slices.Equal(cmd.Args, seed.Args) {
+									return execx.Result{Stderr: trace}, nil
 								}
-								gh := workflow.GitHub{Runner: traced, Cooldown: cooldown}
-								err = gh.Merge(t.Context(), run)
-								var paced *githubutil.WritePacingError
-								if errors.As(err, &paced) {
-									time.Sleep(time.Until(paced.RetryAt))
-									err = gh.Merge(t.Context(), run)
+								if !refreshedDelivery && !moved && time.Since(start) >= 4*time.Second {
+									advanceBase()
+									liveBase = base
+									moved = true
 								}
+								if moved && slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge") {
+									t.Error("merge write reached GitHub after the reviewed base advanced")
+									return execx.Result{}, errors.New("stale merge write")
+								}
+								if len(cmd.Args) == 2 && strings.Contains(cmd.Args[1], "/reviews?") {
+									cmd.Args = []string{"api", "--paginate", cmd.Args[1]}
+								}
+								result, err := runner.Run(ctx, cmd)
+								result.Stderr += trace
+								return result, err
 							})
-							return err
-						}
-					}
-					if err := delivery.Tick(t.Context()); err != nil {
+							cooldown := &githubutil.Cooldown{Logf: t.Logf}
+							if _, err := cooldown.Run(t.Context(), traced, seed, false); err != nil {
+								t.Fatal(err)
+							}
+							gh := workflow.GitHub{Runner: traced, Cooldown: cooldown}
+							delivery.Merge, delivery.MergeCooldown = gh.Merge, cooldown
+							ctx, cancel := context.WithCancel(t.Context())
+							stopped := make(chan struct{})
+							go func() {
+								defer close(stopped)
+								delivery.Run(ctx)
+							}()
+							defer func() {
+								cancel()
+								<-stopped
+							}()
+							synctest.Wait()
+							waiting, err := delivery.Runs()
+							if err != nil || len(waiting) != 1 || !waiting[0].GitHubRetryAt.Equal(start.Add(8*time.Second)) {
+								t.Fatalf("expected saved merge retry deadline: runs=%+v err=%v", waiting, err)
+							}
+							quotaReset := time.Now().Add(20 * time.Second)
+							cooldown.ClassifyFailure(http.StatusTooManyRequests, http.Header{"Retry-After": {"20"}}, "", nil)
+							time.Sleep(9 * time.Second)
+							synctest.Wait()
+							waiting, err = delivery.Runs()
+							if err != nil || len(waiting) != 1 || waiting[0].Status != "waiting" || !waiting[0].GitHubRetryAt.Equal(quotaReset) {
+								t.Fatalf("expected paced delivery to wait for quota: runs=%+v err=%v", waiting, err)
+							}
+							time.Sleep(time.Until(quotaReset) + time.Second)
+							synctest.Wait()
+							if !moved {
+								t.Fatal("merge did not retry after quota reset")
+							}
+						})
+					} else if err := delivery.Tick(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 					runs, err := delivery.Runs()

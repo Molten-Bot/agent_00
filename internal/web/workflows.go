@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
-	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
@@ -121,11 +120,10 @@ func (s Server) SubmitWorkflowRun(ctx context.Context, run config.Config, submit
 		return "", fmt.Errorf("%w: %w", workflow.ErrIssueAdmissionPending, err)
 	}
 	var deferred *issueAdmissionDeferredError
-	var rate *githubutil.RateLimitError
-	if errors.As(err, &deferred) && errors.As(deferred, &rate) {
+	if errors.As(err, &deferred) && !issueGitHubRetryAt(deferred).IsZero() {
 		// The durable claim owns the retry. The workflow must only reconcile
 		// the original event ID with the worker that claim eventually starts.
-		return "", fmt.Errorf("%w: %w", workflow.ErrIssueAdmissionPending, rate)
+		return "", fmt.Errorf("%w: %w", workflow.ErrIssueAdmissionPending, deferred)
 	}
 	return id, err
 }

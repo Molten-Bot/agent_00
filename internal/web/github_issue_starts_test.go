@@ -455,7 +455,8 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 		if receipt.Status != "pending" || receipt.RequestID != "issue-"+record.ID || !receipt.RetryAt.Equal(record.NextAttemptAt) ||
 			!receipt.RetryAt.After(time.Now()) || !strings.Contains(receipt.WaitReason, "Local GitHub write pacing: context deadline exceeded before command start") ||
 			record.Failures != 0 || record.LastRecoveryFailure == nil || record.LastRecoveryFailure.Disposition != "waiting_for_write_pacing" ||
-			lookups != lookupsAtTag || refWrites != 0 || len(f.submissions) != 0 {
+			lookups != lookupsAtTag || refWrites != 0 || len(f.submissions) != 0 ||
+			record.AttemptTagSHA == "" || len(f.tags) != 1 || f.tags[record.AttemptTagSHA] == "" {
 			t.Fatalf("receipt = %+v, failures = %d, recovery = %+v, lookups after tag = %d, ref writes = %d, submissions = %d",
 				receipt, record.Failures, record.LastRecoveryFailure, lookups-lookupsAtTag, refWrites, len(f.submissions))
 		}
@@ -477,19 +478,15 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		hold = 20 * time.Second
-		releasedAt = time.Time{}
 		if err := s.ReconcileIssueWork(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-permitDone; err != nil {
 			t.Fatal(err)
 		}
 		recovered := latestRecoveryRecord(t, s)
 		if recovered.ID != record.ID || recovered.RequestID != receipt.RequestID || recovered.Phase != "submitted" ||
-			recovered.Failures != 0 || refWrites != 1 || len(f.submissions) != 1 {
-			t.Fatalf("recovery changed the claim or task: state = %q, failures = %d, ref writes = %d, submissions = %d",
-				recovered.Phase, recovered.Failures, refWrites, len(f.submissions))
+			recovered.Failures != 0 || refWrites != 1 || len(f.tags) != 1 || len(f.submissions) != 1 ||
+			f.refs["refs/tags/agent00-issue-17-claim-1"] != record.AttemptTagSHA {
+			t.Fatalf("recovery changed the claim or task: state = %q, failures = %d, tag writes = %d, ref writes = %d, submissions = %d",
+				recovered.Phase, recovered.Failures, len(f.tags), refWrites, len(f.submissions))
 		}
 	})
 }

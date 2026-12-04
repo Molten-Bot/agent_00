@@ -310,7 +310,16 @@ func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.Is
 			}
 			return "", s.blockIssueClaim(record, fmt.Errorf("claim belongs to another attempt: %w", localruntime.ErrIssueOwnershipChanged))
 		}
-		if err := s.publishIssueAttempt(ctx, issue, record.ReservationSHA, record.InstanceID); err != nil {
+		if record.AttemptTagSHA == "" {
+			record.AttemptTagSHA, err = s.createIssueAttemptTag(ctx, issue, record.ReservationSHA, record.InstanceID)
+			if err != nil {
+				return "", s.blockIssueClaim(record, err)
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				return "", err
+			}
+		}
+		if err := s.publishIssueAttemptRef(ctx, issue, record.AttemptTagSHA); err != nil {
 			var pacing *githubutil.WritePacingError
 			if errors.As(err, &pacing) {
 				return "", s.blockIssueClaim(record, err)

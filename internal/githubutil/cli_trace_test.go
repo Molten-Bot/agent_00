@@ -29,8 +29,13 @@ func TestCLIWriteCancellationBeforeAndAfterPermit(t *testing.T) {
 		c := &Cooldown{Logf: t.Logf}
 		cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/git/refs"}}
 		release := make(chan struct{})
-		defer close(release)
+		holderDone := make(chan struct{})
+		defer func() {
+			close(release)
+			<-holderDone
+		}()
 		go func() {
+			defer close(holderDone)
 			holder := cliRunner(func(context.Context, execx.Command) (execx.Result, error) {
 				<-release
 				return execx.Result{}, nil
@@ -72,6 +77,169 @@ func TestCLIWriteCancellationBeforeAndAfterPermit(t *testing.T) {
 		var paced *WritePacingError
 		if !errors.Is(err, context.Canceled) || errors.As(err, &paced) {
 			t.Fatalf("canceled write execution = %v", err)
+		}
+	})
+}
+
+func TestCanceledWriteWaiterReleasesQueueTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		c := &Cooldown{Logf: t.Logf, writeNext: start.Add(writeInterval)}
+		cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/repo/git/refs"}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		canceled := make(chan error, 1)
+		go func() {
+			_, err := c.Run(ctx, cliRunner(func(context.Context, execx.Command) (execx.Result, error) {
+				t.Error("canceled write reached GitHub")
+				return execx.Result{}, nil
+			}), cmd, false)
+			canceled <- err
+		}()
+		synctest.Wait()
+		next := make(chan error, 1)
+		go func() {
+			_, err := c.Run(t.Context(), cliRunner(func(context.Context, execx.Command) (execx.Result, error) {
+				if at := time.Now(); !at.Equal(start.Add(writeInterval)) {
+					t.Errorf("next write started at %v, want %v", at, start.Add(writeInterval))
+				}
+				return execx.Result{}, nil
+			}), cmd, false)
+			next <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-canceled; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting writer returned %v", err)
+		}
+		if err := <-next; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSlowMergeRevalidationPreservesEarlierRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		c := &Cooldown{Logf: t.Logf, writeNext: start.Add(writeInterval)}
+		var writes []string
+		runner := cliRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			writes = append(writes, cmd.Args[3])
+			return execx.Result{Stderr: "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+		})
+		merge := func(id string, admitted bool) {
+			t.Helper()
+			cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", id}}
+			_, err := c.RunOrDeferAfterWriteSlot(WithWriteReservation(t.Context(), id), runner, cmd, false, nil, time.Minute)
+			var pacing *WritePacingError
+			if admitted && err != nil || !admitted && !errors.As(err, &pacing) {
+				t.Fatalf("merge %s admitted=%t, got %v", id, admitted, err)
+			}
+			if admitted {
+				c.CancelWriteReservation(id)
+			}
+		}
+		for _, id := range []string{"first", "second", "third"} {
+			merge(id, false)
+		}
+		time.Sleep(writeInterval)
+		c.HoldWriteReservation("first")
+		merge("first", true)
+		c.HoldWriteReservation("second")
+		merge("second", false)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		waiting := make(chan error, 1)
+		go func() {
+			cmd := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "issue"}}
+			_, err := c.Run(ctx, runner, cmd, false)
+			waiting <- err
+		}()
+		synctest.Wait()
+		c.HoldWriteReservation("third")
+		time.Sleep(17 * time.Second)
+		synctest.Wait()
+		if len(writes) != 1 {
+			t.Fatalf("write bypassed the earlier reservation during revalidation: %v", writes)
+		}
+		merge("third", false)
+		c.HoldWriteReservation("second")
+		merge("second", true)
+		time.Sleep(writeInterval)
+		c.HoldWriteReservation("third")
+		merge("third", true)
+		if err := <-waiting; err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(writes, ","); got != "first,second,third,issue" {
+			t.Fatalf("write order = %s", got)
+		}
+	})
+}
+
+func TestYieldingIssueWriteKeepsPriorityAcrossAdmissionTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		c := &Cooldown{Logf: t.Logf, writeNext: start.Add(writeInterval)}
+		var writes []string
+		runner := cliRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			writes = append(writes, cmd.Args[3])
+			return execx.Result{Stderr: "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+		})
+		command := func(id string) execx.Command {
+			return execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", id}}
+		}
+		merge := func(id string, admitted bool) {
+			t.Helper()
+			_, err := c.RunOrDeferAfterWriteSlot(WithWriteReservation(t.Context(), id), runner, command(id), false, nil, time.Minute)
+			var pacing *WritePacingError
+			if admitted && err != nil || !admitted && !errors.As(err, &pacing) {
+				t.Fatalf("merge %s admitted=%t, got %v", id, admitted, err)
+			}
+			if admitted {
+				c.CancelWriteReservation(id)
+			}
+		}
+		earlier := []string{"one", "two", "three", "four"}
+		for _, id := range earlier {
+			merge(id, false)
+		}
+		issue := command("issue")
+		issueResult := make(chan error, 1)
+		go func() {
+			_, err := c.RunWriteWithTimeout(t.Context(), runner, issue, false, 30*time.Second)
+			issueResult <- err
+		}()
+		synctest.Wait()
+		merge("later", false)
+		for i, id := range earlier {
+			time.Sleep(writeInterval)
+			c.HoldWriteReservation(id)
+			merge(id, true)
+			for _, waiting := range earlier[i+1:] {
+				c.HoldWriteReservation(waiting)
+				merge(waiting, false)
+			}
+			c.HoldWriteReservation("later")
+			merge("later", false)
+		}
+		var pacing *WritePacingError
+		if err := <-issueResult; !errors.As(err, &pacing) {
+			t.Fatalf("issue write did not yield at the admission timeout: %v", err)
+		}
+		time.Sleep(writeInterval)
+		c.HoldWriteReservation("later")
+		merge("later", false)
+		// Recovery can pick up a write originally attempted during admission.
+		recovery := WithCaller(t.Context(), "issue_recovery")
+		if _, err := c.RunWriteWithTimeout(recovery, runner, issue, false, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(writeInterval)
+		c.HoldWriteReservation("later")
+		merge("later", true)
+		if got := strings.Join(writes, ","); got != "one,two,three,four,issue,later" {
+			t.Fatalf("write order = %s", got)
 		}
 	})
 }

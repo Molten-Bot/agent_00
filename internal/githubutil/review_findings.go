@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -74,8 +76,8 @@ func ReconcileVerifiedReviewThreads(ctx context.Context, gh ReviewCommand, recei
 	if err != nil {
 		return err
 	}
-	for id, fingerprint := range receipt.VerifiedThreads {
-		if finding, ok := findings[id]; ok && finding.Head != receipt.Head && finding.Fingerprint() == fingerprint {
+	for _, id := range slices.Sorted(maps.Keys(receipt.VerifiedThreads)) {
+		if finding, ok := findings[id]; ok && finding.Head != receipt.Head && finding.Fingerprint() == receipt.VerifiedThreads[id] {
 			if err := resolveReviewThread(ctx, gh, id); err != nil {
 				return fmt.Errorf("resolve verified review finding: %w", err)
 			}

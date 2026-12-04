@@ -512,35 +512,46 @@ func TestWorkflowLibraryEnableValidationAndUnavailableScheduler(t *testing.T) {
 
 func TestThrottledWorkflowClaimRecoversOriginalEvent(t *testing.T) {
 	t.Parallel()
-	s, f := recoveryServer(t)
-	w := workflow.Definition{ID: "issues", Name: "Implement", Repository: "acme/repo", Enabled: true, Trigger: workflow.Trigger{Event: "issue.opened"}, Filters: workflow.Filters{Mode: "all"}, Task: workflow.Task{Kind: "implement", Instructions: "Implement issue", IssueLinkMode: "reference"}, Merge: workflow.Merge{Method: "squash"}}
-	store := &workflow.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}
-	if err := store.Initialize(workflow.Document{Version: workflow.Version, Workflows: []workflow.Definition{w}}); err != nil {
-		t.Fatal(err)
-	}
-	s.Workflows = &workflow.Engine{Store: store, StatePath: filepath.Join(t.TempDir(), "state.json"), Enabled: func() bool { return true }, Allowed: func(string) bool { return true }}
-	run := issueRunConfig(GitHubRepo{FullName: w.Repository}, f.issue, config.GitHubIssueLinkReference)
-	run.Workflow = &config.WorkflowRunConfig{ID: w.ID, EventID: "activation", Name: w.Name, Instructions: w.Task.Instructions}
-	now := time.Now()
-	s.GitHubCooldown.Now = func() time.Time { return now }
-	s.GitHubIssueRunner = githubIssueRunnerFunc(func(context.Context, execx.Command) (execx.Result, error) {
-		return execx.Result{Stderr: "gh: API rate limit exceeded"}, errors.New("exit status 1")
-	})
-	if _, err := s.SubmitWorkflowRun(t.Context(), run, f.submit); !errors.Is(err, workflow.ErrIssueAdmissionPending) {
-		t.Fatal(err)
-	}
-	record := latestRecoveryRecord(t, s)
-	if record.State != "retry_wait" || len(f.submissions) != 0 {
-		t.Fatal(record.State, len(f.submissions))
-	}
-	expireIssueRetry(t, s, record.ID)
-	now = now.Add(time.Minute)
-	s.GitHubIssueRunner = f
-	if err := s.ReconcileIssueWork(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if len(f.submissions) != 1 || f.submissions[0].Workflow.EventID != "activation" {
-		t.Fatal("lost activation or wrong submission count")
+	for name, local := range map[string]bool{"GitHub quota": false, "local pacing": true} {
+		t.Run(name, func(t *testing.T) {
+			s, f := recoveryServer(t)
+			w := workflow.Definition{ID: "issues", Name: "Implement", Repository: "acme/repo", Enabled: true, Trigger: workflow.Trigger{Event: "issue.opened"}, Filters: workflow.Filters{Mode: "all"}, Task: workflow.Task{Kind: "implement", Instructions: "Implement issue", IssueLinkMode: "reference"}, Merge: workflow.Merge{Method: "squash"}}
+			store := &workflow.Store{Path: filepath.Join(t.TempDir(), "workflows.json")}
+			if err := store.Initialize(workflow.Document{Version: workflow.Version, Workflows: []workflow.Definition{w}}); err != nil {
+				t.Fatal(err)
+			}
+			s.Workflows = &workflow.Engine{Store: store, StatePath: filepath.Join(t.TempDir(), "state.json"), Enabled: func() bool { return true }, Allowed: func(string) bool { return true }}
+			run := issueRunConfig(GitHubRepo{FullName: w.Repository}, f.issue, config.GitHubIssueLinkReference)
+			run.Workflow = &config.WorkflowRunConfig{ID: w.ID, EventID: "activation", Name: w.Name, Instructions: w.Task.Instructions}
+			now := time.Now()
+			s.GitHubCooldown.Now = func() time.Time { return now }
+			retryAt := now.Add(time.Minute)
+			s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+				if local {
+					if githubutil.IsReadCommand(cmd) {
+						return f.Run(ctx, cmd)
+					}
+					return execx.Result{}, &githubutil.WritePacingError{RetryAt: retryAt}
+				}
+				return execx.Result{Stderr: "gh: API rate limit exceeded"}, errors.New("exit status 1")
+			})
+			if _, err := s.SubmitWorkflowRun(t.Context(), run, f.submit); !errors.Is(err, workflow.ErrIssueAdmissionPending) {
+				t.Fatal(err)
+			}
+			record := latestRecoveryRecord(t, s)
+			if record.State != "retry_wait" || len(f.submissions) != 0 || (local && (!record.NextAttemptAt.Equal(retryAt) || record.Failures != 0)) {
+				t.Fatal(record.State, len(f.submissions))
+			}
+			expireIssueRetry(t, s, record.ID)
+			now = now.Add(time.Minute)
+			s.GitHubIssueRunner = f
+			if err := s.ReconcileIssueWork(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.submissions) != 1 || f.submissions[0].Workflow.EventID != "activation" {
+				t.Fatal("lost activation or wrong submission count")
+			}
+		})
 	}
 }
 
