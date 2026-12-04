@@ -100,6 +100,8 @@ lucide-react/dist/esm/icons/git-commit-horizontal.mjs:
 lucide-react/dist/esm/icons/git-merge.mjs:
 lucide-react/dist/esm/icons/git-pull-request-arrow.mjs:
 lucide-react/dist/esm/icons/git-pull-request.mjs:
+lucide-react/dist/esm/icons/list-check.mjs:
+lucide-react/dist/esm/icons/list-checks.mjs:
 lucide-react/dist/esm/icons/list-filter.mjs:
 lucide-react/dist/esm/icons/maximize-2.mjs:
 lucide-react/dist/esm/icons/message-square-code.mjs:

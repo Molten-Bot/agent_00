@@ -131,6 +131,43 @@ test('Merge method slider saves keyboard and icon selections', async t => {
  assert.equal(await slider.getAttribute('aria-valuetext'),'Rebase');
  assert.equal(await selected.textContent(),'Rebase');
 });
+test('Match rules slider saves both modes without changing filter rules', async t => {
+ const {page,getDocument}=await openEditor(t);
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues',exact:true}).click();
+ const filtersNode=page.locator('.react-flow__node[data-id="filters"]');
+ await filtersNode.click();
+ await page.getByRole('button',{name:'Add filter',exact:true}).click();
+ await page.getByLabel('value',{exact:true}).fill('bug');
+ await waitForSaved(page);
+ const rules=[{field:'label',operator:'is',value:'bug'}];
+ const slider=page.getByRole('slider',{name:'Match rules'});
+ const modes=page.getByRole('group',{name:'Match modes'});
+ const all=modes.getByRole('button',{name:'all rules',exact:true});
+ const any=modes.getByRole('button',{name:'any rule',exact:true});
+ assert.equal(await all.getAttribute('title'),'all rules');
+ assert.equal(await any.getAttribute('title'),'any rule');
+ await all.locator('svg.lucide-list-checks').waitFor();
+ await any.locator('svg.lucide-list-check').waitFor();
+ assert.equal(await all.getAttribute('aria-pressed'),'true');
+ assert.equal(await slider.getAttribute('aria-valuetext'),'all rules');
+
+ await slider.press('ArrowRight');
+ await waitForSaved(page);
+ assert.deepEqual(getDocument().workflows[0].filters,{mode:'any',rules});
+ assert.equal(await slider.getAttribute('aria-valuetext'),'any rule');
+ assert.equal(await any.getAttribute('aria-pressed'),'true');
+
+ await page.reload();
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues, acme/repo, Paused',exact:true}).click();
+ await filtersNode.click();
+ assert.equal(await slider.getAttribute('aria-valuetext'),'any rule');
+ await all.click();
+ await waitForSaved(page);
+ assert.deepEqual(getDocument().workflows[0].filters,{mode:'all',rules});
+ assert.equal(await all.getAttribute('aria-pressed'),'true');
+});
 test('Concurrent tasks slider defaults to three and saves within the selected workflow', async t => {
  const {page,getDocument}=await openEditor(t);
  await selectRepository(page,'acme/repo');
