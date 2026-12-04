@@ -2,6 +2,7 @@ package githubutil
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -242,19 +243,27 @@ type requestClassKey struct{}
 type serialOwnerKey struct{}
 type cliTraceKey struct{}
 type writeReservationKey struct{}
+type writeRetryKey struct{}
 type writeAdmissionDeadlineKey struct{}
 
 type writeReservation struct {
-	id        string    // Empty for a live waiter, which removes itself on exit.
+	id        string // Workflow merge ID.
+	retryKey  [sha256.Size]byte
 	readyAt   time.Time // Earliest admission time under the request budgets.
-	expiresAt time.Time // Abandonment deadline for a deferred retry.
-	active    bool      // A retry is revalidating before attempting the write.
+	expiresAt time.Time // Zero while an ordinary waiter is attached.
+	heldSince time.Time // A merge retry is revalidating before attempting the write.
 }
 
 // WithWriteReservation lets a deferred write claim its place on a later retry.
-// Pass an empty ID for work that must yield the reconciler to a reserved write.
+// Pass an empty ID for reconciler writes that must defer instead of blocking.
 func WithWriteReservation(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, writeReservationKey{}, id)
+}
+
+// WithWriteRetryKey identifies a write sequence that restarts from its first
+// command on retry, even if a later command was the one that yielded.
+func WithWriteRetryKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, writeRetryKey{}, key)
 }
 
 // WithWriteAdmissionDeadline lets a deferred write yield while waiting for
@@ -270,8 +279,11 @@ func (c *Cooldown) HoldWriteReservation(id string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 {
-		c.writeQueue[index].active = true
+	now := c.clock()
+	c.expireWriteReservationsLocked(now, id)
+	if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 &&
+		c.writeQueue[index].heldSince.IsZero() {
+		c.writeQueue[index].heldSince = now
 	}
 }
 
@@ -284,7 +296,7 @@ func (c *Cooldown) DelayWriteReservation(id string, retryAt time.Time) {
 	defer c.mu.Unlock()
 	if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 {
 		reservation := c.writeQueue[index]
-		if reservation.active {
+		if !reservation.heldSince.IsZero() {
 			c.endWriteRevalidationLocked(index, c.clock())
 		}
 		reservation.readyAt, reservation.expiresAt = retryAt, retryAt.Add(writeInterval)
@@ -304,7 +316,7 @@ func (c *Cooldown) CancelWriteReservation(id string) {
 
 func (c *Cooldown) removeWriteReservationLocked(index int) {
 	if index >= 0 {
-		if c.writeQueue[index].active {
+		if !c.writeQueue[index].heldSince.IsZero() {
 			c.endWriteRevalidationLocked(index, c.clock())
 		}
 		c.writeQueue = slices.Delete(c.writeQueue, index, index+1)
@@ -313,11 +325,36 @@ func (c *Cooldown) removeWriteReservationLocked(index int) {
 }
 
 func (c *Cooldown) endWriteRevalidationLocked(index int, now time.Time) {
-	c.writeQueue[index].active = false
-	// Give queued retries their grace period once the preceding retry yields.
-	for _, reservation := range c.writeQueue[index+1:] {
-		if reservation.id != "" {
-			reservation.expiresAt = latestTime(reservation.expiresAt, now.Add(writeInterval))
+	heldSince := c.writeQueue[index].heldSince
+	c.writeQueue[index].heldSince = time.Time{}
+	// The reconciler is serial. Both earlier and later retries can be
+	// overdue by the time it returns from revalidating this merge. Only
+	// pause expiry for time spent revalidating, so abandoned writes expire.
+	for position, reservation := range c.writeQueue {
+		if position == index {
+			continue
+		}
+		if !reservation.expiresAt.IsZero() {
+			since := latestTime(heldSince, reservation.readyAt)
+			reservation.expiresAt = reservation.expiresAt.Add(max(0, now.Sub(since)))
+			if position > index && reservation.id != "" {
+				reservation.expiresAt = latestTime(reservation.expiresAt, now.Add(writeInterval))
+			}
+		}
+	}
+}
+
+func (c *Cooldown) expireWriteReservationsLocked(now time.Time, heldID string) {
+	if slices.ContainsFunc(c.writeQueue, func(r *writeReservation) bool { return !r.heldSince.IsZero() }) {
+		return
+	}
+	for index := 0; index < len(c.writeQueue); {
+		reservation := c.writeQueue[index]
+		if !reservation.expiresAt.IsZero() && !now.Before(reservation.expiresAt) &&
+			(heldID == "" || reservation.id != heldID) {
+			c.removeWriteReservationLocked(index)
+		} else {
+			index++
 		}
 	}
 }
@@ -360,9 +397,11 @@ const (
 	writeInterval   = 8 * time.Second
 	slowInterval    = time.Second
 	slowWindow      = 15 * time.Minute
+	// Issue recovery polls once a minute and may first recheck ownership.
+	writeRetryGrace = time.Minute + writeInterval
 )
 
-func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, write, deferPacedWrite, boundWriteWait bool) (func(), error) {
+func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, discovery, write, deferPacedWrite, boundWriteWait bool) (func(), error) {
 	if ctx.Value(serialOwnerKey{}) == c {
 		return func() {}, nil
 	}
@@ -373,11 +412,31 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 	}
 	c.mu.Unlock()
 	release := func() { <-c.serial }
+	id, fromReconciler := ctx.Value(writeReservationKey{}).(string)
+	var retryKey [sha256.Size]byte
+	retainWaiter := write && id == "" && (fromReconciler || boundWriteWait)
+	if retainWaiter {
+		// Keep command arguments and input (possibly private) out of queue entries.
+		if key, ok := ctx.Value(writeRetryKey{}).(string); ok {
+			retryKey = sha256.Sum256([]byte(key))
+		} else {
+			h := sha256.New()
+			fmt.Fprintf(h, "%q %q %q %q", cmd.Dir, cmd.Name, cmd.Args, cmd.Stdin)
+			h.Sum(retryKey[:0])
+		}
+	}
 	var waiter *writeReservation
+	var parked bool
 	defer func() {
 		if waiter != nil {
 			c.mu.Lock()
-			c.removeWriteReservationLocked(slices.Index(c.writeQueue, waiter))
+			if parked || retainWaiter && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+				(boundWriteWait && callerCtx.Err() == nil || fromReconciler) {
+				waiter.expiresAt = latestTime(c.clock(), waiter.readyAt).Add(writeRetryGrace)
+				c.notifyWriteWaitersLocked()
+			} else {
+				c.removeWriteReservationLocked(slices.Index(c.writeQueue, waiter))
+			}
 			c.mu.Unlock()
 		}
 	}()
@@ -416,24 +475,22 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 		var deferWrite bool
 		var waitForTurn bool
 		if write {
-			id, fromReconciler := ctx.Value(writeReservationKey{}).(string)
 			writePaced := now.Before(c.writeNext)
 			next = latestTime(next, c.writeNext)
+			c.expireWriteReservationsLocked(now, "")
+			if retainWaiter && waiter == nil {
+				for _, reservation := range c.writeQueue {
+					if reservation.retryKey == retryKey && !reservation.expiresAt.IsZero() {
+						waiter = reservation
+						waiter.expiresAt = time.Time{}
+						c.notifyWriteWaitersLocked()
+						break
+					}
+				}
+			}
 			if waiter != nil && !waiter.readyAt.Equal(next) {
 				waiter.readyAt = next
 				c.notifyWriteWaitersLocked()
-			}
-			for index := 0; index < len(c.writeQueue); {
-				reservation := c.writeQueue[index]
-				if reservation.active {
-					// Later retries cannot begin while this retry revalidates.
-					break
-				}
-				if reservation.id != "" && !now.Before(reservation.expiresAt) {
-					c.removeWriteReservationLocked(index)
-				} else {
-					index++
-				}
 			}
 			// A distant deadline can reflect resource-specific pacing. Keep
 			// other writes moving while they have room before the reserved slot.
@@ -451,11 +508,16 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 			deferWrite = deferPacedWrite && writePaced || blocked && (deferPacedWrite || fromReconciler)
 			if blocked && deferWrite {
 				next = latestTime(next, latestTime(blocker.readyAt, now.Add(requestInterval)))
+				if deferPacedWrite && blocker.id == "" && !blocker.expiresAt.IsZero() {
+					// Leave time for the ordinary retry's preflight before
+					// asking the reconciler to revalidate the merge again.
+					next = latestTime(next, now.Add(writeInterval))
+				}
 			}
 			if deferWrite && id != "" {
 				if index := slices.IndexFunc(c.writeQueue, func(r *writeReservation) bool { return r.id == id }); index >= 0 {
 					reservation := c.writeQueue[index]
-					if reservation.active {
+					if !reservation.heldSince.IsZero() {
 						c.endWriteRevalidationLocked(index, now)
 					}
 					reservation.readyAt, reservation.expiresAt = next, next.Add(writeInterval)
@@ -464,16 +526,19 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 					c.writeQueue = append(c.writeQueue, &writeReservation{id: id, readyAt: next, expiresAt: next.Add(writeInterval)})
 				}
 			}
-			if waiter == nil && id == "" && !fromReconciler && !deferPacedWrite && (blocked || now.Before(next)) {
-				waiter = &writeReservation{readyAt: next}
+			if waiter == nil && id == "" && !deferPacedWrite && (blocked || now.Before(next)) {
+				waiter = &writeReservation{readyAt: next, retryKey: retryKey}
 				c.writeQueue = append(c.writeQueue, waiter)
+			}
+			if deferWrite && retainWaiter {
+				parked = true
 			}
 			if blocked && !deferWrite {
 				if c.writeChanged == nil {
 					c.writeChanged = make(chan struct{})
 				}
 				changed = c.writeChanged
-				if blocker.id == "" || blocker.active {
+				if blocker.expiresAt.IsZero() || !blocker.heldSince.IsZero() {
 					waitForTurn = true
 				} else {
 					// Wake if a deferred retry never starts.
@@ -493,6 +558,7 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 		}
 		if deadline, ok := ctx.Deadline(); ok && changed == nil && !next.Before(deadline) {
 			if boundWriteWait {
+				parked = callerCtx.Err() == nil
 				return nil, &WritePacingError{RetryAt: next}
 			}
 			if !write && ctx.Value(requestClassKey{}) == "issue_recovery" {
@@ -591,7 +657,7 @@ func (c *Cooldown) run(ctx context.Context, runner execx.Runner, cmd execx.Comma
 		} else if deadline, ok := ctx.Value(writeAdmissionDeadlineKey{}).(time.Time); write && deferPacedWrite && ok {
 			waitCtx, cancelWait = context.WithDeadline(ctx, deadline)
 		}
-		release, err := c.acquire(waitCtx, cmd, discovery, write, deferPacedWrite, boundWriteWait)
+		release, err := c.acquire(waitCtx, ctx, cmd, discovery, write, deferPacedWrite, boundWriteWait)
 		cancelWait()
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {

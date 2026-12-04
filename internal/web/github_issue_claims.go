@@ -694,6 +694,7 @@ func issueAttemptPrefix(number int) string { return fmt.Sprintf("agent00-issue-%
 
 func (s Server) publishIssueAttempt(ctx context.Context, issue *config.GitHubIssueConfig, sha, instanceID string) error {
 	claim := issue.Claim
+	ctx = githubutil.WithWriteRetryKey(ctx, "issue-attempt:"+claim.ID)
 	name := issueAttemptPrefix(issue.Number) + strconv.Itoa(claim.Attempt)
 	message, _ := json.Marshal(issueAttemptMetadata{Claim: *claim, InstanceID: instanceID})
 	result, err := s.issueJSON(ctx, "repos/"+issue.Repository+"/git/tags", map[string]string{"tag": name, "message": string(message), "object": sha, "type": "commit"})

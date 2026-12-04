@@ -161,13 +161,16 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		command := func(id string) execx.Command {
 			return execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", id}}
 		}
-		firstScan := true
+		firstScan, discoveryWritten := true, false
 		discoveryAttempt := make(chan error, 1)
 		e.Fetch = func(ctx context.Context, _ string, _ ScanNeeds) ([]Item, error) {
-			if firstScan {
-				firstScan = false
+			if !discoveryWritten {
 				_, err := cooldown.Run(ctx, runner, command("discovery"), false)
-				discoveryAttempt <- err
+				discoveryWritten = err == nil
+				if firstScan {
+					firstScan = false
+					discoveryAttempt <- err
+				}
 			}
 			return nil, nil
 		}
@@ -255,19 +258,19 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		default:
 			t.Fatal("unrelated inspection did not yield at the retry deadline")
 		}
-		time.Sleep(33*time.Second + firstRevalidationDelay)
+		time.Sleep(37*time.Second + firstRevalidationDelay)
 		synctest.Wait()
 		if err := <-competing; err != nil {
 			t.Fatal(err)
 		}
 		order, times, counts := observed()
-		if !slices.Equal(order, []string{"seed", "first", "second", "competing", "later"}) {
+		if !slices.Equal(order, []string{"seed", "first", "second", "discovery", "competing", "later"}) {
 			t.Fatalf("write order = %v", order)
 		}
 		for i, id := range []string{"first", "second", "later"} {
 			want := retryAt.Add(firstRevalidationDelay + time.Duration(i)*8*time.Second + time.Duration(i+1)*(inspectDuration+verifyDuration))
 			if id == "later" {
-				want = want.Add(8 * time.Second)
+				want = want.Add(16 * time.Second)
 			}
 			if !times[id].Equal(want) || counts[id] != 1 {
 				t.Fatalf("%s merged at %v, want %v, receipts=%d", id, times[id], want, counts[id])
@@ -276,7 +279,7 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 				t.Fatalf("%s app merge receipt = %+v, %t, %v", id, receipt, ok, err)
 			}
 		}
-		if times["competing"].Sub(times["second"]) != 8*time.Second {
+		if times["discovery"].Sub(times["second"]) != 8*time.Second || times["competing"].Sub(times["discovery"]) != 8*time.Second {
 			t.Fatalf("competing write skipped the shared write interval: %v", times)
 		}
 
