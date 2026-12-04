@@ -40,6 +40,7 @@ import "./style.css";
 import { ReviewPasses } from "./review-passes.jsx";
 import { ComplexitySlider } from "./complexity-slider.jsx";
 import { MergeMethodSlider } from "./merge-method-slider.jsx";
+import { MatchModeSlider } from "./match-mode-slider.jsx";
 import { ScheduleInterval } from "./schedule-interval.jsx";
 import { RepositoryPicker } from "./repository-picker.jsx";
 import { actionFailedEvent, events, newWorkflow, diagram, replaceDefinition, workflowTemplates, workflowSettings, incompleteWorkflow, automaticLayout, defaultTaskCap } from "./model.js";
@@ -1104,19 +1105,10 @@ function Editor({ defaultComplexity, customEnabled }) {
               {selection === "filters" && !scheduled && !inputTriggered && !actionFailed && (
                 <>
                   <h2>Which items?</h2>
-                  <Field label="Match rules">
-                    <select
-                      value={current.filters.mode}
-                      onChange={(e) =>
-                        edit({
-                          filters: { ...current.filters, mode: e.target.value },
-                        })
-                      }
-                    >
-                      <option value="all">All rules</option>
-                      <option value="any">Any rule</option>
-                    </select>
-                  </Field>
+                  <MatchModeSlider
+                    value={current.filters.mode}
+                    onChange={(mode) => edit({ filters: { ...current.filters, mode } })}
+                  />
                   {current.filters.rules.map((r, index) => (
                     <div className="wf-rule" key={index}>
                       {["field", "operator", "value"].map((field) => (
