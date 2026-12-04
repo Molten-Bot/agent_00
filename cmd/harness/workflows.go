@@ -132,6 +132,7 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	reviewer := app.New(runner)
 	reviewer.GitHubCooldown = server.GitHubCooldown
 	engine := &workflow.Engine{Store: store, StatePath: filepath.Join(root, "workflow-state.json"), Fetch: gh.Fetch, InspectPR: gh.Inspect, InspectPRState: gh.InspectState, FinishReview: reviewer.ResumeReviewGate, Merge: gh.Merge, Logf: logf}
+	engine.MergeCooldown = gh.Cooldown
 	engine.RecordMerge = server.RecordWorkflowMerge
 	engine.RecordIssueMerge = server.RecordIssueMerge
 	engine.InputReviewRefresh = func(run workflow.Run) error {

@@ -76,6 +76,8 @@ type Cooldown struct {
 	requestNext      time.Time
 	coreNext         time.Time
 	writeNext        time.Time
+	writeQueue       []writeReservation
+	writeChanged     chan struct{}
 	slowUntil        time.Time
 
 	// Logf enables buffered GitHub CLI HTTP tracing. Only counters and
@@ -239,6 +241,34 @@ func (c *Cooldown) Wait(ctx context.Context, until time.Time) error {
 type requestClassKey struct{}
 type serialOwnerKey struct{}
 type cliTraceKey struct{}
+type writeReservationKey struct{}
+
+type writeReservation struct {
+	id      string
+	readyAt time.Time
+}
+
+// WithWriteReservation lets a deferred write claim its place on a later retry.
+// Pass an empty ID for work that must yield the reconciler to a reserved write.
+func WithWriteReservation(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, writeReservationKey{}, id)
+}
+
+// CancelWriteReservation releases priority when the retry is no longer eligible.
+func (c *Cooldown) CancelWriteReservation(id string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if index := slices.IndexFunc(c.writeQueue, func(r writeReservation) bool { return r.id == id }); index >= 0 {
+		c.writeQueue = slices.Delete(c.writeQueue, index, index+1)
+		if c.writeChanged != nil {
+			close(c.writeChanged)
+			c.writeChanged = nil
+		}
+	}
+}
 
 func HasCLITrace(ctx context.Context) bool {
 	return ctx.Value(cliTraceKey{}) == true
@@ -315,9 +345,36 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 			next = latestTime(next, c.discoveryNext)
 		}
 		now := c.clock()
-		writePaced := write && now.Before(c.writeNext)
+		var changed <-chan struct{}
+		var deferWrite bool
 		if write {
+			id, fromReconciler := ctx.Value(writeReservationKey{}).(string)
+			c.writeQueue = slices.DeleteFunc(c.writeQueue, func(r writeReservation) bool { return !now.Before(r.readyAt.Add(writeInterval)) })
+			// A distant deadline can reflect resource-specific pacing. Keep
+			// other writes moving while they have room before the reserved slot.
+			blocked := len(c.writeQueue) > 0 && c.writeQueue[0].id != id &&
+				!now.Add(writeInterval).Before(c.writeQueue[0].readyAt)
+			writePaced := now.Before(c.writeNext)
 			next = latestTime(next, c.writeNext)
+			deferWrite = deferPacedWrite && writePaced || blocked && (deferPacedWrite || fromReconciler)
+			if blocked && deferWrite {
+				next = latestTime(next, latestTime(c.writeQueue[0].readyAt, now.Add(requestInterval)))
+			}
+			if deferWrite && id != "" {
+				if index := slices.IndexFunc(c.writeQueue, func(r writeReservation) bool { return r.id == id }); index >= 0 {
+					c.writeQueue[index].readyAt = next
+				} else {
+					c.writeQueue = append(c.writeQueue, writeReservation{id, next})
+				}
+			}
+			if blocked && !deferWrite {
+				if c.writeChanged == nil {
+					c.writeChanged = make(chan struct{})
+				}
+				changed = c.writeChanged
+				// Leave room for preliminary reads, then expire abandoned reservations.
+				next = latestTime(next, c.writeQueue[0].readyAt.Add(writeInterval))
+			}
 		}
 		c.mu.Unlock()
 		if !now.Before(next) {
@@ -326,10 +383,10 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 		// Release the permit so a paced write or scan cannot hold up
 		// eligible reads or interactive work.
 		release()
-		if deferPacedWrite && writePaced {
+		if deferWrite {
 			return nil, &WritePacingError{RetryAt: next}
 		}
-		if deadline, ok := ctx.Deadline(); ok && !next.Before(deadline) {
+		if deadline, ok := ctx.Deadline(); ok && changed == nil && !next.Before(deadline) {
 			if boundWriteWait {
 				return nil, &WritePacingError{RetryAt: next}
 			}
@@ -338,9 +395,15 @@ func (c *Cooldown) acquire(ctx context.Context, cmd execx.Command, discovery, wr
 				return nil, &ReadPacingError{RetryAt: next}
 			}
 		}
-		if err := c.Wait(ctx, next); err != nil {
-			return nil, err
+		timer := time.NewTimer(next.Sub(c.clock()))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		case <-changed:
 		}
+		timer.Stop()
 	}
 }
 

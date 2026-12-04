@@ -1,0 +1,181 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
+)
+
+func TestMergeRetrySharesWriteSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := definition("merge")
+		w.Trigger = Trigger{Event: "app.prompt"}
+		w.Merge.Enabled, w.Merge.RequireApproval = true, false
+		e, _, _ := testEngine(t, w, definition("discovery"))
+		cooldown := &githubutil.Cooldown{Logf: t.Logf}
+		e.MergeCooldown = cooldown
+		start := time.Now()
+		retryAt := start.Add(8 * time.Second)
+		const inspectDuration = 250 * time.Millisecond
+		const verifyDuration = 500 * time.Millisecond
+		e.InspectPR = func(context.Context, string, string) (Item, error) {
+			if !time.Now().Before(retryAt) {
+				// A competing write can reach admission before these reads finish.
+				time.Sleep(inspectDuration)
+			}
+			return Item{Open: true, HeadSHA: "reviewed-head", ChecksPassed: true}, nil
+		}
+		var mu sync.Mutex
+		var writes []string
+		writeTimes := make(map[string]time.Time)
+		receipts := make(map[string]int)
+		observed := func() ([]string, map[string]time.Time, map[string]int) {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(writes), maps.Clone(writeTimes), maps.Clone(receipts)
+		}
+		runner := fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			id := cmd.Args[3]
+			mu.Lock()
+			writes = append(writes, id)
+			writeTimes[id] = time.Now()
+			mu.Unlock()
+			return execx.Result{Stderr: "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+		})
+		command := func(id string) execx.Command {
+			return execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", id}}
+		}
+		firstScan := true
+		discoveryAttempt := make(chan error, 1)
+		e.Fetch = func(ctx context.Context, _ string, _ ScanNeeds) ([]Item, error) {
+			if firstScan {
+				firstScan = false
+				_, err := cooldown.Run(ctx, runner, command("discovery"), false)
+				discoveryAttempt <- err
+			}
+			return nil, nil
+		}
+		e.Merge = func(ctx context.Context, r Run) error {
+			_, err := cooldown.RunOrDeferAfterWriteSlot(ctx, runner, command(r.ID), false, func(context.Context) error {
+				// Give competing writes time to contend during final verification.
+				time.Sleep(verifyDuration)
+				return nil
+			}, time.Minute)
+			return err
+		}
+		e.RecordMerge = func(r Run, _ time.Time) error {
+			mu.Lock()
+			receipts[r.ID]++
+			mu.Unlock()
+			return nil
+		}
+		queue := func(id string, number int) {
+			t.Helper()
+			if err := e.transaction(func(s *State) error {
+				s.Runs = append(s.Runs, Run{ID: id, RequestID: id, Workflow: w, Status: "waiting",
+					Item:  Item{Kind: "app", Repository: w.Repository},
+					PRURL: fmt.Sprintf("https://github.com/acme/repo/pull/%d", number)})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		queue("first", 1)
+		queue("second", 2)
+		if _, err := cooldown.Run(t.Context(), runner, command("seed"), false); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			e.Run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-stopped
+		}()
+		synctest.Wait()
+		runs, err := e.Runs()
+		if err != nil || len(runs) != 2 || !runs[0].GitHubRetryAt.Equal(retryAt) || !runs[1].GitHubRetryAt.Equal(retryAt) {
+			t.Fatalf("expected both merges to wait until %v: runs=%+v err=%v", retryAt, runs, err)
+		}
+		select {
+		case err := <-discoveryAttempt:
+			var pacing *githubutil.WritePacingError
+			if !errors.As(err, &pacing) || !pacing.RetryAt.Equal(retryAt) {
+				t.Fatalf("work sharing the reconciler did not yield to a paced merge: %v", err)
+			}
+		default:
+			t.Fatal("competing work blocked the reconciler")
+		}
+		competing := make(chan error, 1)
+		go func() {
+			_, err := cooldown.RunWriteWithTimeout(ctx, runner, command("competing"), false, time.Minute)
+			competing <- err
+		}()
+		time.Sleep(4 * time.Second)
+		queue("later", 3)
+		e.RequestScan()
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if writes, _, _ := observed(); !slices.Equal(writes, []string{"seed"}) {
+			t.Fatalf("write ran before slot and verification: %v", writes)
+		}
+		time.Sleep(33 * time.Second)
+		synctest.Wait()
+		if err := <-competing; err != nil {
+			t.Fatal(err)
+		}
+		order, times, counts := observed()
+		if !slices.Equal(order, []string{"seed", "first", "second", "later", "competing"}) {
+			t.Fatalf("write order = %v", order)
+		}
+		for i, id := range []string{"first", "second", "later"} {
+			want := retryAt.Add(time.Duration(i)*8*time.Second + time.Duration(i+1)*(inspectDuration+verifyDuration))
+			if !times[id].Equal(want) || counts[id] != 1 {
+				t.Fatalf("%s merged at %v, want %v, receipts=%d", id, times[id], want, counts[id])
+			}
+			if receipt, ok, err := e.AppMerge(id); err != nil || !ok || receipt.ActivationID != id || receipt.Head != "reviewed-head" {
+				t.Fatalf("%s app merge receipt = %+v, %t, %v", id, receipt, ok, err)
+			}
+		}
+		if times["competing"].Sub(times["later"]) != 8*time.Second {
+			t.Fatalf("competing write skipped the shared write interval: %v", times)
+		}
+
+		queue("quota", 4)
+		e.RequestScan()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		runs, err = e.Runs()
+		if err != nil || len(runs) != 1 || !runs[0].pacedMerge() {
+			t.Fatalf("merge was not paced before cooldown: runs=%+v err=%v", runs, err)
+		}
+		quotaReset := time.Now().Add(20 * time.Second)
+		cooldown.ClassifyFailure(http.StatusTooManyRequests, http.Header{"Retry-After": {"20"}}, "", nil)
+		time.Sleep(19 * time.Second)
+		synctest.Wait()
+		runs, err = e.Runs()
+		_, _, counts = observed()
+		if err != nil || len(runs) != 1 || !runs[0].GitHubRetryAt.Equal(quotaReset) || counts["quota"] != 0 {
+			t.Fatalf("paced merge bypassed cooldown: runs=%+v err=%v", runs, err)
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		_, times, counts = observed()
+		if counts["quota"] != 1 || !times["quota"].Equal(quotaReset.Add(inspectDuration+verifyDuration)) {
+			t.Fatalf("merge failed to resume after cooldown: writes=%v receipts=%v", times, counts)
+		}
+	})
+}

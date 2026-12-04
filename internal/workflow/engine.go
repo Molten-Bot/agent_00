@@ -348,8 +348,10 @@ type Engine struct {
 	Reconcile func(string) (string, error)
 	InspectPR func(context.Context, string, string) (Item, error)
 	Merge     func(context.Context, Run) error
-	Logf      func(string, ...any)
-	TimingLog tasktiming.Logf
+	// MergeCooldown shares write reservations with the GitHub merge adapter.
+	MergeCooldown *githubutil.Cooldown
+	Logf          func(string, ...any)
+	TimingLog     tasktiming.Logf
 
 	FinishReview        func(context.Context, githubutil.ReviewReceipt, *githubutil.PendingReviewGate) error
 	CheckReviewBase     func(context.Context, githubutil.ReviewReceipt) error
@@ -657,9 +659,13 @@ func (e *Engine) RequestScan() {
 func (e *Engine) Run(ctx context.Context) {
 	timer := time.NewTicker(30 * time.Second)
 	defer timer.Stop()
+	retry := time.NewTimer(0)
+	retry.Stop()
+	defer retry.Stop()
 	wake := e.wakeChannel()
+	retryOnly := false
 	for ctx.Err() == nil {
-		if err := e.Tick(ctx); err != nil && e.Logf != nil {
+		if err := e.tick(ctx, retryOnly); err != nil && e.Logf != nil {
 			var rate *githubutil.RateLimitError
 			if errors.As(err, &rate) {
 				e.Logf("workflow status=waiting reason=github_rate_limit retry_at=%s", rate.RetryAt.UTC().Format(time.RFC3339))
@@ -667,19 +673,63 @@ func (e *Engine) Run(ctx context.Context) {
 				e.Logf("workflow status=error err=%q", err)
 			}
 		}
+		var retryWake <-chan time.Time
+		if at := e.nextMergeRetry(); !at.IsZero() {
+			// Back off if an overdue retry could not advance the journal.
+			delay := at.Sub(e.now())
+			if delay <= 0 && retryOnly {
+				delay = time.Second
+			}
+			retry.Reset(delay)
+			retryWake = retry.C
+		}
+		retryOnly = false
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
 		case <-wake:
+		case <-retryWake:
+			retryOnly = true
 		}
+		retry.Stop()
 	}
 }
+
+func (r Run) pacedMerge() bool {
+	return r.mergeRetry() && r.Reason == mergeWritePaced
+}
+
+func (r Run) mergeRetry() bool {
+	return r.Status == "waiting" && r.Workflow.Merge.Enabled && !r.MergeRequested && !r.GitHubRetryAt.IsZero()
+}
+
+func (e *Engine) nextMergeRetry() time.Time {
+	if e.MemoryPressure != nil && e.MemoryPressure() {
+		return time.Time{}
+	}
+	var earliest time.Time
+	runs, _ := e.Runs()
+	for _, r := range runs {
+		if r.mergeRetry() && (earliest.IsZero() || r.GitHubRetryAt.Before(earliest)) {
+			earliest = r.GitHubRetryAt
+		}
+	}
+	return earliest
+}
+
 func (e *Engine) Tick(ctx context.Context) error {
+	return e.tick(ctx, false)
+}
+
+func (e *Engine) tick(ctx context.Context, retryOnly bool) error {
 	e.tickMu.Lock()
 	defer e.tickMu.Unlock()
 	if e.MemoryPressure != nil && e.MemoryPressure() {
 		return nil
+	}
+	if e.MergeCooldown != nil {
+		ctx = githubutil.WithWriteReservation(ctx, "")
 	}
 	featureEnabled := e.Enabled()
 	d, err := e.Store.Load()
@@ -690,7 +740,7 @@ func (e *Engine) Tick(ctx context.Context) error {
 	s, err := e.load()
 	var runs []Run
 	for _, r := range s.Runs {
-		if !e.submitting[r.ID] && r.needsReconciliation() {
+		if !e.submitting[r.ID] && r.needsReconciliation() && (!retryOnly || r.mergeRetry() && !e.now().Before(r.GitHubRetryAt)) {
 			runs = append(runs, r)
 		}
 	}
@@ -702,6 +752,19 @@ func (e *Engine) Tick(ctx context.Context) error {
 	for _, w := range d.Workflows {
 		definitions[w.ID] = w
 	}
+	// Retry existing paced merges before ordinary work can compete for the slot.
+	slices.SortStableFunc(runs, func(a, b Run) int {
+		switch {
+		case a.mergeRetry() && b.mergeRetry():
+			return a.GitHubRetryAt.Compare(b.GitHubRetryAt)
+		case a.mergeRetry():
+			return -1
+		case b.mergeRetry():
+			return 1
+		default:
+			return 0
+		}
+	})
 	var errs []error
 	for _, r := range runs {
 		if e.MemoryPressure != nil && e.MemoryPressure() {
@@ -711,6 +774,17 @@ func (e *Engine) Tick(ctx context.Context) error {
 		if err := e.reconcileRun(ctx, r, w, exists, featureEnabled); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if retryOnly {
+		return errors.Join(errs...)
+	}
+	// Discovery can wait on the same write coordinator. Yield it when a
+	// paced merge is due so it cannot hold up the retry.
+	scanCtx := ctx
+	if at := e.nextMergeRetry(); !at.IsZero() {
+		var cancel context.CancelFunc
+		scanCtx, cancel = context.WithTimeout(ctx, at.Sub(e.now()))
+		defer cancel()
 	}
 	type snapshot struct {
 		items []Item
@@ -729,7 +803,7 @@ func (e *Engine) Tick(ctx context.Context) error {
 	cache := map[scanKey]snapshot{}
 	reportedErrors := map[scanKey]bool{}
 	for _, w := range d.Workflows {
-		if e.MemoryPressure != nil && e.MemoryPressure() {
+		if scanCtx.Err() != nil || e.MemoryPressure != nil && e.MemoryPressure() {
 			break
 		}
 		if !featureEnabled || !w.Enabled || !e.Allowed(w.Repository) {
@@ -754,7 +828,10 @@ func (e *Engine) Tick(ctx context.Context) error {
 		source := scanKey{repository: key, actionWorkflow: needs.ActionWorkflow}
 		fetched, ok := cache[source]
 		if !ok {
-			fetched.items, fetched.err = e.Fetch(ctx, w.Repository, needs)
+			fetched.items, fetched.err = e.Fetch(scanCtx, w.Repository, needs)
+			if scanCtx.Err() != nil {
+				break
+			}
 			cache[source] = fetched
 		}
 		kind := strings.Split(w.Trigger.Event, ".")[0]
@@ -786,6 +863,9 @@ func (e *Engine) Tick(ctx context.Context) error {
 		}
 		seen := make(map[string]bool, len(items))
 		for _, i := range items {
+			if scanCtx.Err() != nil {
+				return errors.Join(errs...)
+			}
 			if i.Kind != kind {
 				continue
 			}
@@ -1033,6 +1113,13 @@ func sameOutcome(a, b *Outcome) bool { return reflect.DeepEqual(a, b) }
 
 func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, exists, featureEnabled bool) error {
 	r := original
+	if e.MergeCooldown != nil {
+		defer func() {
+			if !r.pacedMerge() {
+				e.MergeCooldown.CancelWriteReservation(r.ID)
+			}
+		}()
+	}
 	// A worker can resume or complete while a poll is reconciling the run.
 	// Live submissions are excluded from the tick snapshot.
 	expected := original
@@ -1600,6 +1687,7 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		outcome := *r.Outcome
 		outcome.PendingReviewGate = &gate
 		r.Outcome = &outcome
+		var pacing *githubutil.WritePacingError
 		switch {
 		case errors.Is(err, githubutil.ErrReviewBaseChanged) && r.isDraftHandoff(receipt):
 			return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
@@ -1625,6 +1713,9 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 		case errors.Is(err, githubutil.ErrReviewChangesRequested):
 			r.Reason = "Waiting for requested changes"
 		case waitForQuota(err):
+		case errors.As(err, &pacing):
+			r.GitHubRetryAt = pacing.RetryAt
+			r.Reason = "Review writeback pending: " + pacing.Error()
 		case err != nil:
 			r.Reason = "Review writeback pending: " + err.Error()
 		default:
@@ -1739,7 +1830,11 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				return e.Allowed(r.Item.Repository) && e.StillEnabled(r.Workflow) &&
 					(r.Item.Kind != "issue" || e.IssueTaskStopped == nil || !e.IssueTaskStopped(r.ID))
 			}
-			err := e.Merge(ctx, attempt)
+			mergeCtx := ctx
+			if e.MergeCooldown != nil {
+				mergeCtx = githubutil.WithWriteReservation(ctx, r.ID)
+			}
+			err := e.Merge(mergeCtx, attempt)
 			span.End(e.now()).Write(e.TimingLog, r.RequestID)
 			return err
 		}(); errors.Is(mergeErr, githubutil.ErrReviewInterrupted) {
