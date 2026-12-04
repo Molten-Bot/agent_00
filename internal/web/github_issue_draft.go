@@ -220,7 +220,7 @@ func draftClaimHold(record localruntime.IssueClaimRecord) string {
 	case record.Control == "paused" || record.Control == "stopped":
 		return "Issue continuation was " + record.Control + " by the operator."
 	case record.PRRecoveryBlocker != "" || record.State == "blocked":
-		return stringsx.FirstNonEmpty(record.PRRecoveryBlocker, record.FailureDetail(), "The issue claim is blocked. Inspect its recovery details.")
+		return stringsx.FirstNonEmpty(record.PRRecoveryBlocker, record.Error, record.RunError, "The issue claim is blocked. Inspect its recovery details.")
 	case record.State == "retry_wait":
 		return stringsx.FirstNonEmpty(record.LastRecoveryError, record.Error, record.FailureDetail(), "The retained issue claim is waiting to retry.")
 	default:

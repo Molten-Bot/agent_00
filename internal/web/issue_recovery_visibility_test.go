@@ -373,6 +373,16 @@ func TestDraftInspectionAttributesOnlyMatchingClaim(t *testing.T) {
 	}
 }
 
+func TestDraftContinuationShowsCurrentBlocker(t *testing.T) {
+	t.Parallel()
+	claim := localruntime.IssueClaimRecord{State: "blocked", Error: "Free disk space before retrying.", RunError: "Previous review timed out."}
+	var status issueDraftStatus
+	status.describeDraftContinuation(nil, nil, claim, "acme/repo", "https://github.com/acme/repo/pull/42", 17)
+	if status.Reason != claim.Error {
+		t.Errorf("draft hold = %q, want current blocker %q", status.Reason, claim.Error)
+	}
+}
+
 func TestDraftContinuationKeepsVerificationWhenOnlyWatcherFailed(t *testing.T) {
 	t.Parallel()
 	const repo, prURL = "acme/repo", "https://github.com/acme/repo/pull/42"
