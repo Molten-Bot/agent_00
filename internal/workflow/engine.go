@@ -767,10 +767,11 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 		definitions[w.ID] = w
 	}
 	// Retry existing paced merges before ordinary work can compete for the slot.
+	priorities := e.MergeCooldown.WriteReservationPriorities()
 	slices.SortStableFunc(runs, func(a, b Run) int {
 		switch {
 		case a.mergeRetry() && b.mergeRetry():
-			return a.GitHubRetryAt.Compare(b.GitHubRetryAt)
+			return cmp.Or(a.GitHubRetryAt.Compare(b.GitHubRetryAt), cmp.Compare(priorities[b.ID], priorities[a.ID]))
 		case a.mergeRetry():
 			return -1
 		case b.mergeRetry():
@@ -1894,7 +1895,11 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 				return finish()
 			}
 			draftHandoff = r.isDraftHandoff(receipt)
-			if err := checkDraftReviewBase(i, receipt); err != nil {
+			err := checkDraftReviewBase(i, receipt)
+			if ctx.Err() != nil {
+				return yieldMergePreflight()
+			}
+			if err != nil {
 				if errors.Is(err, githubutil.ErrReviewBaseChanged) {
 					return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
 				}

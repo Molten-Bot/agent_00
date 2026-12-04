@@ -219,6 +219,13 @@ func TestMergeRetrySharesWriteSlots(t *testing.T) {
 		if err != nil || len(runs) != 2 || !runs[0].GitHubRetryAt.Equal(retryAt) || !runs[1].GitHubRetryAt.Equal(retryAt) {
 			t.Fatalf("expected both merges to wait until %v: runs=%+v err=%v", retryAt, runs, err)
 		}
+		// Task creation order can differ from the order in which merges reserve writes.
+		if err := e.transaction(func(s *State) error {
+			slices.Reverse(s.Runs)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		select {
 		case err := <-discoveryAttempt:
 			var pacing *githubutil.WritePacingError
@@ -403,6 +410,15 @@ func TestMergeRetryDeadlineDoesNotCancelAdmittedWrite(t *testing.T) {
 }
 
 func TestMergePreflightYieldsToNewRetryDeadline(t *testing.T) {
+	testMergePreflightYield(t, false)
+}
+
+func TestMergeBaseReadYieldsToNewRetryDeadline(t *testing.T) {
+	testMergePreflightYield(t, true)
+}
+
+func testMergePreflightYield(t *testing.T, readBase bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		w := definition("merge")
 		w.Trigger = Trigger{Event: "app.prompt"}
@@ -429,38 +445,74 @@ func TestMergePreflightYieldsToNewRetryDeadline(t *testing.T) {
 		}
 		const thirdPR = "https://github.com/acme/repo/pull/3"
 		var yielded time.Time
-		e.InspectPR = func(ctx context.Context, _, url string) (Item, error) {
+		slowPreflight := func(ctx context.Context, url string) error {
 			if url == thirdPR && time.Now().Equal(start.Add(slot)) {
 				select {
 				case <-ctx.Done():
 					yielded = time.Now()
-					return Item{}, ctx.Err()
+					return fmt.Errorf("read pull request evidence: %w", ctx.Err())
 				case <-time.After(3 * slot):
+				}
+			}
+			return nil
+		}
+		e.InspectPR = func(ctx context.Context, _, url string) (Item, error) {
+			if !readBase {
+				if err := slowPreflight(ctx, url); err != nil {
+					return Item{}, err
 				}
 			}
 			return Item{Open: true, HeadSHA: "current-head", ChecksPassed: true}, nil
 		}
+		if readBase {
+			e.CheckReviewBase = func(ctx context.Context, receipt githubutil.ReviewReceipt) error {
+				return slowPreflight(ctx, receipt.PRURL)
+			}
+		}
 		if err := e.transaction(func(s *State) error {
 			for i, id := range []string{"first", "second", "third"} {
-				s.Runs = append(s.Runs, Run{
+				r := Run{
 					ID: id, RequestID: id, Workflow: w, Status: "waiting",
 					Item: Item{Kind: "app", Repository: w.Repository}, PRURL: fmt.Sprintf("https://github.com/acme/repo/pull/%d", i+1),
-				})
+				}
+				if readBase && r.PRURL == thirdPR {
+					receipt := fixtureRunReviewReceipt(r, r.PRURL)
+					receipt.Head, receipt.Base, receipt.BaseBranch = "current-head", "reviewed-base", "main"
+					r.Outcome = &Outcome{Status: "succeeded", ReviewRequired: true, ReviewReceipt: receipt}
+				}
+				s.Runs = append(s.Runs, r)
 			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 		tick(t, e)
+		competing := make(chan error, 1)
+		go func() {
+			_, err := cooldown.RunWriteWithTimeout(t.Context(), runner, command("competing"), false, time.Minute)
+			competing <- err
+		}()
+		synctest.Wait()
 		time.Sleep(time.Until(start.Add(slot)))
 		tick(t, e)
 		if !yielded.Equal(start.Add(2*slot)) || !slices.Equal(writes, []string{"seed", "first"}) {
 			t.Fatalf("third preflight yielded at %v, writes=%v", yielded, writes)
 		}
+		runs, err := e.Runs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(runs, func(r Run) bool { return r.ID == "third" })
+		if i < 0 || !runs[i].pacedMerge() || !runs[i].GitHubRetryAt.Equal(yielded) {
+			t.Fatalf("third merge did not retain its paced retry at %v: %+v", yielded, runs)
+		}
 		tick(t, e)
 		time.Sleep(time.Until(start.Add(3 * slot)))
 		tick(t, e)
-		if !slices.Equal(writes, []string{"seed", "first", "second", "third"}) {
+		if err := <-competing; err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(writes, []string{"seed", "first", "second", "third", "competing"}) {
 			t.Fatalf("writes=%v", writes)
 		}
 		for _, id := range []string{"first", "second", "third"} {

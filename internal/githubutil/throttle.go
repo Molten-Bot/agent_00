@@ -285,6 +285,23 @@ func WithWriteAdmissionDeadline(ctx context.Context, deadline time.Time) context
 	return context.WithValue(ctx, writeAdmissionDeadlineKey{}, deadline)
 }
 
+// WriteReservationPriorities snapshots merge reservation order for scheduling
+// retries. Earlier reservations have higher priority. Missing IDs rank last.
+func (c *Cooldown) WriteReservationPriorities() map[string]int {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	priorities := make(map[string]int)
+	for i, reservation := range c.writeQueue {
+		if reservation.id != "" {
+			priorities[reservation.id] = len(c.writeQueue) - i
+		}
+	}
+	return priorities
+}
+
 // HoldWriteReservation keeps a retry's priority until it defers again or cancels.
 func (c *Cooldown) HoldWriteReservation(id string) {
 	if id == "" {

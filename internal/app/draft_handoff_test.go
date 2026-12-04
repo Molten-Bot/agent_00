@@ -3847,8 +3847,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						delivery.Now = time.Now
 						merge, inspect, inspectState := delivery.Merge, delivery.InspectPR, delivery.InspectPRState
+						checkBase, logWorkflow := delivery.CheckReviewBase, delivery.Logf
 						defer func() {
 							delivery.Merge, delivery.InspectPR, delivery.InspectPRState, delivery.Now = merge, inspect, inspectState, nil
+							delivery.CheckReviewBase, delivery.Logf = checkBase, logWorkflow
 							delivery.MergeCooldown = nil
 						}()
 						cooldown := &githubutil.Cooldown{Logf: t.Logf}
@@ -3931,12 +3933,53 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if _, err := cooldown.RunOrDeferAfterWriteSlot(followingCtx, traced, followingCmd, false, nil, time.Minute); !errors.As(err, &pacing) || !pacing.RetryAt.Equal(retryAt) {
 							t.Fatalf("second retry did not reserve the same deadline: %v", err)
 						}
-						const slowInspection = 9 * time.Second
+						const slowBaseRead = 9 * time.Second
+						const otherPR = "https://github.com/acme/repo/pull/43"
+						otherRetryAt := retryAt.Add(2 * time.Second)
+						// Seed a retry for a second PR that closed while waiting for its slot.
+						journal, err := os.ReadFile(delivery.StatePath)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var state workflow.State
+						if err := json.Unmarshal(journal, &state); err != nil {
+							t.Fatal(err)
+						}
+						state.Runs = append(state.Runs, workflow.Run{
+							ID: "closed-pr", Workflow: activation.Workflow, Status: "waiting", Reason: runs[0].Reason,
+							Item:  workflow.Item{Kind: "pr", Repository: "acme/repo", Number: 43},
+							PRURL: otherPR, GitHubRetryAt: otherRetryAt,
+						})
+						journal, err = json.Marshal(state)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(delivery.StatePath, journal, 0o600); err != nil {
+							t.Fatal(err)
+						}
 						delivery.InspectPR = func(ctx context.Context, repo, url string) (workflow.Item, error) {
-							if !time.Now().Before(retryAt) && firstCheckedAt.IsZero() {
-								time.Sleep(slowInspection)
+							if url == otherPR {
+								return workflow.Item{}, nil
 							}
 							return gh.Inspect(ctx, repo, url)
+						}
+						var baseReadYielded time.Time
+						checksRejected := false
+						delivery.Logf = func(format string, args ...any) {
+							if strings.Contains(fmt.Sprintf(format, args...), "reason=checks_pending") {
+								checksRejected = true
+							}
+						}
+						delivery.CheckReviewBase = func(ctx context.Context, receipt githubutil.ReviewReceipt) error {
+							if !time.Now().Before(retryAt) && firstCheckedAt.IsZero() {
+								select {
+								case <-ctx.Done():
+									baseReadYielded = time.Now()
+									return ctx.Err()
+								case <-time.After(time.Until(retryAt.Add(slowBaseRead))):
+								}
+							}
+							return checkBase(ctx, receipt)
 						}
 						// Start the regular ticker close enough to the retry that it
 						// cannot trigger a second attempt during this assertion.
@@ -3956,8 +3999,19 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							_, err := cooldown.RunWriteWithTimeout(ctx, traced, execx.Command{Name: "gh", Args: waitingWrite}, false, 2*time.Minute)
 							waiting <- err
 						}()
-						time.Sleep(time.Until(retryAt) + slowInspection + 3*time.Second)
+						time.Sleep(time.Until(otherRetryAt) + time.Second)
 						synctest.Wait()
+						runs, err = delivery.Runs()
+						if err != nil || len(runs) != 2 || runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
+							runs[0].Reason != "Waiting for the shared GitHub write budget" || !runs[0].GitHubRetryAt.Equal(otherRetryAt) ||
+							!baseReadYielded.Equal(otherRetryAt) {
+							t.Fatalf("live-base read did not retain the paced task at %v: yielded=%v runs=%+v err=%v", otherRetryAt, baseReadYielded, runs, err)
+						}
+						time.Sleep(time.Until(retryAt.Add(slowBaseRead + 3*time.Second)))
+						synctest.Wait()
+						if !checksRejected || firstCheckedAt.Before(retryAt.Add(slowBaseRead)) || firstCheckedAt.Sub(retryAt.Add(slowBaseRead)) > time.Second || merges != 0 {
+							t.Fatalf("admitted attempt did not revalidate current checks: checked at %v, merges=%d", firstCheckedAt, merges)
+						}
 						// The first retry yielded after its checks failed. The
 						// second reservation must still precede the ordinary write.
 						cooldown.HoldWriteReservation("following-retry")
@@ -3978,9 +4032,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						cancel()
 						<-stopped
 						runs, err = delivery.Runs()
-						if err != nil || len(runs) != 1 || runs[0].Reason != "Waiting for successful checks" ||
-							firstCheckedAt.Before(retryAt.Add(slowInspection)) || firstCheckedAt.Sub(retryAt.Add(slowInspection)) > time.Second || merges != 0 {
-							t.Fatalf("admitted attempt did not revalidate current checks: runs=%+v merges=%d err=%v", runs, merges, err)
+						if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID {
+							t.Fatalf("merge queue lost the original delivery: runs=%+v err=%v", runs, err)
 						}
 						checksPending, checkedAt = false, time.Time{}
 						time.Sleep(8 * time.Second)
