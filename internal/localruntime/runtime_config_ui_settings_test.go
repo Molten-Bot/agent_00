@@ -27,6 +27,7 @@ func TestReadRuntimeConfigUISettingsMatchesIndividualReaders(t *testing.T) {
 		"custom": write("custom.json", `{
 			"default_library_enabled": false,
 			"chat_enabled": true,
+			"workflow_enabled": false,
 			"json_enabled": true,
 			"github_issues_enabled": true,
 			"github_issue_link_mode": "close",
@@ -42,6 +43,7 @@ func TestReadRuntimeConfigUISettingsMatchesIndividualReaders(t *testing.T) {
 			DefaultComplexity:                  "standard",
 			DefaultLibraryEnabled:              ReadRuntimeConfigDefaultLibraryEnabled(path),
 			ChatEnabled:                        ReadRuntimeConfigChatEnabled(path),
+			WorkflowEnabled:                    name != "custom",
 			JSONEnabled:                        ReadRuntimeConfigJSONEnabled(path),
 			GitHubIssuesEnabled:                ReadRuntimeConfigGitHubIssuesEnabled(path),
 			GitHubIssueLinkMode:                ReadRuntimeConfigGitHubIssueLinkMode(path),

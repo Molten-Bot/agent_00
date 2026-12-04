@@ -1367,16 +1367,14 @@ for (const viewport of [{ width: 1280, height: 1100 }, { width: 430, height: 932
 
 
 
-test('Custom workflow execution is opt-in and the default editor stays available', async t => {
-  const { page, writes } = await openSettings(t, { configurePage: async page => {
+test('Workflow is on by default and the default editor stays available after opting out', async t => {
+  const { page, writes } = await openSettings(t, { initialSettings: { ...defaults, workflow_enabled: undefined }, configurePage: async page => {
     await page.route('**/api/status', route => route.fulfill({ json: { tasks: [], events: [], repositories: [], stats: {}, resources: {} } }));
   }});
   assert.equal(await page.locator('#workflow-dock-link').isVisible(), true);
   await select(page, 'automation');
-  assert.equal(await page.locator('#review-settings-workflow-enabled').isChecked(), false);
-  await toggle(page, 'review-settings-workflow-enabled');
+  await expect(page.getByRole('checkbox', { name: 'Workflow', exact: true })).toBeChecked();
   await close(page);
-  assert.equal(writes.at(-1).workflow_enabled, true);
   await page.locator('#workflow-dock-link').click();
   await page.reload();
   await page.waitForFunction(() => document.body.dataset.appDisplay === 'workflow');
@@ -1394,9 +1392,12 @@ test('Custom workflow execution is opt-in and the default editor stays available
   assert.equal(writes.at(-1).workflow_enabled, false);
   assert.equal(await page.locator('#workflow-dock-link').isVisible(), true);
   assert.equal(await page.locator('body').getAttribute('data-app-display'), 'workflow');
-  await page.goto(`${baseURL}/#workflow`);
+  await page.reload();
   await page.waitForFunction(() => document.body.dataset.appDisplay === 'workflow');
   assert.equal(await page.locator('#workflow-display').isVisible(), true);
+  await page.locator('#settings-open').click();
+  await select(page, 'automation');
+  await expect(page.getByRole('checkbox', { name: 'Workflow', exact: true })).not.toBeChecked();
 });
 
 test('settings omit workflow defaults and preserve migrated configuration when saving features', async t => {

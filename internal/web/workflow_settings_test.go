@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestWorkflowDockRequiresOptIn(t *testing.T) {
+func TestWorkflowDockAvailability(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name     string
@@ -15,7 +15,7 @@ func TestWorkflowDockRequiresOptIn(t *testing.T) {
 		err      error
 		noStatus bool
 	}{
-		{name: "default", noStatus: true},
+		{name: "default", enabled: true, noStatus: true},
 		{name: "disabled"},
 		{name: "enabled", enabled: true},
 		{name: "unavailable", enabled: true, err: errors.New("unavailable")},

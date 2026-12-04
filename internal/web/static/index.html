@@ -820,9 +820,9 @@
               <span>JSON input</span>
             </label>
             <label class="selectable-option">
-              <input class="sr-only" id="review-settings-workflow-enabled" type="checkbox">
+              <input class="sr-only" id="review-settings-workflow-enabled" type="checkbox" checked>
               <svg class="lucide lucide-diagram-flow-vertical" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 003.5 3.5 3.5 3.5 0 013.5 3.5v.5"/><path d="M12 8v.5A3.5 3.5 0 018.5 12 3.5 3.5 0 005 15.5v.5"/><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/></svg>
-              <span>Custom workflow execution (beta)</span>
+              <span>Workflow</span>
             </label>
             <p id="settings-github-rate" role="status" hidden></p>
           </fieldset>
@@ -1599,7 +1599,7 @@
         reviewLevel: ["off", "low", "medium", "high"].includes(level) ? level : "off",
         defaultLibraryEnabled: defaultLibraryRaw === undefined ? true : Boolean(defaultLibraryRaw),
         chatEnabled: chatEnabledRaw === undefined ? false : Boolean(chatEnabledRaw),
-        workflowEnabled: (settings.workflow_enabled ?? settings.workflowEnabled) === true,
+        workflowEnabled: (settings.workflow_enabled ?? settings.workflowEnabled ?? true) === true,
         jsonEnabled: jsonEnabledRaw === undefined ? false : Boolean(jsonEnabledRaw),
         githubIssuesEnabled: githubIssuesEnabledRaw === undefined ? false : Boolean(githubIssuesEnabledRaw),
         githubIssueLinkMode: ["reference", "close"].includes(githubIssueLinkModeRaw) ? githubIssueLinkModeRaw : "reference",

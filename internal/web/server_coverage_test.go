@@ -313,7 +313,7 @@ func TestHandleReviewSettingsAdditionalBranches(t *testing.T) {
 	if err := json.Unmarshal(resp.Body.Bytes(), &getBody); err != nil {
 		t.Fatalf("decode default settings: %v", err)
 	}
-	if !getBody.OK || getBody.Settings.MergeMethod != "squash" || getBody.Settings.ReviewLevel != "off" {
+	if !getBody.OK || getBody.Settings.MergeMethod != "squash" || getBody.Settings.ReviewLevel != "off" || !getBody.Settings.WorkflowEnabled {
 		t.Fatalf("default settings = %#v", getBody)
 	}
 

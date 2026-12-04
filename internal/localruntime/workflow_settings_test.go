@@ -8,10 +8,16 @@ import (
 func TestWorkflowSettingsDefaultAndPersistence(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "config.json")
-	if ReadRuntimeConfigUISettings(path).WorkflowEnabled {
-		t.Fatal("Workflow must default to off")
+	if !ReadRuntimeConfigUISettings(path).WorkflowEnabled {
+		t.Fatal("Workflow must default to on")
 	}
-	for _, enabled := range []bool{true, false} {
+	if err := SaveRuntimeConfigReviewDefaultLibraryAndGitHubIssuesSettings(path, InitConfig{}, ReviewWatchConfig{}, nil, nil, nil, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !ReadRuntimeConfigUISettings(path).WorkflowEnabled {
+		t.Fatal("Workflow must default to on when saved settings omit the toggle")
+	}
+	for _, enabled := range []bool{false, true} {
 		err := SaveRuntimeConfigReviewDefaultLibraryAndGitHubIssuesSettings(path, InitConfig{}, ReviewWatchConfig{}, nil, nil, nil, nil, nil, nil, nil, RuntimeConfigUISettingsUpdate{WorkflowEnabled: &enabled})
 		if err != nil {
 			t.Fatal(err)
