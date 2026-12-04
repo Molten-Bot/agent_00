@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -66,7 +67,7 @@ func (r catalogRunner) RunStream(_ context.Context, cmd execx.Command, line exec
 	if m["params"].(map[string]any)["cursor"] != "page2" {
 		r.t.Fatalf("missing cursor: %v", m)
 	}
-	line("stdout", `{"id":3,"result":{"data":[{"model":"deep","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"}]}]}}`)
+	line("stdout", `{"id":3,"result":{"data":[{"model":"deep","supportedReasoningEfforts":[{"reasoningEffort":"xhigh"},{"reasoningEffort":"max"},{"reasoningEffort":"ultra"}]}]}}`)
 	return execx.Result{}, context.Canceled
 }
 
@@ -103,11 +104,15 @@ func TestCodexAPIKeyModelDiscovery(t *testing.T) {
 func TestComplexitySelectionReachesRuntimeCommand(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		harness, level, want string
-		image                bool
+		harness, level, wantModel, wantEffort string
+		image                                 bool
 	}{
-		{"codex", "easy", "fast", false}, {"codex", "standard", "text-only", false}, {"codex", "advanced", "deep", true},
-		{"claude", "easy", "haiku", false}, {"claude", "standard", "sonnet", false}, {"claude", "advanced", "provider-model", false},
+		{"codex", "easy", "fast", "low", false},
+		{"codex", "standard", "text-only", "", false},
+		{"codex", "advanced", "deep", "ultra", true},
+		{"claude", "easy", "haiku", "", false},
+		{"claude", "standard", "sonnet", "", false},
+		{"claude", "advanced", "provider-model", "", false},
 	} {
 		t.Run(tc.harness+"/"+tc.level, func(t *testing.T) {
 			rt, _ := Resolve(tc.harness, "test-cli")
@@ -117,14 +122,24 @@ func TestComplexitySelectionReachesRuntimeCommand(t *testing.T) {
 				opts.ImagePaths = []string{"image.png"}
 			}
 			sel, err := rt.ResolveModel(t.Context(), catalogRunner{t: t}, dir, opts, tc.level)
-			if err != nil || sel.Model != tc.want || sel.Version != "cli 1.2.3" {
+			if err != nil || sel.Model != tc.wantModel || sel.Effort != tc.wantEffort || sel.Version != "cli 1.2.3" {
 				t.Fatalf("selection=%+v err=%v", sel, err)
 			}
 			opts.Model, opts.ReasoningEffort = sel.Model, sel.Effort
 			cmd, err := rt.BuildCommand(dir, "task prompt", opts)
 			i := slices.Index(cmd.Args, "--model")
-			if err != nil || i < 0 || i+1 >= len(cmd.Args) || cmd.Args[i+1] != tc.want || cmd.Stdin != "task prompt" {
+			if err != nil || i < 0 || i+1 >= len(cmd.Args) || cmd.Args[i+1] != tc.wantModel || cmd.Stdin != "task prompt" {
 				t.Fatal(cmd.Args, err)
+			}
+			effortIndex := slices.IndexFunc(cmd.Args, func(arg string) bool {
+				return strings.HasPrefix(arg, "model_reasoning_effort=")
+			})
+			if tc.wantEffort == "" {
+				if effortIndex >= 0 {
+					t.Fatalf("unexpected reasoning effort override in %v", cmd.Args)
+				}
+			} else if effortIndex < 1 || cmd.Args[effortIndex-1] != "-c" || cmd.Args[effortIndex] != fmt.Sprintf("model_reasoning_effort=%q", tc.wantEffort) {
+				t.Fatalf("missing reasoning effort %q in %v", tc.wantEffort, cmd.Args)
 			}
 		})
 	}
