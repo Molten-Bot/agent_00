@@ -785,6 +785,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 	record.ProcessGroups = nil
 	record.ProcessSandboxes = nil
+	record.ProcessPIDNamespace = ""
 	record.ProcessUncertain = false
 	now := time.Now()
 	if record.UnlockPending && now.Before(record.NextUnlockAt) {

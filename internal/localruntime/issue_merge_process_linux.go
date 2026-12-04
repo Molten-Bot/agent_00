@@ -28,6 +28,10 @@ func (p IssueProcessProbe) orphanedSandboxGroups(record IssueClaimRecord) (bool,
 		if group <= 1 {
 			return false, nil
 		}
+		savedNamespace := record.groupPIDNamespace(group)
+		if savedNamespace != "" && savedNamespace != namespace {
+			return false, nil
+		}
 		if sandbox, ok := record.ProcessSandboxes[group]; ok && sandbox.PIDNamespace != namespace {
 			return false, nil
 		}
@@ -37,6 +41,9 @@ func (p IssueProcessProbe) orphanedSandboxGroups(record IssueClaimRecord) (bool,
 		}
 		if alive {
 			liveGroups = append(liveGroups, group)
+		} else if savedNamespace == "" {
+			// A legacy group with unknown namespace needs positive ownership evidence.
+			return false, nil
 		}
 	}
 	return onlyOrphanedIssueSandboxes(p.Proc, liveGroups, record), nil
@@ -200,7 +207,12 @@ func onlyOrphanedIssueSandboxes(proc fs.FS, groups []int, record IssueClaimRecor
 func legacyIssueSandboxMatchesWorkspace(proc fs.FS, pid, dir string) bool {
 	// Legacy claims lack a pre-reap snapshot. The inherited per-run agent IO
 	// directory ties the monitor to the claim even if the group ID was reused.
-	if !filepath.IsAbs(dir) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return false
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
 		return false
 	}
 	env, err := fs.ReadFile(proc, path.Join(pid, "environ"))

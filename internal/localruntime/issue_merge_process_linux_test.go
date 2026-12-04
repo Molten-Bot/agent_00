@@ -10,9 +10,45 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 	"golang.org/x/sys/unix"
 )
+
+func TestIssueRunnerPersistsNamespaceBeforeSandboxSnapshot(t *testing.T) {
+	t.Parallel()
+	namespace := issueProcessNamespace(os.DirFS("/proc"))
+	if namespace == "" {
+		t.Skip("requires procfs in the current PID namespace")
+	}
+	store := &IssueClaimStore{Root: t.TempDir()}
+	id := strings.Repeat("a", 32)
+	record := IssueClaimRecord{
+		ID:  id,
+		Run: config.Config{GitHubIssue: &config.GitHubIssueConfig{Claim: &config.GitHubIssueClaim{ID: id}}},
+	}
+	if err := store.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	runner := IssueRunner{Store: store, RecordID: id}
+	cmd, err := runner.track(execx.Command{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Started(42); err != nil {
+		t.Fatal(err)
+	}
+	restarted := IssueClaimStore{Root: store.Root}
+	saved, err := restarted.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ProcessPIDNamespace != namespace || len(saved.ProcessGroups) != 1 || saved.ProcessGroups[0] != 42 ||
+		len(saved.ProcessSandboxes) != 0 || saved.ProcessUncertain {
+		t.Fatalf("wrong process tracking after launch: %+v", saved)
+	}
+}
 
 func TestOnlyOrphanedIssueSandboxes(t *testing.T) {
 	t.Parallel()
@@ -114,12 +150,16 @@ func TestIssueMergeProcessesChecksNamespaceBeforeAbsentGroup(t *testing.T) {
 	const namespace = "pid:[4026531836]"
 	for _, tc := range []struct {
 		name, currentNamespace, bootID string
+		legacy, snapshot               bool
 		wantStopped, wantProbe         bool
 	}{
 		{name: "same namespace", currentNamespace: namespace, bootID: "fixture-boot", wantStopped: true, wantProbe: true},
 		{name: "different namespace", currentNamespace: "pid:[4026531837]", bootID: "fixture-boot"},
 		{name: "missing namespace", bootID: "fixture-boot"},
 		{name: "different boot", currentNamespace: "pid:[4026531837]", bootID: "new-boot", wantStopped: true},
+		{name: "legacy snapshot in same namespace", currentNamespace: namespace, bootID: "fixture-boot", legacy: true, snapshot: true, wantStopped: true, wantProbe: true},
+		{name: "legacy snapshot in different namespace", currentNamespace: "pid:[4026531837]", bootID: "fixture-boot", legacy: true, snapshot: true},
+		{name: "legacy group without namespace", currentNamespace: namespace, bootID: "fixture-boot", legacy: true, wantProbe: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := fstest.MapFS{
@@ -139,7 +179,12 @@ func TestIssueMergeProcessesChecksNamespaceBeforeAbsentGroup(t *testing.T) {
 			}
 			record := IssueClaimRecord{
 				State: IssueStateMerged, StoppedAt: time.Now(), ProcessBootID: "fixture-boot", ProcessGroups: []int{42},
-				ProcessSandboxes: map[int]IssueSandboxProcess{42: {PID: "43", StartTicks: 100, PIDNamespace: namespace}},
+			}
+			if !tc.legacy {
+				record.ProcessPIDNamespace = namespace
+			}
+			if tc.snapshot {
+				record.ProcessSandboxes = map[int]IssueSandboxProcess{42: {PID: "43", StartTicks: 100, PIDNamespace: namespace}}
 			}
 			if got, err := probe.MergeProcessesQuiesced(record); err != nil || got != tc.wantStopped || probed != tc.wantProbe {
 				t.Fatalf("quiesced = %t, probed = %t, err = %v, want quiesced = %t, probed = %t", got, probed, err, tc.wantStopped, tc.wantProbe)

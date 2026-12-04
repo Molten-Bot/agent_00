@@ -76,6 +76,8 @@ type IssueClaimRecord struct {
 	Control          string        `json:"control,omitempty"`
 
 	ProcessSandboxes map[int]IssueSandboxProcess `json:"processSandboxes,omitempty"`
+	// ProcessPIDNamespace applies to every group registered by the worker.
+	ProcessPIDNamespace string `json:"processPidNamespace,omitempty"`
 
 	MergeCompletedAt  time.Time `json:"prMergeCompletedAt,omitzero"`
 	WorkflowStartedAt time.Time `json:"workflowStartedAt,omitzero"`

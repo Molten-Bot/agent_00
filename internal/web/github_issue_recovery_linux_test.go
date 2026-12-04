@@ -57,7 +57,15 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 	record.PRURL = pr.URL
 	record.ReviewHead = run.MergeHead
 	record.CompletedPRVerification = "Verify the repaired draft."
-	record.WorkspaceDir = t.TempDir()
+	workspaceDir := t.TempDir()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.WorkspaceDir, err = filepath.Rel(cwd, workspaceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const (
 		group     = 42
 		pid       = "43"
@@ -84,7 +92,7 @@ func TestMergedIssueReleasesReservationsWithOrphanedSandbox(t *testing.T) {
 		self + "/ns/pid":                   {Mode: fs.ModeSymlink, Data: []byte(namespace)},
 		pid + "/stat":                      {Data: []byte("43 (bwrap) S 1 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 100\n")},
 		pid + "/exe":                       {Mode: fs.ModeSymlink, Data: []byte("/usr/bin/bwrap")},
-		pid + "/environ":                   {Data: []byte("AGENT00_AGENT_IO_DIR=" + filepath.Join(record.WorkspaceDir, workspace.AgentIODirName) + "\x00")},
+		pid + "/environ":                   {Data: []byte("AGENT00_AGENT_IO_DIR=" + filepath.Join(workspaceDir, workspace.AgentIODirName) + "\x00")},
 		pid + "/task/" + pid + "/children": {},
 		pid + "/fdinfo/3":                  {Data: []byte("flags:\t02000000\n")},
 	}

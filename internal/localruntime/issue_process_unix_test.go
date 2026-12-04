@@ -3,7 +3,9 @@
 package localruntime
 
 import (
+	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -21,6 +23,9 @@ func TestIssueProcessesRequireConfirmedTermination(t *testing.T) {
 		State: IssueStateMerged, StoppedAt: time.Now(),
 		ProcessGroups: []int{cmd.Process.Pid},
 	}
+	if runtime.GOOS == "linux" {
+		record.ProcessPIDNamespace = issueProcessNamespace(os.DirFS("/proc"))
+	}
 	if stopped, err := IssueProcessesStopped(record); err != nil || stopped {
 		t.Fatalf("live group considered stopped: %v %v", stopped, err)
 	}
@@ -31,8 +36,9 @@ func TestIssueProcessesRequireConfirmedTermination(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cmd.Wait()
-	if stopped, err := IssueProcessesStopped(record); err != nil || !stopped {
-		t.Fatalf("exited group considered live: %v %v", stopped, err)
+	wantStopped := runtime.GOOS != "linux" || record.ProcessPIDNamespace != ""
+	if stopped, err := IssueProcessesStopped(record); err != nil || stopped != wantStopped {
+		t.Fatalf("exited group stopped = %t, err = %v, want %t", stopped, err, wantStopped)
 	}
 	if stopped, err := IssueProcessesStopped(IssueClaimRecord{ProcessUncertain: true}); err == nil || stopped {
 		t.Fatal("ambiguous process launch automatically recovered")

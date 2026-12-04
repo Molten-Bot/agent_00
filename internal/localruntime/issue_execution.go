@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -179,12 +180,19 @@ func (r IssueRunner) track(cmd execx.Command) (execx.Command, error) {
 	}
 	boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	bootID := strings.TrimSpace(string(boot))
+	namespace := issueProcessNamespace(os.DirFS("/proc"))
 	if err := r.Store.Update(r.RecordID, func(record *IssueClaimRecord) error {
-		record.ProcessUncertain = true
-		if bootID != record.ProcessBootID {
-			record.ProcessBootID = bootID
-			record.ProcessSandboxes = nil
+		if bootID != "" && record.ProcessBootID != "" && bootID != record.ProcessBootID {
+			record.ProcessGroups = nil
 		}
+		if len(record.ProcessGroups) == 0 {
+			record.ProcessBootID = bootID
+			record.ProcessPIDNamespace = namespace
+			record.ProcessSandboxes = nil
+		} else if record.requiresProcessPIDNamespace() && (namespace == "" || namespace != record.ProcessPIDNamespace) {
+			return errors.New("tracked subprocesses are in an unverified PID namespace")
+		}
+		record.ProcessUncertain = true
 		return nil
 	}); err != nil {
 		return cmd, err
@@ -252,17 +260,18 @@ func (p IssueProcessProbe) stopped(record IssueClaimRecord) (bool, error) {
 		return true, nil
 	}
 	boot, err := fs.ReadFile(p.Proc, "sys/kernel/random/boot_id")
-	if err == nil && record.ProcessBootID != "" && strings.TrimSpace(string(boot)) != record.ProcessBootID {
+	if currentBoot := strings.TrimSpace(string(boot)); err == nil && currentBoot != "" &&
+		record.ProcessBootID != "" && currentBoot != record.ProcessBootID {
 		return true, nil
 	}
 	if record.ProcessUncertain {
 		return false, fmt.Errorf("subprocess start was interrupted; termination requires explicit confirmation")
 	}
 	// ESRCH only proves absence in the caller's PID namespace.
-	if len(record.ProcessSandboxes) != 0 {
+	if record.requiresProcessPIDNamespace() {
 		namespace := issueProcessNamespace(p.Proc)
 		for _, group := range record.ProcessGroups {
-			if sandbox, ok := record.ProcessSandboxes[group]; ok && (namespace == "" || sandbox.PIDNamespace != namespace) {
+			if namespace == "" || record.groupPIDNamespace(group) != namespace {
 				return false, nil
 			}
 		}
@@ -277,6 +286,17 @@ func (p IssueProcessProbe) stopped(record IssueClaimRecord) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+func (record IssueClaimRecord) requiresProcessPIDNamespace() bool {
+	return runtime.GOOS == "linux" || record.ProcessPIDNamespace != "" || len(record.ProcessSandboxes) != 0
+}
+
+func (record IssueClaimRecord) groupPIDNamespace(group int) string {
+	if record.ProcessPIDNamespace != "" {
+		return record.ProcessPIDNamespace
+	}
+	return record.ProcessSandboxes[group].PIDNamespace
 }
 
 // IssueMergeProcessesQuiesced checks the host for quiescence after a confirmed merge.
