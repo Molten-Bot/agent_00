@@ -5341,7 +5341,7 @@ func (h Harness) runFinalReviewCycle(
 			outcome.MergeReady = false
 		}
 		if len(exactFindings) > 0 || slices.ContainsFunc(outcome.Findings, func(finding reviewFinding) bool {
-			return finding.ExactFileContentMismatch
+			return finding.ExactFileContentMismatch || isExactFileByteMismatchTitle(finding.Title)
 		}) {
 			outcome.Findings = mergeExactFileFindings(reviewContext.Diff, exactFindings, outcome.Findings)
 		}

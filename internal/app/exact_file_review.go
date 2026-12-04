@@ -360,7 +360,7 @@ func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, review
 			// Without a confirmed match, only coalesce identical reviewer evidence.
 			if tracked && index >= 0 {
 				i = index
-			} else if tracked || i >= 0 {
+			} else if tracked || i >= 0 || isExactFileByteMismatchTitle(finding.Title) {
 				reviewerIndexes[key] = len(findings)
 				i = -1
 			}
@@ -378,6 +378,12 @@ func mergeExactFileFindings(patch string, mismatches []exactFileMismatch, review
 	return findings
 }
 
+func isExactFileByteMismatchTitle(title string) bool {
+	title = strings.TrimSuffix(normalizeReviewWhitespace(title), ".")
+	return strings.EqualFold(title, exactFilePublicFindingTitle) ||
+		strings.EqualFold(title, "The committed contents do not match the required bytes")
+}
+
 func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) bool {
 	if path.Clean(strings.TrimSpace(finding.Path)) != mismatch.finding.Path {
 		return false
@@ -387,12 +393,17 @@ func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) 
 	}
 	title := strings.TrimSpace(finding.Title)
 	normalized := normalizeReviewWhitespace(title)
-	if normalized == mismatch.finding.Title || normalized == exactFilePublicFindingTitle ||
-		strings.EqualFold(strings.TrimSuffix(normalized, "."), "The committed contents do not match the required bytes") {
+	if normalized == mismatch.finding.Title || isExactFileByteMismatchTitle(title) {
 		return true
 	}
 	if mismatch.missingFinalLF && exactFileAddEndingTitle.MatchString(normalized) {
 		return true
+	}
+	// An explicit whole-file directive describes the bytes regardless of its diff anchor.
+	if match := exactFileDirective.FindStringIndex(title); match != nil && match[0] == 0 && match[1] == len(strings.TrimSuffix(title, ".")) {
+		return slices.ContainsFunc(parseExactFileDirectives(title, ""), func(directive exactFileRequirement) bool {
+			return directive.name == mismatch.finding.Path && directive.expected == mismatch.expected
+		})
 	}
 	if finding.Line != mismatch.finding.Line {
 		return false
@@ -411,11 +422,6 @@ func matchesExactFileFinding(mismatch exactFileMismatch, finding reviewFinding) 
 	if match := exactFileWholeFileRequirementTitle.FindStringSubmatch(title); match != nil {
 		// Bare words such as "executable" may describe properties other than content.
 		return (match[4] == "" || strings.EqualFold(match[1], "contain")) && match[2]+match[3]+match[4] == literal
-	}
-	if match := exactFileDirective.FindStringIndex(title); match != nil && match[0] == 0 && match[1] == len(strings.TrimSuffix(title, ".")) {
-		return slices.ContainsFunc(parseExactFileDirectives(title, ""), func(directive exactFileRequirement) bool {
-			return directive.name == mismatch.finding.Path && directive.expected == mismatch.expected
-		})
 	}
 	return false
 }
