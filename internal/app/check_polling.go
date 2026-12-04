@@ -549,7 +549,8 @@ func (h Harness) reconcileResumedChecks(ctx context.Context, prURL string, expec
 			return false, err
 		case err != nil:
 			if len(pending) > 0 || bucket == "" || errors.Is(err, ErrChecksUnavailable) ||
-				errors.Is(err, githubutil.ErrReviewHeadChanged) || errors.Is(err, githubutil.ErrReviewBaseChanged) {
+				errors.Is(err, githubutil.ErrReviewHeadUnavailable) || errors.Is(err, githubutil.ErrReviewHeadChanged) ||
+				errors.Is(err, githubutil.ErrReviewBaseChanged) {
 				return false, fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 			}
 			workflow, _, _ := strings.Cut(summary, "\t")

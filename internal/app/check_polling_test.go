@@ -13,6 +13,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 )
 
 func TestCheckPollDelayLearnsAndTightensNearCompletion(t *testing.T) {
@@ -754,9 +755,12 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 		wantDiagnostic                       string
 		merged, retry                        bool
 		partial, rerun, noDispatch, sameName bool
+		finalHeadMissing                     bool
 	}{
 		{name: "still missing", state: state, checks: "[]", inventory: `{"total_count":0,"check_runs":[]}`},
 		{name: "exact-head CI admits review when both rollups are empty", state: state, checks: "[]", inventory: linked, noDispatch: true},
+		{name: "final recheck without a head keeps completed dispatch pending", state: state, checks: "[]",
+			inventory: linked, finalHeadMissing: true, retry: true},
 		{name: "duplicate linked checks from separate suites keep resumed claim gated", state: state, checks: "[]",
 			inventory: `{"total_count":2,"check_runs":[` + linkedRun + "," + secondRun + `]}`, noDispatch: true, retry: true,
 			wantDiagnostic: `ambiguous commit check evidence for duplicate check name "CI"`},
@@ -822,7 +826,7 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 				}
 				if tc.inventory != "" || tc.sameName || tc.partial && !tc.noDispatch {
 					sourcePolicy := policy[0]
-					if tc.noDispatch && tc.inventory != "" {
+					if (tc.noDispatch || tc.finalHeadMissing) && tc.inventory != "" {
 						sourcePolicy.res.Stdout = `{"checks":[{"context":"CI","app_id":15368}]}`
 					}
 					runner.exps = append(runner.exps, sourcePolicy, expectedRun{
@@ -835,12 +839,16 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 							res: execx.Result{Stdout: tc.inventory},
 						})
 						if tc.inventory == linked {
+							finalState := state
+							if tc.finalHeadMissing {
+								finalState = strings.Replace(state, `,"headRefOid":"current"`, "", 1)
+							}
 							runner.exps = append(runner.exps, expectedRun{
 								cmd: ghCommand("", "api", "repos/example/repo/commits/current/status?per_page=1"),
 								res: execx.Result{Stdout: `{"sha":"current","total_count":0,"statuses":[]}`},
 							}, expectedRun{
 								cmd: ghCommand("", "pr", "view", "42", "--repo", "example/repo", "--json", "state,headRefOid,baseRefName,headRefName"),
-								res: execx.Result{Stdout: state},
+								res: execx.Result{Stdout: finalState},
 							})
 						}
 					}
@@ -850,7 +858,7 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 				start := time.Now()
 				var observation reviewCheckTiming
 				merged, err := h.waitForResumedChecks(t.Context(), url, &observation)
-				if tc.inventory == linked && (observation.head != "current" || observation.observedAt.IsZero()) {
+				if tc.inventory == linked && !tc.finalHeadMissing && (observation.head != "current" || observation.observedAt.IsZero()) {
 					t.Fatalf("exact-head evidence did not qualify for review admission: %+v", observation)
 				}
 				if tc.wantDiagnostic != "" && (err == nil || !strings.Contains(err.Error(), tc.wantDiagnostic) || !observation.observedAt.IsZero()) {
@@ -859,7 +867,11 @@ func TestResumedReconcilesMissingRequiredChecks(t *testing.T) {
 				if merged != tc.merged || errors.Is(err, ErrChecksUnavailable) != tc.retry || len(runner.exps) != 0 || time.Since(start) != 4*time.Second {
 					t.Fatalf("remote check wait = (%t, %v) after %v, remaining queries=%d", merged, err, time.Since(start), len(runner.exps))
 				}
-				if !tc.noDispatch && (tc.checks == "[]" || tc.partial) {
+				if tc.finalHeadMissing {
+					if !errors.Is(err, githubutil.ErrReviewHeadUnavailable) || !observation.observedAt.IsZero() {
+						t.Fatalf("missing final head must leave checks pending: observation=%+v, error=%v", observation, err)
+					}
+				} else if !tc.noDispatch && (tc.checks == "[]" || tc.partial) {
 					if err == nil || !strings.Contains(err.Error(), `"CI workflow" completed, but required checks are missing on current head current: CI`) {
 						t.Fatalf("missing actionable failure: %v", err)
 					}

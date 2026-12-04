@@ -502,6 +502,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "preserve review while delivery head is missing", answer: localSuccess, change: true, delivery: true, repair: true, deliveryMissingHead: true},
 		{name: "retry default readiness with the same clean review", answer: localSuccess, change: true, defaultGateHeadLag: "transient"},
 		{name: "keep default readiness pending without a head", answer: localSuccess, change: true, defaultGateHeadLag: "persistent", wantExit: ExitPR},
+		{name: "keep default readiness pending without a trusted policy head", answer: localSuccess, change: true, defaultGateHeadLag: "trusted policy", wantExit: ExitPR},
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
 		{name: "reject restored implementation literal on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
 			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "contradiction"},
@@ -608,6 +609,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			branch := branch
 			appRestarted := false
+			if tc.defaultGateHeadLag == "trusted policy" {
+				t.Setenv("HARNESS_REVIEW_CHECK_REPOSITORIES", "acme/repo")
+				t.Setenv("HARNESS_REVIEW_CHECK_APP_ID", "456")
+			}
 
 			root := t.TempDir()
 			var codexExecutable string
@@ -1560,6 +1565,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							published = liveBase
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"ref":"refs/heads/main","object":{"sha":%q}}`, published)}, nil
+					case tc.defaultGateHeadLag == "trusted policy" && strings.HasSuffix(args, "--json state,headRefOid,baseRefName"):
+						return execx.Result{Stdout: `{"state":"OPEN","baseRefName":"main"}`}, nil
 					case strings.HasSuffix(args, "--json state,headRefOid,reviewDecision,baseRefName"):
 						gateHeadReads++
 						if omitGateHead || tc.defaultGateHeadLag == "persistent" || (tc.defaultGateHeadLag == "transient" && gateHeadReads == 1) {
@@ -2980,7 +2987,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					reviewerRuns != 1 || api.posts != 1 || repairs != 0 || verifications != 1 || merges != 0 {
 					t.Fatalf("readiness lost clean review or repeated work: reviews=%d posts=%d repairs=%d result=%+v", reviewerRuns, api.posts, repairs, result)
 				}
-				if tc.defaultGateHeadLag == "persistent" {
+				if tc.defaultGateHeadLag == "persistent" || tc.defaultGateHeadLag == "trusted policy" {
 					if !errors.Is(result.Err, ErrReviewPending) || !errors.Is(result.Err, githubutil.ErrReviewHeadUnavailable) ||
 						gateHeadReads != 6 || !draft || ready != 0 || result.PRVerificationPassed {
 						t.Fatalf("missing head must leave the original draft pending: reads=%d ready=%d result=%+v", gateHeadReads, ready, result)

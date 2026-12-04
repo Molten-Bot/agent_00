@@ -466,6 +466,9 @@ func VerifyReviewCheckRules(ctx context.Context, gh ReviewCommand, appID int64, 
 	if pr.State == "MERGED" {
 		return ErrReviewInterrupted
 	}
+	if pr.State == "OPEN" && pr.HeadRefOID == "" {
+		return ErrReviewHeadUnavailable
+	}
 	if pr.State != "OPEN" || pr.HeadRefOID != receipt.Head || pr.BaseRefName == "" {
 		return fmt.Errorf("pull request changed before review policy verification")
 	}
