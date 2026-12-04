@@ -19,6 +19,7 @@ var (
 	ErrReviewCheckPending     = errors.New("waiting for the trusted review policy check on the current pull request head")
 	ErrReviewInterrupted      = errors.New("pull request merged externally before the review gate completed")
 	ErrReviewHeadChanged      = errors.New("pull request head changed; a fresh review is required")
+	ErrReviewHeadUnavailable  = errors.New("waiting for pull request head commit")
 	ErrReviewBaseChanged      = errors.New("pull request base changed; a fresh review is required")
 	ErrReviewThreadsPending   = errors.New("waiting for unresolved review threads")
 	ErrReviewChangesRequested = errors.New("waiting for requested changes")
@@ -222,6 +223,9 @@ func verifySubmittedCleanReview(ctx context.Context, gh ReviewCommand, receipt R
 	if pr.State != "OPEN" {
 		return fmt.Errorf("pull request is closed")
 	}
+	if pr.HeadRefOID == "" {
+		return ErrReviewHeadUnavailable
+	}
 	if pr.HeadRefOID != receipt.Head {
 		return ErrReviewHeadChanged
 	}
@@ -359,6 +363,9 @@ func reviewThreads(ctx context.Context, gh ReviewCommand, prURL, head string, di
 		if pr.State != "OPEN" {
 			return nil, fmt.Errorf("pull request is closed while reading review threads")
 		}
+		if pr.HeadRefOID == "" {
+			return nil, ErrReviewHeadUnavailable
+		}
 		if pr.HeadRefOID != head {
 			return nil, ErrReviewHeadChanged
 		}
@@ -459,7 +466,13 @@ func VerifyReviewCheckRules(ctx context.Context, gh ReviewCommand, appID int64, 
 	if pr.State == "MERGED" {
 		return ErrReviewInterrupted
 	}
-	if pr.State != "OPEN" || pr.HeadRefOID != receipt.Head || pr.BaseRefName == "" {
+	if pr.State == "OPEN" && pr.HeadRefOID == "" {
+		return ErrReviewHeadUnavailable
+	}
+	if pr.State == "OPEN" && pr.HeadRefOID != receipt.Head {
+		return ErrReviewHeadChanged
+	}
+	if pr.State != "OPEN" || pr.BaseRefName == "" {
 		return fmt.Errorf("pull request changed before review policy verification")
 	}
 	raw, err = readActiveBranchRules(ctx, gh, repo, pr.BaseRefName)

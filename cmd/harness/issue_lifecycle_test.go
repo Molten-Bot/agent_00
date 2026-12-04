@@ -1363,7 +1363,7 @@ func TestIssueRepairRecoversRawAgentStdoutAtEveryLogLevel(t *testing.T) {
 	}
 }
 
-func TestIssueExecutionRefreshesStaleDraftBasePromptly(t *testing.T) {
+func TestIssueExecutionRefreshesStaleDraftReviewPromptly(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
@@ -1372,6 +1372,7 @@ func TestIssueExecutionRefreshesStaleDraftBasePromptly(t *testing.T) {
 		{name: "changed live base", err: app.ErrDraftBaseChanged},
 		{name: "lagging pull request metadata", err: app.ErrDraftBaseMetadataPending},
 		{name: "ambiguous merge conflict", err: app.ErrDraftConflictPending},
+		{name: "changed head during verification", err: fmt.Errorf("pr_verification: draft head changed after review: %w", app.ErrReviewHeadChanged)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, record := lifecycleRecord(t)
@@ -1389,8 +1390,8 @@ func TestIssueExecutionRefreshesStaleDraftBasePromptly(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got.RequestID != record.RequestID || got.PRURL != pr || got.Outcome != workflow.OutcomeReviewPending ||
-				got.NextAttemptAt.Sub(got.StoppedAt) != 10*time.Second {
-				t.Fatalf("stale base recovery: task=%s pr=%s outcome=%s retry=%v", got.RequestID, got.PRURL, got.Outcome, got.NextAttemptAt)
+				!got.DraftReviewRefresh || got.RunError != tc.err.Error() || got.NextAttemptAt.Sub(got.StoppedAt) != 10*time.Second {
+				t.Fatalf("stale draft recovery: %+v", got)
 			}
 		})
 	}

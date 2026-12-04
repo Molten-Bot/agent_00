@@ -715,6 +715,8 @@ func (g GitHub) verifyMerge(ctx context.Context, r Run, receipt *githubutil.Revi
 		return githubutil.ErrReviewInterrupted
 	case !i.Open:
 		return fmt.Errorf("pull request is closed")
+	case i.HeadSHA == "":
+		return githubutil.ErrReviewHeadUnavailable
 	case i.HeadSHA != r.MergeHead:
 		return githubutil.ErrReviewHeadChanged
 	case i.Draft:

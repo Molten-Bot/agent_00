@@ -27,7 +27,10 @@ func (pr CheckPullRequest) matches(current CheckPullRequest) error {
 	if current.State == "MERGED" {
 		return ErrReviewInterrupted
 	}
-	if pr.HeadRefOID == "" || current.HeadRefOID != pr.HeadRefOID {
+	if pr.HeadRefOID == "" || current.HeadRefOID == "" {
+		return ErrReviewHeadUnavailable
+	}
+	if current.HeadRefOID != pr.HeadRefOID {
 		return ErrReviewHeadChanged
 	}
 	if current.State != "OPEN" {

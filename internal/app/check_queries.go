@@ -142,7 +142,7 @@ func (h Harness) dispatchMissingChecks(ctx context.Context, repo repoWorkspace, 
 		if err := checkPRMatches(state, repo, head); err != nil {
 			return fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 		}
-		checks, err := queries.readPRCheckRollup(ctx, repo, state.ID, head)
+		checks, err := queries.readPRCheckRollup(ctx, repo, state.ID, head, false)
 		if err != nil {
 			if errors.Is(err, errCheckQueryAuthRequired) {
 				return err
@@ -381,13 +381,16 @@ type reviewCheckTiming struct {
 	greenAt, observedAt time.Time
 }
 
-func (h Harness) readPRCheckRollup(ctx context.Context, repo repoWorkspace, id, expected string) ([]prCheckRollupEntry, error) {
+func (h Harness) readPRCheckRollup(ctx context.Context, repo repoWorkspace, id, expected string, ready bool) ([]prCheckRollupEntry, error) {
 	pr := githubutil.CheckPullRequest{ID: id, HeadRefOID: expected, BaseRefName: repo.BaseBranch, HeadRefName: repo.Branch}
 	checks, err := githubutil.ReadPRCheckRollup(ctx, h.checkEvidenceReader(repo, "checks"), pr)
 	switch {
 	case err == nil, errors.Is(err, githubutil.ErrReviewInterrupted):
 		return checks, err
 	case errors.Is(err, githubutil.ErrReviewHeadChanged):
+		if ready {
+			return nil, err
+		}
 		return nil, errCheckHeadMismatch
 	case errors.Is(err, githubutil.ErrReviewBaseChanged):
 		return nil, fmt.Errorf("%w: pull request branches changed while verifying checks", ErrIssueBranchRecovery)
@@ -425,6 +428,9 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		if pullRequestStateIsMerged(state) {
 			return githubutil.ErrReviewInterrupted
 		}
+		if state.HeadRefOID == "" {
+			return githubutil.ErrReviewHeadUnavailable
+		}
 		if state.HeadRefOID != expected {
 			return githubutil.ErrReviewHeadChanged
 		}
@@ -446,7 +452,7 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 	if err != nil {
 		return err
 	}
-	checks, err := h.readPRCheckRollup(ctx, *repo, state.ID, expected)
+	checks, err := h.readPRCheckRollup(ctx, *repo, state.ID, expected, ready)
 	if err != nil {
 		return err
 	}

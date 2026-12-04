@@ -335,7 +335,7 @@ func (h Harness) pollResumedChecks(ctx context.Context, prURL string, observatio
 			if len(names) == 0 && len(required) > 0 {
 				// The CLI rollup only carries names. GitHub's required flag
 				// distinguishes a required result from a same-name optional one.
-				checks, err := h.readPRCheckRollup(ctx, repo, pr.ID, pr.HeadRefOID)
+				checks, err := h.readPRCheckRollup(ctx, repo, pr.ID, pr.HeadRefOID, false)
 				if errors.Is(err, githubutil.ErrReviewInterrupted) {
 					return true, nil
 				}
@@ -429,7 +429,7 @@ func (h Harness) observeWatchedChecks(ctx context.Context, prURL string, scope *
 		return false, fmt.Errorf("%w: pull request mergeability is unknown", ErrChecksUnavailable)
 	}
 	repo := repoWorkspace{PRURL: prURL, BaseBranch: state.BaseRefName, Branch: state.HeadRefName}
-	checks, err := h.readPRCheckRollup(ctx, repo, state.ID, scope.Head)
+	checks, err := h.readPRCheckRollup(ctx, repo, state.ID, scope.Head, false)
 	if errors.Is(err, githubutil.ErrReviewInterrupted) {
 		return true, nil
 	}
@@ -532,7 +532,7 @@ func (h Harness) reconcileResumedChecks(ctx context.Context, prURL string, expec
 	if err != nil {
 		return false, err
 	}
-	checks, err := h.readPRCheckRollup(ctx, repo, state.ID, expected.HeadRefOID)
+	checks, err := h.readPRCheckRollup(ctx, repo, state.ID, expected.HeadRefOID, false)
 	if errors.Is(err, githubutil.ErrReviewInterrupted) {
 		return true, nil
 	}
@@ -549,7 +549,8 @@ func (h Harness) reconcileResumedChecks(ctx context.Context, prURL string, expec
 			return false, err
 		case err != nil:
 			if len(pending) > 0 || bucket == "" || errors.Is(err, ErrChecksUnavailable) ||
-				errors.Is(err, githubutil.ErrReviewHeadChanged) || errors.Is(err, githubutil.ErrReviewBaseChanged) {
+				errors.Is(err, githubutil.ErrReviewHeadUnavailable) || errors.Is(err, githubutil.ErrReviewHeadChanged) ||
+				errors.Is(err, githubutil.ErrReviewBaseChanged) {
 				return false, fmt.Errorf("%w: %w", ErrChecksUnavailable, err)
 			}
 			workflow, _, _ := strings.Cut(summary, "\t")

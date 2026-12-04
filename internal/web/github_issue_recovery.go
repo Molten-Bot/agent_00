@@ -1635,8 +1635,13 @@ func isDraftReviewRefresh(record localruntime.IssueClaimRecord) bool {
 	if record.Outcome != workflow.OutcomeReviewPending {
 		return false
 	}
+	if record.DraftReviewRefresh {
+		return true
+	}
+	// Coordinator refreshes and older worker records store a canonical reason.
 	switch strings.TrimPrefix(record.RunError, "pr_verification: ") {
-	case githubutil.ErrReviewBaseChanged.Error(), app.ErrDraftBaseChanged.Error(), app.ErrDraftBaseMetadataPending.Error(), app.ErrDraftConflictPending.Error():
+	case githubutil.ErrReviewHeadChanged.Error(), githubutil.ErrReviewBaseChanged.Error(),
+		app.ErrDraftBaseChanged.Error(), app.ErrDraftBaseMetadataPending.Error(), app.ErrDraftConflictPending.Error():
 		return true
 	default:
 		return false
