@@ -194,6 +194,19 @@ for (const [name, viewport, mobile] of [
   });
 }
 
+test('phone Dashboard returns focus to More when a warning is dismissed', async t => {
+  const { page } = await openPage(t, 'dashboard', { width: 320, height: 844 }, true, () => ({
+    tasks: [], github_rate: { retryAt: new Date(Date.now() + 60_000).toISOString() },
+  }), { total_tasks: 1 });
+  const more = page.getByRole('button', { name: 'More navigation' });
+  await expect(more).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('[data-app-display="dashboard"].active')).toHaveAttribute('aria-current', 'true');
+
+  await page.getByRole('button', { name: 'Dismiss system warning' }).press('Enter');
+  await expect(page.getByRole('complementary', { name: 'System notification' })).toBeHidden();
+  await expect(more).toBeFocused();
+});
+
 test('short phone viewport keeps warning dismissal reachable and details scrollable', async t => {
   const generatedAt = new Date().toISOString();
   const { page } = await openPage(t, 'studio-library', { width: 320, height: 120 }, true, () => ({
