@@ -71,6 +71,163 @@ function hasD3(t) {
   }
 }
 
+for (const [name, viewport, mobile] of [
+  ['desktop', { width: 1280, height: 900 }, false],
+  ['phone', { width: 320, height: 844 }, true],
+]) {
+  test(`${name}: the latest system warning adjusts Studio spacing and stays dismissed`, async t => {
+    const clockSkew = 60_000;
+    let generatedAt = '2027-01-01T11:10:00Z';
+    let rate = { core: { remaining: 100, limit: 5000, resetAt: '2027-01-01T12:00:00Z' } };
+    const { page } = await openPage(t, 'studio-library', viewport, mobile, () => ({
+      tasks: [], generated_at: generatedAt, github_rate: rate,
+    }));
+    await page.clock.install({ time: new Date(Date.parse(generatedAt) + clockSkew) });
+    const studio = page.locator('.app.dashboard-app');
+    const drawer = page.getByRole('complementary', { name: 'System notification' });
+    const warning = page.locator('#system-notification-message');
+    const toggle = page.getByRole('button', { name: 'System warning', exact: true });
+    const dock = page.locator('.page-bottom-dock');
+    const publish = async () => {
+      generatedAt = await page.evaluate(skew => new Date(Date.now() - skew).toISOString(), clockSkew);
+      await page.evaluate(snapshot => render({ ...state.snapshot, ...snapshot }), {
+        generated_at: generatedAt, github_rate: rate,
+      });
+    };
+    const bottomPadding = () => studio.evaluate(node => parseFloat(getComputedStyle(node).paddingBottom));
+    const expectReservedSpace = async baseline => {
+      await expect.poll(async () => {
+        const bounds = await drawer.boundingBox();
+        return Math.abs(await bottomPadding() - baseline - bounds.height);
+      }).toBeLessThan(1);
+    };
+    await page.waitForFunction(() => state.snapshot?.github_rate?.core);
+    const baseline = await bottomPadding();
+    const baselineWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+    await expect(drawer).toBeHidden();
+
+    rate = { ...rate, cooldownStartedAt: '2027-01-01T11:00:00Z', retryAt: '2027-01-01T11:30:00Z', discoveryPaused: true };
+    const animatesBehindDock = await page.evaluate(github_rate => {
+      render({ ...state.snapshot, github_rate });
+      const panel = document.querySelector('.system-notification-drawer');
+      const nav = document.querySelector('.page-bottom-dock');
+      const animation = panel.getAnimations().find(item => item.animationName === 'system-notification-slide-up');
+      animation.pause();
+      animation.currentTime = animation.effect.getTiming().duration / 2;
+      const bounds = nav.getBoundingClientRect();
+      const layers = document.elementsFromPoint(bounds.x + bounds.width / 2, bounds.y + 5);
+      animation.finish();
+      return layers.indexOf(nav) >= 0 && layers.indexOf(panel) > layers.indexOf(nav);
+    }, rate);
+    assert.ok(animatesBehindDock, 'opening warning passes behind navigation');
+    await expect(warning).toContainText('GitHub rate limited');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expectReservedSpace(baseline);
+    const expandedPadding = await bottomPadding();
+    const drawerBounds = await drawer.boundingBox();
+    const dockBounds = await dock.boundingBox();
+    assert.ok(drawerBounds.y + drawerBounds.height <= dockBounds.y + 1, 'warning sits above navigation');
+    assert.ok(drawerBounds.x >= 0 && drawerBounds.x + drawerBounds.width <= viewport.width, 'warning fits horizontally');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), baselineWidth, 'warning adds no horizontal overflow');
+
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(warning).not.toBeInViewport();
+    await expectReservedSpace(baseline);
+    const collapsedPadding = await bottomPadding();
+    assert.ok(collapsedPadding > baseline && collapsedPadding < expandedPadding);
+    if (mobile) {
+      const stickyBottom = await page.locator('.prompt-actions').evaluate(node => parseFloat(getComputedStyle(node).bottom));
+      assert.ok(Math.abs(stickyBottom - (collapsedPadding - 16)) < 1, 'sticky Library actions clear the collapsed drawer');
+    }
+    await publish();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await page.getByRole('button', { name: 'Dismiss system warning' }).click();
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+    rate = { ...rate, retryAt: '2027-01-01T11:45:00Z' };
+    await publish();
+    await expect(drawer).toBeHidden();
+    await page.reload();
+    await page.waitForFunction(() => state.snapshot?.github_rate?.retryAt);
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+
+    delete rate.retryAt;
+    await publish();
+    await expect(warning).toHaveText('New issue, review, and workflow scans are paused to reserve requests for work already in progress.');
+    await expect(drawer).toBeVisible();
+    rate = { ...rate, cooldownStartedAt: '2027-01-01T11:10:00Z', retryAt: '2027-01-01T11:15:00Z' };
+    await publish();
+    await expect(warning).toContainText('GitHub rate limited');
+    rate = { ...rate, retryAt: '2027-01-01T11:20:00Z' };
+    await publish();
+    await page.clock.fastForward('05:01');
+    await expect(warning).toContainText('GitHub rate limited');
+    await page.clock.fastForward('05:00');
+    await expect(warning).toContainText('scans are paused');
+    await page.clock.fastForward('40:00');
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+
+    rate = { retryAt: '2027-01-01T12:01:00Z' };
+    await publish();
+    await expect(warning).toContainText('GitHub rate limited');
+    await toggle.click();
+    await expectReservedSpace(baseline);
+    await page.clock.fastForward('00:30');
+    await page.evaluate(() => render(state.snapshot));
+    await expect(drawer).toBeVisible();
+    await page.clock.fastForward('00:30');
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+
+    rate = { retryAt: '2027-01-01T12:10:00Z' };
+    await publish();
+    await expect(warning).toContainText('GitHub rate limited');
+    rate = {};
+    await publish();
+    await expect(drawer).toBeHidden();
+    await expect.poll(bottomPadding).toBe(baseline);
+  });
+}
+
+test('phone Dashboard returns focus to More when a warning is dismissed', async t => {
+  const { page } = await openPage(t, 'dashboard', { width: 320, height: 844 }, true, () => ({
+    tasks: [], github_rate: { retryAt: new Date(Date.now() + 60_000).toISOString() },
+  }), { total_tasks: 1 });
+  const more = page.getByRole('button', { name: 'More navigation' });
+  await expect(more).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('[data-app-display="dashboard"].active')).toHaveAttribute('aria-current', 'true');
+
+  await page.getByRole('button', { name: 'Dismiss system warning' }).press('Enter');
+  await expect(page.getByRole('complementary', { name: 'System notification' })).toBeHidden();
+  await expect(more).toBeFocused();
+});
+
+test('short phone viewport keeps warning dismissal reachable and details scrollable', async t => {
+  const generatedAt = new Date().toISOString();
+  const { page } = await openPage(t, 'studio-library', { width: 320, height: 120 }, true, () => ({
+    tasks: [], generated_at: generatedAt,
+    github_rate: { retryAt: new Date(Date.parse(generatedAt) + 60_000).toISOString() },
+  }));
+  const drawer = page.getByRole('complementary', { name: 'System notification' });
+  await expect(drawer).toBeVisible();
+  await expect(drawer.locator('.system-notification-drawer')).toHaveCSS('transform', 'none');
+  const dismiss = page.getByRole('button', { name: 'Dismiss system warning' });
+  await expect(dismiss).toBeInViewport({ ratio: 1 });
+
+  const details = page.locator('#system-notification-details > div');
+  await details.hover();
+  await page.mouse.wheel(0, 100);
+  await expect.poll(() => details.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+
+  await dismiss.click();
+  await expect(drawer).toBeHidden();
+});
+
 test('320px: legends fit inside both charts and leave room for the focused share', async t => {
   if (!hasD3(t)) return;
   const sourceMix = ['Chat', 'Prompt', 'Library', 'GitHub Issues', 'JSON']

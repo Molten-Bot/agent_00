@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -95,4 +96,37 @@ func TestDiscoveryReservesBudgetForExistingWork(t *testing.T) {
 	if err = c.CheckDiscovery(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCooldownStatusKeepsStartAcrossExtensions(t *testing.T) {
+	t.Parallel()
+	start := time.Now().UTC().Truncate(time.Second)
+	now := start
+	c := Cooldown{Now: func() time.Time { return now }}
+	primaryReset := now.Add(time.Minute)
+	c.observe(http.Header{
+		"X-Ratelimit-Resource":  {"core"},
+		"X-Ratelimit-Limit":     {"5000"},
+		"X-Ratelimit-Remaining": {"0"},
+		"X-Ratelimit-Reset":     {fmt.Sprint(primaryReset.Unix())},
+	})
+	checkStatus := func(wantStart, wantRetry time.Time) {
+		t.Helper()
+		status := c.Status()
+		if status.CooldownStartedAt == nil || !status.CooldownStartedAt.Equal(wantStart) ||
+			status.RetryAt == nil || !status.RetryAt.Equal(wantRetry) {
+			t.Fatalf("cooldown status = %+v, want start %v and retry %v", status, wantStart, wantRetry)
+		}
+	}
+	checkStatus(start, primaryReset)
+
+	headers := http.Header{"Retry-After": {"120"}}
+	now = start.Add(30 * time.Second)
+	c.ClassifyFailure(http.StatusTooManyRequests, headers, "", nil)
+	extendedDeadline := now.Add(2 * time.Minute)
+	checkStatus(start, extendedDeadline)
+
+	now = extendedDeadline.Add(time.Second)
+	c.ClassifyFailure(http.StatusTooManyRequests, headers, "", nil)
+	checkStatus(now, now.Add(2*time.Minute))
 }

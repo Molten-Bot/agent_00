@@ -3,7 +3,8 @@
   --hub-floating-bottom: max(16px, env(safe-area-inset-bottom));
   --hub-floating-stack-height: 64px;
   --hub-studio-dock-gap: 16px;
-  --hub-content-bottom-padding: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height) + var(--hub-studio-dock-gap) + 28px);
+  --hub-notification-height: 0px;
+  --hub-content-bottom-padding: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height) + var(--hub-notification-height) + var(--hub-studio-dock-gap) + 28px);
   --hub-studio-dock-bottom: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height) + var(--hub-studio-dock-gap));
   --hub-studio-dock-height: clamp(280px, 34vh, 388px);
   --hub-studio-collapsed-height: 84px;
@@ -1473,6 +1474,115 @@ body[data-app-display="studio"][data-prompt-mode="library"] .library-task-list {
 
 .page-bottom-dock {
   bottom: var(--hub-floating-bottom);
+}
+
+.system-notification {
+  --system-notification-bottom: calc(var(--hub-floating-bottom) + var(--hub-floating-stack-height));
+  --system-notification-available-height: calc(100dvh - var(--system-notification-bottom) - env(safe-area-inset-top));
+  position: fixed;
+  inset-inline: max(12px, env(safe-area-inset-left), env(safe-area-inset-right));
+  bottom: var(--system-notification-bottom);
+  z-index: 60;
+  width: auto;
+  max-width: 540px;
+  margin-inline: auto;
+  /* Let the drawer pass behind the dock without changing its layout height. */
+  clip-path: inset(0 0 calc(-1 * var(--hub-floating-stack-height)) 0);
+  border-radius: var(--radius-card);
+}
+
+.system-notification-drawer {
+  display: flex;
+  flex-direction: column;
+  max-height: max(26px, var(--system-notification-available-height));
+  border: 1px solid color-mix(in srgb, var(--warn) 60%, var(--border));
+  border-radius: inherit;
+  color: var(--text);
+  background: color-mix(in srgb, var(--warn) 16%, var(--bg-elevated));
+  animation: system-notification-slide-up 220ms ease-out;
+}
+
+@keyframes system-notification-slide-up {
+  from { transform: translateY(calc(100% + var(--hub-floating-stack-height))); }
+  to { transform: translateY(0); }
+}
+
+.system-notification-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  padding-inline: 4px;
+}
+
+.system-notification-header button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* Keep room for the message when the viewport is barely taller than the dock. */
+  min-height: clamp(24px, calc(var(--system-notification-available-height) - 20px), 44px);
+  padding-inline: 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.system-notification-header button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+#system-notification-toggle {
+  flex: 1;
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-align: start;
+}
+
+#system-notification-dismiss {
+  justify-content: center;
+  min-width: 44px;
+}
+
+.system-notification-header svg {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+}
+
+.system-notification-header .lucide-triangle-alert {
+  color: color-mix(in srgb, var(--warn) 55%, var(--text));
+}
+
+.system-notification-chevron {
+  margin-inline-start: auto;
+  transition: transform 200ms ease;
+}
+
+.system-notification.is-expanded .system-notification-chevron {
+  transform: rotate(180deg);
+}
+
+.system-notification-details {
+  display: grid;
+  min-height: 0;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms ease;
+}
+
+.system-notification.is-expanded .system-notification-details {
+  grid-template-rows: 1fr;
+}
+
+.system-notification-details > div {
+  min-height: 0;
+  overflow: auto;
+}
+
+#system-notification-message {
+  margin: 0;
+  padding: 0 14px 12px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .prompt-mode-tabs-dock {
@@ -8488,7 +8598,7 @@ html[data-hover-mode="off"] .task-fullscreen-toggle:hover {
 @media (max-width: 700px), (max-width: 1100px) and (max-height: 500px) and (pointer: coarse) {
   :root {
     --hub-floating-stack-height: calc(76px + env(safe-area-inset-bottom));
-    --hub-content-bottom-padding: calc(var(--hub-floating-stack-height) + 16px);
+    --hub-content-bottom-padding: calc(var(--hub-floating-stack-height) + var(--hub-notification-height) + 16px);
   }
 
   /* Keep the header tooltip inside the screen even while it is transparent. */
@@ -8613,7 +8723,7 @@ html[data-hover-mode="off"] .task-fullscreen-toggle:hover {
   .submit-status-inline { white-space: normal; overflow-wrap: anywhere; }
   body[data-app-display="studio"][data-prompt-mode="library"] .prompt-actions {
     position: sticky;
-    bottom: var(--hub-floating-stack-height);
+    bottom: calc(var(--hub-floating-stack-height) + var(--hub-notification-height));
     z-index: 4;
     padding: 10px;
     border: 1px solid var(--border);
