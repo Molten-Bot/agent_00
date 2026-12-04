@@ -658,7 +658,8 @@ func (h Harness) completeCleanReviewGate(ctx context.Context, cfg config.Config,
 	gateHarness.WaitForGitHub = false
 	err := gateHarness.resumeReviewGate(ctx, *repo, receipt, &gate)
 	var rate *githubutil.RateLimitError
-	if journaled && (errors.As(err, &rate) || errors.Is(err, githubutil.ErrReviewThreadsPending) || errors.Is(err, githubutil.ErrReviewChangesRequested) || errors.Is(err, ErrReviewPending)) {
+	if journaled && (errors.As(err, &rate) || errors.Is(err, githubutil.ErrReviewThreadsPending) || errors.Is(err, githubutil.ErrReviewChangesRequested) ||
+		errors.Is(err, githubutil.ErrReviewHeadUnavailable) || errors.Is(err, ErrReviewPending)) {
 		repo.PendingReviewGate = &gate
 		return nil
 	}

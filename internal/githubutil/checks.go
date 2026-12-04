@@ -135,6 +135,9 @@ func VerifyReviewedHeadCI(ctx context.Context, gh ReviewCommand, receipt ReviewR
 	if pr.State != "OPEN" {
 		return fmt.Errorf("pull request is closed before verifying checks")
 	}
+	if pr.HeadRefOID == "" {
+		return ErrReviewHeadUnavailable
+	}
 	if pr.HeadRefOID != receipt.Head {
 		return ErrReviewHeadChanged
 	}

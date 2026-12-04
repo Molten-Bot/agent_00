@@ -262,6 +262,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		concurrentDelivery     bool
 		unknownMergeability    bool
 		deliveryRefresh        string
+		deliveryMissingHead    bool
 		mergedAtReview         string
 		repair                 bool
 		guideFinding           bool
@@ -497,6 +498,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "refresh when the base moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "waiting"},
 		{name: "refresh when the head moves after readiness", answer: localSuccess, change: true, delivery: true, repair: true, repairHeadLag: 1, deliveryRefresh: "head waiting"},
 		{name: "refresh when the head moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "head readiness"},
+		{name: "preserve review while delivery head is missing", answer: localSuccess, change: true, delivery: true, repair: true, deliveryMissingHead: true},
 		{name: "refresh when the base moves during deferred readiness", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness"},
 		{name: "reject restored implementation literal on base refresh", answer: localSuccess, change: true, delivery: true, repair: true, deliveryRefresh: "readiness",
 			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, exactRefresh: "contradiction"},
@@ -723,8 +725,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			const missingGuidePath = ".agent00-agents-123.md"
 			const missingGuideTitle = "Add the required missing file"
 			var merged, mergeChecksReady, refreshedDelivery bool
+			var omitGateHead bool
 			verifyThread := (tc.appRestart != "" && tc.repair) || tc.concurrentDelivery || tc.deliveryRefresh == "readiness" ||
-				tc.deliveryRefresh == "head readiness" || tc.policyRepair || tc.staleConflict != "" ||
+				tc.deliveryRefresh == "head readiness" || tc.deliveryMissingHead || tc.policyRepair || tc.staleConflict != "" ||
 				(tc.watchedWake && tc.repair) || (tc.staleMergeableBase && tc.delivery) || tc.checkAuthOutage != "" ||
 				tc.mergeabilityRateLimit > 0 || (tc.exactInitial != "" && tc.repair)
 			workspaceHeld := true
@@ -751,7 +754,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.deleteFile {
 				verifiedPatchLine = "+++ /dev/null\n@@ -1 +0,0 @@\n-base"
 			}
-			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" || tc.mergeabilityRateLimit > 0 || tc.appRestart != "" {
+			if tc.staleConflict != "" || tc.watchedWake || tc.checkAuthOutage != "" || tc.mergeabilityRateLimit > 0 || tc.appRestart != "" || tc.deliveryMissingHead {
 				wantPostsAtResolution = 2
 			}
 			if tc.policyRepair {
@@ -1554,6 +1557,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"ref":"refs/heads/main","object":{"sha":%q}}`, published)}, nil
 					case strings.HasSuffix(args, "--json state,headRefOid,reviewDecision,baseRefName"):
+						if omitGateHead {
+							return execx.Result{Stdout: `{"state":"OPEN","reviewDecision":null,"baseRefName":"main"}`}, nil
+						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"state":"OPEN","headRefOid":%q,"reviewDecision":null,"baseRefName":"main"}`, api.head)}, nil
 					case tc.issueOmittedFromREST && strings.HasPrefix(args, "api --paginate repos/acme/repo/issues?"):
 						return execx.Result{Stdout: `[{"number":18,"title":"Unrelated issue","status":{"name":"Todo"}}]`}, nil
@@ -3752,6 +3758,24 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				if err := delivery.Complete(activation.ID, outcome); err != nil {
 					t.Fatal(err)
 				}
+				assertRetainedReview := func(draftExpected bool) {
+					t.Helper()
+					if err := delivery.Tick(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					runs, err := delivery.Runs()
+					if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID ||
+						runs[0].Reason != "Waiting for pull request head commit" || runs[0].Outcome == nil || runs[0].Outcome.DraftReviewRefresh ||
+						runs[0].Outcome.ReviewReceipt == nil || runs[0].Outcome.ReviewReceipt.ReviewID != result.ReviewReceipt.ReviewID ||
+						(runs[0].Outcome.PendingReviewGate != nil) != draftExpected || draft != draftExpected || merges != 0 || mergeReceipts != 0 {
+						t.Fatalf("missing head discarded review or advanced delivery: runs=%+v draft=%t merges=%d receipts=%d err=%v", runs, draft, merges, mergeReceipts, err)
+					}
+				}
+				if tc.deliveryMissingHead {
+					omitGateHead = true
+					assertRetainedReview(true)
+					omitGateHead = false
+				}
 				if err := delivery.Tick(t.Context()); err != nil || merges != 0 {
 					t.Fatalf("merge ran before GitHub reported passing checks: merges=%d, err=%v", merges, err)
 				}
@@ -3980,6 +4004,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				} else {
 					mergeChecksReady = true
 				}
+				if tc.deliveryMissingHead {
+					omitGateHead = true
+					assertRetainedReview(false)
+					omitGateHead = false
+				}
 				wantReceipts := 1
 				if tc.separatePRWorkflow && tc.operatorMerge {
 					wantReceipts = 0
@@ -4037,7 +4066,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						t.Fatalf("first clean verdict must end review: reviewer runs=%d, repairs=%d, receipt=%+v", reviewerRuns, repairs, r.Outcome.ReviewReceipt)
 					}
 				}
-				if tc.heldVerificationSlot || tc.mergeabilityRateLimit > 0 || tc.name == "deliver captured policy repair with worktree deletion" {
+				if tc.deliveryMissingHead || tc.heldVerificationSlot || tc.mergeabilityRateLimit > 0 || tc.name == "deliver captured policy repair with worktree deletion" {
 					r := confirmedMerge.Run
 					if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || r.AppMerge == nil || r.AppMerge.PendingVerification ||
 						r.RequestID != taskID || r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||

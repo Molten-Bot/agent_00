@@ -80,6 +80,8 @@ type IssueClaimRecord struct {
 
 	// CompletedPRVerification retains the accepted instructions for a base refresh.
 	CompletedPRVerification string `json:"completedPrVerification,omitempty"`
+	// DraftReviewRefresh records the worker's classification before the error is serialized.
+	DraftReviewRefresh bool `json:"draftReviewRefresh,omitempty"`
 
 	LastRecoveryError string    `json:"lastRecoveryError,omitempty"`
 	LastRecoveryAt    time.Time `json:"lastRecoveryAt,omitzero"`

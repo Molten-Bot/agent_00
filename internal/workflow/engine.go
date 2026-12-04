@@ -1565,8 +1565,12 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			}
 			return finish()
 		}
+		if i.HeadSHA == "" {
+			r.Reason = "Waiting for pull request head commit"
+			return finish()
+		}
 		if i.HeadSHA != receipt.Head {
-			if i.HeadSHA != "" && r.isDraftHandoff(receipt) {
+			if r.isDraftHandoff(receipt) {
 				return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
 			}
 			r.Reason = "Head changed after merge eligibility; a new review is required"
@@ -1594,6 +1598,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 			return refreshDraftReview(githubutil.ErrReviewBaseChanged.Error())
 		case errors.Is(err, githubutil.ErrReviewHeadChanged) && r.isDraftHandoff(receipt):
 			return refreshDraftReview(githubutil.ErrReviewHeadChanged.Error())
+		case errors.Is(err, githubutil.ErrReviewHeadUnavailable):
+			r.Reason = "Waiting for pull request head commit"
 		case errors.Is(err, githubutil.ErrReviewInterrupted) && r.Item.Kind == "issue":
 			r.Status, r.Reason = "merged", observedIssueMergeReason
 		case errors.Is(err, githubutil.ErrReviewInterrupted):
@@ -1758,6 +1764,8 @@ func (e *Engine) reconcileRun(ctx context.Context, original Run, w Definition, e
 				r.Status = awaitingReview
 			}
 			r.Reason = "Head changed after merge eligibility; a new review is required"
+		} else if errors.Is(mergeErr, githubutil.ErrReviewHeadUnavailable) {
+			r.Reason = "Waiting for pull request head commit"
 		} else if errors.Is(mergeErr, errMergeDraft) {
 			r.Reason = errMergeDraft.Error()
 		} else if errors.Is(mergeErr, errMergeChecksPending) {

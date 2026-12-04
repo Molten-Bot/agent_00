@@ -425,6 +425,9 @@ func (h Harness) confirmHeadChecks(ctx context.Context, repo *repoWorkspace, exp
 		if pullRequestStateIsMerged(state) {
 			return githubutil.ErrReviewInterrupted
 		}
+		if state.HeadRefOID == "" {
+			return githubutil.ErrReviewHeadUnavailable
+		}
 		if state.HeadRefOID != expected {
 			return githubutil.ErrReviewHeadChanged
 		}
