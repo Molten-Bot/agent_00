@@ -326,12 +326,26 @@ function Editor({ defaultComplexity, customEnabled }) {
   const { doc, current, savedSettings } = editor;
   const [settingsExecution, setSettingsExecution] = useState(null);
   useEffect(() => {
-    const onSaved = (event) => setSettingsExecution(event.detail);
-    window.addEventListener("default-execution-saved", onSaved);
-    return () => window.removeEventListener("default-execution-saved", onSaved);
-  }, []);
-  // A Settings write can land while this editor has a draft. Use the new
-  // policy for display while retaining the draft's revision for conflict checks.
+    const onRefresh = async (event) => {
+      const updated = event.detail;
+      setSettingsExecution(updated);
+      if (write.current) await write.current.result;
+      const { doc, current, savedSettings } = latest.current;
+      if (updated.revision <= (doc?.revision ?? -1)) return;
+
+      const base = doc?.workflows.find((workflow) => workflow.id === current?.id);
+      const saved = updated.workflows.find((workflow) => workflow.id === current?.id);
+      if (JSON.stringify(base) === JSON.stringify(saved)) {
+        updateEditor({ doc: updated });
+      } else if (current && workflowSettings(current) === savedSettings) {
+        updateEditor({ doc: updated, current: saved ?? null, savedSettings: saved ? workflowSettings(saved) : null });
+        setPreview(null);
+      }
+      // Keep a conflicting draft on its original revision so it cannot overwrite the saved workflow.
+    };
+    window.addEventListener("workflow-document-refreshed", onRefresh);
+    return () => window.removeEventListener("workflow-document-refreshed", onRefresh);
+  }, [updateEditor]);
   const defaultExecution = settingsExecution && settingsExecution.revision > (doc?.revision ?? -1)
     ? settingsExecution.defaultExecution : doc?.defaultExecution;
   const [{ repos, loading: reposLoading, error: reposError }, setRepositoryCatalog] = useState(repositoryCatalog);
@@ -372,6 +386,7 @@ function Editor({ defaultComplexity, customEnabled }) {
   async function reload() {
     try {
       let d = await api("/api/workflows");
+      if (d.revision < (latest.current.doc?.revision ?? -1)) d = latest.current.doc;
       updateEditor({ doc: d });
       let pending;
       try {
@@ -398,7 +413,7 @@ function Editor({ defaultComplexity, customEnabled }) {
           }
         }
       }
-      updateEditor({ doc: d });
+      if (d.revision >= latest.current.doc.revision) updateEditor({ doc: d });
     } catch (e) {
       setNotice(e.message);
     } finally {

@@ -90,6 +90,74 @@ test('Features saves default execution with custom workflows disabled', async t 
   await page.request.put(baseURL+'/api/workflows',{data:{...latest,defaultExecution:before.defaultExecution}});
  }
 });
+test('Workflow actions use the saved Settings revision without reloading the page', async t => {
+ const {page,getDocument,setDocument,onSave}=await openEditor(t);
+ await selectRepository(page,'acme/repo');
+ await page.getByRole('button',{name:'Implement issues',exact:true}).click();
+ await waitForSaved(page);
+ await page.getByRole('button',{name:'Enable',exact:true}).click();
+ const pause=page.getByRole('button',{name:'Pause',exact:true});
+ await pause.waitFor();
+ const before=getDocument();
+ const other={...before.workflows[0],id:'other-workflow',name:'Other workflow'};
+ setDocument({...before,revision:before.revision+1,workflows:[...before.workflows,other],
+  defaultExecution:{reviewCycles:1,reviewAgent:{complexity:'standard'}}});
+ onSave(next=>assert.equal(next.revision,getDocument().revision));
+
+ await page.locator('#settings-open').click();
+ await page.getByRole('tab',{name:'Features'}).click();
+ await page.getByRole('button',{name:'4 passes',exact:true}).click();
+ await page.getByRole('slider',{name:'Default Review passes',exact:true}).press('End');
+ await page.locator('#review-settings-close').click();
+ await page.locator('#settings-gate').waitFor({state:'hidden'});
+
+ for (const [action,notice] of [
+  ['Pause','Workflow paused.'],
+  ['Enable','Workflow enabled.'],
+  ['Pause','Workflow paused.'],
+  ['Delete draft','Workflow deleted.'],
+ ]) {
+  await page.getByRole('button',{name:action,exact:true}).click();
+  await page.getByText(notice,{exact:true}).waitFor();
+ }
+ assert.equal(getDocument().defaultExecution.reviewCycles,10);
+ assert.deepEqual(getDocument().workflows,[other]);
+});
+
+for (const conflictDuringWrite of [false,true]) {
+ test(`Reloading conflicting defaults preserves other Settings edits (conflict during PUT: ${conflictDuringWrite})`, async t => {
+  const {page,getDocument,setDocument,onSave}=await openEditor(t);
+  setDocument({...getDocument(),defaultExecution:{reviewCycles:1,reviewAgent:{complexity:'standard'}}});
+  const changeDefaultsElsewhere=()=>setDocument({...getDocument(),revision:getDocument().revision+1,
+   defaultExecution:{reviewCycles:4,reviewAgent:{complexity:'easy'}}});
+  await page.locator('#settings-open').click();
+  await page.getByRole('tab',{name:'Features'}).click();
+  const passes=page.getByRole('slider',{name:'Default Review passes',exact:true});
+  const taskComplexity=page.getByRole('slider',{name:'Default task complexity'});
+  await page.getByRole('button',{name:'4 passes',exact:true}).click();
+  await passes.press('End');
+  await taskComplexity.press('End');
+  if (conflictDuringWrite) onSave(()=>{onSave(null);changeDefaultsElsewhere()});
+  else changeDefaultsElsewhere();
+
+  const close=page.locator('#review-settings-close');
+  const reload=page.getByRole('button',{name:'Reload saved defaults'});
+  await close.click();
+  await reload.waitFor();
+  assert.equal(await passes.inputValue(),'10');
+  await reload.click();
+  await page.getByText('Saved defaults reloaded. Other edits will be saved on close.',{exact:true}).waitFor();
+  assert.equal(await passes.inputValue(),'4');
+  assert.equal(await page.getByLabel('Default reviewer complexity').inputValue(),'easy');
+  assert.equal(await taskComplexity.getAttribute('aria-valuetext'),'Advanced');
+  const savedSettings=page.waitForResponse(response=>response.url().endsWith('/api/review-settings')&&response.request().method()==='POST');
+  await close.click();
+  await page.locator('#settings-gate').waitFor({state:'hidden'});
+  assert.equal(getDocument().defaultExecution.reviewCycles,4);
+  assert.equal((await (await savedSettings).json()).settings.default_complexity,'advanced');
+ });
+}
+
 async function selectRepository(page, repository) {
  const owner = repository.split('/')[0];
  const owners = page.getByRole('group', {name:'Organizations & people',exact:true});

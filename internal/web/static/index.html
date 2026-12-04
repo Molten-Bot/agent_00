@@ -807,6 +807,7 @@
                 <option value="standard">Standard</option>
                 <option value="advanced">Advanced</option>
               </select>
+              <button id="settings-reload-default-execution" class="prompt-action-button" type="button" hidden>Reload saved defaults</button>
             </div>
             <label class="selectable-option">
               <input class="sr-only" id="review-settings-default-library" type="checkbox" checked>
@@ -2231,6 +2232,7 @@
     const defaultExecutionSettings = document.getElementById("settings-default-execution");
     const defaultReviewPasses = document.getElementById("settings-default-review-passes");
     const defaultReviewer = document.getElementById("settings-default-reviewer");
+    const reloadDefaultExecution = document.getElementById("settings-reload-default-execution");
     let savedDefaultExecution;
     let defaultReviewCycles;
     let defaultExecutionLoad;
@@ -3078,7 +3080,11 @@
     async function requestWorkflowDocument(options) {
       const response = await fetch("/api/workflows", { cache: "no-store", ...options });
       const body = await response.json();
-      if (!response.ok) throw new Error(body.error || `Workflow settings failed with ${response.status}.`);
+      if (!response.ok) {
+        const error = new Error(body.error || `Workflow settings failed with ${response.status}.`);
+        error.status = response.status;
+        throw error;
+      }
       return body;
     }
 
@@ -3086,11 +3092,21 @@
       if (defaultExecutionSettings.hidden) return;
       const disabled = state.settingsBusy || !state.settingsLoaded || !savedDefaultExecution;
       defaultReviewer.disabled = disabled;
+      reloadDefaultExecution.disabled = disabled;
       window.renderDefaultReviewPasses(defaultReviewPasses, defaultReviewCycles, disabled, (cycles) => {
         defaultReviewCycles = cycles;
         renderDefaultExecutionSettings();
         setReviewSettingsStatus("", "Changes will be saved on close.");
       });
+    }
+
+    function applyDefaultExecutionSettings(policy) {
+      savedDefaultExecution = policy;
+      defaultReviewCycles = policy.reviewCycles;
+      defaultReviewer.value = policy.reviewAgent.complexity;
+      defaultExecutionSettings.hidden = false;
+      reloadDefaultExecution.hidden = true;
+      renderDefaultExecutionSettings();
     }
 
     function loadDefaultExecutionSettings() {
@@ -3099,17 +3115,38 @@
       renderDefaultExecutionSettings();
       defaultExecutionLoad = Promise.all([requestWorkflowDocument(), loadWorkflowAssets()])
         .then(([doc]) => {
-          if (!doc.defaultExecution) return;
-          savedDefaultExecution = doc.defaultExecution;
-          defaultReviewCycles = savedDefaultExecution.reviewCycles;
-          defaultReviewer.value = savedDefaultExecution.reviewAgent.complexity;
-          defaultExecutionSettings.hidden = false;
-          renderDefaultExecutionSettings();
+          if (doc.defaultExecution) applyDefaultExecutionSettings(doc.defaultExecution);
         })
         .catch(error => {
           if (state.settingsOpen) setReviewSettingsStatus("error", error.message);
         })
         .finally(() => { defaultExecutionLoad = null; });
+    }
+
+    function publishWorkflowDocument(doc) {
+      window.dispatchEvent(new CustomEvent("workflow-document-refreshed", { detail: doc }));
+    }
+
+    reloadDefaultExecution.addEventListener("click", async () => {
+      setSettingsBusy(true);
+      try {
+        const doc = await requestWorkflowDocument();
+        applyDefaultExecutionSettings(doc.defaultExecution);
+        publishWorkflowDocument(doc);
+        setReviewSettingsStatus("", "Saved defaults reloaded. Other edits will be saved on close.");
+      } catch (error) {
+        setReviewSettingsStatus("error", error.message);
+      } finally {
+        setSettingsBusy(false);
+        if (reloadDefaultExecution.hidden) defaultReviewer.focus();
+      }
+    });
+
+    function checkDefaultExecutionConflict(doc) {
+      if (JSON.stringify(doc.defaultExecution) === JSON.stringify(savedDefaultExecution)) return;
+      reloadDefaultExecution.hidden = false;
+      setSettingsTab("automation");
+      throw new Error("Default execution changed elsewhere. Reload saved defaults to continue.");
     }
 
     async function saveDefaultExecutionSettings() {
@@ -3118,24 +3155,25 @@
         savedDefaultExecution.reviewAgent.complexity === defaultReviewer.value
       )) return;
       const doc = await requestWorkflowDocument();
-      if (JSON.stringify(doc.defaultExecution) !== JSON.stringify(savedDefaultExecution)) {
-        throw new Error("Default execution changed elsewhere. Reload before saving.");
+      checkDefaultExecutionConflict(doc);
+      try {
+        const saved = await requestWorkflowDocument({
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...doc,
+            defaultExecution: {
+              reviewCycles: defaultReviewCycles,
+              reviewAgent: { ...savedDefaultExecution.reviewAgent, complexity: defaultReviewer.value },
+            },
+          }),
+        });
+        applyDefaultExecutionSettings(saved.defaultExecution);
+        publishWorkflowDocument(saved);
+      } catch (error) {
+        if (error.status === 409) checkDefaultExecutionConflict(await requestWorkflowDocument());
+        throw error;
       }
-      const saved = await requestWorkflowDocument({
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...doc,
-          defaultExecution: {
-            reviewCycles: defaultReviewCycles,
-            reviewAgent: { ...savedDefaultExecution.reviewAgent, complexity: defaultReviewer.value },
-          },
-        }),
-      });
-      savedDefaultExecution = saved.defaultExecution;
-      window.dispatchEvent(new CustomEvent("default-execution-saved", {
-        detail: { revision: saved.revision, defaultExecution: savedDefaultExecution },
-      }));
     }
 
     let reviewSettingsLoad = null;
