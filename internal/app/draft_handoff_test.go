@@ -1654,6 +1654,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						if tc.findings || tc.repairStillHasFindings || (tc.repair && tc.exactInitial == "" && reviewerRuns == 1) {
+							if tc.repairStillHasFindings && reviewerRuns > 1 {
+								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Still incorrect output\n  from /workspace/private/fixture at https://github.com/acme/private"}]}`}, nil
+							}
 							if tc.concurrentDelivery {
 								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output","body":"Correct the output and remove generated.txt directly from the worktree."}]}`}, nil
 							}
@@ -3915,8 +3918,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			if tc.repairStillHasFindings {
+				wantFinding := fmt.Sprintf(`First finding: "Still incorrect output from %s at %s"`, failurefollowup.RedactedPathPlaceholder, failurefollowup.RedactedURLPlaceholder)
 				if !errors.Is(result.Err, ErrReviewFixBudgetExhausted) || !IsReviewFixBudgetFailure(result.Err.Error()) ||
 					!strings.Contains(result.Err.Error(), fmt.Sprintf("after exhausting 1 fix pass(es); see submitted review %d on head %s for 1 finding(s)", api.review.ID, api.head)) ||
+					!strings.Contains(result.Err.Error(), wantFinding) ||
 					!draft || ready != 0 || verifications != 0 || merges != 0 || mergeReceipts != 0 ||
 					creates != 1 || implementations != 1 || repairs != 1 || reviewerRuns != 2 || api.posts != 2 || result.PRURL != prURL ||
 					headBeforeRepair == api.head || api.review.Head != api.head || len(api.comments) != 1 || len(resolvedThreads) != 0 {

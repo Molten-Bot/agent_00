@@ -659,7 +659,8 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 	// Older workers sent exhausted reviews through missing-PR recovery.
 	// Restore the terminal reason before checking any retry deadlines.
-	if record.Incident == "missing_pr" && record.Control == "" && record.TimeoutReason == "" &&
+	lostReviewHold := record.Incident == localruntime.IssueIncidentReviewFixBudget && record.State == "waiting_for_worker"
+	if (record.Incident == "missing_pr" || lostReviewHold) && record.Control == "" && record.TimeoutReason == "" &&
 		(record.Outcome == "error" || record.Outcome == workflow.OutcomeReviewPending) &&
 		app.IsReviewFixBudgetFailure(record.FailureDetail()) {
 		if prURL := s.knownIssuePR(record); prURL != "" {
@@ -932,8 +933,10 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if err == nil {
 			err = errors.New("worker descendants may still be running; issue remains locked")
 		}
-		record.State = "waiting_for_worker"
-		record.Error = err.Error()
+		if record.Incident != localruntime.IssueIncidentReviewFixBudget {
+			record.State = "waiting_for_worker"
+			record.Error = err.Error()
+		}
 		record.RecordRecoveryFailure(err, time.Now().UTC(), time.Time{})
 		return s.IssueClaims.Save(record)
 	}
