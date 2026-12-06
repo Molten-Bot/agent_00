@@ -42,7 +42,6 @@ func TestActionFailurePollsSelectedWorkflowAndDeduplicatesAttempts(t *testing.T)
 	release.Trigger = Trigger{Event: ActionFailedEvent, Value: " deploy-prod.yml "}
 	other := definition("other")
 	other.Trigger = Trigger{Event: ActionFailedEvent, Value: "ci.yml"}
-	other.IncludeBacklog = true
 	e, _, _ := testEngine(t, release, other, definition("issues"))
 
 	const releasePath = "repos/acme/repo/actions/workflows/deploy-prod.yml/runs?per_page=100"
@@ -78,29 +77,29 @@ func TestActionFailurePollsSelectedWorkflowAndDeduplicatesAttempts(t *testing.T)
 		t.Fatalf("unexpected preview: %+v, %v", preview, err)
 	}
 	tick(t, e)
-	if len(submitted) != 1 || submitted[0].Workflow.ID != other.ID {
-		t.Fatalf("expected only the workflow with backlog enabled: %v", submitted)
+	if len(submitted) != 2 || submitted[0].Workflow.ID != release.ID || submitted[1].Workflow.ID != other.ID {
+		t.Fatalf("expected both existing failures to dispatch: %v", submitted)
 	}
 	attempt, status = 2, "in_progress"
 	tick(t, e)
-	if len(submitted) != 1 {
+	if len(submitted) != 2 {
 		t.Fatal("dispatched an in-progress attempt")
 	}
 	status = "completed"
 	tick(t, e)
 	restarted := &Engine{Store: e.Store, StatePath: e.StatePath, Enabled: e.Enabled, Allowed: e.Allowed, Fetch: e.Fetch, Submit: e.Submit, Status: e.Status}
 	tick(t, restarted)
-	if len(submitted) != 2 || submitted[1].Workflow.ID != release.ID {
+	if len(submitted) != 3 || submitted[2].Workflow.ID != release.ID {
 		t.Fatalf("expected one dispatch for the new failure attempt: %v", submitted)
 	}
-	item := submitted[1].Item
+	item := submitted[2].Item
 	if item.ActionRunID != 42000000001 || item.ActionRunAttempt != 2 || item.HeadSHA != "abc" || item.URL != "https://github.com/acme/repo/actions/runs/42000000001/attempts/2" {
 		t.Fatalf("incorrect failure context: %+v", item)
 	}
 	// A rerun can also finish between polls without an observed in-progress state.
 	attempt = 3
 	tick(t, restarted)
-	if len(submitted) != 3 || submitted[2].Item.ActionRunAttempt != 3 {
+	if len(submitted) != 4 || submitted[3].Item.ActionRunAttempt != 3 {
 		t.Fatalf("missed consecutive failed attempt: %v", submitted)
 	}
 }

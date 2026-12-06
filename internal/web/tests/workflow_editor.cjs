@@ -565,7 +565,7 @@ test('retired automation templates create independent disabled workflows for one
  await waitForSaved(page);
  const workflows=getDocument().workflows;
  assert.equal(workflows.length,2);
- assert.ok(workflows.every(w=>w.repository==='acme/repo'&&!w.enabled&&!w.includeBacklog));
+ assert.ok(workflows.every(w=>w.repository==='acme/repo'&&!w.enabled&&!Object.hasOwn(w,'includeBacklog')));
  assert.equal(workflows[0].trigger.event,'issue.assigned');
  assert.equal(workflows[0].trigger.value,'@me');
  assert.equal(workflows[0].reviewCycles,2);
@@ -1188,6 +1188,12 @@ test('Workflow draft controls are icon buttons in the header and preview stays a
  const {page,getDocument}=await openEditor(t);
  await selectRepository(page,'acme/repo');
  await page.getByRole('button',{name:'Implement issues',exact:true}).click();
+ const inspector=page.getByRole('complementary',{name:'Step settings'});
+ await page.locator('[data-id="repository"]').click();
+ assert.equal(await inspector.getByRole('checkbox',{name:/include existing/i}).count(),0);
+ await page.locator('[data-id="trigger"]').click();
+ assert.equal(await inspector.getByRole('checkbox',{name:/include existing/i}).count(),0);
+ await inspector.getByText(/Existing matches are included on first activation/).waitFor();
  const header=page.locator('#workflow-display .panel-header');
  assert.equal(await header.getByRole('button',{name:'Save draft',exact:true}).count(),0);
  for (const name of ['Delete draft','Enable']) {

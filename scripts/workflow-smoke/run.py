@@ -75,7 +75,7 @@ def definitions(repo, prefix):
     for case in MATRIX["cases"]:
         definition = copy.deepcopy(templates[case["template"]])
         definition.update(id=f"{prefix}-{case['id']}", name=f"Smoke: {case['name']}",
-                          repository=repo, enabled=False, includeBacklog=False)
+                          repository=repo, enabled=False)
         if "reviewCycles" in case:
             definition["reviewCycles"] = case["reviewCycles"]
             definition.setdefault("reviewAgent", {})["complexity"] = case["reviewComplexity"]

@@ -264,7 +264,6 @@ func TestWorkflowRecoversPreviouslyClaimedIssue(t *testing.T) {
 			}
 			w := &doc.Workflows[0]
 			w.Trigger = workflow.Trigger{Event: "issue.labeled", Value: "ready"}
-			w.IncludeBacklog = true
 			w.ReviewCycles = 2
 			w.Merge = workflow.Merge{Enabled: true, RequireApproval: true, Method: "rebase"}
 			policy := w.ExecutionPolicyHash()

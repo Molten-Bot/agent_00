@@ -287,7 +287,7 @@ func TestWorkflowDiscoveryDoesNotConsumeEventDuringQuotaPause(t *testing.T) {
 				t.Fatalf("discovery cooldown = %v", err)
 			}
 		}
-		if calls != 2 || *submitted != 0 {
+		if calls != 2 || *submitted != 1 {
 			t.Fatalf("during quota pause: calls=%d submitted=%d", calls, *submitted)
 		}
 		time.Sleep(time.Until(reset))
@@ -296,7 +296,7 @@ func TestWorkflowDiscoveryDoesNotConsumeEventDuringQuotaPause(t *testing.T) {
 		time.Sleep(time.Hour / 100)
 		tick(t, e)
 		runs, err := e.Runs()
-		if *submitted != 1 || len(runs) != 1 || runs[0].Item.Number != 2 || err != nil {
+		if *submitted != 2 || len(runs) != 2 || runs[1].Item.Number != 2 || err != nil {
 			t.Fatalf("resumed discovery: submitted=%d runs=%+v err=%v", *submitted, runs, err)
 		}
 	})
@@ -342,7 +342,7 @@ func TestIssueSnapshotStaysUsableDuringGraphQLFailure(t *testing.T) {
 					return execx.Result{}, nil
 				}
 			})}).Fetch
-			tick(t, e) // Issue #1 is existing backlog.
+			tick(t, e) // Issue #1 matches before the outage.
 			outage = true
 			rest = `[{"number":2,"labels":[{"name":"ready"}]},{"number":3,"assignees":[{"login":"operator"}]},{"number":4,"pull_request":{}}]`
 			pulls = `[{"number":4,"head":{"ref":"topic","sha":"abc"}}]`
@@ -354,14 +354,14 @@ func TestIssueSnapshotStaysUsableDuringGraphQLFailure(t *testing.T) {
 			}
 			outage = false
 			tick(t, e)
-			if fmt.Sprint(submitted) != "[2 3 4]" {
-				t.Fatalf("outage blocked REST rows or reactivated backlog: submissions = %v", submitted)
+			if fmt.Sprint(submitted) != "[1 2 3 4]" {
+				t.Fatalf("outage blocked REST rows or replayed issue 1: submissions = %v", submitted)
 			}
 		})
 	}
 }
 
-func TestPartialIssueScanDoesNotFinishBaseline(t *testing.T) {
+func TestPartialIssueScanIncludesMatchesWithoutResettingMissingIssues(t *testing.T) {
 	t.Parallel()
 	w := definition("issues")
 	e, _, _ := testEngine(t, w)
@@ -380,34 +380,37 @@ func TestPartialIssueScanDoesNotFinishBaseline(t *testing.T) {
 	var submitted []int
 	e.Submit = func(_ context.Context, run Run) (string, error) {
 		submitted = append(submitted, run.Item.Number)
-		return "task", nil
+		return run.ID, nil
 	}
+	e.Status = func(string) Outcome { return Outcome{Status: "failed"} }
 	if err := e.Tick(t.Context()); !errors.Is(err, discoveryErr) {
 		t.Fatalf("initial tick error = %v", err)
 	}
 	if decisions, err := e.Preview(t.Context(), w); !errors.Is(err, discoveryErr) || len(decisions) != 0 {
 		t.Fatalf("partial preview = %+v, err = %v", decisions, err)
 	}
-	if len(submitted) != 0 {
-		t.Fatalf("first partial scan submitted backlog: %v", submitted)
+	if fmt.Sprint(submitted) != "[4]" {
+		t.Fatalf("first partial scan submissions = %v, want existing matching issue 4", submitted)
 	}
 	rest = `[
 		{"number":3,"state":"open","labels":[{"name":"ready"}]},
-		{"number":4,"state":"open","labels":[{"name":"ready"}]},
 		{"number":5,"state":"open","labels":[{"name":"ready"}]}
 	]`
 	if err := e.Tick(t.Context()); !errors.Is(err, discoveryErr) {
 		t.Fatalf("second tick error = %v", err)
 	}
-	if fmt.Sprint(submitted) != "[3]" {
-		t.Fatalf("partial scan submissions = %v, want only the newly labeled issue", submitted)
+	if fmt.Sprint(submitted) != "[4 3 5]" {
+		t.Fatalf("partial scan submissions = %v, want the newly matching issues 3 and 5", submitted)
 	}
-	nodes = []string{graphqlIssue(1, "OPEN", "ready", `{"name":"Todo"}`)}
+	nodes = []string{
+		graphqlIssue(4, "OPEN", "ready", `{"name":"Todo"}`),
+		graphqlIssue(1, "OPEN", "ready", `{"name":"Todo"}`),
+	}
 	tick(t, e)
 	nodes = append(nodes, graphqlIssue(2, "OPEN", "ready", `{"name":"Todo"}`))
 	tick(t, e)
-	if fmt.Sprint(submitted) != "[3 2]" {
-		t.Fatalf("submissions = %v, want the label transition and the issue added after the baseline", submitted)
+	if fmt.Sprint(submitted) != "[4 3 5 1 2]" {
+		t.Fatalf("submissions = %v, want new issues without replaying issue 4", submitted)
 	}
 }
 

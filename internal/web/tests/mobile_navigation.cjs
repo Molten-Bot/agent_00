@@ -1227,7 +1227,7 @@ test('More supports Escape, outside dismissal, settings and resizing back to des
   await page.locator('#review-settings-close').tap();
   await page.setViewportSize({ width: 1280, height: 900 });
   assert.equal(await more.isVisible(), false);
-  assert.equal(await page.locator('#mobile-dock-secondary').evaluate(node => node.inert), false);
+  await page.locator('#mobile-dock-secondary:not([inert])').waitFor({ state: 'attached' });
   assert.equal(await page.locator('#prompt-mode-json').isVisible(), true);
   await page.locator('#prompt-mode-json').click();
   await page.waitForFunction(() => document.body.dataset.promptMode === 'json');

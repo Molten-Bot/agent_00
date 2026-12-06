@@ -548,7 +548,6 @@ function Editor({ defaultComplexity, customEnabled }) {
         event === "schedule"
           ? { event, intervalHours: 24 }
           : { event, value: "" },
-      includeBacklog: false,
       filters: { mode: "all", rules: [] },
       task: {
         ...current.task,
@@ -969,19 +968,6 @@ function Editor({ defaultComplexity, customEnabled }) {
                     target="_blank" rel="noopener noreferrer" aria-label={`Open ${current.repository} on GitHub`}>
                     <img src="/static/logos/github.svg" alt="" />
                   </a>
-                  {!scheduled && !inputTriggered && (
-                    <>
-                      <Toggle
-                        label="Include existing matching items on first activation"
-                        value={current.includeBacklog}
-                        onChange={(v) => edit({ includeBacklog: v })}
-                      />
-                      <p className="wf-muted">
-                        Off by default. Otherwise, the first scan establishes a
-                        baseline and only new matches start work.
-                      </p>
-                    </>
-                  )}
                 </>
               )}
               {selection === "trigger" && (
@@ -1076,18 +1062,11 @@ function Editor({ defaultComplexity, customEnabled }) {
                     </Field>
                   )}
                   {!scheduled && !inputTriggered && (
-                    <>
-                      <Toggle
-                        label="Include existing matches on first activation"
-                        value={current.includeBacklog}
-                        onChange={(v) => edit({ includeBacklog: v })}
-                      />
-                      <p className="wf-muted">
-                        {actionFailed
-                          ? "Checks the latest 100 runs of this workflow every 30 seconds. Each failed attempt can start work once."
-                          : "GitHub is checked every 30 seconds. A match must stop matching before it can activate again."}
-                      </p>
-                    </>
+                    <p className="wf-muted">
+                      {actionFailed
+                        ? "Checks the latest 100 runs of this workflow every 30 seconds. Existing failures are included on first activation. Each failed attempt can start work once."
+                        : "GitHub is checked every 30 seconds. Existing matches are included on first activation. A match must stop matching before it can activate again."}
+                    </p>
                   )}
                 </>
               )}

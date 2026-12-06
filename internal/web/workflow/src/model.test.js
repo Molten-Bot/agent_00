@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { newWorkflow, diagram, replaceDefinition, automaticLayout, incompleteWorkflow } from "./model.js";
-test("new workflows are disabled, skip backlog, and default to manual merge", () => {
+test("new workflows are disabled and default to manual merge", () => {
   for (const kind of ["implement", "review", "repair"]) {
     const w = newWorkflow("acme/repo", kind, "id");
     assert.equal(w.enabled, false);
-    assert.equal(w.includeBacklog, false);
+    assert.equal(Object.hasOwn(w, "includeBacklog"), false);
     assert.equal(w.merge.enabled, false);
     assert.equal(w.task.kind, kind);
   }
