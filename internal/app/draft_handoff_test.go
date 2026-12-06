@@ -510,7 +510,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			exactInitial: exactContent, exactPrompt: "Update work.txt with the format name used in this example. Do not create the example file.\n\n```text\nCreate example.txt containing exactly JSON and LF.\n```", delivery: true},
 		{name: "deliver documentation with an indented directive example", answer: localSuccess, change: true,
 			exactInitial: exactContent, exactPrompt: "    Create example.txt containing exactly JSON and LF.\n\nUpdate work.txt with the format name used in this example. Do not create the example file.", delivery: true},
-		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1, delivery: true, pacedDelivery: true},
+		{name: "retain repaired delivery while a competing task uses the write budget", answer: localSuccess, change: true, repair: true, repairHeadLag: 1,
+			exactInitial: "PENDING\n", exactPrompt: policyTask, exactPolicy: policyOverride, delivery: true, pacedDelivery: true},
 		{name: "resume pre-checkpoint repair after upgrade", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, legacyCheckpoint: true, delivery: true, wantExit: ExitPR},
 		{name: "resume repair budget after external sync", answer: localSuccess, change: true, repair: true, repairHeadLag: 6, advanceHeadOnRetry: true, delivery: true, wantExit: ExitPR},
 		{name: "review fresh base on retained head", answer: localSuccess, change: true, retry: true, advanceBaseOnRetry: true, wantExit: ExitPR},
@@ -3946,10 +3947,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						competingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/17/comments"}
 						waitingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/18/comments"}
 						followingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/19/comments"}
+						reviewWrite := []string{"api", "--method", "POST", "repos/acme/other/pulls/44/reviews"}
 						checksPending := true
 						var checkedAt, firstCheckedAt time.Time
 						var baseChecked, reviewChecked, threadsChecked bool
 						followingWritten := false
+						reviewWrites := 0
 						const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
 						traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 							switch {
@@ -3962,6 +3965,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{Stderr: trace}, nil
 							case slices.Equal(cmd.Args, followingWrite):
 								followingWritten = true
+								return execx.Result{Stderr: trace}, nil
+							case slices.Equal(cmd.Args, reviewWrite):
+								reviewWrites++
 								return execx.Result{Stderr: trace}, nil
 							case slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge"):
 								deadline, ok := ctx.Deadline()
@@ -4124,11 +4130,56 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatalf("merge queue lost the original delivery: runs=%+v err=%v", runs, err)
 						}
 						checksPending, checkedAt = false, time.Time{}
+						admission := githubutil.WithCaller(t.Context(), "issue_admission")
+						admission = githubutil.WithWriteRetryScope(admission, "issue-admission:fixture")
+						abandoned := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/other/git/tags"}}
+						if _, err := cooldown.RunWriteWithTimeout(admission, traced, abandoned, false, time.Millisecond); !errors.As(err, &pacing) {
+							t.Fatalf("expected a parked admission write: %v", err)
+						}
+						// The claim no longer needs the mutation. Exercise the expiry
+						// fallback when recovery never returns to release its place.
+						admissionExpiry := pacing.RetryAt.Add(time.Minute + 8*time.Second)
+						reviewCtx := githubutil.WithWorkflowWriteRetryScope(githubutil.WithWriteReservation(t.Context(), ""), "pending-review")
+						reviewCmd := execx.Command{Name: "gh", Args: reviewWrite}
+						if _, err := cooldown.Run(reviewCtx, traced, reviewCmd, false); !errors.As(err, &pacing) || reviewWrites != 0 {
+							t.Fatalf("expected a parked review write: writes=%d err=%v", reviewWrites, err)
+						}
+						time.Sleep(time.Until(pacing.RetryAt))
+						tick()
+						runs, err = delivery.Runs()
+						if err != nil || len(runs) != 1 || runs[0].GitHubRetryAt.IsZero() || merges != 0 || mergeReceipts != 0 {
+							t.Fatalf("merge bypassed the parked admission: runs=%+v merges=%d receipts=%d err=%v", runs, merges, mergeReceipts, err)
+						}
+						delivery.CheckReviewBase = func(ctx context.Context, receipt githubutil.ReviewReceipt) error {
+							time.Sleep(2 * time.Second)
+							return checkBase(ctx, receipt)
+						}
+						time.Sleep(time.Until(admissionExpiry) - time.Second)
+						tick()
+						if merges != 0 || mergeReceipts != 0 || reviewWrites != 0 {
+							t.Fatalf("merge preflight bypassed the parked review: merges=%d receipts=%d review writes=%d", merges, mergeReceipts, reviewWrites)
+						}
+						runs, err = delivery.Runs()
+						wantRetry := time.Now().Add(8 * time.Second)
+						if err != nil || len(runs) != 1 || !runs[0].GitHubRetryAt.Equal(wantRetry) {
+							t.Fatalf("merge retry did not give the parked review a full write interval: want %v, runs=%+v, err=%v", wantRetry, runs, err)
+						}
+						if _, err := cooldown.Run(reviewCtx, traced, reviewCmd, false); err != nil || reviewWrites != 1 {
+							t.Fatalf("parked review lost its turn: writes=%d err=%v", reviewWrites, err)
+						}
 						time.Sleep(8 * time.Second)
+						baseChecked, reviewChecked, threadsChecked = false, false, false
 						tick()
 						if merges != 1 || mergeReceipts != 1 || draft || ready != 1 || repairs != 1 || api.posts != wantReviews {
 							t.Fatalf("admitted merge changed delivery evidence: merges=%d receipts=%d draft=%t ready=%d repairs=%d reviews=%d",
 								merges, mergeReceipts, draft, ready, repairs, api.posts)
+						}
+						r := confirmedMerge.Run
+						if !confirmedMerge.ByApp || !confirmedMerge.PR.Merged || r.AppMerge == nil || r.AppMerge.PendingVerification ||
+							r.RequestID != taskID || r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||
+							r.Outcome.ReviewReceipt.Head != api.head || r.Outcome.ReviewReceipt.Pass != 2 || r.Outcome.ReviewReceipt.Policy.FixPasses != 1 ||
+							len(resolvedThreads) != len(threadIDs) || r.Outcome.ReviewReceipt.DraftVerificationMethod != wantMethod {
+							t.Fatalf("merge lost repaired-head delivery evidence: run=%+v merge=%+v", r, r.AppMerge)
 						}
 					})
 				}

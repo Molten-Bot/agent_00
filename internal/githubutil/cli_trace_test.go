@@ -177,6 +177,52 @@ func TestSlowMergeRevalidationPreservesEarlierRetry(t *testing.T) {
 	})
 }
 
+func TestMergeRetryGivesOverdueReviewFullWriteInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Cooldown{Logf: t.Logf, writeNext: time.Now().Add(writeInterval)}
+		var writes []string
+		runner := cliRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+			writes = append(writes, cmd.Args[3])
+			return execx.Result{Stderr: "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"}, nil
+		})
+		reviewCtx := WithWorkflowWriteRetryScope(WithWriteReservation(t.Context(), ""), "review")
+		review := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "review"}}
+		mergeCtx := WithWriteReservation(t.Context(), "merge")
+		merge := execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", "merge"}}
+		var pacing *WritePacingError
+		firstMergeCtx := WithWriteReservation(t.Context(), "first-merge")
+		if _, err := c.RunOrDeferAfterWriteSlot(firstMergeCtx, runner, merge, false, nil, time.Minute); !errors.As(err, &pacing) {
+			t.Fatalf("first merge did not defer: %v", err)
+		}
+		if _, err := c.Run(reviewCtx, runner, review, false); !errors.As(err, &pacing) {
+			t.Fatalf("review did not park: %v", err)
+		}
+		reviewExpiry := pacing.RetryAt.Add(writeRetryGrace)
+		if _, err := c.RunOrDeferAfterWriteSlot(mergeCtx, runner, merge, false, nil, time.Minute); !errors.As(err, &pacing) {
+			t.Fatalf("merge did not reserve a turn: %v", err)
+		}
+		c.CancelWriteReservation("first-merge")
+		time.Sleep(time.Until(pacing.RetryAt))
+		c.HoldWriteReservation("merge")
+		time.Sleep(time.Until(reviewExpiry) + time.Second)
+		wantRetry := time.Now().Add(writeInterval)
+		if _, err := c.RunOrDeferAfterWriteSlot(mergeCtx, runner, merge, false, nil, time.Minute); !errors.As(err, &pacing) || !pacing.RetryAt.Equal(wantRetry) {
+			t.Fatalf("merge did not yield for a full write interval: pacing=%+v err=%v want=%v", pacing, err, wantRetry)
+		}
+		if _, err := c.Run(reviewCtx, runner, review, false); err != nil {
+			t.Fatalf("overdue review lost its turn: %v", err)
+		}
+		time.Sleep(time.Until(wantRetry))
+		c.HoldWriteReservation("merge")
+		if _, err := c.RunOrDeferAfterWriteSlot(mergeCtx, runner, merge, false, nil, time.Minute); err != nil {
+			t.Fatalf("merge did not proceed after review: %v", err)
+		}
+		if got := strings.Join(writes, ","); got != "review,merge" {
+			t.Fatalf("write order = %s", got)
+		}
+	})
+}
+
 func TestYieldingIssueWriteKeepsPriorityAcrossAdmissionTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
@@ -207,7 +253,8 @@ func TestYieldingIssueWriteKeepsPriorityAcrossAdmissionTimeout(t *testing.T) {
 		issue := command("issue")
 		issueResult := make(chan error, 1)
 		go func() {
-			_, err := c.RunWriteWithTimeout(t.Context(), runner, issue, false, 30*time.Second)
+			ctx := WithWriteRetryScope(WithCaller(t.Context(), "issue_admission"), "issue-admission:fixture")
+			_, err := c.RunWriteWithTimeout(ctx, runner, issue, false, 30*time.Second)
 			issueResult <- err
 		}()
 		synctest.Wait()
@@ -231,7 +278,7 @@ func TestYieldingIssueWriteKeepsPriorityAcrossAdmissionTimeout(t *testing.T) {
 		c.HoldWriteReservation("later")
 		merge("later", false)
 		// Recovery can pick up a write originally attempted during admission.
-		recovery := WithCaller(t.Context(), "issue_recovery")
+		recovery := WithWriteRetryScope(WithCaller(t.Context(), "issue_recovery"), "issue-admission:fixture")
 		if _, err := c.RunWriteWithTimeout(recovery, runner, issue, false, 30*time.Second); err != nil {
 			t.Fatal(err)
 		}

@@ -350,9 +350,29 @@ func blockObservedWorkflowIssue(record *localruntime.IssueClaimRecord) {
 	record.NextAttemptAt = time.Time{}
 }
 
+func issueAdmissionWriteScope(id string) string {
+	return "issue-admission:" + id
+}
+
+func issueUnlockWriteScope(id string) string {
+	return "issue-unlock:" + id
+}
+
+func (s Server) releaseIssueWritesAfterOwnershipLoss(id string) {
+	s.GitHubCooldown.CancelParkedWrites(issueAdmissionWriteScope(id))
+	s.GitHubCooldown.CancelParkedWrites(issueUnlockWriteScope(id))
+}
+
 // Resume only effects whose unique remote identity matches this durable intent.
 // Ownership tags precede linked-branch creation in protocol version two.
-func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.IssueClaimRecord, submit func(context.Context, []byte) (string, error)) (string, error) {
+func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.IssueClaimRecord, submit func(context.Context, []byte) (string, error)) (_ string, admissionErr error) {
+	scope := issueAdmissionWriteScope(record.ID)
+	ctx = githubutil.WithWriteRetryScope(ctx, scope)
+	defer func() {
+		if issueGitHubRetryAt(admissionErr).IsZero() {
+			s.GitHubCooldown.CancelParkedWrites(scope)
+		}
+	}()
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
 		return "", s.blockIssueClaim(record, err)
 	}
@@ -655,8 +675,11 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		}
 		return err
 	}
-	if !allowed && !record.LabelAdded && !record.UnlockPending {
-		return nil
+	if !allowed {
+		s.GitHubCooldown.CancelParkedWrites(issueAdmissionWriteScope(record.ID))
+		if !record.LabelAdded && !record.UnlockPending {
+			return nil
+		}
 	}
 	// Check the linked PR before resuming checks, waiting for retry, or
 	// applying recovery holds. A sibling PR on the branch cannot settle it.
@@ -752,6 +775,9 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	staleOwner := isStaleIssueClaim(record)
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
 		ownershipChanged := errors.Is(err, localruntime.ErrIssueOwnershipChanged)
+		if ownershipChanged {
+			s.releaseIssueWritesAfterOwnershipLoss(record.ID)
+		}
 		if record.Control == "stopped" || record.Outcome == "stopped" {
 			if ownershipChanged {
 				return nil
@@ -889,6 +915,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		}
 		if remote.Claim.ID != record.ID || remote.InstanceID != record.InstanceID {
 			// Another owner controls the label. Drop only our cleanup intent.
+			s.GitHubCooldown.CancelParkedWrites(issueUnlockWriteScope(record.ID))
 			record.LabelAdded, record.UnlockPending = false, false
 			return s.IssueClaims.Save(record)
 		}
@@ -944,6 +971,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 	resumingNewIntent := record.Outcome == "" && !record.RemoteRecorded && remote.Claim.Attempt < issue.Claim.Attempt
 	if remote.Claim.ID != "" && !resumingNewIntent && (remote.Claim.ID != record.ID || remote.InstanceID != record.InstanceID) {
+		s.releaseIssueWritesAfterOwnershipLoss(record.ID)
 		if isUnadmittedWorkflowIssue(record) {
 			blockObservedWorkflowIssue(&record)
 			return s.IssueClaims.Save(record)
@@ -953,6 +981,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		return s.IssueClaims.Save(record)
 	}
 	if record.RemoteRecorded && remote.Claim.ID == "" {
+		s.releaseIssueWritesAfterOwnershipLoss(record.ID)
 		record.State = "blocked"
 		record.Error = "remote ownership record is missing; explicit recovery required"
 		return s.IssueClaims.Save(record)
@@ -1086,6 +1115,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		return s.deferIssueRecord(record, err)
 	}
 	if !enabled {
+		s.GitHubCooldown.CancelParkedWrites(issueAdmissionWriteScope(record.ID))
 		record.State = "blocked"
 		record.Error = "automatic issue retry requires an enabled workflow"
 		record.NextAttemptAt = time.Time{}
@@ -1609,6 +1639,7 @@ func (s Server) confirmMergedIssueWorkerStopped(ctx context.Context, record loca
 }
 
 func (s Server) finishMergedIssue(ctx context.Context, record localruntime.IssueClaimRecord) (err error) {
+	s.GitHubCooldown.CancelParkedWrites(issueAdmissionWriteScope(record.ID))
 	if s.Workflows != nil && record.Run.Workflow != nil && !record.Run.Workflow.IsDefaultExecution() {
 		defer func() {
 			if latest, loadErr := s.IssueClaims.Load(record.ID); loadErr == nil {
@@ -1653,6 +1684,7 @@ func (s Server) finishMergedIssue(ctx context.Context, record localruntime.Issue
 	}
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
 		if errors.Is(err, localruntime.ErrIssueOwnershipChanged) {
+			s.GitHubCooldown.CancelParkedWrites(issueUnlockWriteScope(record.ID))
 			return nil
 		}
 		return err
@@ -1664,6 +1696,7 @@ func (s Server) finishMergedIssue(ctx context.Context, record localruntime.Issue
 		return s.deferIssueUnlock(record.ID, err)
 	}
 	if remote.Claim.ID != record.ID || remote.InstanceID != record.InstanceID {
+		s.GitHubCooldown.CancelParkedWrites(issueUnlockWriteScope(record.ID))
 		record.LabelAdded, record.UnlockPending = false, false
 		return s.IssueClaims.Save(record)
 	}
@@ -1815,6 +1848,12 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 	// ambiguous receipt. Never overwrite a running or completed worker here.
 	var blocked localruntime.IssueClaimRecord
 	invalidRetry := errors.Is(cause, errIssueRetryMissingPrompt) || errors.Is(cause, errIssueRetryClosed)
+	if invalidRetry || errors.Is(cause, app.ErrIssueBranchRecovery) || errors.Is(cause, errWorkflowIssueRecovery) {
+		s.GitHubCooldown.CancelParkedWrites(issueAdmissionWriteScope(record.ID))
+	}
+	if errors.Is(cause, localruntime.ErrIssueOwnershipChanged) {
+		s.releaseIssueWritesAfterOwnershipLoss(record.ID)
+	}
 	err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
 		if current.PRMerged() || current.Control == "stopped" || current.Outcome == "stopped" {
 			return nil
@@ -2111,12 +2150,15 @@ func (s Server) unlockIssue(ctx context.Context, record *localruntime.IssueClaim
 			return err
 		}
 	}
+	scope := issueUnlockWriteScope(record.ID)
 	if githubIssueHasAnyLabel(fresh, []string{issue.Claim.ExclusionLabel}) {
-		_, err = s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "--method", "DELETE", fmt.Sprintf("repos/%s/issues/%d/labels/%s", issue.Repository, issue.Number, url.PathEscape(issue.Claim.ExclusionLabel))}})
+		writeCtx := githubutil.WithWriteRetryScope(ctx, scope)
+		_, err = s.runIssueGH(writeCtx, execx.Command{Name: "gh", Args: []string{"api", "--method", "DELETE", fmt.Sprintf("repos/%s/issues/%d/labels/%s", issue.Repository, issue.Number, url.PathEscape(issue.Claim.ExclusionLabel))}})
 		if err != nil {
 			return err
 		}
 	}
+	s.GitHubCooldown.CancelParkedWrites(scope)
 	record.LabelAdded = false
 	record.UnlockPending = false
 	record.NextUnlockAt = time.Time{}
