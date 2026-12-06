@@ -5246,16 +5246,32 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 				}
 				probes := make(chan time.Time, 16)
 				permitReleased := make(chan struct{})
+				cooldown := &githubutil.Cooldown{Logf: t.Logf}
+				holding := make(chan struct{})
+				go func() {
+					holder := githubIssueRunnerFunc(func(context.Context, execx.Command) (execx.Result, error) {
+						close(holding)
+						<-permitReleased
+						return execx.Result{}, nil
+					})
+					_, err := cooldown.Run(t.Context(), holder, execx.Command{Name: "gh", Args: []string{"api", "repos/acme/other"}}, false)
+					if err != nil {
+						t.Errorf("permit holder: %v", err)
+					}
+				}()
+				<-holding
+				release := sync.OnceFunc(func() { close(permitReleased) })
+				defer release()
+				const admissionWait = time.Millisecond
+				writes := 0
+				writeRunner := githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					writes++
+					return f.Run(ctx, cmd)
+				})
 				s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 					if strings.Contains(strings.Join(cmd.Args, " "), tc.mutation) {
 						probes <- time.Now()
-						select {
-						case <-permitReleased:
-						default:
-							return execx.Result{}, &githubutil.WritePacingError{
-								RetryAt: time.Now().Add(150 * time.Millisecond), Cause: context.DeadlineExceeded,
-							}
-						}
+						return cooldown.RunWriteWithTimeout(ctx, writeRunner, cmd, false, admissionWait)
 					}
 					return f.Run(ctx, cmd)
 				})
@@ -5279,6 +5295,8 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 						t.Fatalf("expected a retained manual admission: %v", err)
 					}
 				}
+				time.Sleep(admissionWait)
+				synctest.Wait()
 				before := latestRecoveryRecord(t, s)
 				deadline := before.NextAttemptAt
 				if tc.unlock {
@@ -5287,7 +5305,7 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 				if len(probes) != 1 {
 					t.Fatalf("initial pacing probes=%d, want 1", len(probes))
 				}
-				if first := <-probes; !deadline.Equal(first.Add(150 * time.Millisecond)) {
+				if first := <-probes; !deadline.Equal(first.Add(admissionWait + 150*time.Millisecond)) {
 					t.Fatalf("initial pacing probe=%v, deadline=%v", first, deadline)
 				}
 
@@ -5304,6 +5322,8 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 				if retry := <-probes; !retry.Equal(deadline) {
 					t.Fatalf("first retry at %v, want %v", retry, deadline)
 				}
+				time.Sleep(admissionWait)
+				synctest.Wait()
 				lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(before.Run.GitHubIssue))
 				if err != nil || lock == nil {
 					t.Fatalf("acquire control lock: %v", err)
@@ -5328,7 +5348,10 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 					t.Fatalf("expected another bounded retry while permit was busy: %d probes", len(probes))
 				}
 
-				close(permitReleased)
+				if writes != 0 {
+					t.Fatalf("busy permit admitted %d writes", writes)
+				}
+				release()
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
 				after := latestRecoveryRecord(t, s)
@@ -5351,7 +5374,7 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 				if len(maintenance) != 2 {
 					t.Fatalf("expected startup and periodic maintenance scans, got %d", len(maintenance))
 				}
-				if len(probes) != 2 || len(f.submissions) != 1 || len(f.refs) != 1 ||
+				if writes != 1 || len(probes) != 2 || len(f.submissions) != 1 || len(f.refs) != 1 ||
 					after.ID != before.ID || after.Run.GitHubIssue.Claim.Attempt != before.Run.GitHubIssue.Claim.Attempt {
 					t.Fatalf("recovery duplicated or changed claim: probes=%d, submissions=%d, refs=%d, claim=%+v",
 						len(probes), len(f.submissions), len(f.refs), after)
