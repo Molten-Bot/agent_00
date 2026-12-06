@@ -223,7 +223,6 @@ type repoWorkspace struct {
 	PrivateReviewOutput         bool
 	PRVerification              string
 	PostMergeFollowUp           *githubutil.PostMergeFollowUp
-	PostMergeTaskPrompt         string
 	PRVerificationPassed        bool
 }
 
@@ -550,7 +549,6 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 			RelDir:                   relDir,
 			RequiresNonDefaultBranch: runCfg.RequiresNonDefaultBranch || issueClaim != nil,
 			IssueClaimBranch:         issueClaim != nil,
-			PostMergeTaskPrompt:      cfg.Prompt,
 			RequiredBranch:           normalizeBranchRef(cloneBaseBranch),
 			RequiredBranchTask:       strings.TrimSpace(runCfg.LibraryTaskName),
 			PushRemote:               publishRemoteOrigin,
@@ -1242,7 +1240,7 @@ verifyReviewedMergeability:
 			}
 		}
 		if err == nil {
-			verificationMethod, err = h.verifyDraftHandoff(reviewCtx, *repo, runtime, codexOpts, evidence)
+			verificationMethod, err = h.verifyDraftHandoff(reviewCtx, cfg, *repo, runtime, codexOpts, evidence)
 		}
 		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
@@ -1578,6 +1576,9 @@ func (h Harness) checkPublishedPullRequest(
 ) (exitCode int, stage string, resultErr error) {
 	if repo.PRAlreadyMerged {
 		return ExitSuccess, "", nil
+	}
+	if err := h.ensurePostMergeFollowUp(ctx, *repo); err != nil {
+		return ExitPR, "pr", err
 	}
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
 	// Checks may invoke remediation with the original prompt before review runs.
@@ -3639,7 +3640,7 @@ func (h Harness) createPullRequestURL(
 ) (string, bool, error) {
 	cfg.Draft = cfg.Draft || h.autoDraftForReviewCycle(cfg) || repo.PRVerification != ""
 	if followUp := repo.PostMergeFollowUp; followUp != nil {
-		cfg.PRBody += fmt.Sprintf("\n\n### Pending post-merge follow-up\n\n    Owner: %s\n    Evidence: %s", followUp.Owner, followUp.Evidence)
+		cfg.PRBody += "\n\n" + postMergeFollowUpSection(followUp)
 	}
 	var cmd execx.Command
 	if createWorkBranch {
@@ -5222,6 +5223,9 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
+		if repo.IssueClaimBranch && repo.PRVerification == draftHandoffStandard && repo.PostMergeFollowUp == nil {
+			reviewPrompt += "\n\nInclude a boolean postMergeFollowUpRequired in the structured outcome. Set it to true if the task, as modified by the captured review instructions, explicitly requires evidence that first becomes available after merge. Set it to false if there is no such requirement. The harness checks for the separate follow-up record before readiness."
+		}
 		threadFindings := reviewContext.Findings
 		if exactFileRedactor != nil {
 			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates. Use `exactFileContentMismatch: true` only for findings that claim an exact-file byte requirement fails."
@@ -6085,12 +6089,13 @@ type reviewFinding struct {
 }
 
 type reviewOutcome struct {
-	Status            string          `json:"status"`
-	MergeReady        bool            `json:"mergeReady"`
-	Summary           string          `json:"summary"`
-	Positives         []string        `json:"positives"`
-	Findings          []reviewFinding `json:"findings"`
-	VerifiedThreadIDs []string        `json:"verifiedThreadIds,omitempty"`
+	Status                    string          `json:"status"`
+	MergeReady                bool            `json:"mergeReady"`
+	Summary                   string          `json:"summary"`
+	Positives                 []string        `json:"positives"`
+	Findings                  []reviewFinding `json:"findings"`
+	VerifiedThreadIDs         []string        `json:"verifiedThreadIds,omitempty"`
+	PostMergeFollowUpRequired *bool           `json:"postMergeFollowUpRequired,omitempty"`
 }
 
 // Validate the verdict before publishing. A blocked inspection can proceed
