@@ -207,7 +207,8 @@ func TestYieldingIssueWriteKeepsPriorityAcrossAdmissionTimeout(t *testing.T) {
 		issue := command("issue")
 		issueResult := make(chan error, 1)
 		go func() {
-			_, err := c.RunWriteWithTimeout(t.Context(), runner, issue, false, 30*time.Second)
+			ctx := WithWriteRetryScope(WithCaller(t.Context(), "issue_admission"), "issue-admission:fixture")
+			_, err := c.RunWriteWithTimeout(ctx, runner, issue, false, 30*time.Second)
 			issueResult <- err
 		}()
 		synctest.Wait()
@@ -231,7 +232,7 @@ func TestYieldingIssueWriteKeepsPriorityAcrossAdmissionTimeout(t *testing.T) {
 		c.HoldWriteReservation("later")
 		merge("later", false)
 		// Recovery can pick up a write originally attempted during admission.
-		recovery := WithCaller(t.Context(), "issue_recovery")
+		recovery := WithWriteRetryScope(WithCaller(t.Context(), "issue_recovery"), "issue-admission:fixture")
 		if _, err := c.RunWriteWithTimeout(recovery, runner, issue, false, 30*time.Second); err != nil {
 			t.Fatal(err)
 		}

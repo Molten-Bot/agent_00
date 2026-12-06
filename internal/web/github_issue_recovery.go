@@ -352,7 +352,14 @@ func blockObservedWorkflowIssue(record *localruntime.IssueClaimRecord) {
 
 // Resume only effects whose unique remote identity matches this durable intent.
 // Ownership tags precede linked-branch creation in protocol version two.
-func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.IssueClaimRecord, submit func(context.Context, []byte) (string, error)) (string, error) {
+func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.IssueClaimRecord, submit func(context.Context, []byte) (string, error)) (_ string, admissionErr error) {
+	scope := "issue-admission:" + record.ID
+	ctx = githubutil.WithWriteRetryScope(ctx, scope)
+	defer func() {
+		if issueGitHubRetryAt(admissionErr).IsZero() {
+			s.GitHubCooldown.CancelParkedWrites(scope)
+		}
+	}()
 	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
 		return "", s.blockIssueClaim(record, err)
 	}
@@ -2111,12 +2118,15 @@ func (s Server) unlockIssue(ctx context.Context, record *localruntime.IssueClaim
 			return err
 		}
 	}
+	scope := "issue-unlock:" + record.ID
 	if githubIssueHasAnyLabel(fresh, []string{issue.Claim.ExclusionLabel}) {
-		_, err = s.runIssueGH(ctx, execx.Command{Name: "gh", Args: []string{"api", "--method", "DELETE", fmt.Sprintf("repos/%s/issues/%d/labels/%s", issue.Repository, issue.Number, url.PathEscape(issue.Claim.ExclusionLabel))}})
+		writeCtx := githubutil.WithWriteRetryScope(ctx, scope)
+		_, err = s.runIssueGH(writeCtx, execx.Command{Name: "gh", Args: []string{"api", "--method", "DELETE", fmt.Sprintf("repos/%s/issues/%d/labels/%s", issue.Repository, issue.Number, url.PathEscape(issue.Claim.ExclusionLabel))}})
 		if err != nil {
 			return err
 		}
 	}
+	s.GitHubCooldown.CancelParkedWrites(scope)
 	record.LabelAdded = false
 	record.UnlockPending = false
 	record.NextUnlockAt = time.Time{}

@@ -5230,6 +5230,57 @@ func TestIssueRecoveryPausesFailedAttemptWhileLinkedPRIsBlocked(t *testing.T) {
 	}
 }
 
+func TestIssueRecoveryReleasesSkippedLabelRemoval(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		reconcileOrAdmitTestIssue(t.Context(), s)
+		record := completeRecoveryRecord(t, s, "no_changes", 1)
+		s.GitHubCooldown = &githubutil.Cooldown{Logf: t.Logf}
+		seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/other/issues/18/comments"}}
+		merge := execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", "repos/acme/other/pulls/42/merge"}}
+		const trace = "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+		merges := 0
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			switch {
+			case slices.Equal(cmd.Args, seed.Args):
+				return execx.Result{Stderr: strings.Repeat(trace, 5)}, nil
+			case slices.Equal(cmd.Args, merge.Args):
+				merges++
+				return execx.Result{Stderr: trace}, nil
+			default:
+				return f.Run(ctx, cmd)
+			}
+		})
+		if _, err := s.runIssueGH(t.Context(), seed); err != nil {
+			t.Fatal(err)
+		}
+		var pacing *githubutil.WritePacingError
+		if err := s.unlockIssue(t.Context(), &record); !errors.As(err, &pacing) || f.deletes != 0 {
+			t.Fatalf("label removal did not park: deletes=%d err=%v", f.deletes, err)
+		}
+		retryAt := pacing.RetryAt
+		mergeCtx := githubutil.WithWriteReservation(t.Context(), "fixture-merge")
+		attemptMerge := func() error {
+			_, err := s.GitHubCooldown.RunOrDeferAfterWriteSlot(mergeCtx, s.GitHubIssueRunner, merge, false, nil, time.Minute)
+			return err
+		}
+		time.Sleep(time.Until(retryAt))
+		if err := attemptMerge(); !errors.As(err, &pacing) || merges != 0 {
+			t.Fatalf("merge bypassed the live cleanup retry: merges=%d err=%v", merges, err)
+		}
+		f.issue.Labels = nil
+		if err := s.unlockIssue(t.Context(), &record); err != nil || record.UnlockPending || record.LabelAdded || f.deletes != 0 {
+			t.Fatalf("absent label did not clear cleanup intent: pending=%t added=%t deletes=%d err=%v", record.UnlockPending, record.LabelAdded, f.deletes, err)
+		}
+		time.Sleep(time.Until(pacing.RetryAt))
+		s.GitHubCooldown.HoldWriteReservation("fixture-merge")
+		if err := attemptMerge(); err != nil || merges != 1 {
+			t.Fatalf("skipped cleanup still blocked merge: merges=%d err=%v", merges, err)
+		}
+	})
+}
+
 func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
