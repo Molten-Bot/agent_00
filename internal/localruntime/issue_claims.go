@@ -87,6 +87,8 @@ type IssueClaimRecord struct {
 
 	// CompletedPRVerification retains the accepted instructions for a base refresh.
 	CompletedPRVerification string `json:"completedPrVerification,omitempty"`
+	// PostMergeFollowUpMissing allows retry to collect the required record on the same PR.
+	PostMergeFollowUpMissing bool `json:"postMergeFollowUpMissing,omitempty"`
 	// PostMergeFollowUp stays outstanding independently of draft verification and merge.
 	PostMergeFollowUp *githubutil.PostMergeFollowUp `json:"postMergeFollowUp,omitempty"`
 	// DraftReviewRefresh records the worker's classification before the error is serialized.

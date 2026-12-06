@@ -1395,6 +1395,7 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		record.PublicationReady = previous.PublicationReady
 		record.PRVerification = previous.PRVerification
 		record.PostMergeFollowUp = previous.PostMergeFollowUp
+		record.PostMergeFollowUpMissing = previous.PostMergeFollowUpMissing
 		record.CompletedPRVerification = previous.CompletedPRVerification
 		record.PRURL = verificationPRURL
 		if (record.PRVerification != "" || resumeReview) && previous.InstanceID == record.InstanceID {

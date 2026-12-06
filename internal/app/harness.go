@@ -271,6 +271,10 @@ type Harness struct {
 	IssuePublicationReady bool
 	// IssuePRVerification is the accepted PR-scoped work carried across attempts.
 	IssuePRVerification string
+	// IssuePostMergeFollowUpMissing records that verification rejected a missing follow-up.
+	IssuePostMergeFollowUpMissing bool
+	// IssuePublishedPRURL identifies the draft to reuse when collecting a missing follow-up.
+	IssuePublishedPRURL string
 	// IssuePostMergeFollowUp is retained independently of draft verification.
 	IssuePostMergeFollowUp *githubutil.PostMergeFollowUp
 	// IssueChecksPRURL resumes verification on the already published issue PR.
@@ -280,6 +284,8 @@ type Harness struct {
 	CheckAccessRetryUsed bool
 	GitHubCooldown       *githubutil.Cooldown
 	WaitForGitHub        bool
+	// MarkIssuePostMergeFollowUpMissing requires recovery of the follow-up before delivery.
+	MarkIssuePostMergeFollowUpMissing func() error
 	// SaveIssuePublicationReady checkpoints agent acceptance before publication.
 	SaveIssuePublicationReady func(ready bool, verification string, followUp *githubutil.PostMergeFollowUp) error
 
@@ -500,6 +506,9 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	reviewRun := runCfg.Review != nil
 	feedbackPRURL := ""
 	resumeURL := h.IssueChecksPRURL
+	if resumeURL == "" && h.IssuePostMergeFollowUpMissing {
+		resumeURL = h.IssuePublishedPRURL
+	}
 	if resumeURL == "" && runCfg.Workflow != nil {
 		resumeURL = runCfg.Workflow.ResumePRURL
 	}
@@ -1240,7 +1249,7 @@ verifyReviewedMergeability:
 			}
 		}
 		if err == nil {
-			verificationMethod, err = h.verifyDraftHandoff(reviewCtx, cfg, *repo, runtime, codexOpts, evidence)
+			verificationMethod, err = h.verifyDraftHandoff(reviewCtx, cfg, repo, runtime, codexOpts, evidence)
 		}
 		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
@@ -1262,6 +1271,14 @@ verifyReviewedMergeability:
 		}
 		if errors.Is(err, ErrDraftBaseChanged) && refreshDraftBase() {
 			goto reviewCurrentHead
+		}
+		if errors.Is(err, errMissingPostMergeFollowUp) && h.MarkIssuePostMergeFollowUpMissing != nil {
+			// Keep the submitted review, retained verification request and PR.
+			// An explicit retry can collect the missing record on the same draft.
+			if saveErr := h.MarkIssuePostMergeFollowUpMissing(); saveErr != nil {
+				err = errors.Join(err, fmt.Errorf("invalidate issue publication readiness: %w", saveErr))
+			}
+			return ExitPR, "pr_verification", err
 		}
 		if err != nil {
 			var rate *githubutil.RateLimitError

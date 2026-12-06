@@ -351,6 +351,8 @@ func (e *issueExecution) configure(ctx context.Context, h *app.Harness) (context
 	h.IssueCheckoutComplete = e.record.CheckoutComplete
 	h.IssuePublicationReady = e.record.PublicationReady
 	h.IssuePRVerification = e.record.PRVerification
+	h.IssuePublishedPRURL = e.record.PRURL
+	h.IssuePostMergeFollowUpMissing = e.record.PostMergeFollowUpMissing
 	h.IssuePostMergeFollowUp = e.record.PostMergeFollowUp
 	h.GitHubCooldown = e.cooldown
 	if e.record.Outcome == localruntime.IssueChecksPending {
@@ -373,12 +375,22 @@ func (e *issueExecution) configure(ctx context.Context, h *app.Harness) (context
 			cancel(fmt.Errorf("persist completed checkout: %w", err))
 		}
 	}
+	h.MarkIssuePostMergeFollowUpMissing = func() error {
+		return e.store.Update(e.record.ID, func(record *localruntime.IssueClaimRecord) error {
+			record.PublicationReady = false
+			record.PostMergeFollowUpMissing = true
+			return nil
+		})
+	}
 	h.SaveIssuePublicationReady = func(ready bool, verification string, followUp *githubutil.PostMergeFollowUp) error {
 		return e.store.Update(e.record.ID, func(record *localruntime.IssueClaimRecord) error {
 			record.PublicationReady = ready
 			if verification != "" {
 				record.PRVerification = verification
 				record.PostMergeFollowUp = followUp
+				if followUp != nil {
+					record.PostMergeFollowUpMissing = false
+				}
 			}
 			return nil
 		})

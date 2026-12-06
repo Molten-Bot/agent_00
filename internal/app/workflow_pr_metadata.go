@@ -153,7 +153,7 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 }
 
 func (h Harness) resumedPRVerification() string {
-	if h.AppReviewStateDir != "" && (h.IssuePostMergeFollowUp == nil || h.IssuePRVerification == "") {
+	if h.AppReviewStateDir != "" && !h.IssuePostMergeFollowUpMissing && (h.IssuePostMergeFollowUp == nil || h.IssuePRVerification == "") {
 		return "Verify the live changed-file inventory against the reviewed patch, and confirm the clean review and successful required checks on this draft head."
 	}
 	return h.IssuePRVerification

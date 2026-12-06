@@ -80,10 +80,10 @@ func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 		return execx.Result{Stdout: `{"status":"passed","evidence":"The supplied clean review and CI result match the draft head."}`}, nil
 	}))
 	opts := codexRunOptions{Env: []string{"CODEX_HOME=" + filepath.Join(t.TempDir(), "codex")}}
-	if _, err := h.verifyDraftHandoff(t.Context(), config.Config{}, repo, agentruntime.Default(), opts, nil); !errors.Is(err, ErrReviewPending) {
+	if _, err := h.verifyDraftHandoff(t.Context(), config.Config{}, &repo, agentruntime.Default(), opts, nil); !errors.Is(err, ErrReviewPending) {
 		t.Fatalf("missing evidence must keep review pending: %v", err)
 	}
-	if method, err := h.verifyDraftHandoff(t.Context(), config.Config{}, repo, agentruntime.Default(), opts, &evidence); err != nil || method != "agent" {
+	if method, err := h.verifyDraftHandoff(t.Context(), config.Config{}, &repo, agentruntime.Default(), opts, &evidence); err != nil || method != "agent" {
 		t.Fatalf("custom handoff method = %s, error = %v", method, err)
 	}
 
@@ -108,11 +108,52 @@ func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			evidence.commits = tc.commits
-			method, err := h.verifyDraftHandoff(t.Context(), config.Config{}, repo, agentruntime.Default(), opts, &evidence)
+			method, err := h.verifyDraftHandoff(t.Context(), config.Config{}, &repo, agentruntime.Default(), opts, &evidence)
 			if method != "deterministic" || !errors.Is(err, tc.sentinel) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("verification method = %s, error = %v, want %s (%v)", method, err, tc.want, tc.sentinel)
 			}
 		})
+	}
+}
+
+func TestEnsurePostMergeFollowUpWithFullPRBody(t *testing.T) {
+	t.Parallel()
+	const prURL = "https://github.com/acme/repo/pull/42"
+	const closingLink = "\n\nCloses #17"
+	body := strings.Repeat("a", config.GitHubPRBodyMaxBytes-len(closingLink)) + closingLink
+	followUp := &githubutil.PostMergeFollowUp{Owner: "release team", Evidence: "Record the default-branch artifact digest."}
+	var comment string
+	var posts int
+	h := New(issueBranchRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		switch strings.Join(cmd.Args, " ") {
+		case "api repos/acme/repo/pulls/42 --jq {body}":
+			return execx.Result{Stdout: fmt.Sprintf(`{"body":%q}`, body)}, nil
+		case "api repos/acme/repo/issues/42/comments --paginate --slurp":
+			pages := "[[]]"
+			if comment != "" {
+				pages = fmt.Sprintf(`[[{"body":"An unrelated comment"}],[{"body":%q}]]`, comment)
+			}
+			return execx.Result{Stdout: pages}, nil
+		case "api --method POST repos/acme/repo/issues/42/comments --input - --silent":
+			var payload struct{ Body string }
+			if err := json.Unmarshal([]byte(cmd.Stdin), &payload); err != nil {
+				return execx.Result{}, err
+			}
+			comment = payload.Body
+			posts++
+			return execx.Result{}, nil
+		default:
+			return execx.Result{}, fmt.Errorf("unexpected command %v", cmd.Args)
+		}
+	}))
+	repo := repoWorkspace{PRURL: prURL, PostMergeFollowUp: followUp}
+	for range 2 {
+		if err := h.ensurePostMergeFollowUp(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if posts != 1 || comment != postMergeFollowUpSection(followUp) {
+		t.Fatalf("follow-up posts = %d, comment = %q", posts, comment)
 	}
 }
 
@@ -801,6 +842,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			assignees := []string{"creator"}
 			var savedRequirement string
 			var savedFollowUp *githubutil.PostMergeFollowUp
+			var followUpMissing bool
 			var artifactPath string
 			var evidenceCommandRan, fixPassesExhausted bool
 			liveBase := base
@@ -1140,12 +1182,20 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: conflictResolutionConfirmation}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes+"delivered concurrently\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Verify the requested draft-handoff criteria"):
 						verifications++
+						if followUpMissing {
+							if !strings.Contains(cmd.Stdin, "This retry must recover the previously missing follow-up") ||
+								!strings.Contains(cmd.Stdin, artifactTask) || !strings.Contains(cmd.Stdin, "+implemented") ||
+								!draft || api.review.Head != api.head || ready != 0 {
+								t.Fatal("retry must recover the missing record from the original task and reviewed draft")
+							}
+							return execx.Result{Stdout: `{"status":"passed","evidence":"The committed implementation is complete.","postMergeFollowUp":{"owner":"` + artifactOwner + `","evidence":"` + artifactEvidence + `"}}`}, nil
+						}
 						if tc.missingArtifactRecord == "verifier" {
 							if !strings.Contains(cmd.Stdin, artifactTask) || !strings.Contains(cmd.Stdin, "Proposed post-merge follow-up: null") ||
 								!strings.Contains(cmd.Stdin, "Block if the effective task explicitly requires post-merge evidence") {
 								t.Fatal("verifier must assess a standard handoff without an explicit follow-up")
 							}
-							return execx.Result{Stdout: `{"status":"blocked","evidence":"Missing required post-merge follow-up"}`}, nil
+							return execx.Result{Stdout: `{"status":"missing_post_merge_follow_up","evidence":"Missing required post-merge follow-up"}`}, nil
 						}
 						if artifactFollowUp {
 							if !strings.Contains(cmd.Stdin, artifactTask) || !strings.Contains(cmd.Stdin, artifactOwner) ||
@@ -1837,7 +1887,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if err := json.Unmarshal([]byte(cmd.Stdin), &updated); err != nil {
 							t.Fatal(err)
 						}
-						if prBody != existingBody || updated.Body != existingBody+"\n\n"+followUpBlock || !draft || api.posts != 0 {
+						if tc.missingArtifactRecord != "" {
+							if api.posts != 1 || !draft || ready != 0 || updated.Body != prBody+"\n\n"+followUpBlock {
+								t.Fatal("recovered follow-up must be published to the same draft before readiness")
+							}
+						} else if prBody != existingBody || updated.Body != existingBody+"\n\n"+followUpBlock || !draft || api.posts != 0 {
 							t.Fatal("follow-up update must preserve the existing description and issue link before review")
 						}
 						bodyUpdates++
@@ -2633,8 +2687,16 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.IssuePRVerification = requirement
 				savedRequirement = requirement
 			}
+			h.MarkIssuePostMergeFollowUpMissing = func() error {
+				followUpMissing = true
+				accepted = false
+				return nil
+			}
 			h.SaveIssuePublicationReady = func(ready bool, verification string, followUp *githubutil.PostMergeFollowUp) error {
 				accepted = ready
+				if followUp != nil {
+					followUpMissing = false
+				}
 				if verification != "" {
 					savedRequirement = verification
 					savedFollowUp = followUp
@@ -3540,7 +3602,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				return
 			}
-			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
+			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring) ||
+				errors.Is(result.Err, errMissingPostMergeFollowUp)
 			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && tc.checkAuthOutage == "" && tc.mergeabilityRateLimit == 0 &&
 				(!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
@@ -3622,8 +3685,22 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					wantVerifications = 1
 				}
 				if creates != 1 || result.PRURL != prURL || savedFollowUp != nil || api.posts != 1 || verifications != wantVerifications ||
-					!strings.Contains(strings.ToLower(fmt.Sprint(result.Err)), "missing required post-merge follow-up") {
+					!errors.Is(result.Err, errMissingPostMergeFollowUp) || !followUpMissing || accepted || ready != 0 {
 					t.Fatalf("missing follow-up must block an otherwise clean draft: %+v", result)
+				}
+				originalHead, originalID := api.head, cfg.GitHubIssue.Claim.ID
+				h.ResumeIssueWorkspace = true
+				h.IssueCheckoutComplete = true
+				h.IssuePRVerification = savedRequirement
+				h.IssuePublishedPRURL = result.PRURL
+				h.IssuePostMergeFollowUpMissing = true
+				cfg.GitHubIssue.Claim.Attempt++
+				result = run(t.Context())
+				if result.Err != nil || result.PRURL != prURL || !result.PRVerificationPassed || cfg.GitHubIssue.Claim.ID != originalID ||
+					api.head != originalHead || creates != 1 || implementations != 1 || api.posts != 1 || ready != 1 || draft ||
+					verifications != wantVerifications+1 || !accepted || followUpMissing || bodyUpdates != 1 ||
+					savedFollowUp == nil || savedFollowUp.Owner != artifactOwner || savedFollowUp.Evidence != artifactEvidence {
+					t.Fatalf("retry did not recover the required follow-up on the same verified head: %+v", result)
 				}
 				return
 			}

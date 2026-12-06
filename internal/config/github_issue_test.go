@@ -304,18 +304,18 @@ func TestNormalizePRBodyMatchesWholeClosingFenceLine(t *testing.T) {
 func TestNormalizePRBodyForGitHubIssueFitsLongContent(t *testing.T) {
 	t.Parallel()
 	issue := &GitHubIssueConfig{Number: 17, LinkMode: GitHubIssueLinkClose}
-	prompt := "Closes #17\n\n```sh\necho example\n```\n\n" + strings.Repeat("界", githubPRBodyMaxBytes)
-	for _, summary := range []string{"Custom summary", strings.Repeat("a", githubPRBodyMaxBytes)} {
+	prompt := "Closes #17\n\n```sh\necho example\n```\n\n" + strings.Repeat("界", GitHubPRBodyMaxBytes)
+	for _, summary := range []string{"Custom summary", strings.Repeat("a", GitHubPRBodyMaxBytes)} {
 		normalized := NormalizePRBody(summary, prompt)
 		body := NormalizePRBodyForGitHubIssue(normalized, prompt, issue)
-		if len(body) > githubPRBodyMaxBytes || !utf8.ValidString(body) {
+		if len(body) > GitHubPRBodyMaxBytes || !utf8.ValidString(body) {
 			t.Fatalf("invalid GitHub body of %d bytes", len(body))
 		}
 		if !strings.Contains(body, "[Prompt truncated to fit GitHub's body limit.]\n````") ||
 			!strings.HasSuffix(body, "\n\nCloses #17\n\n"+prBodyFooter) {
 			t.Fatal("body lost its closing fence, issue link, or footer")
 		}
-		if len(summary) < githubPRBodyMaxBytes && !strings.Contains(body, summary) {
+		if len(summary) < GitHubPRBodyMaxBytes && !strings.Contains(body, summary) {
 			t.Fatal("body lost its custom summary")
 		}
 	}
