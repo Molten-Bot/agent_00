@@ -244,15 +244,17 @@ type serialOwnerKey struct{}
 type cliTraceKey struct{}
 type writeReservationKey struct{}
 type writeRetryScopeKey struct{}
+type workflowWriteRetryKey struct{}
 type writeAdmissionDeadlineKey struct{}
 
 type writeReservation struct {
-	id        string // Workflow merge ID.
-	scope     string // Recovery operation that owns an ordinary retry.
-	retryKey  [sha256.Size]byte
-	readyAt   time.Time // Earliest admission time under the request budgets.
-	expiresAt time.Time // Zero while an ordinary waiter is attached.
-	heldSince time.Time // A merge retry is revalidating before attempting the write.
+	id            string // Workflow merge ID.
+	scope         string // Recovery operation that owns an ordinary retry.
+	retryKey      [sha256.Size]byte
+	readyAt       time.Time // Earliest admission time under the request budgets.
+	expiresAt     time.Time // Zero while an ordinary waiter is attached.
+	heldSince     time.Time // A merge retry is revalidating before attempting the write.
+	workflowRetry bool      // Retry runs on the same serial loop as merge revalidation.
 }
 
 // WithWriteReservation lets a deferred write claim its place on a later retry.
@@ -265,6 +267,11 @@ func WithWriteReservation(ctx context.Context, id string) context.Context {
 // Only one command per scope can be awaiting admission on each coordinator.
 func WithWriteRetryScope(ctx context.Context, scope string) context.Context {
 	return context.WithValue(ctx, writeRetryScopeKey{}, scope)
+}
+
+// WithWorkflowWriteRetryScope marks a parked write as retried by the workflow loop.
+func WithWorkflowWriteRetryScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(WithWriteRetryScope(ctx, scope), workflowWriteRetryKey{}, true)
 }
 
 // CancelParkedWrites releases a recovery operation's parked priority.
@@ -357,10 +364,10 @@ func (c *Cooldown) removeWriteReservationLocked(index int) {
 func (c *Cooldown) endWriteRevalidationLocked(index int, now time.Time) {
 	heldSince := c.writeQueue[index].heldSince
 	c.writeQueue[index].heldSince = time.Time{}
-	// The merge reconciler is serial. Both earlier and later merge retries
-	// can be overdue by the time it returns from revalidating this merge.
+	// The workflow reconciler is serial. Other merges and review writebacks
+	// cannot retry while this merge revalidates.
 	for position, reservation := range c.writeQueue {
-		if position == index || reservation.id == "" {
+		if position == index || !reservation.workflowRetry {
 			continue
 		}
 		if !reservation.expiresAt.IsZero() {
@@ -373,20 +380,21 @@ func (c *Cooldown) endWriteRevalidationLocked(index int, now time.Time) {
 	}
 }
 
-// expireWriteReservationsLocked reports whether revalidation paused merge expiry.
-// Ordinary writers can retry independently and their parked entries expire on time.
-func (c *Cooldown) expireWriteReservationsLocked(now time.Time, heldID string) (mergeExpiryPaused bool) {
-	mergeExpiryPaused = slices.ContainsFunc(c.writeQueue, func(r *writeReservation) bool { return !r.heldSince.IsZero() })
+// expireWriteReservationsLocked reports whether revalidation paused workflow retry expiry.
+// Independently retried writes still expire on time.
+func (c *Cooldown) expireWriteReservationsLocked(now time.Time, heldID string) (workflowExpiryPaused bool) {
+	workflowExpiryPaused = slices.ContainsFunc(c.writeQueue, func(r *writeReservation) bool { return !r.heldSince.IsZero() })
 	for index := 0; index < len(c.writeQueue); {
 		reservation := c.writeQueue[index]
+		held := heldID != "" && reservation.id == heldID
 		if !reservation.expiresAt.IsZero() && !now.Before(reservation.expiresAt) &&
-			(reservation.id == "" || !mergeExpiryPaused && reservation.id != heldID) {
+			(!reservation.workflowRetry || !workflowExpiryPaused && !held) {
 			c.removeWriteReservationLocked(index)
 		} else {
 			index++
 		}
 	}
-	return mergeExpiryPaused
+	return workflowExpiryPaused
 }
 
 func (c *Cooldown) notifyWriteWaitersLocked() {
@@ -444,6 +452,7 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 	release := func() { <-c.serial }
 	id, fromReconciler := ctx.Value(writeReservationKey{}).(string)
 	scope, _ := ctx.Value(writeRetryScopeKey{}).(string)
+	workflowRetry := ctx.Value(workflowWriteRetryKey{}) == true
 	var retryKey [sha256.Size]byte
 	retainWaiter := write && id == "" && (fromReconciler || boundWriteWait)
 	if retainWaiter {
@@ -459,6 +468,7 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 			c.mu.Lock()
 			if parked || retainWaiter && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
 				(boundWriteWait && callerCtx.Err() == nil || fromReconciler) {
+				waiter.workflowRetry = workflowRetry
 				waiter.expiresAt = latestTime(c.clock(), waiter.readyAt).Add(writeRetryGrace)
 				c.notifyWriteWaitersLocked()
 			} else {
@@ -504,7 +514,7 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 		if write {
 			writePaced := now.Before(c.writeNext)
 			next = latestTime(next, c.writeNext)
-			mergeExpiryPaused := c.expireWriteReservationsLocked(now, "")
+			workflowExpiryPaused := c.expireWriteReservationsLocked(now, "")
 			if retainWaiter && waiter == nil {
 				for index, reservation := range c.writeQueue {
 					if reservation.scope != scope || reservation.expiresAt.IsZero() {
@@ -557,7 +567,9 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 					reservation.readyAt, reservation.expiresAt = next, next.Add(writeInterval)
 					c.notifyWriteWaitersLocked()
 				} else {
-					c.writeQueue = append(c.writeQueue, &writeReservation{id: id, readyAt: next, expiresAt: next.Add(writeInterval)})
+					c.writeQueue = append(c.writeQueue, &writeReservation{
+						id: id, readyAt: next, expiresAt: next.Add(writeInterval), workflowRetry: true,
+					})
 				}
 			}
 			if waiter == nil && id == "" && !deferPacedWrite && (blocked || now.Before(next)) {
@@ -572,7 +584,7 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 					c.writeChanged = make(chan struct{})
 				}
 				changed = c.writeChanged
-				if blocker.expiresAt.IsZero() || blocker.id != "" && mergeExpiryPaused {
+				if blocker.expiresAt.IsZero() || blocker.workflowRetry && workflowExpiryPaused {
 					waitForTurn = true
 				} else {
 					// Wake if a deferred retry never starts.

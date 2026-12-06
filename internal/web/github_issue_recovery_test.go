@@ -5230,6 +5230,72 @@ func TestIssueRecoveryPausesFailedAttemptWhileLinkedPRIsBlocked(t *testing.T) {
 	}
 }
 
+func TestIssueRecoveryReleasesAdmissionWhenWorkflowDisabled(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, f := recoveryServer(t)
+		doc, err := s.Workflows.Store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := doc.Workflows[0]
+		run := issueRunConfig(GitHubRepo{FullName: w.Repository, DefaultBranch: "main"}, f.issue, "reference")
+		run.Workflow = &config.WorkflowRunConfig{ID: w.ID, EventID: "issue-17", PolicyHash: w.ExecutionPolicyHash()}
+		s.GitHubCooldown = &githubutil.Cooldown{Logf: t.Logf}
+		seed := execx.Command{Name: "gh", Args: []string{"api", "--method", "POST", "repos/acme/other/issues/18/comments"}}
+		merge := execx.Command{Name: "gh", Args: []string{"api", "--method", "PUT", "repos/acme/other/pulls/42/merge"}}
+		const trace = "* Request to https://api.github.com/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
+		admissions, merges := 0, 0
+		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+			switch {
+			case slices.Equal(cmd.Args, seed.Args):
+				return execx.Result{Stderr: strings.Repeat(trace, 5)}, nil
+			case slices.Equal(cmd.Args, merge.Args):
+				merges++
+				return execx.Result{Stderr: trace}, nil
+			case slices.Contains(cmd.Args, "repos/acme/repo/issues/17/comments"):
+				return execx.Result{Stdout: "[]", Stderr: trace}, nil
+			case slices.Contains(cmd.Args, "repos/acme/repo/git/tags"):
+				admissions++
+			}
+			return f.Run(ctx, cmd)
+		})
+		if _, err := s.runIssueGH(t.Context(), seed); err != nil {
+			t.Fatal(err)
+		}
+		var pacing *githubutil.WritePacingError
+		if _, err := s.admitDurableIssue(t.Context(), run, ReviewSettingsState{}, "octocat", s.SubmitLocalPrompt); !errors.As(err, &pacing) || admissions != 0 {
+			t.Fatalf("admission did not park: writes=%d err=%v", admissions, err)
+		}
+		time.Sleep(time.Until(pacing.RetryAt))
+		mergeCtx := githubutil.WithWriteReservation(t.Context(), "fixture-merge")
+		attemptMerge := func() error {
+			_, err := s.GitHubCooldown.RunOrDeferAfterWriteSlot(mergeCtx, s.GitHubIssueRunner, merge, false, nil, time.Minute)
+			return err
+		}
+		if err := attemptMerge(); !errors.As(err, &pacing) || merges != 0 {
+			t.Fatalf("merge bypassed the live admission: merges=%d err=%v", merges, err)
+		}
+		doc.Workflows[0].Enabled = false
+		if _, err := s.Workflows.Store.Save(doc); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReconcileIssueWork(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		record := latestRecoveryRecord(t, s)
+		if record.State != "blocked" || record.Error != "automatic issue retry requires an enabled workflow" ||
+			!record.NextAttemptAt.IsZero() || admissions != 0 || len(f.submissions) != 0 {
+			t.Fatalf("disabled workflow did not stop admission: record=%+v writes=%d submissions=%d", record, admissions, len(f.submissions))
+		}
+		time.Sleep(time.Until(pacing.RetryAt))
+		s.GitHubCooldown.HoldWriteReservation("fixture-merge")
+		if err := attemptMerge(); err != nil || merges != 1 {
+			t.Fatalf("skipped admission still blocked merge: merges=%d err=%v", merges, err)
+		}
+	})
+}
+
 func TestIssueRecoveryReleasesSkippedLabelRemoval(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

@@ -3947,10 +3947,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						competingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/17/comments"}
 						waitingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/18/comments"}
 						followingWrite := []string{"api", "--method", "POST", "repos/acme/other/issues/19/comments"}
+						reviewWrite := []string{"api", "--method", "POST", "repos/acme/other/pulls/44/reviews"}
 						checksPending := true
 						var checkedAt, firstCheckedAt time.Time
 						var baseChecked, reviewChecked, threadsChecked bool
 						followingWritten := false
+						reviewWrites := 0
 						const trace = "* Request to https://api.github.com/repos/acme/repo/fixture\n< HTTP/2.0 200 OK\n* Request took 1ms\n"
 						traced := issueBranchRunner(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 							switch {
@@ -3963,6 +3965,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{Stderr: trace}, nil
 							case slices.Equal(cmd.Args, followingWrite):
 								followingWritten = true
+								return execx.Result{Stderr: trace}, nil
+							case slices.Equal(cmd.Args, reviewWrite):
+								reviewWrites++
 								return execx.Result{Stderr: trace}, nil
 							case slices.Contains(cmd.Args, "repos/acme/repo/pulls/42/merge"):
 								deadline, ok := ctx.Deadline()
@@ -4134,6 +4139,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						// The claim no longer needs the mutation. Exercise the expiry
 						// fallback when recovery never returns to release its place.
 						admissionExpiry := pacing.RetryAt.Add(time.Minute + 8*time.Second)
+						reviewCtx := githubutil.WithWorkflowWriteRetryScope(githubutil.WithWriteReservation(t.Context(), ""), "pending-review")
+						reviewCmd := execx.Command{Name: "gh", Args: reviewWrite}
+						if _, err := cooldown.Run(reviewCtx, traced, reviewCmd, false); !errors.As(err, &pacing) || reviewWrites != 0 {
+							t.Fatalf("expected a parked review write: writes=%d err=%v", reviewWrites, err)
+						}
 						time.Sleep(time.Until(pacing.RetryAt))
 						tick()
 						runs, err = delivery.Runs()
@@ -4145,6 +4155,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							return checkBase(ctx, receipt)
 						}
 						time.Sleep(time.Until(admissionExpiry) - time.Second)
+						tick()
+						if merges != 0 || mergeReceipts != 0 || reviewWrites != 0 {
+							t.Fatalf("merge preflight bypassed the parked review: merges=%d receipts=%d review writes=%d", merges, mergeReceipts, reviewWrites)
+						}
+						if _, err := cooldown.Run(reviewCtx, traced, reviewCmd, false); err != nil || reviewWrites != 1 {
+							t.Fatalf("parked review lost its turn: writes=%d err=%v", reviewWrites, err)
+						}
+						time.Sleep(8 * time.Second)
 						baseChecked, reviewChecked, threadsChecked = false, false, false
 						tick()
 						if merges != 1 || mergeReceipts != 1 || draft || ready != 1 || repairs != 1 || api.posts != wantReviews {

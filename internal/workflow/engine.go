@@ -1808,7 +1808,7 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 		gate.MarkReady = gate.MarkReady && i.Draft
 		actionStarted = e.now()
 		reviewCtx := tasktiming.WithRecorder(ctx, r.RequestID, r.timingAttempt(), e.now, e.TimingLog)
-		reviewCtx = githubutil.WithWriteRetryScope(reviewCtx, r.ID)
+		reviewCtx = githubutil.WithWorkflowWriteRetryScope(reviewCtx, r.ID)
 		tasktiming.Set(reviewCtx, tasktiming.Review)
 		err = e.FinishReview(reviewCtx, *receipt, &gate)
 		reviewWriteDeferred = errors.Is(err, context.DeadlineExceeded)

@@ -350,10 +350,14 @@ func blockObservedWorkflowIssue(record *localruntime.IssueClaimRecord) {
 	record.NextAttemptAt = time.Time{}
 }
 
+func issueAdmissionWriteScope(id string) string {
+	return "issue-admission:" + id
+}
+
 // Resume only effects whose unique remote identity matches this durable intent.
 // Ownership tags precede linked-branch creation in protocol version two.
 func (s Server) resumeIssueAdmission(ctx context.Context, record localruntime.IssueClaimRecord, submit func(context.Context, []byte) (string, error)) (_ string, admissionErr error) {
-	scope := "issue-admission:" + record.ID
+	scope := issueAdmissionWriteScope(record.ID)
 	ctx = githubutil.WithWriteRetryScope(ctx, scope)
 	defer func() {
 		if issueGitHubRetryAt(admissionErr).IsZero() {
@@ -1093,6 +1097,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		return s.deferIssueRecord(record, err)
 	}
 	if !enabled {
+		s.GitHubCooldown.CancelParkedWrites(issueAdmissionWriteScope(record.ID))
 		record.State = "blocked"
 		record.Error = "automatic issue retry requires an enabled workflow"
 		record.NextAttemptAt = time.Time{}
