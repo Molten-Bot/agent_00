@@ -9,7 +9,6 @@
         "name": "Implement issues",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "issue.labeled",
           "value": "ready-for-agent"
@@ -44,7 +43,6 @@
         "name": "Review pull requests",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "pr.review_requested",
           "value": "@me"
@@ -79,7 +77,6 @@
         "name": "Repair failed checks",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "pr.checks_failed",
           "value": ""
@@ -114,7 +111,6 @@
         "name": "Scheduled repository task",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "schedule",
           "intervalHours": 24
@@ -149,7 +145,6 @@
         "name": "Assigned issues",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "issue.assigned",
           "value": "@me"
@@ -184,7 +179,6 @@
         "name": "Address PR feedback",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "pr.changes_requested"
         },
@@ -218,7 +212,6 @@
         "name": "Issue to merge",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "issue.labeled",
           "value": "ready-for-agent"
@@ -253,7 +246,6 @@
         "name": "Review and merge",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "pr.review_requested",
           "value": "@me"
@@ -288,7 +280,6 @@
         "name": "Prompt submission",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "app.prompt"
         },
@@ -322,7 +313,6 @@
         "name": "JSON submission",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "app.json"
         },
@@ -356,7 +346,6 @@
         "name": "Chat submission",
         "repository": "example/repository",
         "enabled": false,
-        "includeBacklog": false,
         "trigger": {
           "event": "app.chat"
         },

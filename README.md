@@ -122,9 +122,8 @@ choose its trigger and filters, save the draft, then explicitly enable it.
 Repositories may have no workflows or multiple independent workflows. The GitHub
 Issues feature controls the issue browser separately from workflow execution.
 
-Workflow polling checks every 30 seconds. Existing matching items are skipped on
-the first scan unless **Include existing matches** is enabled. Workflow stores
-start empty, and existing saved workflows retain their settings.
+Workflow polling checks every 30 seconds and includes existing matching items
+on first activation. Workflow stores start empty.
 
 Task recovery belongs to the specific task on the **GitHub Issues** page. Select
 the issue there to review and retry its work when recovery is required.
@@ -719,7 +718,6 @@ and schedule due times. Overlapping scan requests can share a polling cycle.
     "name": "Implement ready issues",
     "repository": "acme/project",
     "enabled": false,
-    "includeBacklog": false,
     "trigger": {"event": "issue.labeled", "value": "ready-for-agent"},
     "filters": {"mode": "all", "rules": [
       {"field": "assignee", "operator": "is", "value": "@me"},
@@ -746,16 +744,17 @@ labels, authors, assignees, bots, issue types, PR reviewers, base branches, draf
 and linked issues. Boolean values use `"true"`/`"false"`. Linked issues means
 GitHub's closing-issue relationships. Triggers are observed state transitions,
 not a webhook event replay: changes that occur entirely between polls can be
-missed, and a match must become false before it can activate again. For GitHub triggers, definition
-policy edits establish a new baseline; renaming and moving nodes do not.
+missed, and a match must become false before it can activate again. GitHub
+trigger observations are tracked per execution policy. An edited policy starts
+with fresh observations. Renaming workflows and moving nodes preserve observations.
 
 To react to a failed GitHub Actions workflow, choose **GitHub Actions failure**
 and enter the workflow filename (for example, `deploy-prod.yml`) or numeric ID.
 In JSON, use `"trigger": {"event":"action.failed","value":"deploy-prod.yml"}`.
 Configure an implementation prompt or library task. The app polls the latest 100
 runs of that workflow with the configured GitHub account. Each completed
-`failure` attempt can activate once. Existing failures are baselined unless
-`includeBacklog` is enabled. Failures on `agent00-` work branches are skipped to
+`failure` attempt can activate once, including attempts that failed before
+first activation. Failures on `agent00-` work branches are skipped to
 avoid triggering repair work from its own checks. The task receives the run URL,
 attempt, head branch, and commit for diagnosis, and opens any fix from the
 configured task base branch or repository default.

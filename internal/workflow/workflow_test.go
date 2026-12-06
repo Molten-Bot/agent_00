@@ -64,6 +64,38 @@ func TestDefinitionValidation(t *testing.T) {
 		t.Fatal("ignored unknown field")
 	}
 }
+
+func TestStorePreservesLegacyBacklogHashOnSave(t *testing.T) {
+	t.Parallel()
+	legacy := definition("legacy")
+	legacy.IncludeBacklog = true
+	e, items, count := testEngine(t, legacy)
+	*items = []Item{{Number: 1, Repository: legacy.Repository, Kind: "issue", Open: true, Labels: []string{"ready"}}}
+	tick(t, e)
+	runs, err := e.Runs()
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("first scan runs = %v, err = %v", runs, err)
+	}
+	if err := e.Complete(runs[0].ID, Outcome{Status: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := e.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.Workflows[0].IncludeBacklog = false
+	doc, err = e.Store.Save(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Workflows[0].ExecutionPolicyHash() != legacy.ExecutionPolicyHash() {
+		t.Fatal("saving the legacy field changed the execution policy hash")
+	}
+	tick(t, e)
+	if *count != 1 {
+		t.Fatal("saving the legacy field replayed a match")
+	}
+}
 func TestFiltersAndTriggers(t *testing.T) {
 	t.Parallel()
 	i := Item{Repository: "acme/repo", Kind: "issue", Open: true, Labels: []string{"Ready", "bug"}, Assignees: []string{"agent"}, Viewer: "agent", IssueType: "Bug"}
@@ -114,33 +146,33 @@ func tick(t *testing.T, e *Engine) {
 		t.Fatal(err)
 	}
 }
-func TestEngineBaselineDedupeRestartAndFilters(t *testing.T) {
+func TestEngineIncludesExistingMatchesAndDeduplicatesAcrossRestart(t *testing.T) {
 	t.Parallel()
 	e, items, count := testEngine(t, definition("one"))
 	*items = []Item{{Number: 1, Repository: "acme/repo", Kind: "issue", Open: true, Labels: []string{"ready"}}}
 	tick(t, e)
-	if *count != 0 {
-		t.Fatal("backlog ran")
+	if *count != 1 {
+		t.Fatal("first activation did not include existing match")
 	}
 	*items = append(*items, Item{Number: 2, Repository: "acme/repo", Kind: "issue", Open: true, Labels: []string{"ready"}})
 	tick(t, e)
 	tick(t, e)
-	if *count != 1 {
+	if *count != 2 {
 		t.Fatal("activation was lost or duplicated", *count)
 	}
 	restarted := &Engine{Store: e.Store, StatePath: e.StatePath, Enabled: e.Enabled, Allowed: e.Allowed, Fetch: e.Fetch, Submit: e.Submit, Status: e.Status}
 	tick(t, restarted)
-	if *count != 1 {
+	if *count != 2 {
 		t.Fatal("restart duplicated activation")
 	}
 	runs, _ := e.Runs()
-	if len(runs) != 1 || runs[0].Item.Number != 2 {
+	if len(runs) != 2 || runs[0].Item.Number != 1 || runs[1].Item.Number != 2 {
 		t.Fatal(runs)
 	}
 	e.Enabled = func() bool { return false }
 	*items = append(*items, Item{Number: 3, Repository: "acme/repo", Kind: "issue", Open: true, Labels: []string{"ready"}})
 	tick(t, e)
-	if *count != 1 {
+	if *count != 2 {
 		t.Fatal("feature gate ignored")
 	}
 }
@@ -532,18 +564,27 @@ func TestPreviewHasNoSideEffects(t *testing.T) {
 		t.Fatal("preview wrote runtime state")
 	}
 }
-func TestEditedDefinitionBaselinesWithoutReplayingBacklog(t *testing.T) {
+func TestEditedDefinitionIncludesExistingMatchesForNewPolicy(t *testing.T) {
 	t.Parallel()
 	w := definition("one")
 	e, items, count := testEngine(t, w)
 	*items = []Item{{Number: 1, Repository: w.Repository, Kind: "issue", Open: true, Labels: []string{"ready"}}}
 	tick(t, e)
+	runs, err := e.Runs()
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("first scan runs = %v, err = %v", runs, err)
+	}
+	if err := e.Complete(runs[0].ID, Outcome{Status: "failed"}); err != nil {
+		t.Fatal(err)
+	}
 	doc, _ := e.Store.Load()
 	doc.Workflows[0].Task.Instructions = "Different instructions"
-	e.Store.Save(doc)
+	if _, err := e.Store.Save(doc); err != nil {
+		t.Fatal(err)
+	}
 	tick(t, e)
-	if *count != 0 {
-		t.Fatal("policy edit replayed backlog")
+	if *count != 2 {
+		t.Fatal("first scan under edited policy did not include existing match")
 	}
 }
 

@@ -913,9 +913,7 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 		if !e.StillEnabled(w) {
 			continue
 		}
-		// Configuration edits establish a fresh baseline; layout/name edits do not.
-		baselineKey := w.ID + ":" + w.ExecutionPolicyHash()
-		skipBacklog := !s.Baselines[baselineKey] && !w.IncludeBacklog
+		observationPrefix := w.ID + ":" + w.ExecutionPolicyHash() + ":"
 		var partial *issueSnapshotError
 		partialIssueSnapshot := kind == "issue" && errors.As(fetched.err, &partial)
 		items := fetched.items
@@ -941,9 +939,9 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 			if action {
 				entity = fmt.Sprintf("%s/actions/runs/%d", key, i.ActionRunID)
 			}
-			obsKey := baselineKey + ":" + entity
+			obsKey := observationPrefix + entity
 			seen[obsKey] = true
-			old, observed := s.Observations[obsKey]
+			old := s.Observations[obsKey]
 			match, reason := Match(w, i)
 			fingerprint := ""
 			if match {
@@ -959,11 +957,6 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 				fingerprint = strconv.Itoa(i.ActionRunAttempt)
 			}
 			if old.Fingerprint == fingerprint {
-				// An explicit non-match lets later polls distinguish a confirmed
-				// transition from backlog first seen before the baseline completes.
-				if partialIssueSnapshot && skipBacklog && !observed {
-					s.Observations[obsKey] = old
-				}
 				continue
 			}
 			// Keep observing a match becoming false while work is active. Only
@@ -971,8 +964,7 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 			// transition is lost permanently when the current task finishes.
 			old.Fingerprint = fingerprint
 			old.Generation++
-			knownIssue := kind == "issue" && observed
-			if !match || (skipBacklog && !knownIssue) {
+			if !match {
 				s.Observations[obsKey] = old
 				continue
 			}
@@ -1018,25 +1010,24 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 			}
 		}
 		if partialIssueSnapshot {
-			// Finish the initial baseline only after seeing a complete snapshot.
+			// A partial snapshot cannot establish that a missing issue closed.
 			continue
 		}
 		if !action {
 			// The issue/PR snapshot contains every open item. Record closed
 			// items as non-matches so reopening can activate again.
 			for obsKey, old := range s.Observations {
-				if strings.HasPrefix(obsKey, baselineKey+":") && !seen[obsKey] && old.Fingerprint != "" {
+				if strings.HasPrefix(obsKey, observationPrefix) && !seen[obsKey] && old.Fingerprint != "" {
 					old.Fingerprint = ""
 					old.Generation++
 					s.Observations[obsKey] = old
 				}
 			}
 		}
-		s.Baselines[baselineKey] = true
 	}
-	// Only the tick coordinator writes observations and baselines.
+	// Only the tick coordinator writes observations.
 	if err := e.transaction(func(current *State) error {
-		current.Observations, current.Baselines = s.Observations, s.Baselines
+		current.Observations = s.Observations
 		return nil
 	}); err != nil {
 		return err
