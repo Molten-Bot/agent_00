@@ -5230,8 +5230,18 @@ func TestIssueRecoveryPausesFailedAttemptWhileLinkedPRIsBlocked(t *testing.T) {
 	}
 }
 
-func TestIssueRecoveryReleasesAdmissionWhenWorkflowDisabled(t *testing.T) {
+func TestIssueRecoveryReleasesAbandonedAdmission(t *testing.T) {
 	t.Parallel()
+	t.Run("disabled workflow", func(t *testing.T) {
+		testIssueRecoveryReleasesAbandonedAdmission(t, false)
+	})
+	t.Run("closed issue", func(t *testing.T) {
+		testIssueRecoveryReleasesAbandonedAdmission(t, true)
+	})
+}
+
+func testIssueRecoveryReleasesAbandonedAdmission(t *testing.T, closeIssue bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		s, f := recoveryServer(t)
 		doc, err := s.Workflows.Store.Load()
@@ -5276,17 +5286,23 @@ func TestIssueRecoveryReleasesAdmissionWhenWorkflowDisabled(t *testing.T) {
 		if err := attemptMerge(); !errors.As(err, &pacing) || merges != 0 {
 			t.Fatalf("merge bypassed the live admission: merges=%d err=%v", merges, err)
 		}
-		doc.Workflows[0].Enabled = false
-		if _, err := s.Workflows.Store.Save(doc); err != nil {
-			t.Fatal(err)
+		expectedError := "automatic issue retry requires an enabled workflow"
+		if closeIssue {
+			f.issue.State = "CLOSED"
+			expectedError = errIssueRetryClosed.Error()
+		} else {
+			doc.Workflows[0].Enabled = false
+			if _, err := s.Workflows.Store.Save(doc); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := s.ReconcileIssueWork(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		record := latestRecoveryRecord(t, s)
-		if record.State != "blocked" || record.Error != "automatic issue retry requires an enabled workflow" ||
+		if record.State != "blocked" || record.Error != expectedError ||
 			!record.NextAttemptAt.IsZero() || admissions != 0 || len(f.submissions) != 0 {
-			t.Fatalf("disabled workflow did not stop admission: record=%+v writes=%d submissions=%d", record, admissions, len(f.submissions))
+			t.Fatalf("recovery did not stop admission: record=%+v writes=%d submissions=%d", record, admissions, len(f.submissions))
 		}
 		time.Sleep(time.Until(pacing.RetryAt))
 		s.GitHubCooldown.HoldWriteReservation("fixture-merge")
@@ -5298,6 +5314,16 @@ func TestIssueRecoveryReleasesAdmissionWhenWorkflowDisabled(t *testing.T) {
 
 func TestIssueRecoveryReleasesSkippedLabelRemoval(t *testing.T) {
 	t.Parallel()
+	t.Run("absent label", func(t *testing.T) {
+		testIssueRecoveryReleasesSkippedLabelRemoval(t, false)
+	})
+	t.Run("changed owner", func(t *testing.T) {
+		testIssueRecoveryReleasesSkippedLabelRemoval(t, true)
+	})
+}
+
+func testIssueRecoveryReleasesSkippedLabelRemoval(t *testing.T, changeOwner bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		s, f := recoveryServer(t)
 		reconcileOrAdmitTestIssue(t.Context(), s)
@@ -5335,9 +5361,22 @@ func TestIssueRecoveryReleasesSkippedLabelRemoval(t *testing.T) {
 		if err := attemptMerge(); !errors.As(err, &pacing) || merges != 0 {
 			t.Fatalf("merge bypassed the live cleanup retry: merges=%d err=%v", merges, err)
 		}
-		f.issue.Labels = nil
-		if err := s.unlockIssue(t.Context(), &record); err != nil || record.UnlockPending || record.LabelAdded || f.deletes != 0 {
-			t.Fatalf("absent label did not clear cleanup intent: pending=%t added=%t deletes=%d err=%v", record.UnlockPending, record.LabelAdded, f.deletes, err)
+		if changeOwner {
+			for sha, message := range f.tags {
+				f.tags[sha] = strings.Replace(message, record.InstanceID, "other-instance", 1)
+			}
+			s.ReviewSettingsStatus = func(context.Context) (ReviewSettingsState, error) {
+				return ReviewSettingsState{DisabledRepositories: []string{"acme/repo"}}, nil
+			}
+		} else {
+			f.issue.Labels = nil
+		}
+		if err := s.ReconcileIssueWork(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		record = latestRecoveryRecord(t, s)
+		if record.UnlockPending || record.LabelAdded || f.deletes != 0 {
+			t.Fatalf("recovery did not clear cleanup intent: pending=%t added=%t deletes=%d", record.UnlockPending, record.LabelAdded, f.deletes)
 		}
 		time.Sleep(time.Until(pacing.RetryAt))
 		s.GitHubCooldown.HoldWriteReservation("fixture-merge")

@@ -553,9 +553,13 @@ func (c *Cooldown) acquire(ctx, callerCtx context.Context, cmd execx.Command, di
 			if blocked && deferWrite {
 				next = latestTime(next, latestTime(blocker.readyAt, now.Add(requestInterval)))
 				if deferPacedWrite && blocker.id == "" && !blocker.expiresAt.IsZero() {
-					// Leave time for the ordinary retry's preflight before
-					// asking the reconciler to revalidate the merge again.
-					next = latestTime(next, now.Add(min(writeInterval, blocker.expiresAt.Sub(now))))
+					// Leave time for a review retry on this same loop. A separately
+					// recovered write can expire while the merge revalidates.
+					delay := writeInterval
+					if !blocker.workflowRetry {
+						delay = min(delay, blocker.expiresAt.Sub(now))
+					}
+					next = latestTime(next, now.Add(delay))
 				}
 			}
 			if deferWrite && id != "" {

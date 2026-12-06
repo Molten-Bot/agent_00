@@ -4159,6 +4159,11 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if merges != 0 || mergeReceipts != 0 || reviewWrites != 0 {
 							t.Fatalf("merge preflight bypassed the parked review: merges=%d receipts=%d review writes=%d", merges, mergeReceipts, reviewWrites)
 						}
+						runs, err = delivery.Runs()
+						wantRetry := time.Now().Add(8 * time.Second)
+						if err != nil || len(runs) != 1 || !runs[0].GitHubRetryAt.Equal(wantRetry) {
+							t.Fatalf("merge retry did not give the parked review a full write interval: want %v, runs=%+v, err=%v", wantRetry, runs, err)
+						}
 						if _, err := cooldown.Run(reviewCtx, traced, reviewCmd, false); err != nil || reviewWrites != 1 {
 							t.Fatalf("parked review lost its turn: writes=%d err=%v", reviewWrites, err)
 						}
