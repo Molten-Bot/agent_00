@@ -83,6 +83,8 @@ type Task struct {
 	WorkflowID             string             `json:"workflow_id,omitempty"`
 	WorkflowName           string             `json:"workflow_name,omitempty"`
 
+	PostMergeFollowUp *githubutil.PostMergeFollowUp `json:"post_merge_follow_up,omitempty"`
+
 	ReviewPolicy      TaskReviewPolicy       `json:"review_policy,omitzero"`
 	Complexity        string                 `json:"complexity,omitempty"`
 	ResolvedModel     string                 `json:"resolved_model,omitempty"`

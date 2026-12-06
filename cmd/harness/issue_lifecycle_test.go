@@ -182,6 +182,7 @@ func TestIssueExecutionIdempotenceAndTerminalReceipt(t *testing.T) {
 func TestIssueExecutionClearsVerificationOnlyOnVerifiedCompletion(t *testing.T) {
 	t.Parallel()
 	const requirement = "Verify the submitted review on the draft head."
+	followUp := githubutil.PostMergeFollowUp{Owner: "release team", Evidence: "Record the default-branch build digest."}
 	for _, tc := range []struct {
 		state  string
 		passed bool
@@ -193,15 +194,31 @@ func TestIssueExecutionClearsVerificationOnlyOnVerifiedCompletion(t *testing.T) 
 	} {
 		t.Run(fmt.Sprintf("%s/verification_passed=%t", tc.state, tc.passed), func(t *testing.T) {
 			store, record := lifecycleRecord(t)
-			record.PRVerification = requirement
-			if err := store.Save(record); err != nil {
-				t.Fatal(err)
-			}
 			work, _, err := prepareIssueExecution(store, record.Run, localruntime.IssueRecoveryConfig{})
 			if err != nil || work == nil {
 				t.Fatalf("prepare issue execution = %v, %v", work, err)
 			}
-			result := app.Result{PRURL: "https://github.com/acme/repo/pull/42", PRVerificationPassed: tc.passed}
+			var h app.Harness
+			_, done := work.configure(t.Context(), &h)
+			defer done()
+			const prURL = "https://github.com/acme/repo/pull/42"
+			if err := h.OnIssuePRPublished(prURL); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.SaveIssuePublicationReady(true, requirement, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.MarkIssuePostMergeFollowUpMissing(); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load(record.ID)
+			if err != nil || saved.PublicationReady || !saved.PostMergeFollowUpMissing || saved.PRURL != prURL || saved.PRVerification != requirement {
+				t.Fatalf("missing follow-up lost the retained handoff: %+v, %v", saved, err)
+			}
+			if err := h.SaveIssuePublicationReady(true, requirement, &followUp); err != nil {
+				t.Fatal(err)
+			}
+			result := app.Result{PRURL: prURL, PRVerificationPassed: tc.passed}
 			if err := work.finish(t.Context(), tc.state, result, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -211,6 +228,9 @@ func TestIssueExecutionClearsVerificationOnlyOnVerifiedCompletion(t *testing.T) 
 			}
 			if tc.state == "completed" && tc.passed && got.CompletedPRVerification != requirement {
 				t.Fatalf("accepted verification instructions were lost: %+v", got)
+			}
+			if got.PostMergeFollowUpMissing || got.PostMergeFollowUp == nil || *got.PostMergeFollowUp != followUp {
+				t.Fatalf("post-merge follow-up was lost: %+v", got.PostMergeFollowUp)
 			}
 		})
 	}

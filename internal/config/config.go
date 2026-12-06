@@ -33,7 +33,9 @@ const prBodyFormatReferenceLine = "Standard PR format reference: https://github.
 const prBodyDefaultSummary = "This PR implements the requested changes described below.\nBuilt using AI-assisted engineering and reviewed before submission.\nOnly relevant files were modified."
 const prBodyFooter = "Curious how this was built? See how AI agents can help with your own projects: [Agent_00](https://molten.bot/agent_00?source=pr)"
 const prBodyPromptHeading = "Original task prompt:"
-const githubPRBodyMaxBytes = 65_536 // A byte limit also fits GitHub's character limit.
+
+// GitHubPRBodyMaxBytes fits GitHub's character limit even for multibyte text.
+const GitHubPRBodyMaxBytes = 65_536
 
 // InputWorkflowInstructionsSeparator starts the appended app workflow task instructions.
 const InputWorkflowInstructionsSeparator = "\n\nWorkflow instructions:\n"
@@ -985,7 +987,7 @@ func NormalizePRBody(body, prompt string) string {
 // NormalizePRBodyForGitHubIssue prepares a body for GitHub's size limit and
 // adds the configured issue reference before the standard footer.
 func NormalizePRBodyForGitHubIssue(body, prompt string, issue *GitHubIssueConfig) string {
-	return formatPRBody(body, prompt, issue, githubPRBodyMaxBytes)
+	return formatPRBody(body, prompt, issue, GitHubPRBodyMaxBytes)
 }
 
 var wsRE = regexp.MustCompile(`\s+`)

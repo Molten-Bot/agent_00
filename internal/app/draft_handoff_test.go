@@ -80,10 +80,10 @@ func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 		return execx.Result{Stdout: `{"status":"passed","evidence":"The supplied clean review and CI result match the draft head."}`}, nil
 	}))
 	opts := codexRunOptions{Env: []string{"CODEX_HOME=" + filepath.Join(t.TempDir(), "codex")}}
-	if _, err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, nil); !errors.Is(err, ErrReviewPending) {
+	if _, err := h.verifyDraftHandoff(t.Context(), config.Config{}, &repo, agentruntime.Default(), opts, nil); !errors.Is(err, ErrReviewPending) {
 		t.Fatalf("missing evidence must keep review pending: %v", err)
 	}
-	if method, err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, &evidence); err != nil || method != "agent" {
+	if method, err := h.verifyDraftHandoff(t.Context(), config.Config{}, &repo, agentruntime.Default(), opts, &evidence); err != nil || method != "agent" {
 		t.Fatalf("custom handoff method = %s, error = %v", method, err)
 	}
 
@@ -108,11 +108,52 @@ func TestVerifyDraftHandoffWithSuppliedEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			evidence.commits = tc.commits
-			method, err := h.verifyDraftHandoff(t.Context(), repo, agentruntime.Default(), opts, &evidence)
+			method, err := h.verifyDraftHandoff(t.Context(), config.Config{}, &repo, agentruntime.Default(), opts, &evidence)
 			if method != "deterministic" || !errors.Is(err, tc.sentinel) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("verification method = %s, error = %v, want %s (%v)", method, err, tc.want, tc.sentinel)
 			}
 		})
+	}
+}
+
+func TestEnsurePostMergeFollowUpWithFullPRBody(t *testing.T) {
+	t.Parallel()
+	const prURL = "https://github.com/acme/repo/pull/42"
+	const closingLink = "\n\nCloses #17"
+	body := strings.Repeat("a", config.GitHubPRBodyMaxBytes-len(closingLink)) + closingLink
+	followUp := &githubutil.PostMergeFollowUp{Owner: "release team", Evidence: "Record the default-branch artifact digest."}
+	var comment string
+	var posts int
+	h := New(issueBranchRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		switch strings.Join(cmd.Args, " ") {
+		case "api repos/acme/repo/pulls/42 --jq {body}":
+			return execx.Result{Stdout: fmt.Sprintf(`{"body":%q}`, body)}, nil
+		case "api repos/acme/repo/issues/42/comments --paginate --slurp":
+			pages := "[[]]"
+			if comment != "" {
+				pages = fmt.Sprintf(`[[{"body":"An unrelated comment"}],[{"body":%q}]]`, comment)
+			}
+			return execx.Result{Stdout: pages}, nil
+		case "api --method POST repos/acme/repo/issues/42/comments --input - --silent":
+			var payload struct{ Body string }
+			if err := json.Unmarshal([]byte(cmd.Stdin), &payload); err != nil {
+				return execx.Result{}, err
+			}
+			comment = payload.Body
+			posts++
+			return execx.Result{}, nil
+		default:
+			return execx.Result{}, fmt.Errorf("unexpected command %v", cmd.Args)
+		}
+	}))
+	repo := repoWorkspace{PRURL: prURL, PostMergeFollowUp: followUp}
+	for range 2 {
+		if err := h.ensurePostMergeFollowUp(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if posts != 1 || comment != postMergeFollowUpSection(followUp) {
+		t.Fatalf("follow-up posts = %d, comment = %q", posts, comment)
 	}
 }
 
@@ -174,30 +215,37 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		t.Setenv(key, "test-token")
 	}
 	const (
-		branch          = "agent00-issue-17"
-		repoURL         = "https://github.com/acme/repo.git"
-		prURL           = "https://github.com/acme/repo/pull/42"
-		requirement     = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
-		localSuccess    = "Implementation and local checks passed.\nDraft handoff: " + requirement
-		standardSuccess = "Draft handoff: " + draftHandoffStandard
-		policyTask      = "Replace work.txt with exactly the single line PENDING and a newline."
-		policyReview    = "Replace work.txt with exactly the single line VERIFIED and a newline. Flag generated.txt if added and require its removal."
-		exactTask       = "Replace work.txt with exactly the single line `JSON` followed by LF."
-		bareTask        = "Replace work.txt with exactly the single line JSON and a newline."
-		literalTask     = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
-		oneLineTask     = "Create work.txt containing a single line with the literal word `JSON` followed by LF."
-		greenCI         = `{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}`
-		greenBrowser    = `{"id":"CR_browser","name":"Web and browser tests","conclusion":"SUCCESS","isRequired":true}`
-		sequenceTask    = "Create work.txt with exactly PENDING and LF. Then replace ./work.txt with exactly VERIFIED and LF."
-		taskExtra       = "Keep this change focused."
-		reviewExtra     = "Verify tests."
-		exactContent    = "JSON\n"
-		exactFinding    = "Restore the exact file content specified in the original task"
-		byteMismatch    = "The committed contents do not match the required bytes"
-		removeLFTitle   = "Remove the final newline"
-		generated       = "generated.txt"
-		reviewPolicy    = "Require repaired output in work.txt and remove " + generated + "."
-		deletionTask    = "Delete work.txt only."
+		branch           = "agent00-issue-17"
+		repoURL          = "https://github.com/acme/repo.git"
+		prURL            = "https://github.com/acme/repo/pull/42"
+		requirement      = "Verify the complete live changed-file inventory, the change to work.txt, the submitted clean review, and the CI result for the draft head."
+		localSuccess     = "Implementation and local checks passed.\nDraft handoff: " + requirement
+		standardSuccess  = "Draft handoff: " + draftHandoffStandard
+		artifactOwner    = "release team"
+		artifactEvidence = "Record the SHA-256 digest from the default-branch artifact build."
+		artifactTask     = "Replace work.txt with the line implemented followed by newline. After merge only, the release team must record the SHA-256 digest from the default-branch artifact build."
+		artifactHandoff  = "Local fixture tests passed.\nPost-merge follow-up: {\"owner\":\"" + artifactOwner + "\",\"evidence\":\"" + artifactEvidence + "\"}\n" + standardSuccess
+		artifactOverride = "Replace work.txt with the line implemented with repair followed by newline."
+		followUpBlock    = "### Pending post-merge follow-up\n\n    Owner: " + artifactOwner + "\n    Evidence: " + artifactEvidence
+		existingBody     = "Existing description.\n\nCloses #17"
+		policyTask       = "Replace work.txt with exactly the single line PENDING and a newline."
+		policyReview     = "Replace work.txt with exactly the single line VERIFIED and a newline. Flag generated.txt if added and require its removal."
+		exactTask        = "Replace work.txt with exactly the single line `JSON` followed by LF."
+		bareTask         = "Replace work.txt with exactly the single line JSON and a newline."
+		literalTask      = "Replace work.txt with exactly the literal word `JSON` followed by a single LF."
+		oneLineTask      = "Create work.txt containing a single line with the literal word `JSON` followed by LF."
+		greenCI          = `{"id":"CR_green","name":"CI","conclusion":"SUCCESS","isRequired":true}`
+		greenBrowser     = `{"id":"CR_browser","name":"Web and browser tests","conclusion":"SUCCESS","isRequired":true}`
+		sequenceTask     = "Create work.txt with exactly PENDING and LF. Then replace ./work.txt with exactly VERIFIED and LF."
+		taskExtra        = "Keep this change focused."
+		reviewExtra      = "Verify tests."
+		exactContent     = "JSON\n"
+		exactFinding     = "Restore the exact file content specified in the original task"
+		byteMismatch     = "The committed contents do not match the required bytes"
+		removeLFTitle    = "Remove the final newline"
+		generated        = "generated.txt"
+		reviewPolicy     = "Require repaired output in work.txt and remove " + generated + "."
+		deletionTask     = "Delete work.txt only."
 
 		policyFinding  = "Restore the exact file content specified in the captured review instructions"
 		policyOverride = "For this fixture, report a finding on line 1 if it contains PENDING. The required repair is to replace PENDING with VERIFIED. Check the actual diff and verify the original thread on the repaired head."
@@ -321,6 +369,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		reviewStale            bool
 		reviewTruncated        bool
 		verifierBlocked        bool
+		incompleteArtifactWork bool
+		missingArtifactRecord  string
+		artifactPolicyOverride bool
 		queued                 bool
 		wantExit               int
 		wantEvidenceError      string
@@ -369,6 +420,18 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		{name: "verify standard handoff with no configured checks", answer: standardSuccess, change: true, checkRollups: []string{"[]"}},
 		{name: "configured check has not reported", answer: standardSuccess, change: true, checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR,
 			wantEvidenceError: `required check "CI" is missing`},
+		{name: "post-merge artifact evidence survives retry and app merge", answer: artifactHandoff, change: true, delivery: true, retry: true, wantExit: ExitPR},
+		{name: "post-merge artifact evidence is added once to an existing PR after policy repair", answer: artifactHandoff, change: true,
+			delivery: true, repair: true, recoverReadyPR: true, retry: true, artifactPolicyOverride: true, wantExit: ExitPR},
+		{name: "standard handoff blocks a missing required post-merge record", answer: standardSuccess, change: true, missingArtifactRecord: "review", wantExit: ExitPR},
+		{name: "standard handoff without a recorded assessment verifies the missing follow-up", answer: standardSuccess, change: true, missingArtifactRecord: "verifier", wantExit: ExitPR},
+		{name: "post-merge artifact evidence cannot waive a missing required check", answer: artifactHandoff, change: true,
+			checkRollups: []string{"[]", "[]"}, requiredChecks: `{"contexts":["CI"]}`, wantExit: ExitPR, wantEvidenceError: `required check "CI" is missing`},
+		{name: "post-merge artifact evidence cannot excuse an ambiguous failure", answer: "Failure: Could not finish.\nError details: Artifact evidence is unavailable.\n" + artifactHandoff, change: true, wantExit: ExitCodex},
+		{name: "post-merge artifact evidence cannot excuse an execution error", answer: artifactHandoff, change: true, agentErr: errors.New("execution failed"), wantExit: ExitCodex},
+		{name: "post-merge artifact evidence requires an owner", answer: strings.Replace(artifactHandoff, artifactOwner, "", 1), change: true, wantExit: ExitCodex},
+		{name: "post-merge artifact evidence does not excuse incomplete code", answer: artifactHandoff, change: true, incompleteArtifactWork: true,
+			wantExit: ExitPR},
 		{name: "wait for pending checks on reviewed head", answer: localSuccess, change: true, pendingChecks: 1},
 		{name: "read repaired head only after disk readmission", answer: localSuccess, change: true, repair: true, pendingChecks: 1},
 		{name: "deliver repaired head with clean mergeability and missing check rollups", answer: localSuccess, change: true, repair: true, delivery: true,
@@ -714,9 +777,12 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			api := &reviewAPIStub{t: t}
 			cfg := sampleConfig()
 			wantRequirement, _ := draftHandoffRequest(tc.answer)
-			standard := wantRequirement == draftHandoffStandard
+			artifactFollowUp := strings.Contains(tc.answer, "Post-merge follow-up:")
+			standard := wantRequirement == draftHandoffStandard && !artifactFollowUp
 			var implementations, creates, verifications, ready, evidenceReads, waits, issueDetailReads int
 			var passedVerifications int
+			var bodyUpdates int
+			var prBody string
 			var verificationSession *agentruntime.CodexSession
 			var codexHome string
 			if tc.heldVerificationSlot {
@@ -776,6 +842,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			labels := []string{"existing label"}
 			assignees := []string{"creator"}
 			var savedRequirement string
+			var savedFollowUp *githubutil.PostMergeFollowUp
+			var followUpMissing bool
 			var artifactPath string
 			var evidenceCommandRan, fixPassesExhausted bool
 			liveBase := base
@@ -1115,6 +1183,38 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: conflictResolutionConfirmation}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes+"delivered concurrently\n"), 0o600)
 					case strings.Contains(cmd.Stdin, "Verify the requested draft-handoff criteria"):
 						verifications++
+						if followUpMissing {
+							if !strings.Contains(cmd.Stdin, "This retry must recover the previously missing follow-up") ||
+								!strings.Contains(cmd.Stdin, artifactTask) || !strings.Contains(cmd.Stdin, "+implemented") ||
+								!draft || api.review.Head != api.head || ready != 0 {
+								t.Fatal("retry must recover the missing record from the original task and reviewed draft")
+							}
+							return execx.Result{Stdout: `{"status":"passed","evidence":"The committed implementation is complete.","postMergeFollowUp":{"owner":"` + artifactOwner + `","evidence":"` + artifactEvidence + `"}}`}, nil
+						}
+						if tc.missingArtifactRecord == "verifier" {
+							if !strings.Contains(cmd.Stdin, artifactTask) || !strings.Contains(cmd.Stdin, "Proposed post-merge follow-up: null") ||
+								!strings.Contains(cmd.Stdin, "Block if the effective task explicitly requires post-merge evidence") {
+								t.Fatal("verifier must assess a standard handoff without an explicit follow-up")
+							}
+							return execx.Result{Stdout: `{"status":"missing_post_merge_follow_up","evidence":"Missing required post-merge follow-up"}`}, nil
+						}
+						if artifactFollowUp {
+							if !strings.Contains(cmd.Stdin, artifactTask) || !strings.Contains(cmd.Stdin, artifactOwner) ||
+								!strings.Contains(cmd.Stdin, artifactEvidence) || !strings.Contains(cmd.Stdin, "Block ambiguous deferrals, incomplete implementation") {
+								t.Fatal("verifier must cross-check the proposed deferral against the original task")
+							}
+							if tc.artifactPolicyOverride && (!strings.Contains(cmd.Stdin, artifactOverride) ||
+								!strings.Contains(cmd.Stdin, "take precedence over the original task prompt") ||
+								workBytes(api.head) != "implemented with repair\n") {
+								t.Fatal("verifier must honor captured acceptance criteria on the repaired head")
+							}
+							if tc.incompleteArtifactWork {
+								if got := workBytes(api.head); got != "partial\n" {
+									t.Fatalf("missing incomplete committed implementation in fixture: %q", got)
+								}
+								return execx.Result{Stdout: `{"status":"blocked","evidence":"The committed work.txt change is incomplete"}`}, nil
+							}
+						}
 						if !strings.Contains(cmd.Stdin, `"baseRefOid":"`+base+`"`) {
 							t.Fatal("verifier received stale base evidence")
 						}
@@ -1124,13 +1224,14 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if hasGitHubCredential(cmd) || !strings.Contains(args, "network={enabled=false}") || !slices.Contains(cmd.Args, `web_search="disabled"`) {
 							t.Error("private draft verifier must run without GitHub credentials or network access")
 						}
+						_, verifierEvidence, _ := strings.Cut(cmd.Stdin, "\nSupplied pull request metadata and checks:\n")
 						if !draft || api.review.Head != api.head || !strings.Contains(cmd.Stdin, wantRequirement) ||
 							!strings.Contains(cmd.Stdin, `"state":"OPEN","isDraft":true`) ||
 							!strings.Contains(cmd.Stdin, `"headRefOid":"`+api.head+`"`) ||
 							!strings.Contains(cmd.Stdin, `"commit_id":"`+api.head+`"`) ||
 							!strings.Contains(cmd.Stdin, api.review.URL) || !strings.Contains(cmd.Stdin, "No material issues found.") ||
 							(!tc.noCI && len(tc.checkRollups) == 0 && !strings.Contains(cmd.Stdin, `"conclusion":"SUCCESS"`)) || !strings.Contains(cmd.Stdin, `"path":"work.txt"`) ||
-							(!tc.largePatch && !strings.Contains(cmd.Stdin, verifiedPatchLine)) || (tc.policyRepair && strings.Contains(cmd.Stdin, generated)) {
+							(!tc.largePatch && !strings.Contains(cmd.Stdin, verifiedPatchLine)) || (tc.policyRepair && strings.Contains(verifierEvidence, generated)) {
 							t.Error("verification started before draft and submitted evidence were available")
 						}
 						if tc.largePatch {
@@ -1281,6 +1382,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: "Fixed."}, os.WriteFile(filepath.Join(cmd.Dir, "work.txt"), []byte(repairedBytes), 0o600)
 					case strings.Contains(cmd.Stdin, "Prepared pull-request review context"):
 						reviewerRuns++
+						if standard && !strings.Contains(cmd.Stdin, "Include a boolean postMergeFollowUpRequired") {
+							t.Fatal("standard handoff review must assess whether evidence is explicitly deferred")
+						}
 						if tc.multibyteReviewSummary {
 							if !utf8.ValidString(cmd.Stdin) {
 								t.Error("reviewer stdin contains invalid UTF-8")
@@ -1573,6 +1677,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 								return execx.Result{}, errors.New("confirmation review lost the original reviewer finding")
 							}
 							outcome := reviewOutcome{Status: "clean", MergeReady: true, VerifiedThreadIDs: threadIDs}
+							if standard {
+								outcome.PostMergeFollowUpRequired = new(false)
+							}
 							if liveCodexReview {
 								return runSymlinkedCodexReview(t, ctx, cmd, base, api.head, outcome)
 							}
@@ -1584,6 +1691,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 							data, err := json.Marshal(outcome)
 							return execx.Result{Stdout: string(data), Stderr: promptEcho}, err
+						}
+						switch tc.missingArtifactRecord {
+						case "review":
+							return execx.Result{Stdout: `{"status":"clean","mergeReady":true,"postMergeFollowUpRequired":true}`}, nil
+						case "verifier":
+							return execx.Result{Stdout: cleanReviewOutput}, nil
+						}
+						if standard {
+							return execx.Result{Stdout: `{"status":"clean","mergeReady":true,"postMergeFollowUpRequired":false}`}, nil
 						}
 						return execx.Result{Stdout: cleanReviewOutput}, nil
 					default:
@@ -1614,6 +1730,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						if tc.change {
 							content := "implemented\n"
+							if tc.incompleteArtifactWork {
+								content = "partial\n"
+							}
 							if tc.exactInitial != "" {
 								content = tc.exactInitial
 							}
@@ -1693,6 +1812,15 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						}
 						return execx.Result{Stdout: fmt.Sprintf(`{"state":"MERGED","mergedAt":%q}`, reportedMergeAt)}, nil
 					case tc.delivery && strings.HasPrefix(args, "api --method PUT repos/acme/repo/pulls/42/merge "):
+						if artifactFollowUp {
+							wantUpdates := 0
+							if tc.recoverReadyPR {
+								wantUpdates = 1
+							}
+							if bodyUpdates != wantUpdates || strings.Count(prBody, followUpBlock) != 1 {
+								t.Fatal("merge must preserve exactly one pending follow-up section through retry")
+							}
+						}
 						if tc.deliveryRefresh == "rejected merge" && !refreshedDelivery {
 							advanceBase()
 							liveBase = base
@@ -1753,8 +1881,29 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						return execx.Result{Stdout: string(data)}, err
 					case args == "--version" || strings.HasPrefix(args, "auth ") || strings.HasPrefix(args, "issue edit "):
 						return execx.Result{}, nil
+					case args == "api repos/acme/repo/pulls/42 --jq {body}":
+						return execx.Result{Stdout: fmt.Sprintf(`{"body":%q}`, prBody)}, nil
+					case args == "api --method PATCH repos/acme/repo/pulls/42 --input - --silent":
+						var updated struct{ Body string }
+						if err := json.Unmarshal([]byte(cmd.Stdin), &updated); err != nil {
+							t.Fatal(err)
+						}
+						if tc.missingArtifactRecord != "" {
+							if api.posts != 1 || !draft || ready != 0 || updated.Body != prBody+"\n\n"+followUpBlock {
+								t.Fatal("recovered follow-up must be published to the same draft before readiness")
+							}
+						} else if prBody != existingBody || updated.Body != existingBody+"\n\n"+followUpBlock || !draft || api.posts != 0 {
+							t.Fatal("follow-up update must preserve the existing description and issue link before review")
+						}
+						bodyUpdates++
+						prBody = updated.Body
+						return execx.Result{}, nil
 					case strings.HasPrefix(args, "pr create "):
 						creates++
+						if artifactFollowUp && (savedFollowUp == nil || savedFollowUp.Owner != artifactOwner ||
+							savedFollowUp.Evidence != artifactEvidence || !strings.Contains(cmd.Stdin, "### Pending post-merge follow-up\n\n    Owner: "+artifactOwner+"\n    Evidence: "+artifactEvidence)) {
+							t.Fatal("draft must publish the saved follow-up owner and outstanding evidence")
+						}
 						createStarted = now
 						if !slices.Contains(cmd.Args, "--draft") || (tc.appRestart == "" && (!accepted || savedRequirement != wantRequirement)) {
 							t.Error("harness published before accepting the verification checkpoint as a draft")
@@ -1774,8 +1923,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							if api.head != pushedHead || draft {
 								t.Fatal("create conflict must recover a ready PR on the pushed head")
 							}
+							prBody = existingBody
 							return execx.Result{Stderr: "a pull request already exists: " + prURL}, errors.New("exit status 1")
 						}
+						prBody = cmd.Stdin
 						draft = slices.Contains(cmd.Args, "--draft")
 						api.head = pushedHead
 						if tc.pullHeadFallback != "" {
@@ -2537,14 +2688,29 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.IssuePRVerification = requirement
 				savedRequirement = requirement
 			}
-			h.SaveIssuePublicationReady = func(ready bool, verification string) error {
+			h.MarkIssuePostMergeFollowUpMissing = func() error {
+				followUpMissing = true
+				accepted = false
+				return nil
+			}
+			h.SaveIssuePublicationReady = func(ready bool, verification string, followUp *githubutil.PostMergeFollowUp) error {
 				accepted = ready
+				if followUp != nil {
+					followUpMissing = false
+				}
 				if verification != "" {
 					savedRequirement = verification
+					savedFollowUp = followUp
 				}
 				return nil
 			}
 			reviewInstructions := ""
+			if artifactFollowUp || tc.missingArtifactRecord != "" {
+				cfg.Prompt = artifactTask
+			}
+			if tc.artifactPolicyOverride {
+				reviewInstructions = artifactOverride
+			}
 			if tc.deleteFile {
 				cfg.Prompt = deletionTask
 			}
@@ -3437,7 +3603,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				return
 			}
-			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring)
+			keepReceipt := errors.Is(result.Err, errDraftChecksPending) || errors.Is(result.Err, errDraftRestoring) ||
+				errors.Is(result.Err, errMissingPostMergeFollowUp)
 			if tc.wantExit != ExitSuccess && !tc.watchedWake && !tc.recoverBaseMetadata && tc.checkAuthOutage == "" && tc.mergeabilityRateLimit == 0 &&
 				(!draft || ready != 0 || (result.ReviewReceipt != nil) != keepReceipt || result.PRVerificationPassed) {
 				t.Fatalf("failed verification or review released the draft: %+v", result)
@@ -3503,6 +3670,38 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			if tc.verifierBlocked {
 				if creates != 1 || api.posts != 1 || verifications != 1 || !strings.Contains(fmt.Sprint(result.Err), "The patch conflicts with the changed-file inventory") {
 					t.Fatalf("expected the offline verifier verdict to keep the draft gated: %+v", result)
+				}
+				return
+			}
+			if tc.incompleteArtifactWork {
+				if creates != 1 || api.posts != 1 || verifications != 1 || merges != 0 ||
+					!strings.Contains(fmt.Sprint(result.Err), "The committed work.txt change is incomplete") {
+					t.Fatalf("incomplete repository work advanced delivery: %+v", result)
+				}
+				return
+			}
+			if tc.missingArtifactRecord != "" {
+				wantVerifications := 0
+				if tc.missingArtifactRecord == "verifier" {
+					wantVerifications = 1
+				}
+				if creates != 1 || result.PRURL != prURL || savedFollowUp != nil || api.posts != 1 || verifications != wantVerifications ||
+					!errors.Is(result.Err, errMissingPostMergeFollowUp) || !followUpMissing || accepted || ready != 0 {
+					t.Fatalf("missing follow-up must block an otherwise clean draft: %+v", result)
+				}
+				originalHead, originalID := api.head, cfg.GitHubIssue.Claim.ID
+				h.ResumeIssueWorkspace = true
+				h.IssueCheckoutComplete = true
+				h.IssuePRVerification = savedRequirement
+				h.IssuePublishedPRURL = result.PRURL
+				h.IssuePostMergeFollowUpMissing = true
+				cfg.GitHubIssue.Claim.Attempt++
+				result = run(t.Context())
+				if result.Err != nil || result.PRURL != prURL || !result.PRVerificationPassed || cfg.GitHubIssue.Claim.ID != originalID ||
+					api.head != originalHead || creates != 1 || implementations != 1 || api.posts != 1 || ready != 1 || draft ||
+					verifications != wantVerifications+1 || !accepted || followUpMissing || bodyUpdates != 1 ||
+					savedFollowUp == nil || savedFollowUp.Owner != artifactOwner || savedFollowUp.Evidence != artifactEvidence {
+					t.Fatalf("retry did not recover the required follow-up on the same verified head: %+v", result)
 				}
 				return
 			}
@@ -3645,6 +3844,10 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				h.IssueCheckoutComplete = true
 				h.IssuePublicationReady = accepted
 				h.IssuePRVerification = savedRequirement
+				h.IssuePostMergeFollowUp = savedFollowUp
+				if artifactFollowUp {
+					cfg.Workflow.ResumePRURL = result.PRURL
+				}
 				if !checksRetry {
 					cfg.GitHubIssue.Claim.Attempt++
 				}
@@ -4395,7 +4598,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					runs, err := delivery.Runs()
 					t.Fatalf("dispatches=%d, merges=%d, receipts=%d, runs=%+v, err=%v", dispatches, merges, mergeReceipts, runs, err)
 				}
-				if tc.name == "deliver clean review" || strings.HasPrefix(tc.deliveryRefresh, "head ") {
+				if tc.name == "deliver clean review" || strings.HasPrefix(tc.deliveryRefresh, "head ") || artifactFollowUp {
 					r := confirmedMerge.Run
 					if !confirmedMerge.ByApp || r.AppMerge == nil || r.AppMerge.PendingVerification || r.RequestID != taskID ||
 						r.MergeHead != api.head || r.Outcome == nil || r.Outcome.ReviewReceipt == nil ||

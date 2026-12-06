@@ -13,6 +13,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 )
 
 type issueBranchRunner func(context.Context, execx.Command) (execx.Result, error)
@@ -372,7 +373,7 @@ func TestClaimedIssueResumesOnlyAcceptedPublication(t *testing.T) {
 			h.IssuePublicationReady = tc.ready
 			h.IssuePRVerification = tc.verification
 			var checkpoints []bool
-			h.SaveIssuePublicationReady = func(ready bool, _ string) error {
+			h.SaveIssuePublicationReady = func(ready bool, _ string, _ *githubutil.PostMergeFollowUp) error {
 				checkpoints = append(checkpoints, ready)
 				return nil
 			}
@@ -400,7 +401,10 @@ func TestIssueConflictAgentRestoresPublicationReadiness(t *testing.T) {
 				return execx.Result{Stdout: "Resolved merge conflicts."}, nil
 			}))
 			var checkpoints []bool
-			h.SaveIssuePublicationReady = func(ready bool, _ string) error { checkpoints = append(checkpoints, ready); return nil }
+			h.SaveIssuePublicationReady = func(ready bool, _ string, _ *githubutil.PostMergeFollowUp) error {
+				checkpoints = append(checkpoints, ready)
+				return nil
+			}
 			runtime := agentruntime.Default()
 			_, err := h.runCodexCapture(context.Background(), runtime, t.TempDir(), "Resolve conflicts", codexRunOptions{}, "", "off", newAgentInvocationLogMetadata(runtime, "base_sync_conflict", 1, "repo", "repo", "."))
 			want := []bool{false, true}

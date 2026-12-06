@@ -222,6 +222,7 @@ type repoWorkspace struct {
 	ReviewSanitize              bool
 	PrivateReviewOutput         bool
 	PRVerification              string
+	PostMergeFollowUp           *githubutil.PostMergeFollowUp
 	PRVerificationPassed        bool
 }
 
@@ -270,6 +271,12 @@ type Harness struct {
 	IssuePublicationReady bool
 	// IssuePRVerification is the accepted PR-scoped work carried across attempts.
 	IssuePRVerification string
+	// IssuePostMergeFollowUpMissing records that verification rejected a missing follow-up.
+	IssuePostMergeFollowUpMissing bool
+	// IssuePublishedPRURL identifies the draft to reuse when collecting a missing follow-up.
+	IssuePublishedPRURL string
+	// IssuePostMergeFollowUp is retained independently of draft verification.
+	IssuePostMergeFollowUp *githubutil.PostMergeFollowUp
 	// IssueChecksPRURL resumes verification on the already published issue PR.
 	IssueChecksPRURL string
 	// IssueWatchedChecks preserves the scope of a timed-out watch across retries.
@@ -277,8 +284,10 @@ type Harness struct {
 	CheckAccessRetryUsed bool
 	GitHubCooldown       *githubutil.Cooldown
 	WaitForGitHub        bool
+	// MarkIssuePostMergeFollowUpMissing requires recovery of the follow-up before delivery.
+	MarkIssuePostMergeFollowUpMissing func() error
 	// SaveIssuePublicationReady checkpoints agent acceptance before publication.
-	SaveIssuePublicationReady func(ready bool, verification string) error
+	SaveIssuePublicationReady func(ready bool, verification string, followUp *githubutil.PostMergeFollowUp) error
 
 	Signing          *gitsigning.Snapshot
 	LoadSigning      func(context.Context) (*gitsigning.Snapshot, error)
@@ -497,6 +506,9 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 	reviewRun := runCfg.Review != nil
 	feedbackPRURL := ""
 	resumeURL := h.IssueChecksPRURL
+	if resumeURL == "" && h.IssuePostMergeFollowUpMissing {
+		resumeURL = h.IssuePublishedPRURL
+	}
 	if resumeURL == "" && runCfg.Workflow != nil {
 		resumeURL = runCfg.Workflow.ResumePRURL
 	}
@@ -678,6 +690,7 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 
 	allowDraftHandoff := issueClaim != nil && !IsReviewOnlyRun(runCfg) && !workflowRepair
 	verification := h.IssuePRVerification
+	postMergeFollowUp := h.IssuePostMergeFollowUp
 	publicationPending := false
 	if !resumePR && h.ResumeIssueWorkspace && issueClaim != nil {
 		status, statusErr := h.runCommand(ctx, "git", statusCommand(repos[0].Dir))
@@ -841,15 +854,17 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 			}
 			initialHarness.SaveIssuePublicationReady = nil
 			if h.SaveIssuePublicationReady != nil {
-				if err := h.SaveIssuePublicationReady(false, ""); err != nil {
+				if err := h.SaveIssuePublicationReady(false, "", nil); err != nil {
 					return h.fail(ExitCodex, agentStage, fmt.Errorf("clear issue publication readiness: %w", err), runDir)
 				}
 			}
 		}
 		agentRes, err = initialHarness.runCodexCapture(ctx, runtime, codexDir, initialPrompt, codexOpts, agentsPath, agentResponseMode, initialAgentInvocation)
 		if err == nil && allowDraftHandoff {
-			if request, ok := draftHandoffRequest(agentRes.Stdout); ok {
-				draftHandoffReported = true
+			var request string
+			request, draftHandoffReported = draftHandoffRequest(agentRes.Stdout)
+			postMergeFollowUp, err = postMergeFollowUpRequest(agentRes.Stdout, draftHandoffReported)
+			if err == nil && draftHandoffReported {
 				if request != "" && !slices.Contains(strings.Split(verification, "\n"), request) {
 					verification = strings.TrimSpace(verification + "\n" + request)
 				}
@@ -927,16 +942,20 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		res.ExitCode = ExitSuccess
 		return res
 	}
+	if allowDraftHandoff && !publicationPending && postMergeFollowUp != nil && changedCount == 0 {
+		return h.fail(ExitCodex, agentStage, fmt.Errorf("post-merge follow-up requires a repository change to publish"), runDir)
+	}
 	if allowDraftHandoff && changedCount > 0 {
 		if !publicationPending && !draftHandoffReported {
 			return h.fail(ExitCodex, agentStage, fmt.Errorf("claimed issue changes require a final Draft handoff line with a PR verification request"), runDir)
 		}
 		if !publicationPending && h.SaveIssuePublicationReady != nil {
-			if err := h.SaveIssuePublicationReady(true, verification); err != nil {
+			if err := h.SaveIssuePublicationReady(true, verification, postMergeFollowUp); err != nil {
 				return h.fail(ExitCodex, agentStage, fmt.Errorf("record issue publication readiness: %w", err), runDir)
 			}
 		}
 		repos[0].PRVerification = verification
+		repos[0].PostMergeFollowUp = postMergeFollowUp
 		repos[0].ReviewRequired = true
 		h.logf("stage=pr status=ok action=accept_draft_handoff")
 	}
@@ -1230,7 +1249,7 @@ verifyReviewedMergeability:
 			}
 		}
 		if err == nil {
-			verificationMethod, err = h.verifyDraftHandoff(reviewCtx, *repo, runtime, codexOpts, evidence)
+			verificationMethod, err = h.verifyDraftHandoff(reviewCtx, cfg, repo, runtime, codexOpts, evidence)
 		}
 		if err == nil {
 			// Read the live rollup again after verification. Becoming ready can
@@ -1252,6 +1271,14 @@ verifyReviewedMergeability:
 		}
 		if errors.Is(err, ErrDraftBaseChanged) && refreshDraftBase() {
 			goto reviewCurrentHead
+		}
+		if errors.Is(err, errMissingPostMergeFollowUp) && h.MarkIssuePostMergeFollowUpMissing != nil {
+			// Keep the submitted review, retained verification request and PR.
+			// An explicit retry can collect the missing record on the same draft.
+			if saveErr := h.MarkIssuePostMergeFollowUpMissing(); saveErr != nil {
+				err = errors.Join(err, fmt.Errorf("invalidate issue publication readiness: %w", saveErr))
+			}
+			return ExitPR, "pr_verification", err
 		}
 		if err != nil {
 			var rate *githubutil.RateLimitError
@@ -1566,6 +1593,9 @@ func (h Harness) checkPublishedPullRequest(
 ) (exitCode int, stage string, resultErr error) {
 	if repo.PRAlreadyMerged {
 		return ExitSuccess, "", nil
+	}
+	if err := h.ensurePostMergeFollowUp(ctx, *repo); err != nil {
+		return ExitPR, "pr", err
 	}
 	defer tasktiming.Enter(ctx, tasktiming.Checks)()
 	// Checks may invoke remediation with the original prompt before review runs.
@@ -3626,6 +3656,9 @@ func (h Harness) createPullRequestURL(
 	targetRepo string,
 ) (string, bool, error) {
 	cfg.Draft = cfg.Draft || h.autoDraftForReviewCycle(cfg) || repo.PRVerification != ""
+	if followUp := repo.PostMergeFollowUp; followUp != nil {
+		cfg.PRBody += "\n\n" + postMergeFollowUpSection(followUp)
+	}
 	var cmd execx.Command
 	if createWorkBranch {
 		cmd = prCreateWithOptionsCommand(repo.Dir, cfg, repo.BaseBranch, headRef, targetRepo)
@@ -5207,6 +5240,9 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", h.reviewPublicationError(ctx, repo, pass, passLabelTotal, err)
 		}
 		reviewPrompt := finalReviewPrompt(cfg.Prompt, reviewAgent.Instructions, reviewContext.Prompt, pass, passLabelTotal, focusedReview)
+		if repo.IssueClaimBranch && repo.PRVerification == draftHandoffStandard && repo.PostMergeFollowUp == nil {
+			reviewPrompt += "\n\nInclude a boolean postMergeFollowUpRequired in the structured outcome. Set it to true if the task, as modified by the captured review instructions, explicitly requires evidence that first becomes available after merge. Set it to false if there is no such requirement. The harness checks for the separate follow-up record before readiness."
+		}
 		threadFindings := reviewContext.Findings
 		if exactFileRedactor != nil {
 			reviewPrompt += "\n\nKeep exact-file literals and byte sequences, including encoded forms, out of the structured outcome, which is used for GitHub writeback. Describe any mismatch generically by path, line, and the requirement it violates. Use `exactFileContentMismatch: true` only for findings that claim an exact-file byte requirement fails."
@@ -6070,12 +6106,13 @@ type reviewFinding struct {
 }
 
 type reviewOutcome struct {
-	Status            string          `json:"status"`
-	MergeReady        bool            `json:"mergeReady"`
-	Summary           string          `json:"summary"`
-	Positives         []string        `json:"positives"`
-	Findings          []reviewFinding `json:"findings"`
-	VerifiedThreadIDs []string        `json:"verifiedThreadIds,omitempty"`
+	Status                    string          `json:"status"`
+	MergeReady                bool            `json:"mergeReady"`
+	Summary                   string          `json:"summary"`
+	Positives                 []string        `json:"positives"`
+	Findings                  []reviewFinding `json:"findings"`
+	VerifiedThreadIDs         []string        `json:"verifiedThreadIds,omitempty"`
+	PostMergeFollowUpRequired *bool           `json:"postMergeFollowUpRequired,omitempty"`
 }
 
 // Validate the verdict before publishing. A blocked inspection can proceed
@@ -7530,7 +7567,7 @@ func (h Harness) runCodexCaptureWithGuide(
 	reviewGuide *string,
 ) (execx.Result, error) {
 	if h.SaveIssuePublicationReady != nil {
-		if err := h.SaveIssuePublicationReady(false, ""); err != nil {
+		if err := h.SaveIssuePublicationReady(false, "", nil); err != nil {
 			return execx.Result{}, fmt.Errorf("clear issue publication readiness: %w", err)
 		}
 	}
@@ -7602,7 +7639,7 @@ func (h Harness) runCodexCaptureWithGuide(
 		)
 	}
 	if err == nil && h.SaveIssuePublicationReady != nil {
-		if saveErr := h.SaveIssuePublicationReady(true, ""); saveErr != nil {
+		if saveErr := h.SaveIssuePublicationReady(true, "", nil); saveErr != nil {
 			err = fmt.Errorf("record issue publication readiness: %w", saveErr)
 		}
 	}

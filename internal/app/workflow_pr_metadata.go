@@ -111,6 +111,7 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 		repo.Branch = state.HeadRefName
 		repo.RequiredBranch = normalizeBranchRef(state.HeadRefName)
 		repo.PRVerification = h.resumedPRVerification()
+		repo.PostMergeFollowUp = h.IssuePostMergeFollowUp
 		repo.ReviewRequired = repo.PRVerification != ""
 		if repo.ReviewRequired && h.IssueChecksPRURL == "" && !state.IsDraft {
 			// The checkout may not exist yet. Both gh commands can use the PR URL.
@@ -152,7 +153,7 @@ func (h Harness) checkoutPublishedPRs(ctx context.Context, cfg config.Config, re
 }
 
 func (h Harness) resumedPRVerification() string {
-	if h.AppReviewStateDir != "" {
+	if h.AppReviewStateDir != "" && !h.IssuePostMergeFollowUpMissing && (h.IssuePostMergeFollowUp == nil || h.IssuePRVerification == "") {
 		return "Verify the live changed-file inventory against the reviewed patch, and confirm the clean review and successful required checks on this draft head."
 	}
 	return h.IssuePRVerification
