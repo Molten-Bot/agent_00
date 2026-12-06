@@ -5304,6 +5304,19 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 				if retry := <-probes; !retry.Equal(deadline) {
 					t.Fatalf("first retry at %v, want %v", retry, deadline)
 				}
+				lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(before.Run.GitHubIssue))
+				if err != nil || lock == nil {
+					t.Fatalf("acquire control lock: %v", err)
+				}
+				time.Sleep(2 * issueRecoveryRetryInterval)
+				synctest.Wait()
+				if err := lock.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if len(probes) != 0 {
+					t.Fatalf("write retried with control lock held: %d probes", len(probes))
+				}
+
 				time.Sleep(700 * time.Millisecond)
 				synctest.Wait()
 				if len(probes) != 0 {

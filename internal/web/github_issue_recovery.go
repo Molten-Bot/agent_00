@@ -215,7 +215,7 @@ func issueRecoveryDeadline(record localruntime.IssueClaimRecord, attempts issueD
 		if deadline.IsZero() || deadline.Equal(last.deadline) {
 			continue
 		}
-		if !hasScheduledWatchedChecks(record) && deadline.Before(last.at.Add(issueRecoveryRetryInterval)) {
+		if (!hasScheduledWatchedChecks(record) || last.deadline.IsZero()) && deadline.Before(last.at.Add(issueRecoveryRetryInterval)) {
 			deadline = last.at.Add(issueRecoveryRetryInterval)
 		}
 		if next.IsZero() || deadline.Before(next) {
@@ -538,20 +538,12 @@ func (s Server) reconcileIssueWork(ctx context.Context, deadlinesOnly bool, atte
 				problems = append(problems, fmt.Errorf("sync issue planning status: %w", err))
 			}
 		}
-		// Remember only claims the scan reached. Unvisited deadlines stay
-		// eligible for the next timer, even when already overdue.
-		if attempted != nil {
-			now := time.Now()
-			attempts := attempted[record.ID]
-			for index, deadline := range issueRecoveryDeadlines(record) {
-				if !deadline.IsZero() && !now.Before(deadline) {
-					attempts[index] = issueDeadlineAttempt{deadline: deadline, at: now}
-				}
-			}
-			attempted[record.ID] = attempts
-		}
-		if err := s.reconcileIssueRecordWithObserver(ctx, record, observeChecks); err != nil {
+		attempts := attempted[record.ID]
+		if err := s.reconcileIssueRecordWithObserver(ctx, record, observeChecks, &attempts); err != nil {
 			problems = append(problems, fmt.Errorf("issue attempt %s: %w", record.ID, err))
+		}
+		if attempted != nil {
+			attempted[record.ID] = attempts
 		}
 		if !admissionHeld {
 			return errors.Join(problems...)
@@ -566,11 +558,25 @@ func (s Server) reconcileIssueWork(ctx context.Context, deadlinesOnly bool, atte
 }
 
 func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.IssueClaimRecord) error {
-	return s.reconcileIssueRecordWithObserver(ctx, record, s.observeIssueChecks)
+	return s.reconcileIssueRecordWithObserver(ctx, record, s.observeIssueChecks, nil)
 }
 
-func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record localruntime.IssueClaimRecord, observeChecks func(context.Context, *localruntime.IssueClaimRecord, issuePullRequest) (bool, error)) error {
+func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record localruntime.IssueClaimRecord, observeChecks func(context.Context, *localruntime.IssueClaimRecord, issuePullRequest) (bool, error), attempts *issueDeadlineAttempts) error {
 	lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+	if attempts != nil {
+		now := time.Now()
+		for index, deadline := range issueRecoveryDeadlines(record) {
+			if deadline.IsZero() || now.Before(deadline) {
+				continue
+			}
+			if lock != nil {
+				attempts[index] = issueDeadlineAttempt{deadline: deadline, at: now}
+			} else if !deadline.Equal(attempts[index].deadline) {
+				// Delay the next lock probe without consuming the deadline.
+				attempts[index] = issueDeadlineAttempt{at: now}
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
