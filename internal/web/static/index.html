@@ -2495,11 +2495,10 @@
     function taskViewDockRunningTaskCount(snapshot) {
       let count = 0;
       for (const task of snapshot?.tasks || []) {
-        const requestID = taskRequestID(task);
-        if (!requestID || isCompletedTask(task)) {
-          continue;
+        const status = normalizedTaskStatus(task?.status);
+        if (taskRequestID(task) && (status === "running" || status === "active")) {
+          count += 1;
         }
-        count += 1;
       }
       return count;
     }
@@ -11201,7 +11200,7 @@
       const status = normalizedTaskStatus(task?.status);
       if (status === "running") return 0;
       if (status === "merged") return 0;
-      if (status === "pending" || status === "active" || status === "paused") return 1;
+      if (["pending", "active", "paused", "admitting"].includes(status)) return 1;
       if (status === "error" || status === "invalid" || status === "stopped") return 2;
       if (status === "duplicate") return 3;
       if (status === "completed" || status === "no_changes") return 4;
@@ -12639,7 +12638,7 @@
       progress.className = "task-progress";
       progress.dataset.currentStepId = currentStep.id;
       const taskStatus = normalizedTaskStatus(task.status);
-      progress.classList.toggle("is-running", taskStatus === "running" || taskStatus === "active");
+      progress.classList.toggle("is-running", ["running", "active", "admitting"].includes(taskStatus));
       const current = taskProgressStatus(task, currentStep);
 
       const track = document.createElement("div");
@@ -13058,12 +13057,15 @@
 
     function showIssueTaskProgress(task) {
       const status = normalizedTaskStatus(task.status);
-      return ["running", "active", "pending"].includes(status) ||
+      return ["running", "active", "pending", "admitting"].includes(status) ||
         (status === "queued" && ["queued", "reserving"].includes(task.issue_state));
     }
 
     function taskExecutionStateLabel(task) {
       const status = normalizedTaskStatus(task?.status);
+      if (status === "admitting") {
+        return "Setting up GitHub issue";
+      }
       if (taskIsWaitingForCodex(task)) {
         return "Waiting for Codex Session";
       }
