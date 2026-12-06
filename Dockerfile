@@ -15,10 +15,11 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go install github.com/moltenbot000/git-changes-by-day@${GIT_CHANGES_BY_DAY_VERSION}
 
 COPY . .
+RUN sh docker/diagnostic-source.sh /out/source
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/harness ./cmd/harness
+    go build -trimpath -ldflags="-s -w -X main.diagnosticDigest=$(cut -d' ' -f1 /out/source/DIGEST)" -o /out/harness ./cmd/harness
 
 FROM node:26.5.0-trixie-slim AS runtime
 ARG CODEX_VERSION=0.174.0
@@ -74,6 +75,7 @@ RUN export DEBIAN_FRONTEND=noninteractive \
     && chown -R node:node /workspace /opt/ms-playwright
 WORKDIR /workspace
 
+COPY --from=build /out/source /opt/agent00/source
 COPY --from=build --chmod=755 /out/harness /usr/local/bin/harness
 COPY --from=build --chmod=755 /out/git-changes-by-day /usr/local/bin/git-changes-by-day
 COPY --from=build /usr/local/go /usr/local/go

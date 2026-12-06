@@ -24,6 +24,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/app"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/customlibrary"
+	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
@@ -363,6 +364,10 @@ func runServer(args []string) int {
 		logRoot = strings.TrimSpace(mirror.rootDir)
 	}
 
+	diagnostics := diagnosticWorker{root: filepath.Join(filepath.Dir(cfg.RuntimeConfigPath), "diagnostics"), runner: runner, claims: issueClaims, logf: daemonLogger}
+	diagnosticDone := make(chan struct{})
+	go func() { defer close(diagnosticDone); diagnostics.run(ctx) }()
+	defer func() { stop(); <-diagnosticDone }()
 	repairHistory := &issueRepairQueue{store: &localruntime.IssueRepairStore{Root: filepath.Join(filepath.Dir(cfg.RuntimeConfigPath), "issue-repairs")}, logRoot: logRoot}
 	var wakeIssueRecovery func()
 	var verifyIssueOwnership func(context.Context, config.Config) error
@@ -569,6 +574,14 @@ func runServer(args []string) int {
 			}
 			defer cancelRun(nil)
 			var issueResult app.Result
+			var events diagnostic.Events
+			runCtx = diagnostic.WithEvents(runCtx, &events)
+			diagnoseFailure := true
+			defer func() {
+				if finalState == "error" && diagnoseFailure && repairWork == nil {
+					diagnostics.recordFailure(runCtx, attempt, finalState, source, issueResult, runCfg, diagnostic.Snapshot(runCtx), issueWork != nil)
+				}
+			}()
 			if repairWork != nil {
 				runCtx = context.WithValue(runCtx, issueRepairContextKey{}, repairWork)
 				defer func() { repairWork.finish(finalState, issueResult) }()
@@ -625,6 +638,7 @@ func runServer(args []string) int {
 			}
 			defer lease.suspend()
 			forceRetry := false
+			queuedAt := acceptedAt
 			for {
 				if waitErr := waitForLocalTaskAdmission(runCtx, taskHandle, githubCooldown, lease); waitErr != nil {
 					if taskHandle.IsStopped() {
@@ -694,6 +708,9 @@ func runServer(args []string) int {
 				}
 
 				acquireErr := admission.AcquireErr
+				if !errors.Is(acquireErr, context.Canceled) {
+					diagnostic.Admission(runCtx, queuedAt, acquireErr)
+				}
 				if acquireErr != nil {
 					if taskHandle != nil && taskHandle.IsStopped() {
 						finalState = "stopped"
@@ -811,6 +828,7 @@ func runServer(args []string) int {
 				if outcome.State == "retry_workspace" {
 					daemonLogger("task status=warn action=retry_workspace_allocation request_id=%s err=%q", requestID, outcome.Result.Err)
 					lease.suspend()
+					queuedAt = time.Now()
 					diskRequest.RetryRoot = workspaceRoot
 					if errors.Is(outcome.Result.Err, os.ErrPermission) {
 						diskRequest.PermissionDeniedRoot = workspaceRoot
@@ -860,6 +878,7 @@ func runServer(args []string) int {
 				if reviewArchiveErr != nil {
 					daemonLogger("task status=warn action=save_review_outcome request_id=%s err=%q", requestID, reviewArchiveErr)
 				}
+				diagnoseFailure = reviewOutcome.Status == "failed"
 				completeWorkflow(reviewOutcome)
 				if outcome.State == "error" {
 					// Publish the worker error after recording the full workflow receipt.
