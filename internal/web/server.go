@@ -139,6 +139,7 @@ type Server struct {
 	issueAutomation                   *issueAutomationState
 	gitHubRepos                       *gitHubRepoCache
 	issueRecoveryWake                 chan struct{}
+	issueRecoveryDeadlineWake         chan struct{}
 	issueStarts                       *issueStarts
 	Ready                             chan<- error
 }
@@ -253,14 +254,15 @@ type ReviewSettingsRequest struct {
 // NewServer returns a monitor HTTP server.
 func NewServer(addr string, broker *Broker) Server {
 	return Server{
-		Addr:              strings.TrimSpace(addr),
-		stream:            &streamFrames{},
-		Broker:            broker,
-		Logf:              func(string, ...any) {},
-		gitHubRepos:       &gitHubRepoCache{},
-		issueRecoveryWake: make(chan struct{}, 1),
-		issueAutomation:   &issueAutomationState{admission: make(chan struct{}, 1)},
-		GitHubCooldown:    &githubutil.Cooldown{},
+		Addr:                      strings.TrimSpace(addr),
+		stream:                    &streamFrames{},
+		Broker:                    broker,
+		Logf:                      func(string, ...any) {},
+		gitHubRepos:               &gitHubRepoCache{},
+		issueRecoveryWake:         make(chan struct{}, 1),
+		issueRecoveryDeadlineWake: make(chan struct{}, 1),
+		issueAutomation:           &issueAutomationState{admission: make(chan struct{}, 1)},
+		GitHubCooldown:            &githubutil.Cooldown{},
 		LoadLibraryTasks: func() ([]library.TaskSummary, error) {
 			catalog, err := library.LoadCustomizedCatalog(library.DefaultDir)
 			if err != nil {

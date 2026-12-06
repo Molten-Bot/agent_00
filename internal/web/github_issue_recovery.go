@@ -90,14 +90,14 @@ const retainedIssuePRPollInterval = 5 * time.Minute
 func (s Server) runIssueRecovery(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	watchedOnly := false
-	attempted := make(map[string]time.Time)
+	deadlinesOnly := false
+	attempted := make(map[string]issueDeadlineAttempts)
 	for ctx.Err() == nil {
-		if !watchedOnly {
+		if !deadlinesOnly {
 			clear(attempted)
 		}
-		err := s.reconcileIssueWork(ctx, watchedOnly, attempted)
-		if !watchedOnly && s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
+		err := s.reconcileIssueWork(ctx, deadlinesOnly, attempted)
+		if !deadlinesOnly && s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
 			s.MaintainIssueWorkspaces(ctx)
 			s.issueAutomation.unlockAdmission()
 		}
@@ -115,41 +115,56 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 			s.issueAutomation.status = status
 		}
 		s.issueAutomation.mu.Unlock()
+		deadlinesOnly = s.waitForIssueRecovery(ctx, ticker.C, deadlinesOnly, attempted)
+	}
+}
+
+func (s Server) wakeIssueRecoveryDeadlines() {
+	select {
+	case s.issueRecoveryDeadlineWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s Server) waitForIssueRecovery(ctx context.Context, tick <-chan time.Time, lastDeadlinesOnly bool, attempted map[string]issueDeadlineAttempts) bool {
+	for {
 		var timer *time.Timer
 		var deadline <-chan time.Time
-		if next := s.nextWatchedIssueCheck(attempted); !next.IsZero() {
+		if next := s.nextIssueRecoveryDeadline(attempted); !next.IsZero() {
 			delay := time.Until(next)
 			if delay <= 0 {
-				// Alternate when both kinds of scans have work. An overdue
-				// watch skipped by a full scan still gets the next turn.
-				if watchedOnly {
+				// Give a pending full scan a turn between overdue deadline scans.
+				if lastDeadlinesOnly {
 					select {
 					case <-ctx.Done():
-						return
-					case <-ticker.C:
-						watchedOnly = false
+						return false
+					case <-tick:
+						return false
 					case <-s.issueRecoveryWake:
-						watchedOnly = false
+						return false
 					default:
 					}
-				} else {
-					watchedOnly = true
 				}
-				continue
+				return true
 			}
 			timer = time.NewTimer(delay)
 			deadline = timer.C
 		}
-		watchedOnly = false
+		var deadlinesOnly, rearm bool
 		select {
 		case <-ctx.Done():
-		case <-ticker.C:
+		case <-tick:
 		case <-s.issueRecoveryWake:
+		case <-s.issueRecoveryDeadlineWake:
+			rearm = true
 		case <-deadline:
-			watchedOnly = true
+			deadlinesOnly = true
 		}
 		if timer != nil {
 			timer.Stop()
+		}
+		if !rearm {
+			return deadlinesOnly
 		}
 	}
 }
@@ -160,19 +175,48 @@ func hasScheduledWatchedChecks(record localruntime.IssueClaimRecord) bool {
 		record.Control == "" && record.PRRecoveryBlocker == "" && !record.UnlockPending
 }
 
-func (s Server) nextWatchedIssueCheck(attempted map[string]time.Time) time.Time {
-	if s.IssueClaims == nil || (s.MemoryPressure != nil && s.MemoryPressure()) {
-		return time.Time{}
+// Keep separate receipts so one unchanged deadline cannot mask the other.
+// Local pacing can report another short fallback while a write permit is busy.
+const issueRecoveryRetryInterval = time.Second
+
+type issueDeadlineAttempt struct {
+	deadline time.Time
+	at       time.Time
+}
+
+type issueDeadlineAttempts [2]issueDeadlineAttempt
+
+func issueRecoveryDeadlines(record localruntime.IssueClaimRecord) (deadlines [2]time.Time) {
+	if record.Version != 2 {
+		return deadlines
 	}
-	records, _ := s.IssueClaims.List() // ReconcileIssueWork reports scan errors.
+	if hasScheduledWatchedChecks(record) {
+		deadlines[0] = record.NextAttemptAt
+		if deadlines[0].IsZero() {
+			// Give an immediate watch a stable deadline for deduplication.
+			deadlines[0] = time.Unix(0, 0)
+		}
+	} else if record.State == "retry_wait" && record.Control == "" && !record.Fulfilled() && !record.PRMerged() {
+		deadlines[0] = record.NextAttemptAt
+		if record.UnlockPending && deadlines[0].Before(record.NextUnlockAt) && !deadlines[0].IsZero() {
+			deadlines[0] = record.NextUnlockAt
+		}
+	}
+	if record.UnlockPending {
+		deadlines[1] = record.NextUnlockAt
+	}
+	return deadlines
+}
+
+func issueRecoveryDeadline(record localruntime.IssueClaimRecord, attempts issueDeadlineAttempts) time.Time {
 	var next time.Time
-	for _, record := range latestIssueRecords(records) {
-		if !hasScheduledWatchedChecks(record) || watchedDeadlineAttempted(record, attempted) {
+	for index, deadline := range issueRecoveryDeadlines(record) {
+		last := attempts[index]
+		if deadline.IsZero() || deadline.Equal(last.deadline) {
 			continue
 		}
-		deadline := record.NextAttemptAt
-		if deadline.IsZero() {
-			deadline = time.Now()
+		if (!hasScheduledWatchedChecks(record) || last.deadline.IsZero()) && deadline.Before(last.at.Add(issueRecoveryRetryInterval)) {
+			deadline = last.at.Add(issueRecoveryRetryInterval)
 		}
 		if next.IsZero() || deadline.Before(next) {
 			next = deadline
@@ -181,9 +225,24 @@ func (s Server) nextWatchedIssueCheck(attempted map[string]time.Time) time.Time 
 	return next
 }
 
-func watchedDeadlineAttempted(record localruntime.IssueClaimRecord, attempted map[string]time.Time) bool {
-	deadline, ok := attempted[record.ID]
-	return ok && deadline.Equal(record.NextAttemptAt)
+func (s Server) nextIssueRecoveryDeadline(attempted map[string]issueDeadlineAttempts) time.Time {
+	if s.IssueRecovery == nil || s.IssueClaims == nil || (s.MemoryPressure != nil && s.MemoryPressure()) {
+		return time.Time{}
+	}
+	records, _ := s.IssueClaims.List() // ReconcileIssueWork reports scan errors.
+	var next time.Time
+	for _, record := range latestIssueRecords(records) {
+		deadline := issueRecoveryDeadline(record, attempted[record.ID])
+		if !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
+			next = deadline
+		}
+	}
+	return next
+}
+
+func issueRecoveryDue(record localruntime.IssueClaimRecord, attempts issueDeadlineAttempts) bool {
+	deadline := issueRecoveryDeadline(record, attempts)
+	return !deadline.IsZero() && !time.Now().Before(deadline)
 }
 
 func (s Server) admitDurableIssue(ctx context.Context, run config.Config, settings ReviewSettingsState, login string, submit func(context.Context, []byte) (string, error)) (string, error) {
@@ -386,7 +445,7 @@ func latestIssueRecords(records []localruntime.IssueClaimRecord) map[string]loca
 	return latest
 }
 
-func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool, attempted map[string]time.Time) error {
+func (s Server) reconcileIssueWork(ctx context.Context, deadlinesOnly bool, attempted map[string]issueDeadlineAttempts) error {
 	if s.IssueRecovery == nil || s.IssueClaims == nil || s.issueAutomation == nil {
 		return nil
 	}
@@ -434,7 +493,7 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool, attemp
 	}
 	keys := make([]string, 0, len(latest))
 	for key, record := range latest {
-		if watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt) || watchedDeadlineAttempted(record, attempted)) {
+		if deadlinesOnly && !issueRecoveryDue(record, attempted[record.ID]) {
 			continue
 		}
 		keys = append(keys, key)
@@ -444,7 +503,7 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool, attemp
 		defer s.Broker.notifyIssueTaskUpdate()
 	}
 	cursor := 1
-	if !watchedOnly {
+	if !deadlinesOnly {
 		var err error
 		cursor, err = s.IssueClaims.ScanPage("@reconcile", 0)
 		if err != nil {
@@ -471,26 +530,25 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool, attemp
 		}
 		index := (cursor - 1 + offset) % len(keys)
 		record := latest[keys[index]]
-		if record.Version != 2 || (watchedOnly && (!hasScheduledWatchedChecks(record) || time.Now().Before(record.NextAttemptAt))) {
+		if record.Version != 2 || (deadlinesOnly && !issueRecoveryDue(record, attempted[record.ID])) {
 			continue
 		}
-		if !watchedOnly {
+		if !deadlinesOnly {
 			if err := s.syncIssuePlanning(ctx, record); err != nil {
 				problems = append(problems, fmt.Errorf("sync issue planning status: %w", err))
 			}
 		}
-		// Remember only claims the scan reached. Unvisited deadlines stay
-		// eligible for the next timer, even when already overdue.
-		if attempted != nil && hasScheduledWatchedChecks(record) && !time.Now().Before(record.NextAttemptAt) {
-			attempted[record.ID] = record.NextAttemptAt
-		}
-		if err := s.reconcileIssueRecordWithObserver(ctx, record, observeChecks); err != nil {
+		attempts := attempted[record.ID]
+		if err := s.reconcileIssueRecordWithObserver(ctx, record, observeChecks, &attempts); err != nil {
 			problems = append(problems, fmt.Errorf("issue attempt %s: %w", record.ID, err))
+		}
+		if attempted != nil {
+			attempted[record.ID] = attempts
 		}
 		if !admissionHeld {
 			return errors.Join(problems...)
 		}
-		if !watchedOnly {
+		if !deadlinesOnly {
 			if _, err := s.IssueClaims.ScanPage("@reconcile", (index+1)%len(keys)+1); err != nil {
 				return errors.Join(append(problems, err)...)
 			}
@@ -500,11 +558,25 @@ func (s Server) reconcileIssueWork(ctx context.Context, watchedOnly bool, attemp
 }
 
 func (s Server) reconcileIssueRecord(ctx context.Context, record localruntime.IssueClaimRecord) error {
-	return s.reconcileIssueRecordWithObserver(ctx, record, s.observeIssueChecks)
+	return s.reconcileIssueRecordWithObserver(ctx, record, s.observeIssueChecks, nil)
 }
 
-func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record localruntime.IssueClaimRecord, observeChecks func(context.Context, *localruntime.IssueClaimRecord, issuePullRequest) (bool, error)) error {
+func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record localruntime.IssueClaimRecord, observeChecks func(context.Context, *localruntime.IssueClaimRecord, issuePullRequest) (bool, error), attempts *issueDeadlineAttempts) error {
 	lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+	if attempts != nil {
+		now := time.Now()
+		for index, deadline := range issueRecoveryDeadlines(record) {
+			if deadline.IsZero() || now.Before(deadline) {
+				continue
+			}
+			if lock != nil {
+				attempts[index] = issueDeadlineAttempt{deadline: deadline, at: now}
+			} else if !deadline.Equal(attempts[index].deadline) {
+				// Delay the next lock probe without consuming the deadline.
+				attempts[index] = issueDeadlineAttempt{at: now}
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -823,11 +895,11 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	}
 
 	cooling := now.Before(record.NextAttemptAt)
-	// Failed admission can leave a label to clean up while dispatch cools down.
-	if cooling && (record.Outcome != "" || !record.UnlockPending) && !(linkedPRErr != nil && cleanupPending) {
+	// A pending label removal has its own deadline, independent of dispatch.
+	if cooling && !record.UnlockPending && !(linkedPRErr != nil && cleanupPending) {
 		return nil
 	}
-	if record.Outcome == localruntime.IssueChecksPending && linkedPRErr == nil && !linkedPRDeferred && !invalidRetry {
+	if !cooling && record.Outcome == localruntime.IssueChecksPending && linkedPRErr == nil && !linkedPRDeferred && !invalidRetry {
 		if staleOwner || record.Control != "" || record.State == "blocked" || record.PRRecoveryBlocker != "" {
 			return nil
 		}
@@ -2010,6 +2082,9 @@ func (s Server) deferIssueUnlock(id string, cause error) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.wakeIssueRecoveryDeadlines()
+	}
 	return errors.Join(cause, err)
 }
 

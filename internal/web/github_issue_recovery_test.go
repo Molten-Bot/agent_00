@@ -5211,3 +5211,178 @@ func TestIssueRecoveryPausesFailedAttemptWhileLinkedPRIsBlocked(t *testing.T) {
 		})
 	}
 }
+
+func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		mutation string
+		unlock   bool
+	}{
+		{name: "manual admission", mutation: "--method POST repos/acme/repo/git/tags"},
+		{name: "label cleanup", mutation: "--method DELETE repos/acme/repo/issues/17/labels/", unlock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, f := recoveryServer(t)
+				start := func() (string, error) {
+					settings, err := s.ReviewSettingsStatus(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, f.issue, "reference")
+					return s.claimAndSubmitIssueMode(t.Context(), run, settings, "octocat", s.SubmitLocalPrompt, true)
+				}
+				if tc.unlock {
+					if _, err := start(); err != nil {
+						t.Fatal(err)
+					}
+					record := completeRecoveryRecord(t, s, "no_changes", 1)
+					record.NextAttemptAt = time.Now().Add(2 * time.Minute)
+					if err := s.IssueClaims.Save(record); err != nil {
+						t.Fatal(err)
+					}
+				}
+				probes := make(chan time.Time, 16)
+				permitReleased := make(chan struct{})
+				cooldown := &githubutil.Cooldown{Logf: t.Logf}
+				holding := make(chan struct{})
+				go func() {
+					holder := githubIssueRunnerFunc(func(context.Context, execx.Command) (execx.Result, error) {
+						close(holding)
+						<-permitReleased
+						return execx.Result{}, nil
+					})
+					_, err := cooldown.Run(t.Context(), holder, execx.Command{Name: "gh", Args: []string{"api", "repos/acme/other"}}, false)
+					if err != nil {
+						t.Errorf("permit holder: %v", err)
+					}
+				}()
+				<-holding
+				release := sync.OnceFunc(func() { close(permitReleased) })
+				defer release()
+				const admissionWait = time.Millisecond
+				writes := 0
+				writeRunner := githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					writes++
+					return f.Run(ctx, cmd)
+				})
+				s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+					if strings.Contains(strings.Join(cmd.Args, " "), tc.mutation) {
+						probes <- time.Now()
+						return cooldown.RunWriteWithTimeout(ctx, writeRunner, cmd, false, admissionWait)
+					}
+					return f.Run(ctx, cmd)
+				})
+				maintenance := make(chan struct{}, 4)
+				s.MaintainIssueWorkspaces = func(context.Context) { maintenance <- struct{}{} }
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					s.runIssueRecovery(ctx)
+				}()
+				defer func() {
+					cancel()
+					<-done
+				}()
+				synctest.Wait()
+				if !tc.unlock {
+					// Start while recovery is idle with no timer armed.
+					var deferred *issueAdmissionDeferredError
+					if _, err := start(); !errors.As(err, &deferred) {
+						t.Fatalf("expected a retained manual admission: %v", err)
+					}
+				}
+				time.Sleep(admissionWait)
+				synctest.Wait()
+				before := latestRecoveryRecord(t, s)
+				deadline := before.NextAttemptAt
+				if tc.unlock {
+					deadline = before.NextUnlockAt
+				}
+				if len(probes) != 1 {
+					t.Fatalf("initial pacing probes=%d, want 1", len(probes))
+				}
+				if first := <-probes; !deadline.Equal(first.Add(admissionWait + 150*time.Millisecond)) {
+					t.Fatalf("initial pacing probe=%v, deadline=%v", first, deadline)
+				}
+
+				time.Sleep(time.Until(deadline) - time.Nanosecond)
+				synctest.Wait()
+				if len(probes) != 0 {
+					t.Fatalf("write retried before deadline: %d probes", len(probes))
+				}
+				time.Sleep(2 * time.Nanosecond)
+				synctest.Wait()
+				if len(probes) != 1 {
+					t.Fatalf("expected one probe at deadline %v, got %d", deadline, len(probes))
+				}
+				if retry := <-probes; !retry.Equal(deadline) {
+					t.Fatalf("first retry at %v, want %v", retry, deadline)
+				}
+				time.Sleep(admissionWait)
+				synctest.Wait()
+				lock, err := s.IssueClaims.TryControlLock(localruntime.IssueExecutionKey(before.Run.GitHubIssue))
+				if err != nil || lock == nil {
+					t.Fatalf("acquire control lock: %v", err)
+				}
+				time.Sleep(2 * issueRecoveryRetryInterval)
+				synctest.Wait()
+				if err := lock.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if len(probes) != 0 {
+					t.Fatalf("write retried with control lock held: %d probes", len(probes))
+				}
+
+				time.Sleep(700 * time.Millisecond)
+				synctest.Wait()
+				if len(probes) != 0 {
+					t.Fatalf("busy permit caused rapid retries: %d probes", len(probes))
+				}
+				time.Sleep(400 * time.Millisecond)
+				synctest.Wait()
+				if len(probes) != 1 {
+					t.Fatalf("expected another bounded retry while permit was busy: %d probes", len(probes))
+				}
+
+				if writes != 0 {
+					t.Fatalf("busy permit admitted %d writes", writes)
+				}
+				release()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				after := latestRecoveryRecord(t, s)
+				if !tc.unlock {
+					// The scripted submitter has no worker. Hold its lock to model
+					// a live submission when the next periodic scan runs.
+					lock, err := s.IssueClaims.TryLock(localruntime.IssueExecutionKey(after.Run.GitHubIssue))
+					if err != nil || lock == nil {
+						t.Fatalf("acquire worker lock: %v", err)
+					}
+					defer lock.Close()
+				}
+				if len(maintenance) != 1 {
+					t.Fatalf("deadline scans ran workspace maintenance %d times, want startup only", len(maintenance))
+				}
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				cancel()
+				<-done
+				if len(maintenance) != 2 {
+					t.Fatalf("expected startup and periodic maintenance scans, got %d", len(maintenance))
+				}
+				if writes != 1 || len(probes) != 2 || len(f.submissions) != 1 || len(f.refs) != 1 ||
+					after.ID != before.ID || after.Run.GitHubIssue.Claim.Attempt != before.Run.GitHubIssue.Claim.Attempt {
+					t.Fatalf("recovery duplicated or changed claim: probes=%d, submissions=%d, refs=%d, claim=%+v",
+						len(probes), len(f.submissions), len(f.refs), after)
+				}
+				if tc.unlock && (f.deletes != 1 || after.UnlockPending || after.LabelAdded || !after.NextUnlockAt.IsZero()) {
+					t.Fatalf("expected one completed label removal: deletes=%d, claim=%+v", f.deletes, after)
+				}
+			})
+		})
+	}
+}
