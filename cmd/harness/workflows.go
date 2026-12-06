@@ -418,8 +418,9 @@ func parseWorkflowOrSelection(body []byte) (config.Config, error) {
 type sameTaskRetryKey struct{}
 
 type sameTaskRetry struct {
-	requestID string
-	resumePR  bool
+	requestID       string
+	resumePR        bool
+	resumeWorkspace bool
 }
 
 func resumePublishedTask(task web.Task, cfg *config.Config) bool {

@@ -363,7 +363,8 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	if err != nil || got.Outcome != localruntime.IssueChecksPending || got.UnlockPending || !got.LabelAdded ||
 		got.PRURL != prURL || !got.NextAttemptAt.Equal(reset) || got.Failures != record.Failures ||
 		got.AgentAttempts != record.AgentAttempts || got.PRVerification != record.PRVerification ||
-		!reflect.DeepEqual(got.WatchedChecks, &scope) || got.RunError != quota.Error() || got.ExecutionAgentAttempts != nil {
+		!reflect.DeepEqual(got.WatchedChecks, &scope) || got.RunError != quota.Error() || got.ExecutionAgentAttempts != nil ||
+		!got.FirstFailureAt.Equal(got.StoppedAt) {
 		t.Fatalf("waiting issue receipt = %+v, %v", got, err)
 	}
 	if failure := got.LastRecoveryFailure; failure == nil || failure.Error != quota.Error() ||
@@ -373,6 +374,7 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	if next, request, err := prepareIssueExecution(store, record.Run, policy); err != nil || next != nil || request != record.RequestID {
 		t.Fatalf("early retry = %v, %q, %v", next, request, err)
 	}
+	firstFailureAt := got.FirstFailureAt
 	got.NextAttemptAt = time.Now().Add(-time.Second)
 	if err := store.Save(got); err != nil {
 		t.Fatal(err)
@@ -397,7 +399,7 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	}
 	got, err = store.Load(record.ID)
 	if err != nil || got.NextAttemptAt.Sub(got.StoppedAt) != 2*time.Second || got.Failures != 1 || got.UnlockPending ||
-		!got.FirstFailureAt.Equal(got.StoppedAt) || !got.TaskFailureDeadline().Equal(got.StoppedAt.Add(localruntime.TaskExecutionLimit)) ||
+		!got.FirstFailureAt.Equal(firstFailureAt) || !got.TaskFailureDeadline().Equal(firstFailureAt.Add(localruntime.TaskExecutionLimit)) ||
 		got.AgentAttempts != record.AgentAttempts || got.PRURL != prURL {
 		t.Fatalf("persistent failure did not use bounded backoff: %+v, %v", got, err)
 	}

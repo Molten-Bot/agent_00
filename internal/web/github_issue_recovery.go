@@ -1245,7 +1245,7 @@ func (s Server) finishTimedOutIssue(ctx context.Context, record localruntime.Iss
 		s.Broker.recordRetainedIssueStop(record.RequestID, record.PRURL, record.TimeoutReason)
 	}
 	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
-		lookupErr = errors.Join(lookupErr, s.Workflows.ExpireIssueTask(policy.EventID, record.RequestID, record.TimeoutReason, record.StoppedAt))
+		lookupErr = errors.Join(lookupErr, s.Workflows.ExpireTask(policy.EventID, record.RequestID, record.TimeoutReason, record.StoppedAt))
 	}
 	var diagnosisErr error
 	if s.DiagnoseIssueTimeout != nil {
@@ -1976,9 +1976,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 					current.NextAttemptAt = deadline
 				}
 			}
-			if retryAt.IsZero() {
-				current.RecordTaskFailure(now)
-			}
+			current.RecordTaskFailure(now)
 			current.RecordRecoveryFailure(cause, now, current.NextAttemptAt)
 			return nil
 		}

@@ -92,6 +92,9 @@ func (w diagnosticWorker) recordFailure(ctx context.Context, attempt, state, sou
 var timeoutDiagnosticMu sync.Mutex
 
 func (w diagnosticWorker) recordTimeout(id string, claim localruntime.IssueClaimRecord, events diagnostic.Events) error {
+	if len(claim.TimeoutEvents) != 0 {
+		events = claim.TimeoutEvents
+	}
 	if issue := claim.Run.GitHubIssue; issue != nil && strings.EqualFold(issue.Repository, diagnosticRepo) &&
 		strings.HasPrefix(issue.Title, diagnosticPrefix) {
 		return nil

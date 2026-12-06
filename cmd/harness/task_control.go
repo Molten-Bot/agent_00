@@ -29,6 +29,7 @@ type localTaskHandle struct {
 	finalizing    bool
 	forceAcquire  bool
 	pauseWait     chan struct{}
+	pauseWaiters  int
 	acquireCancel context.CancelFunc
 	limits        *taskLimits
 }
@@ -425,12 +426,21 @@ func (h *localTaskHandle) WaitUntilRunnable(ctx context.Context) error {
 			waitCh = make(chan struct{})
 			h.pauseWait = waitCh
 		}
+		h.pauseWaiters++
+		h.updateLimitsLocked()
 		h.mu.Unlock()
 
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
 		case <-waitCh:
+		}
+
+		h.mu.Lock()
+		h.pauseWaiters--
+		h.updateLimitsLocked()
+		h.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 }

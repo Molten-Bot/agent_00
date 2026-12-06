@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
@@ -107,6 +108,8 @@ type IssueClaimRecord struct {
 
 	// ExecutionAgentAttempts records the retry count before the active worker.
 	ExecutionAgentAttempts *int `json:"executionAgentAttempts,omitempty"`
+
+	TimeoutEvents diagnostic.Events `json:"timeoutEvents,omitempty"`
 }
 
 // IssueRecoveryFailure preserves the latest recovery decision for this claim.

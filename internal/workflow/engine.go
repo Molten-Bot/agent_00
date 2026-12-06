@@ -2413,12 +2413,14 @@ func (e *Engine) FailIssueReviewRetry(id, requestID, reason string) error {
 	})
 }
 
-// ExpireIssueTask releases an activation whose retained issue task timed out.
-func (e *Engine) ExpireIssueTask(id, requestID, reason string, stoppedAt time.Time) error {
+// ExpireTask releases an activation whose retained task timed out.
+func (e *Engine) ExpireTask(id, requestID, reason string, stoppedAt time.Time) error {
 	var stopped Run
 	err := e.transaction(func(s *State) error {
 		r := s.run(id)
-		if r == nil || r.Item.Kind != "issue" || (r.RequestID != "" && r.RequestID != requestID) ||
+		if r == nil || (r.Item.Kind != "issue" && r.Item.Kind != "app") ||
+			(r.RequestID != "" && r.RequestID != requestID) ||
+			(r.Item.Kind == "app" && (r.RequestID != requestID || r.LinkedPRURL() != "")) ||
 			!r.HasContinuation() || r.PRMergeConfirmed() ||
 			(r.Outcome != nil && (r.Outcome.Status == "succeeded" || r.Outcome.Status == OutcomeAlreadyMerged || r.Outcome.ReviewInterrupted)) {
 			return errJournalUnchanged

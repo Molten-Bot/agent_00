@@ -515,6 +515,38 @@ func (b *Broker) IngestLog(line string) {
 	b.ingestLog(line, false)
 }
 
+// RestoreTaskOutcome reconstructs terminal standalone history using the
+// recorded timestamps so a restart does not reset its retention window.
+func (b *Broker) RestoreTaskOutcome(requestID, status, prURL, reason string, startedAt, stoppedAt time.Time) bool {
+	if !isCompletedTaskStatus(status) || stoppedAt.IsZero() {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	if now.Sub(stoppedAt) >= defaultTerminalTaskTimeout {
+		if b.tasks[requestID] == nil {
+			b.closedTasks[requestID] = now.UTC()
+		}
+		return false
+	}
+	if existing := b.tasks[requestID]; existing != nil && (existing.Status == "merged" ||
+		(isCompletedTaskStatus(existing.Status) && existing.UpdatedAt.After(stoppedAt))) {
+		return false
+	}
+	if startedAt.IsZero() {
+		startedAt = stoppedAt
+	}
+	t := b.ensureTaskLocked(requestID, startedAt)
+	t.Status, t.Error, t.StageStatus = status, reason, status
+	t.PRURL = stringsx.FirstNonEmpty(prURL, t.PRURL)
+	t.StartedAt, t.UpdatedAt, t.TerminalAt = startedAt, stoppedAt, stoppedAt
+	t.ExecutionState = ""
+	b.recordTaskAttemptLocked(b.taskAttemptRootLocked(requestID), requestID, "", status, reason, t.Workflow, t.AgentHarness, t.Source, t.Repos, t.PRURL, stoppedAt)
+	b.notifySubscribersLocked()
+	return true
+}
+
 // BeginTaskRetry records an admission authorized to reuse an existing request ID.
 func (b *Broker) BeginTaskRetry(line string) {
 	b.ingestLog(line, true)

@@ -538,7 +538,11 @@ func runServer(args []string) int {
 		}
 		attempt := rand.Text()
 		if isAppWorkflowInput(runCfg) && !runCfg.Workflow.DetachedReview {
-			if err := workflowEngine.BindInput(runCfg.Workflow.EventID, requestID, attempt); err != nil {
+			bindInput := workflowEngine.BindInput
+			if retry.resumeWorkspace {
+				bindInput = workflowEngine.ResumeInputWorkspace
+			}
+			if err := bindInput(runCfg.Workflow.EventID, requestID, attempt); err != nil {
 				if dedupeKey != "" {
 					localSubmitDeduper.Done(dedupeKey, requestID, "error")
 				}
@@ -558,8 +562,9 @@ func runServer(args []string) int {
 			line := fmt.Sprintf("task status=queued request_id=%s action=retry_task", requestID)
 			logRouter.log(line, true)
 		}
-		if runConfigJSON, ok := marshalRunConfigJSON(runCfg); ok {
-			taskSource := stringsx.FirstNonEmpty(input.source, taskStartSourceForSubmission(source, runCfg))
+		runConfigJSON, hasRunConfig := marshalRunConfigJSON(runCfg)
+		taskSource := stringsx.FirstNonEmpty(input.source, taskStartSourceForSubmission(source, runCfg))
+		if hasRunConfig {
 			monitorBroker.RecordTaskRunConfigWithSource(requestID, runConfigJSON, taskSource)
 		}
 
@@ -611,7 +616,11 @@ func runServer(args []string) int {
 						claim = issueWork.record
 						id = claim.TimeoutDiagnosticID()
 					}
-					if err := diagnostics.recordTimeout(id, claim, diagnostic.Snapshot(runCtx)); err != nil {
+					timeoutEvents := diagnostic.Snapshot(runCtx)
+					if len(timeoutEvents) == 0 {
+						timeoutEvents = standaloneLimit.TimeoutEvents
+					}
+					if err := diagnostics.recordTimeout(id, claim, timeoutEvents); err != nil {
 						daemonLogger("diagnostic status=error operation=enqueue_timeout")
 					}
 				} else if finalState == "error" && diagnoseFailure && repairWork == nil {
@@ -659,14 +668,42 @@ func runServer(args []string) int {
 				}()
 			}
 
-			if limitPath != "" {
+			if limitPath != "" && repairWork == nil {
 				defer func() {
-					if finalState == "" || (finalState == "stopped" && taskTimedOut(issueResult.Err)) ||
-						(runCtx.Err() != nil && finalState != "completed" && finalState != "no_changes" && finalState != "stopped") {
+					if runCtx.Err() != nil && finalState != "completed" && finalState != "no_changes" && finalState != "stopped" {
+						// Preserve a retry receipt when the service shuts down.
 						return
 					}
-					if err := removeStandaloneTaskLimit(limitPath); err != nil {
-						daemonLogger("task_limit status=warn action=clear request_id=%s err=%q", requestID, err)
+					switch finalState {
+					case "completed", "no_changes", "error", "stopped":
+					default:
+						return
+					}
+					receipt := standaloneTaskLimit{
+						RequestID: requestID, StartedAt: acceptedAt, StoppedAt: time.Now().UTC(),
+						Status: finalState, PRURL: issueResult.PRURL, Source: taskSource, Run: runConfigJSON,
+					}
+					if task, ok := monitorBroker.Task(requestID); ok {
+						receipt.PRURL = stringsx.FirstNonEmpty(receipt.PRURL, task.PRURL)
+						receipt.Reason = task.Error
+						if task.Status == "merged" {
+							receipt.Status = "merged"
+						}
+					}
+					if issueResult.Err != nil {
+						receipt.Reason = issueResult.Err.Error()
+					}
+					if issueResult.PRAlreadyMerged {
+						receipt.Status, receipt.Reason = "merged", ""
+					}
+					if taskTimedOut(issueResult.Err) {
+						receipt.TimeoutEvents = diagnostic.Snapshot(runCtx)
+						if len(receipt.TimeoutEvents) == 0 {
+							receipt.TimeoutEvents = standaloneLimit.TimeoutEvents
+						}
+					}
+					if err := saveRuntimeJSON(limitPath, receipt); err != nil {
+						daemonLogger("task_limit status=warn action=save_outcome request_id=%s err=%q", requestID, err)
 					}
 				}()
 			}
@@ -692,13 +729,6 @@ func runServer(args []string) int {
 				}
 				finalState = "stopped"
 				issueResult.Err = cause
-				if limitPath != "" {
-					standaloneLimit.RequestID, standaloneLimit.StoppedAt = requestID, time.Now().UTC()
-					standaloneLimit.Reason, standaloneLimit.PRURL = cause.Error(), issueResult.PRURL
-					if err := saveRuntimeJSON(limitPath, standaloneLimit); err != nil {
-						daemonLogger("task_limit status=error action=save_timeout request_id=%s err=%q", requestID, err)
-					}
-				}
 				logRouter.Log(taskTimeoutLog(requestID, issueResult.PRURL, cause.Error()))
 				completeWorkflow(workflow.Outcome{
 					Status: "failed", PRURL: issueResult.PRURL, Reason: cause.Error(),
@@ -920,6 +950,16 @@ func runServer(args []string) int {
 						},
 					})
 				}
+				if limitPath != "" && !standaloneLimit.FirstFailureAt.IsZero() {
+					standaloneLimit.AttemptStarted = true
+					if err := saveRuntimeJSON(limitPath, standaloneLimit); err != nil {
+						issueResult.Err = fmt.Errorf("persist workspace retry admission: %w", err)
+						finalState = "error"
+						completeWorkflow(workflow.Outcome{Status: "failed", Reason: issueResult.Err.Error()})
+						daemonLogger("task status=error request_id=%s err=%q", requestID, issueResult.Err)
+						return
+					}
+				}
 				outcome := runLocalTask(taskCtx, taskRunner, daemonLogger, source, requestID, runCfg, taskReviewPasses(runCfg), taskHandle, signingSnapshot, monitorBroker, taskWorkspace, func(runDir string) {
 					recordLocalTaskDiskUsage(diskHistory, diskKey, requestID, runDir, daemonLogger)
 				}, canRetryWorkspace)
@@ -931,11 +971,26 @@ func runServer(args []string) int {
 					issueResult = outcome.Result
 					return
 				}
-				if outcome.State == "retry_workspace" && standaloneLimit.FirstFailureAt.IsZero() {
-					standaloneLimit = standaloneTaskLimit{RequestID: requestID, FirstFailureAt: time.Now().UTC()}
-					if err := saveRuntimeJSON(limitPath, standaloneLimit); err != nil {
+				if outcome.State == "retry_workspace" && limitPath != "" {
+					var persistErr error
+					if standaloneLimit.FirstFailureAt.IsZero() {
+						standaloneLimit = standaloneTaskLimit{
+							RequestID: requestID, FirstFailureAt: time.Now().UTC(), StartedAt: acceptedAt,
+							Source: taskSource, Submission: source,
+						}
+						// Recovery needs the resolved config, including the library prompt.
+						standaloneLimit.Run, persistErr = json.Marshal(runCfg)
+					}
+					standaloneLimit.AttemptStarted = false
+					if snapshot := diagnostic.Snapshot(runCtx); len(snapshot) != 0 {
+						standaloneLimit.TimeoutEvents = snapshot
+					}
+					if persistErr == nil {
+						persistErr = saveRuntimeJSON(limitPath, standaloneLimit)
+					}
+					if persistErr != nil {
 						outcome.State = "error"
-						outcome.Result.Err = errors.Join(outcome.Result.Err, fmt.Errorf("persist workspace retry deadline: %w", err))
+						outcome.Result.Err = errors.Join(outcome.Result.Err, fmt.Errorf("persist workspace retry deadline: %w", persistErr))
 					} else {
 						taskHandle.setFailureDeadline(standaloneLimit.failureDeadline())
 					}
@@ -1237,13 +1292,20 @@ func runServer(args []string) int {
 			return localTaskController.Stop(requestID)
 		}
 		uiServer.CancelMergedTask = localTaskController.CancelMergedTask
-		if err := restoreStandaloneTaskTimeouts(logRoot, monitorBroker, func(requestID string) error {
-			return diagnostics.recordTimeout("timeout/task/"+requestID, localruntime.IssueClaimRecord{}, nil)
-		}); err != nil {
-			daemonLogger("task_limit status=warn action=restore_timeouts err=%q", err)
-		}
 		if err := restoreFailedInputTasks(workflowEngine, monitorBroker); err != nil {
 			daemonLogger("workflow status=warn action=restore_input_tasks err=%q", err)
+		}
+		diagnoseStandalone := func(record standaloneTaskLimit) error {
+			var run config.Config
+			var workflowErr error
+			if json.Unmarshal(record.Run, &run) == nil && isAppWorkflowInput(run) && !run.Workflow.DetachedReview {
+				workflowErr = workflowEngine.ExpireTask(run.Workflow.EventID, record.RequestID, record.Reason, record.StoppedAt)
+			}
+			return errors.Join(workflowErr, diagnostics.recordTimeout("timeout/task/"+record.RequestID, localruntime.IssueClaimRecord{}, record.TimeoutEvents))
+		}
+		pendingStandalone, err := restoreStandaloneTasks(logRoot, monitorBroker, diagnoseStandalone)
+		if err != nil {
+			daemonLogger("task_limit status=warn action=restore_tasks err=%q", err)
 		}
 		go func() {
 			if err := uiServer.Run(ctx); err != nil {
@@ -1255,6 +1317,9 @@ func runServer(args []string) int {
 			if err != nil {
 				writeStderrLine(logger, fmt.Sprintf("error: %v", err))
 				return app.ExitPreflight
+			}
+			for _, pending := range pendingStandalone {
+				go pending.run(ctx, monitorBroker, enqueueLocalRun, diagnoseStandalone, daemonLogger)
 			}
 			go workflowEngine.Run(ctx)
 			daemonLogger("localruntime.ui status=ready url=%s", monitorURL(*uiListen))

@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/web"
@@ -62,6 +64,45 @@ func TestTaskExecutionDeadlineIgnoresProgressAndExcludesPause(t *testing.T) {
 		}
 		if _, err := controller.handleFor("task"); !errors.Is(err, web.ErrTaskNotFound) {
 			t.Fatal("timed-out worker still owns task controls")
+		}
+	})
+}
+
+func TestTaskExecutionDeadlineSuspendsWhenPollingActuallyPauses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		controller := newLocalTaskController()
+		h := controller.Register("polling", cancel)
+		defer controller.Complete("polling")
+		h.configureLimits(time.Now, time.Time{})
+		h.SetRunning(true)
+		time.Sleep(5 * time.Hour)
+		if err := h.Pause(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Minute)
+		done := make(chan error, 1)
+		go func() { done <- h.WaitUntilRunnable(ctx) }()
+		synctest.Wait()
+		time.Sleep(7 * time.Hour)
+		if ctx.Err() != nil {
+			t.Fatal("polling pause consumed execution budget")
+		}
+		if err := h.Run(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(29 * time.Minute)
+		if ctx.Err() != nil {
+			t.Fatal("task canceled before six hours of execution")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if !errors.Is(context.Cause(ctx), errTaskExecutionTimeout) {
+			t.Fatalf("worker cancellation cause = %v", context.Cause(ctx))
 		}
 	})
 }
@@ -125,14 +166,14 @@ func TestStandaloneTaskFailureDeadlineAndTimeoutSurviveRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		time.Sleep(time.Hour)
+		time.Sleep(time.Minute)
 		broker := web.NewBroker()
 		diagnostics := diagnosticWorker{root: filepath.Join(t.TempDir(), "diagnostics")}
 		for range 2 {
-			if err := restoreStandaloneTaskTimeouts(root, broker, func(id string) error {
-				return diagnostics.recordTimeout("timeout/task/"+id, localruntime.IssueClaimRecord{}, nil)
-			}); err != nil {
-				t.Fatal(err)
+			if pending, err := restoreStandaloneTasks(root, broker, func(record standaloneTaskLimit) error {
+				return diagnostics.recordTimeout("timeout/task/"+record.RequestID, localruntime.IssueClaimRecord{}, record.TimeoutEvents)
+			}); err != nil || len(pending) != 0 {
+				t.Fatalf("restore terminal task: pending=%v, err=%v", pending, err)
 			}
 		}
 		broker.IngestLog("task status=start request_id=" + requestID)
@@ -155,10 +196,102 @@ func TestStandaloneTaskFailureDeadlineAndTimeoutSurviveRestart(t *testing.T) {
 	})
 }
 
+func TestStandaloneRestartRestoresOrdinaryTerminalTasks(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	broker := web.NewBroker()
+	for id, status := range map[string]string{"local-123-000002": "completed", "local-123-000003": "error"} {
+		dir, _ := taskLogDir(root, id)
+		record := standaloneTaskLimit{RequestID: id, Status: status, StartedAt: time.Now().Add(-time.Minute), StoppedAt: time.Now()}
+		if err := saveRuntimeJSON(filepath.Join(dir, taskLimitFile), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const expiredID = "local-123-000005"
+	dir, _ := taskLogDir(root, expiredID)
+	if err := saveRuntimeJSON(filepath.Join(dir, taskLimitFile), standaloneTaskLimit{
+		RequestID: expiredID, Status: "completed", StoppedAt: time.Now().Add(-time.Hour),
+		Run: json.RawMessage(`{"prompt":"old work"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := restoreStandaloneTasks(root, broker, func(standaloneTaskLimit) error {
+		t.Error("ordinary terminal task requested timeout diagnosis")
+		return nil
+	})
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("restore terminal tasks: pending=%v, err=%v", pending, err)
+	}
+	for id, status := range map[string]string{"local-123-000002": "completed", "local-123-000003": "error"} {
+		if task, ok := broker.Task(id); !ok || task.Status != status {
+			t.Fatalf("restored task %s = %+v, present = %t", id, task, ok)
+		}
+	}
+	broker.IngestLog("task status=start request_id=" + expiredID)
+	if _, ok := broker.Task(expiredID); ok {
+		t.Fatal("expired terminal task resurfaced")
+	}
+	if stats := broker.Snapshot().Stats; stats.ActiveTasks != 0 {
+		t.Fatalf("terminal history is active: %+v", stats)
+	}
+	broker.IngestLog("task status=start request_id=local-123-000004")
+	if stats := broker.Snapshot().Stats; stats.ActiveTasks != 1 {
+		t.Fatalf("new task did not count as the only active task: %+v", stats)
+	}
+}
+
+func TestStandaloneRestartRequeuesWorkspaceFailureWithOriginalDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const requestID = "local-123-000002"
+		root := t.TempDir()
+		dir, _ := taskLogDir(root, requestID)
+		path := filepath.Join(dir, taskLimitFile)
+		firstFailure := time.Now().Add(-localruntime.TaskExecutionLimit + time.Minute)
+		record := standaloneTaskLimit{
+			RequestID: requestID, FirstFailureAt: firstFailure, Source: "prompt",
+			Submission: localSubmitSource, Run: json.RawMessage(`{"prompt":"workspace retry"}`),
+		}
+		if err := saveRuntimeJSON(path, record); err != nil {
+			t.Fatal(err)
+		}
+		broker := web.NewBroker()
+		var diagnosed []standaloneTaskLimit
+		diagnose := func(got standaloneTaskLimit) error {
+			diagnosed = append(diagnosed, got)
+			return nil
+		}
+		pending, err := restoreStandaloneTasks(root, broker, diagnose)
+		if err != nil || len(pending) != 1 || len(diagnosed) != 0 {
+			t.Fatalf("restore workspace retry: pending=%v, err=%v, diagnosed=%v", pending, err, diagnosed)
+		}
+		if task, ok := broker.Task(requestID); !ok || task.Status != "pending" {
+			t.Fatalf("workspace retry restored as %+v, present=%t", task, ok)
+		}
+		submissions := 0
+		pending[0].run(t.Context(), broker, func(ctx context.Context, run config.Config, source string, force bool) (string, error) {
+			submissions++
+			retry := ctx.Value(sameTaskRetryKey{}).(sameTaskRetry)
+			if retry.requestID != requestID || run.Prompt != "workspace retry" || source != localSubmitSource {
+				t.Fatalf("retry changed original submission: %+v, %q, %q", retry, run.Prompt, source)
+			}
+			return "", errors.New("workspace still unavailable")
+		}, diagnose, func(string, ...any) {})
+		restored, err := readStandaloneTaskLimit(path)
+		if err != nil || submissions == 0 || len(diagnosed) != 1 ||
+			!restored.StoppedAt.Equal(firstFailure.Add(localruntime.TaskExecutionLimit)) ||
+			restored.Reason != localruntime.TaskFailureTimeout {
+			t.Fatalf("workspace retry after expiry: %+v, submissions=%d, diagnosed=%v, err=%v", restored, submissions, diagnosed, err)
+		}
+	})
+}
+
 func TestTimeoutDiagnosisSurvivesRepeatedCleanup(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
-	claim := localruntime.IssueClaimRecord{ID: "retry", FailureChainID: "first"}
+	claim := localruntime.IssueClaimRecord{
+		ID: "retry", FailureChainID: "first",
+		TimeoutEvents: diagnostic.Events{{Attempt: 1, Stage: "checks", Operation: "run_checks", Outcome: "started"}},
+	}
 	for range 2 {
 		if err := (diagnosticWorker{root: root}).recordTimeout(claim.TimeoutDiagnosticID(), claim, nil); err != nil {
 			t.Fatal(err)
@@ -168,6 +301,11 @@ func TestTimeoutDiagnosisSurvivesRepeatedCleanup(t *testing.T) {
 	jobs, err := os.ReadDir(pending)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("pending diagnostics = %v, err = %v", jobs, err)
+	}
+	data, err := os.ReadFile(filepath.Join(pending, jobs[0].Name()))
+	var job diagnosticJob
+	if err != nil || json.Unmarshal(data, &job) != nil || len(job.Events) != 2 || job.Events[0].Operation != "run_checks" {
+		t.Fatalf("recovered diagnosis did not preserve worker evidence: %+v, err = %v", job.Events, err)
 	}
 	finished := filepath.Join(root, "finished")
 	if err := os.Mkdir(finished, 0700); err != nil {

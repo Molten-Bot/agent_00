@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/web"
 )
@@ -67,7 +70,7 @@ func (h *localTaskHandle) updateLimitsLocked() {
 	cause := errTaskFailureTimeout
 	// Pause requests take effect at the next runnable wait. Until then the
 	// worker may still be executing, including inside an agent subprocess.
-	if h.running {
+	if h.running && h.pauseWaiters == 0 {
 		l.runningSince = now
 		deadline = now.Add(localruntime.TaskExecutionLimit - l.executed)
 		cause = errTaskExecutionTimeout
@@ -96,10 +99,40 @@ const taskLimitFile = "task-limit.json"
 // Issue tasks keep the same information in the issue claim journal.
 type standaloneTaskLimit struct {
 	RequestID      string
-	FirstFailureAt time.Time `json:",omitzero"`
-	StoppedAt      time.Time `json:",omitzero"`
-	Reason         string    `json:",omitempty"`
-	PRURL          string    `json:",omitempty"`
+	FirstFailureAt time.Time         `json:",omitzero"`
+	AttemptStarted bool              `json:",omitempty"`
+	StartedAt      time.Time         `json:",omitzero"`
+	StoppedAt      time.Time         `json:",omitzero"`
+	Status         string            `json:",omitempty"`
+	Reason         string            `json:",omitempty"`
+	PRURL          string            `json:",omitempty"`
+	Source         string            `json:",omitempty"`
+	Submission     string            `json:",omitempty"`
+	Run            json.RawMessage   `json:",omitempty"`
+	TimeoutEvents  diagnostic.Events `json:",omitempty"`
+}
+
+func (r standaloneTaskLimit) restore(broker *web.Broker) {
+	if !r.StoppedAt.IsZero() {
+		status := r.Status
+		if status == "" {
+			// Timeout receipts from earlier builds did not include a status.
+			status = "stopped"
+		}
+		if !broker.RestoreTaskOutcome(r.RequestID, status, r.PRURL, r.Reason, r.StartedAt, r.StoppedAt) {
+			return
+		}
+	}
+	if len(r.Run) != 0 {
+		broker.RecordTaskRunConfigWithSource(r.RequestID, r.Run, r.Source)
+	}
+	if r.StoppedAt.IsZero() {
+		broker.IngestLog(fmt.Sprintf("task status=queued request_id=%s", r.RequestID))
+	}
+}
+
+func (r standaloneTaskLimit) timedOut() bool {
+	return r.Reason == localruntime.TaskExecutionTimeout || r.Reason == localruntime.TaskFailureTimeout
 }
 
 func (r standaloneTaskLimit) failureDeadline() time.Time {
@@ -125,7 +158,13 @@ func removeStandaloneTaskLimit(path string) error {
 	return nil
 }
 
-func restoreStandaloneTaskTimeouts(root string, broker *web.Broker, diagnose func(string) error) error {
+type standaloneTaskRecovery struct {
+	path   string
+	record standaloneTaskLimit
+}
+
+func restoreStandaloneTasks(root string, broker *web.Broker, diagnose func(standaloneTaskLimit) error) ([]standaloneTaskRecovery, error) {
+	var pending []standaloneTaskRecovery
 	var problems []error
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -140,13 +179,67 @@ func restoreStandaloneTaskTimeouts(root string, broker *web.Broker, diagnose fun
 			problems = append(problems, fmt.Errorf("read task limit: %w", err))
 			return nil
 		}
-		if record.RequestID != "" && !record.StoppedAt.IsZero() {
-			broker.IngestLog(taskTimeoutLog(record.RequestID, record.PRURL, record.Reason))
-			problems = append(problems, diagnose(record.RequestID))
+		dir, ok := taskLogDir(root, record.RequestID)
+		if !ok || filepath.Join(dir, taskLimitFile) != path {
+			return nil
+		}
+		if !record.StoppedAt.IsZero() {
+			record.restore(broker)
+			if record.timedOut() {
+				problems = append(problems, diagnose(record))
+			}
+		} else if !record.FirstFailureAt.IsZero() {
+			record.restore(broker)
+			pending = append(pending, standaloneTaskRecovery{path: path, record: record})
 		}
 		return nil
 	})
-	return errors.Join(append(problems, err)...)
+	return pending, errors.Join(append(problems, err)...)
+}
+
+// Retry interrupted admissions with the original request ID and failure
+// deadline. A legacy receipt without a run config can still expire on schedule.
+func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enqueue func(context.Context, config.Config, string, bool) (string, error), diagnose func(standaloneTaskLimit) error, logf func(string, ...any)) {
+	record := r.record
+	var run config.Config
+	// Resume only from a workspace retry receipt that was still queued. An
+	// interrupted worker may have published changes before it exited.
+	hasRun := !record.AttemptStarted && len(record.Run) != 0 && json.Unmarshal(record.Run, &run) == nil
+	retryCtx := context.WithValue(ctx, sameTaskRetryKey{}, sameTaskRetry{requestID: record.RequestID, resumeWorkspace: true})
+	retryCtx = context.WithValue(retryCtx, workflowInputSubmission{}, workflowInputSubmission{source: record.Source})
+	deadline := record.failureDeadline()
+	for ctx.Err() == nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			record.Status, record.Reason, record.StoppedAt = "stopped", localruntime.TaskFailureTimeout, deadline
+			if err := saveRuntimeJSON(r.path, record); err != nil {
+				logf("task_limit status=warn action=save_timeout request_id=%s err=%q", record.RequestID, err)
+			} else {
+				record.restore(broker)
+				if err := diagnose(record); err != nil {
+					logf("diagnostic status=error operation=enqueue_timeout")
+				}
+				return
+			}
+			remaining = 30 * time.Second
+		} else if hasRun {
+			admitCtx, cancel := context.WithDeadline(retryCtx, deadline)
+			_, err := enqueue(admitCtx, run, record.Submission, true)
+			cancel()
+			if err == nil {
+				return
+			}
+			logf("task_limit status=warn action=resume request_id=%s err=%q", record.RequestID, err)
+			remaining = max(0, time.Until(deadline))
+		}
+		timer := time.NewTimer(min(remaining, 30*time.Second))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func taskTimeoutLog(requestID, prURL, reason string) string {

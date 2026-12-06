@@ -233,3 +233,39 @@ func TestWorkflowTaskCapValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceRetryRebindsAndExpiresOriginalInput(t *testing.T) {
+	t.Parallel()
+	w := definition("workspace-retry")
+	w.Trigger = Trigger{Event: "app.prompt"}
+	e, _, _ := testEngine(t, w)
+	const requestID = "local-1-000001"
+	var activation string
+	if _, err := e.DispatchInput(t.Context(), w, config.Config{Prompt: "Keep original submission"}, func(r Run) (string, error) {
+		activation = r.ID
+		return requestID, e.BindInput(r.ID, requestID, "old-worker")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ResumeInputWorkspace(activation, "different-request", "unrelated-worker"); !errors.Is(err, ErrActivationNotFound) {
+		t.Fatalf("rebind different request: %v", err)
+	}
+	restarted := &Engine{Store: e.Store, StatePath: e.StatePath}
+	if err := restarted.ResumeInputWorkspace(activation, requestID, "replacement-worker"); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := restarted.Runs()
+	if err != nil || len(runs) != 1 || runs[0].InputAttempt != "replacement-worker" || runs[0].RequestID != requestID {
+		t.Fatalf("recovered runs = %+v, %v", runs, err)
+	}
+	if err := restarted.ExpireTask(activation, requestID, "deadline expired", e.now()); err != nil {
+		t.Fatal(err)
+	}
+	runs, err = restarted.Runs()
+	if err != nil || (len(runs) != 0 && (runs[0].HasContinuation() || runs[0].Outcome == nil || runs[0].Outcome.Reason != "deadline expired")) {
+		t.Fatalf("expired activation retained work: %+v, %v", runs, err)
+	}
+	if err := restarted.ResumeInputWorkspace(activation, requestID, "late-worker"); !errors.Is(err, ErrActivationNotFound) {
+		t.Fatalf("rebind expired activation: %v", err)
+	}
+}
