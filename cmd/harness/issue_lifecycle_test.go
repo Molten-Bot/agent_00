@@ -216,6 +216,34 @@ func TestIssueExecutionClearsVerificationOnlyOnVerifiedCompletion(t *testing.T) 
 	}
 }
 
+func TestIssueExecutionPersistsTimeoutAndReleasesClaim(t *testing.T) {
+	t.Parallel()
+	store, record := lifecycleRecord(t)
+	work, _, err := prepareIssueExecution(store, record.Run, localruntime.IssueRecoveryConfig{})
+	if err != nil || work == nil {
+		t.Fatalf("prepare issue execution = %v, %v", work, err)
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errTaskExecutionTimeout)
+	if err := work.finish(ctx, "stopped", app.Result{Err: errTaskExecutionTimeout}, nil); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &localruntime.IssueClaimStore{Root: store.Root}
+	got, err := restarted.Load(record.ID)
+	if err != nil || got.Outcome != "stopped" || got.TimeoutReason != localruntime.TaskExecutionTimeout ||
+		got.StoppedAt.IsZero() || got.ExecutionAgentAttempts != nil || !got.NextAttemptAt.IsZero() {
+		t.Fatalf("timed-out claim = %+v, %v", got, err)
+	}
+	lock, err := restarted.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+	if err != nil || lock == nil {
+		t.Fatalf("timed-out worker still owns claim: lock = %v, err = %v", lock, err)
+	}
+	lock.Close()
+	if worker, duplicate, err := prepareIssueExecution(restarted, record.Run, localruntime.IssueRecoveryConfig{}); err != nil || worker != nil || duplicate != record.RequestID {
+		t.Fatalf("timed-out attempt was dispatched again: worker = %v, request = %q, err = %v", worker, duplicate, err)
+	}
+}
+
 func TestIssueExecutionStopPreservesObservedMerge(t *testing.T) {
 	t.Parallel()
 	store, record := lifecycleRecord(t)

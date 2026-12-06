@@ -45,6 +45,9 @@ type IssueClaimRecord struct {
 	StepStartedAt    time.Time     `json:"stepStartedAt,omitempty"`
 	StartedAt        time.Time     `json:"startedAt,omitempty"`
 	StoppedAt        time.Time     `json:"stoppedAt,omitempty"`
+	FirstFailureAt   time.Time     `json:"firstFailureAt,omitzero"`
+	FailureChainID   string        `json:"failureChainId,omitempty"`
+	TimeoutReason    string        `json:"timeoutReason,omitempty"`
 	NextAttemptAt    time.Time     `json:"nextAttemptAt,omitempty"`
 	AgentAttempts    int           `json:"agentAttempts,omitempty"`
 	WorkspaceDir     string        `json:"workspaceDir,omitempty"`
@@ -218,6 +221,12 @@ func (s *IssueClaimStore) Save(record IssueClaimRecord) error {
 	// Workflow reconciliation can record a merge while another caller
 	// holds a pre-merge snapshot. Keep the terminal receipt in that case.
 	if current, err := s.read(filepath.Join(s.Root, record.ID+".json")); err == nil {
+		if current.TimeoutReason != "" && record.TimeoutReason == "" && !record.PRMerged() {
+			return nil
+		}
+		if !current.FirstFailureAt.IsZero() {
+			record.FirstFailureAt, record.FailureChainID = current.FirstFailureAt, current.FailureChainID
+		}
 		if current.PRMerged() {
 			if !record.PRMerged() {
 				return nil
@@ -449,11 +458,11 @@ func (s *IssueClaimStore) Update(id string, change func(*IssueClaimRecord) error
 	if err != nil {
 		return err
 	}
-	merged := record.PRMerged()
+	merged, timedOut := record.PRMerged(), record.TimeoutReason != ""
 	if err := change(&record); err != nil {
 		return err
 	}
-	if merged && !record.PRMerged() {
+	if !record.PRMerged() && (merged || (timedOut && record.Outcome != "stopped")) {
 		return nil
 	}
 	return s.save(record)

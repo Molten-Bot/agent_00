@@ -47,7 +47,9 @@ func checkLocalIssueOwnership(ctx context.Context, run config.Config, requestID 
 		logf("task status=queued request_id=%s action=wait_for_github_checks", requestID)
 		return localTaskOutcome{State: localruntime.IssueChecksPending, Result: result}
 	}
-	logf("task status=error request_id=%s err=%q", requestID, err)
+	if !taskTimedOut(context.Cause(ctx)) {
+		logf("task status=error request_id=%s err=%q", requestID, err)
+	}
 	return localTaskOutcome{State: "error", Result: result}
 }
 
@@ -190,6 +192,24 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 			record.StoppedAt = stoppedAt
 			record.ExecutionAgentAttempts = nil
 			return nil
+		}
+		if state == "stopped" && taskTimedOut(result.Err) {
+			if result.PRURL != "" {
+				record.PRURL = result.PRURL
+			}
+			reason := localruntime.TaskExecutionTimeout
+			if errors.Is(result.Err, errTaskFailureTimeout) {
+				reason = localruntime.TaskFailureTimeout
+			}
+			record.RecordTaskTimeout(reason, stoppedAt)
+			record.ExecutionAgentAttempts = nil
+			return nil
+		}
+		switch state {
+		case "error":
+			record.RecordTaskFailure(stoppedAt)
+		case "completed", "no_changes":
+			record.FirstFailureAt, record.FailureChainID = time.Time{}, ""
 		}
 		record.Outcome = state
 		record.DraftReviewRefresh = false

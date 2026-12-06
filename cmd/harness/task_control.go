@@ -30,6 +30,7 @@ type localTaskHandle struct {
 	forceAcquire  bool
 	pauseWait     chan struct{}
 	acquireCancel context.CancelFunc
+	limits        *taskLimits
 }
 
 func newLocalTaskController() *localTaskController {
@@ -68,6 +69,7 @@ func (c *localTaskController) Complete(requestID string) {
 
 	c.mu.Lock()
 	if handle := c.tasks[requestID]; handle != nil {
+		handle.BeginFinalization()
 		close(handle.done)
 	}
 	delete(c.tasks, requestID)
@@ -184,6 +186,7 @@ func (h *localTaskHandle) Pause() error {
 		return fmt.Errorf("task is already paused")
 	default:
 		h.paused = true
+		h.updateLimitsLocked()
 		if !h.running {
 			h.pauseWait = make(chan struct{})
 		}
@@ -212,6 +215,7 @@ func (h *localTaskHandle) Run() error {
 		return fmt.Errorf("task is not paused")
 	default:
 		h.paused = false
+		h.updateLimitsLocked()
 		pauseWait = h.pauseWait
 		h.pauseWait = nil
 		h.mu.Unlock()
@@ -244,6 +248,7 @@ func (h *localTaskHandle) ForceRun() error {
 		h.forceAcquire = true
 		if h.paused {
 			h.paused = false
+			h.updateLimitsLocked()
 			pauseWait = h.pauseWait
 			h.pauseWait = nil
 		}
@@ -306,6 +311,7 @@ func (h *localTaskHandle) BeginFinalization() {
 	}
 	h.mu.Lock()
 	h.finalizing = true
+	h.updateLimitsLocked()
 	h.mu.Unlock()
 }
 
@@ -332,6 +338,7 @@ func (h *localTaskHandle) stop(persist func() error) error {
 		}
 	}
 	h.stopped = true
+	h.updateLimitsLocked()
 	h.paused = false
 	h.forceAcquire = false
 	pauseWait = h.pauseWait
@@ -391,6 +398,7 @@ func (h *localTaskHandle) SetRunning(running bool) {
 	}
 	h.mu.Lock()
 	h.running = running
+	h.updateLimitsLocked()
 	if running {
 		h.forceAcquire = false
 	}

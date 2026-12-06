@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
@@ -29,6 +30,7 @@ var diagnosticDigest string // embedded from the build-stage manifest
 
 type diagnosticJob struct {
 	Events  diagnostic.Events
+	Timeout bool
 	Claim   string
 	Attempt int
 	Digest  string
@@ -84,6 +86,29 @@ func (w diagnosticWorker) recordFailure(ctx context.Context, attempt, state, sou
 		}
 	}
 	w.enqueue(attempt, job)
+}
+
+// Timeout receipts can be replayed by claim recovery after a restart.
+var timeoutDiagnosticMu sync.Mutex
+
+func (w diagnosticWorker) recordTimeout(id string, claim localruntime.IssueClaimRecord, events diagnostic.Events) error {
+	if issue := claim.Run.GitHubIssue; issue != nil && strings.EqualFold(issue.Repository, diagnosticRepo) &&
+		strings.HasPrefix(issue.Title, diagnosticPrefix) {
+		return nil
+	}
+	timeoutDiagnosticMu.Lock()
+	defer timeoutDiagnosticMu.Unlock()
+	name := fmt.Sprintf("%x.json", sha256.Sum256([]byte(id)))
+	// Check pending first. The worker moves it atomically to finished.
+	for _, dir := range []string{"pending", "finished"} {
+		if _, err := os.Stat(filepath.Join(w.root, dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return saveDiagnostic(filepath.Join(w.root, "pending", name), diagnosticJob{
+		Claim: claim.ID, Timeout: true, Digest: diagnosticDigest,
+		Events: append(events, diagnostic.Event{Attempt: 1, Stage: "task", Operation: "task_deadline", Outcome: "expired"}),
+	})
 }
 
 func (w diagnosticWorker) enqueue(id string, j diagnosticJob) {
@@ -155,7 +180,10 @@ func (w diagnosticWorker) process(ctx context.Context, j *diagnosticJob) error {
 		if err != nil {
 			return err
 		}
-		if r.Fulfilled() || r.PRMerged() || r.Control != "" || r.Outcome == "completed" || r.Outcome == "stopped" || r.Run.GitHubIssue == nil || r.Run.GitHubIssue.Claim == nil || r.Run.GitHubIssue.Claim.Attempt != j.Attempt {
+		if r.Fulfilled() || r.PRMerged() || r.PRAlreadyMerged || r.Outcome == "completed" ||
+			(j.Timeout && r.TimeoutReason == "") ||
+			(!j.Timeout && (r.Control != "" || r.Outcome == "stopped" || r.Run.GitHubIssue == nil ||
+				r.Run.GitHubIssue.Claim == nil || r.Run.GitHubIssue.Claim.Attempt != j.Attempt)) {
 			j.State = "superseded"
 			return nil
 		}

@@ -2496,7 +2496,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 			return "", err
 		}
 		if record.Run.GitHubIssue.Claim.Attempt > 1 {
-			s.Broker.IngestLog(fmt.Sprintf("task status=queued request_id=%s action=resume_draft_verification", record.RequestID))
+			s.Broker.BeginTaskRetry(fmt.Sprintf("task status=queued request_id=%s action=resume_draft_verification", record.RequestID))
 		}
 		s.Broker.RecordTaskRunConfig(record.RequestID, body)
 		return record.RequestID, nil
@@ -2731,7 +2731,7 @@ func TestManualIssueReviewRecoveryRetainsDefaultExecution(t *testing.T) {
 			return "", err
 		}
 		if run.GitHubIssue.Claim.Attempt > 1 {
-			s.Broker.IngestLog(fmt.Sprintf("task status=queued request_id=%s action=resume_draft_verification", record.RequestID))
+			s.Broker.BeginTaskRetry(fmt.Sprintf("task status=queued request_id=%s action=resume_draft_verification", record.RequestID))
 		}
 		s.Broker.RecordTaskRunConfig(record.RequestID, body)
 		return record.RequestID, nil
@@ -5402,5 +5402,93 @@ func TestIssueRecoveryWakesForPacedWrites(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestIssueFailureDeadlineSurvivesRetryAndRestart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, f := recoveryServer(t)
+	reconcileOrAdmitTestIssue(ctx, s)
+	first := completeRecoveryRecord(t, s, "error", 0)
+	first.RecordTaskFailure(first.StoppedAt)
+	if err := s.IssueClaims.Save(first); err != nil {
+		t.Fatal(err)
+	}
+	expireIssueRetry(t, s, first.ID)
+	if err := s.ReconcileIssueWork(ctx); err != nil {
+		t.Fatal(err)
+	}
+	retry := completeRecoveryRecord(t, s, "error", 0)
+	retry.RunError = "second failure"
+	retry.State = "retry_wait"
+	deadline := first.StoppedAt.Add(localruntime.TaskExecutionLimit)
+	retry.NextAttemptAt = deadline.Add(time.Hour)
+	if retry.ID == first.ID || retry.RequestID == first.RequestID ||
+		retry.FailureChainID != first.ID || !retry.TaskFailureDeadline().Equal(deadline) {
+		t.Fatalf("retry did not inherit failure window: %+v", retry)
+	}
+	if err := s.IssueClaims.Save(retry); err != nil {
+		t.Fatal(err)
+	}
+
+	s.Broker = NewBroker()
+	s.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
+	now := deadline.Add(-time.Minute)
+	s.Broker.now = func() time.Time { return now }
+	diagnoses := make(map[string]bool)
+	s.DiagnoseIssueTimeout = func(record localruntime.IssueClaimRecord) error {
+		diagnoses[record.TimeoutDiagnosticID()] = true
+		return nil
+	}
+	if err := s.ReconcileIssueWork(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := latestRecoveryRecord(t, s); got.TimeoutReason != "" || len(f.submissions) != 2 {
+		t.Fatalf("retry changed before deadline: %+v", got)
+	}
+	now = deadline
+	for range 3 {
+		if err := s.ReconcileIssueWork(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := latestRecoveryRecord(t, s)
+	if got.Outcome != "stopped" || got.TimeoutReason != localruntime.TaskFailureTimeout || got.RunError != "second failure" ||
+		!got.StoppedAt.Equal(deadline) || !got.NextAttemptAt.IsZero() || got.UnlockPending ||
+		len(f.submissions) != 2 || len(diagnoses) != 1 || !diagnoses[first.TimeoutDiagnosticID()] {
+		t.Fatalf("expired retry = %+v, submissions = %d, diagnoses = %v", got, len(f.submissions), diagnoses)
+	}
+}
+
+func TestConfirmedIssueMergeWinsFailureDeadline(t *testing.T) {
+	t.Parallel()
+	s, f := recoveryServer(t)
+	reconcileOrAdmitTestIssue(t.Context(), s)
+	record := completeRecoveryRecord(t, s, "error", 0)
+	record.RecordTaskFailure(record.StoppedAt)
+	if err := s.IssueClaims.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	deadline := record.TaskFailureDeadline()
+	s.Broker.now = func() time.Time { return deadline }
+	prURL := "https://github.com/acme/repo/pull/42"
+	if err := s.saveObservedIssueMerge(record, issuePullRequest{URL: prURL, MergedAt: deadline}); err != nil {
+		t.Fatal(err)
+	}
+	s.DiagnoseIssueTimeout = func(localruntime.IssueClaimRecord) error {
+		t.Error("confirmed merge was sent to timeout diagnosis")
+		return nil
+	}
+	// Replay recovery with its stale retry snapshot after the durable merge.
+	if err := s.reconcileIssueRecord(t.Context(), record); err != nil {
+		t.Fatal(err)
+	}
+	s.Broker.IngestLog("task status=start request_id=" + record.RequestID)
+	got := latestRecoveryRecord(t, s)
+	snapshot := s.snapshot()
+	if !got.PRMerged() || got.TimeoutReason != "" || got.UnlockPending || len(f.submissions) != 1 ||
+		snapshot.Stats.ActiveTasks != 0 || snapshot.Stats.CompletedTasks != 1 {
+		t.Fatalf("merge did not settle expired retry: claim=%+v, stats=%+v", got, snapshot.Stats)
 	}
 }

@@ -527,13 +527,20 @@ func runServer(args []string) int {
 		}
 		runCtx, cancelRun := context.WithCancelCause(ctx)
 		taskHandle := localTaskController.Register(requestID, cancelRun)
+		var failureDeadline time.Time
+		if issueWork != nil {
+			failureDeadline = issueWork.record.TaskFailureDeadline()
+		}
+		taskHandle.configureLimits(time.Now, failureDeadline)
 		acceptedAt := time.Now()
 		runCtx = tasktiming.WithRecorder(runCtx, requestID, attempt, time.Now, daemonLogger)
 		if retry.resumePR || (issueWork != nil && (issueWork.record.Outcome == localruntime.IssueChecksPending ||
 			(runCfg.GitHubIssue.Claim.Attempt > 1 && requestID != "issue-"+issueWork.record.ID))) {
-			daemonLogger("task status=queued request_id=%s action=resume_draft_verification", requestID)
+			line := fmt.Sprintf("task status=queued request_id=%s action=resume_draft_verification", requestID)
+			logRouter.log(line, true)
 		} else if retry.requestID != "" {
-			daemonLogger("task status=queued request_id=%s action=retry_task", requestID)
+			line := fmt.Sprintf("task status=queued request_id=%s action=retry_task", requestID)
+			logRouter.log(line, true)
 		}
 		if runConfigJSON, ok := marshalRunConfigJSON(runCfg); ok {
 			taskSource := stringsx.FirstNonEmpty(input.source, taskStartSourceForSubmission(source, runCfg))
@@ -573,12 +580,25 @@ func runServer(args []string) int {
 				}
 			}
 			defer cancelRun(nil)
+			if issueWork != nil && wakeIssueRecovery != nil {
+				defer wakeIssueRecovery()
+			}
 			var issueResult app.Result
 			var events diagnostic.Events
 			runCtx = diagnostic.WithEvents(runCtx, &events)
 			diagnoseFailure := true
 			defer func() {
-				if finalState == "error" && diagnoseFailure && repairWork == nil {
+				if finalState == "stopped" && taskTimedOut(issueResult.Err) {
+					id := "timeout/task/" + requestID
+					var claim localruntime.IssueClaimRecord
+					if issueWork != nil {
+						claim = issueWork.record
+						id = claim.TimeoutDiagnosticID()
+					}
+					if err := diagnostics.recordTimeout(id, claim, diagnostic.Snapshot(runCtx)); err != nil {
+						daemonLogger("diagnostic status=error operation=enqueue_timeout")
+					}
+				} else if finalState == "error" && diagnoseFailure && repairWork == nil {
 					diagnostics.recordFailure(runCtx, attempt, finalState, source, issueResult, runCfg, diagnostic.Snapshot(runCtx), issueWork != nil)
 				}
 			}()
@@ -608,8 +628,8 @@ func runServer(args []string) int {
 					}); err != nil {
 						daemonLogger("event=issue_finish status=error request_id=%s err=%q", requestID, err)
 					}
-					if wakeIssueRecovery != nil {
-						wakeIssueRecovery()
+					if taskTimedOut(issueResult.Err) && workflowEngine != nil {
+						workflowEngine.RequestScan()
 					}
 				}()
 				runCtx = context.WithValue(runCtx, issueExecutionContextKey{}, issueWork)
@@ -622,6 +642,32 @@ func runServer(args []string) int {
 					localSubmitDeduper.Done(dedupeKey, requestID, dedupeFinalStateForSubmission(source, finalState))
 				}()
 			}
+
+			defer func() {
+				cause := context.Cause(runCtx)
+				if !taskTimedOut(cause) || finalState == "completed" || finalState == "no_changes" || issueResult.PRAlreadyMerged {
+					return
+				}
+				if issueWork != nil {
+					if claim, err := issueWork.store.Load(issueWork.record.ID); err == nil && (claim.PRMerged() || claim.PRAlreadyMerged) {
+						issueResult.PRAlreadyMerged, issueResult.PRURL = true, claim.PRURL
+						finalState = "completed"
+						return
+					}
+				}
+				if task, ok := monitorBroker.Task(requestID); ok && task.Status == "merged" {
+					issueResult.PRAlreadyMerged = true
+					finalState = "completed"
+					return
+				}
+				finalState = "stopped"
+				issueResult.Err = cause
+				daemonLogger("task status=stopped request_id=%s pr_url=%s err=%q", requestID, issueResult.PRURL, cause)
+				completeWorkflow(workflow.Outcome{
+					Status: "failed", PRURL: issueResult.PRURL, Reason: cause.Error(),
+					TimingAttempt: attempt, TimingAcceptedAt: acceptedAt.UTC(),
+				})
+			}()
 
 			diskKey := localruntime.TaskDiskKey(runCfg.RepoList())
 			diskRequest := localTaskDiskRequest(runCtx, diskHistory, diskKey)
@@ -647,7 +693,9 @@ func runServer(args []string) int {
 						return
 					}
 					finalState = "error"
-					daemonLogger("task status=error request_id=%s err=%q", requestID, waitErr)
+					if !taskTimedOut(context.Cause(runCtx)) {
+						daemonLogger("task status=error request_id=%s err=%q", requestID, waitErr)
+					}
 					if !errors.Is(waitErr, context.Canceled) {
 						failedResult := app.Result{
 							ExitCode: app.ExitPreflight,
@@ -696,7 +744,9 @@ func runServer(args []string) int {
 						return
 					}
 					finalState = "error"
-					daemonLogger("task status=error request_id=%s err=%q", requestID, signingErr)
+					if !taskTimedOut(context.Cause(runCtx)) {
+						daemonLogger("task status=error request_id=%s err=%q", requestID, signingErr)
+					}
 					if !errors.Is(signingErr, context.Canceled) {
 						failedResult := app.Result{
 							ExitCode: app.ExitConfig,
@@ -724,7 +774,9 @@ func runServer(args []string) int {
 						continue
 					}
 					finalState = "error"
-					daemonLogger("task status=error request_id=%s err=%q", requestID, acquireErr)
+					if !taskTimedOut(context.Cause(runCtx)) {
+						daemonLogger("task status=error request_id=%s err=%q", requestID, acquireErr)
+					}
 					if !errors.Is(acquireErr, context.Canceled) {
 						failedResult := app.Result{
 							ExitCode: app.ExitPreflight,
@@ -764,6 +816,7 @@ func runServer(args []string) int {
 				if err := workflowRepositoryGate(cfg.RuntimeConfigPath, runCfg); err != nil {
 					finalState = "error"
 					issueResult.Err = err
+					daemonLogger("task status=error request_id=%s err=%q", requestID, err)
 					release()
 					return
 				}
@@ -825,7 +878,13 @@ func runServer(args []string) int {
 				if taskHandle != nil {
 					taskHandle.SetRunning(false)
 				}
+				if taskTimedOut(context.Cause(runCtx)) && outcome.State != "completed" &&
+					outcome.State != "no_changes" && !outcome.Result.PRAlreadyMerged {
+					issueResult = outcome.Result
+					return
+				}
 				if outcome.State == "retry_workspace" {
+					taskHandle.recordRetryFailure()
 					daemonLogger("task status=warn action=retry_workspace_allocation request_id=%s err=%q", requestID, outcome.Result.Err)
 					lease.suspend()
 					queuedAt = time.Now()
@@ -942,6 +1001,9 @@ func runServer(args []string) int {
 			return brokerStatus(requestID)
 		}
 		uiServer.IssueClaims = issueClaims
+		uiServer.DiagnoseIssueTimeout = func(record localruntime.IssueClaimRecord) error {
+			return diagnostics.recordTimeout(record.TimeoutDiagnosticID(), record, nil)
+		}
 		uiServer.IssueRecovery = &cfg.IssueRecovery
 		uiServer.IssueExternalPrerequisiteFromLogs = repairHistory.externalPrerequisiteFromLogs
 		uiServer.IssueRepairs = repairHistory.store
@@ -1320,6 +1382,10 @@ func (r runtimeLogRouter) Printf(format string, args ...any) {
 }
 
 func (r runtimeLogRouter) Log(line string) {
+	r.log(line, false)
+}
+
+func (r runtimeLogRouter) log(line string, admittedRetry bool) {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return
@@ -1336,7 +1402,11 @@ func (r runtimeLogRouter) Log(line string) {
 	}
 
 	if r.broker != nil {
-		r.broker.IngestLog(line)
+		if admittedRetry {
+			r.broker.BeginTaskRetry(line)
+		} else {
+			r.broker.IngestLog(line)
+		}
 	}
 
 	eventLevel := classifyRuntimeLogLine(line)

@@ -222,7 +222,7 @@ func TestIssueTaskDeleteGenerationSurvivesBrokerRestart(t *testing.T) {
 
 	// Draft verification can use a new claim with the original request ID.
 	s.Broker = liveBroker
-	s.Broker.IngestLog("task status=queued request_id=" + record.RequestID + " action=resume_draft_verification")
+	s.Broker.BeginTaskRetry("task status=queued request_id=" + record.RequestID + " action=resume_draft_verification")
 	record.ID = "22222222222222222222222222222222"
 	record.Run.GitHubIssue.Claim = &config.GitHubIssueClaim{ID: record.ID, Attempt: 2}
 	publishResult()
@@ -596,4 +596,67 @@ func TestRetainedIssueTaskSnapshotsReconcileDashboardStats(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStateSettledTasksStayInactiveAcrossRestartAndLateLogs(t *testing.T) {
+	t.Parallel()
+	s := NewServer("", NewBroker())
+	s.IssueClaims = &localruntime.IssueClaimStore{Root: t.TempDir()}
+	for i, outcome := range []string{"completed", "error"} {
+		id, request := fmt.Sprintf("%032x", i+1), "settled-"+outcome
+		claim := localruntime.IssueClaimRecord{
+			Version: 2, ID: id, RequestID: request, State: "verifying", Outcome: outcome, StoppedAt: time.Now(), Control: "paused",
+			Run: config.Config{GitHubIssue: &config.GitHubIssueConfig{
+				Repository: "acme/repo", Number: i + 1, Claim: &config.GitHubIssueClaim{ID: id, Attempt: 1},
+			}},
+		}
+		if err := s.IssueClaims.Save(claim); err != nil {
+			t.Fatal(err)
+		}
+		s.Broker.IngestLog("task status=start request_id=" + request)
+		s.Broker.IngestLog("task status=" + outcome + " request_id=" + request)
+	}
+	check := func(active int) {
+		t.Helper()
+		server := httptest.NewServer(s.Handler())
+		defer server.Close()
+		resp, err := server.Client().Get(server.URL + "/api/state")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var snapshot Snapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snapshot); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("state status = %d, decode = %v", resp.StatusCode, err)
+		}
+		if got := snapshot.Stats.ActiveTasks; got != active {
+			t.Fatalf("active_tasks = %d, want %d (tasks: %+v)", got, active, snapshot.Tasks)
+		}
+		statuses := make(map[string]string)
+		for _, task := range snapshot.Tasks {
+			statuses[task.RequestID] = task.Status
+		}
+		if statuses["settled-error"] != "error" || statuses["settled-completed"] != "completed" {
+			t.Fatalf("terminal history changed: %v", statuses)
+		}
+	}
+	check(0)
+	for _, line := range []string{
+		"task status=start request_id=settled-completed",
+		"task status=stopped request_id=settled-completed err=timeout",
+		"task status=queued request_id=settled-completed action=retry_task",
+		"task status=start request_id=settled-error",
+		"event=issue_finish status=warn request_id=orphaned-attempt",
+	} {
+		s.Broker.IngestLog(line)
+	}
+	check(0)
+	s.Broker = NewBroker()
+	s.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
+	check(0)
+	s.Broker.IngestLog("task status=start request_id=settled-error")
+	s.Broker.IngestLog("task status=start request_id=settled-completed")
+	check(0)
+	s.Broker.IngestLog("task status=start request_id=new")
+	check(1)
 }
