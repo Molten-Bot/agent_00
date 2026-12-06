@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 )
 
 // Command describes a subprocess execution.
@@ -106,7 +108,9 @@ func runWithStream(ctx context.Context, cmd Command, handler StreamLineHandler) 
 	}
 	c.Stderr = io.MultiWriter(&stderr, &stderrEmitter)
 
+	startAt := time.Now()
 	err := c.Start()
+	diagnostic.Started(ctx, cmd.Name, startAt, err)
 	if err != nil && cmd.StartFailed != nil {
 		cmd.StartFailed()
 	}

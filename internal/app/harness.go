@@ -27,6 +27,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
 	"github.com/Molten-Bot/agent_00/internal/config"
+	taskdiagnostic "github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
@@ -418,7 +419,12 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		return h.fail(ExitPreflight, "preflight", err, "")
 	}
 	for _, cmd := range preflightCommandsWithRuntime(runtime) {
-		if _, err := h.runCommand(ctx, "preflight", cmd); err != nil {
+		started := time.Now()
+		_, err := h.runCommand(ctx, "preflight", cmd)
+		if cmd.Name == runtime.Harness || (len(cmd.Args) == 1 && cmd.Args[0] == "--version") {
+			taskdiagnostic.Probe(ctx, cmd.Name, started, err)
+		}
+		if err != nil {
 			return h.fail(ExitPreflight, "preflight", err, "")
 		}
 	}
@@ -8214,7 +8220,7 @@ func (h Harness) runCodexWithHeartbeat(
 				h.logf("event=codex_execution status=finish auth_mode=%s active_codex=%d%s", mode, activeCodexExecutions.Add(-1), invocation.logFieldsSuffix())
 			}()
 		}
-		return h.runCommand(tasktiming.AgentCommand(runCtx), agentStage, cmd)
+		return h.runCommand(taskdiagnostic.WithSubprocess(tasktiming.AgentCommand(runCtx), runtime.Harness), agentStage, cmd)
 	}
 	go func() {
 		runRes, runErr := run()
