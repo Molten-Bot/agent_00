@@ -542,6 +542,7 @@ func (s Server) finishIssueAdmission(ctx context.Context, record localruntime.Is
 		// reconciliation. Eligibility was checked before acquiring ownership.
 		record.LabelAdded = true
 		record.State = "queued"
+		record.NextAttemptAt = time.Time{}
 		if record.RequestID == "" {
 			record.RequestID = "issue-" + record.ID
 		}

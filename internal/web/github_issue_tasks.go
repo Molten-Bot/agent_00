@@ -413,10 +413,8 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 			latest.ExecutionAgentAttempts == nil && latest.Outcome == "" && latest.Control == "" &&
 			(task.IssueState == "reserving" || task.IssueState == "queued" || retryingAdmission) && isPendingTaskStatus(task.Status)
 		if inClaimSetup {
-			task.Status, task.ExecutionState = "running", "running"
-			if retryingAdmission {
-				task.IssueState, task.RetryAt, task.Error = "reserving", "", ""
-			}
+			task.Status, task.ExecutionState, task.IssueState = "admitting", "admitting", "reserving"
+			task.RetryAt, task.Error = "", ""
 		}
 
 		for i, attempt := range attempts {

@@ -1564,7 +1564,7 @@ func isPausedTaskStatus(status string) bool {
 
 func isPendingTaskStatus(status string) bool {
 	switch normalizeTaskTerminalStatus(status) {
-	case "", "pending", "queued":
+	case "", "pending", "queued", "admitting":
 		return true
 	default:
 		return false
