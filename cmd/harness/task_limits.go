@@ -188,13 +188,31 @@ func restoreStandaloneTasks(root string, broker *web.Broker, diagnose func(stand
 			if record.timedOut() {
 				problems = append(problems, diagnose(record))
 			}
-		} else if !record.FirstFailureAt.IsZero() {
-			record.restore(broker)
-			pending = append(pending, standaloneTaskRecovery{path: path, record: record})
+		} else if deadline := record.failureDeadline(); !deadline.IsZero() {
+			recovery := standaloneTaskRecovery{path: path, record: record}
+			if !time.Now().Before(deadline) {
+				record, err = recovery.expire()
+				if err == nil {
+					record.restore(broker)
+					problems = append(problems, diagnose(record))
+					return nil
+				}
+				problems = append(problems, fmt.Errorf("save expired task: %w", err))
+			} else {
+				record.restore(broker)
+			}
+			pending = append(pending, recovery)
 		}
 		return nil
 	})
 	return pending, errors.Join(append(problems, err)...)
+}
+
+func (r standaloneTaskRecovery) expire() (standaloneTaskLimit, error) {
+	record := r.record
+	record.StoppedAt = record.failureDeadline()
+	record.Status, record.Reason = "stopped", localruntime.TaskFailureTimeout
+	return record, saveRuntimeJSON(r.path, record)
 }
 
 // Retry interrupted admissions with the original request ID and failure
@@ -211,12 +229,12 @@ func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enq
 	for ctx.Err() == nil {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			record.Status, record.Reason, record.StoppedAt = "stopped", localruntime.TaskFailureTimeout, deadline
-			if err := saveRuntimeJSON(r.path, record); err != nil {
+			expired, err := r.expire()
+			if err != nil {
 				logf("task_limit status=warn action=save_timeout request_id=%s err=%q", record.RequestID, err)
 			} else {
-				record.restore(broker)
-				if err := diagnose(record); err != nil {
+				expired.restore(broker)
+				if err := diagnose(expired); err != nil {
 					logf("diagnostic status=error operation=enqueue_timeout")
 				}
 				return

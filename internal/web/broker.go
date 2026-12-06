@@ -524,10 +524,8 @@ func (b *Broker) RestoreTaskOutcome(requestID, status, prURL, reason string, sta
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
-	if now.Sub(stoppedAt) >= defaultTerminalTaskTimeout {
-		if b.tasks[requestID] == nil {
-			b.closedTasks[requestID] = now.UTC()
-		}
+	if now.Sub(stoppedAt) >= defaultTerminalTaskTimeout && b.tasks[requestID] == nil {
+		b.closedTasks[requestID] = now.UTC()
 		return false
 	}
 	if existing := b.tasks[requestID]; existing != nil && (existing.Status == "merged" ||

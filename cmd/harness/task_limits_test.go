@@ -285,6 +285,42 @@ func TestStandaloneRestartRequeuesWorkspaceFailureWithOriginalDeadline(t *testin
 	})
 }
 
+func TestStandaloneRestartDoesNotQueueAlreadyExpiredWorkspaceRetry(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	const requestID = "local-123-000006"
+	dir, _ := taskLogDir(root, requestID)
+	path := filepath.Join(dir, taskLimitFile)
+	deadline := time.Now().Add(-time.Hour)
+	record := standaloneTaskLimit{
+		RequestID: requestID, FirstFailureAt: deadline.Add(-localruntime.TaskExecutionLimit),
+		Run: json.RawMessage(`{"prompt":"interrupted retry"}`),
+	}
+	if err := saveRuntimeJSON(path, record); err != nil {
+		t.Fatal(err)
+	}
+	broker := web.NewBroker()
+	diagnostics := 0
+	pending, err := restoreStandaloneTasks(root, broker, func(expired standaloneTaskLimit) error {
+		diagnostics++
+		if !expired.StoppedAt.Equal(deadline) || expired.Reason != localruntime.TaskFailureTimeout {
+			t.Fatalf("expired retry = %+v", expired)
+		}
+		return nil
+	})
+	if err != nil || len(pending) != 0 || diagnostics != 1 {
+		t.Fatalf("restore expired retry: pending=%v, diagnoses=%d, err=%v", pending, diagnostics, err)
+	}
+	broker.IngestLog("task status=start request_id=" + requestID)
+	if _, ok := broker.Task(requestID); ok || broker.Snapshot().Stats.ActiveTasks != 0 {
+		t.Fatal("expired workspace retry resurfaced as active")
+	}
+	persisted, err := readStandaloneTaskLimit(path)
+	if err != nil || !persisted.StoppedAt.Equal(deadline) || persisted.Reason != localruntime.TaskFailureTimeout {
+		t.Fatalf("expired retry was not persisted: %+v, err=%v", persisted, err)
+	}
+}
+
 func TestTimeoutDiagnosisSurvivesRepeatedCleanup(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
