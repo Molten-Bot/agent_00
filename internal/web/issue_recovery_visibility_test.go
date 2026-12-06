@@ -38,8 +38,8 @@ func TestIssueClaimSetupVisibleBeforeWorkerAdmission(t *testing.T) {
 			t.Fatalf("task snapshot = %s, decode error = %v", response.Body.String(), err)
 		}
 		task := snapshot.Tasks[0]
-		if status == "running" && (len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running") {
-			t.Fatalf("claim setup attempt = %+v, want running", task.IssueAttempts)
+		if status == "admitting" && (len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "admitting") {
+			t.Fatalf("claim setup attempt = %+v, want admitting", task.IssueAttempts)
 		}
 		if requestID == "" {
 			requestID = task.RequestID
@@ -61,7 +61,7 @@ func TestIssueClaimSetupVisibleBeforeWorkerAdmission(t *testing.T) {
 				}
 			}
 			checks++
-			assertTask("running", "running")
+			assertTask("admitting", "admitting")
 		}
 		return github.Run(ctx, cmd)
 	})
@@ -116,8 +116,8 @@ func TestIssueClaimSetupVisibleAfterRecoveryLookupFailure(t *testing.T) {
 	s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 		if strings.Contains(strings.Join(cmd.Args, " "), "/git/matching-refs/tags/") {
 			task := taskStatus()
-			if task.Status != "running" || task.ExecutionState != "running" || task.IssueState != "reserving" ||
-				len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running" {
+			if task.Status != "admitting" || task.ExecutionState != "admitting" || task.IssueState != "reserving" ||
+				len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "admitting" {
 				t.Errorf("interrupted reservation during first ownership lookup = %+v", task)
 			}
 			return execx.Result{}, lookupErr
@@ -141,9 +141,9 @@ func TestIssueClaimSetupVisibleAfterRecoveryLookupFailure(t *testing.T) {
 		args := strings.Join(cmd.Args, " ")
 		if strings.Contains(args, "/git/matching-refs/tags/") || strings.Contains(args, "createLinkedBranch") {
 			task := taskStatus()
-			if task.TaskID != waiting.TaskID || task.RequestID != waiting.RequestID || task.Status != "running" ||
-				task.ExecutionState != "running" || task.IssueState != "reserving" || task.Error != "" || task.RetryAt != "" ||
-				len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running" {
+			if task.TaskID != waiting.TaskID || task.RequestID != waiting.RequestID || task.Status != "admitting" ||
+				task.ExecutionState != "admitting" || task.IssueState != "reserving" || task.Error != "" || task.RetryAt != "" ||
+				len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "admitting" {
 				t.Errorf("active reservation retry = %+v", task)
 			}
 		}

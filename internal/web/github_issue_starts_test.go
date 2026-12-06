@@ -202,8 +202,8 @@ func TestManualIssueStartReportsDeferredAdmission(t *testing.T) {
 					return
 				}
 				task := snapshot.Tasks[0]
-				if task.Status != "running" || task.ExecutionState != "running" || task.IssueState != "reserving" ||
-					task.RetryAt != "" || task.Error != "" || len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "running" {
+				if task.Status != "admitting" || task.ExecutionState != "admitting" || task.IssueState != "reserving" ||
+					task.RetryAt != "" || task.Error != "" || len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "admitting" {
 					t.Errorf("setup task status=%q execution=%q issue=%q retry=%q error=%q attempts=%+v, want active reservation",
 						task.Status, task.ExecutionState, task.IssueState, task.RetryAt, task.Error, task.IssueAttempts)
 				}
@@ -382,16 +382,54 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, f := recoveryServer(t)
 		s.GitHubCooldown = &githubutil.Cooldown{Logf: t.Logf}
+		s.Broker.IngestLog("task status=start request_id=other-worker explicit_terminal=true")
+		s.Broker.IngestLog("task request_id=other-worker stage=review status=start")
+		var handler http.Handler
+		var taskID, requestID string
+		assertTask := func(status, execution, issueState string, retryAt time.Time, running, pending int) Task {
+			t.Helper()
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+			var snapshot Snapshot
+			if err := json.Unmarshal(res.Body.Bytes(), &snapshot); res.Code != http.StatusOK || err != nil || len(snapshot.Tasks) != 2 {
+				t.Fatalf("state HTTP %d = %s, decode error = %v", res.Code, res.Body, err)
+			}
+			if stats := snapshot.Stats; stats.ActiveTasks != 2 || stats.RunningTasks != running || stats.PendingTasks != pending {
+				t.Errorf("counts active=%d running=%d pending=%d, want 2/%d/%d", stats.ActiveTasks, stats.RunningTasks, stats.PendingTasks, running, pending)
+			}
+			for _, task := range snapshot.Tasks {
+				if task.RequestID != requestID {
+					continue
+				}
+				if taskID == "" {
+					taskID = task.TaskID
+				}
+				if task.TaskID == "" || task.TaskID != taskID || task.Status != status || task.ExecutionState != execution ||
+					task.IssueState != issueState || task.RetryAt != formatTimeOrEmpty(retryAt) {
+					t.Errorf("task = %+v, want %q in %s/%s/%s with retry %v", task, taskID, status, execution, issueState, retryAt)
+				}
+				return task
+			}
+			t.Fatalf("request %s is missing from state", requestID)
+			return Task{}
+		}
 		s.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
 			if _, err := f.submit(ctx, body); err != nil {
 				return "", err
 			}
-			return "issue-" + f.submissions[len(f.submissions)-1].GitHubIssue.Claim.ID, nil
+			record := latestRecoveryRecord(t, s)
+			if err := s.IssueClaims.BeginExecution(record); err != nil {
+				return "", err
+			}
+			s.Broker.RecordTaskRunConfig(record.RequestID, body)
+			return record.RequestID, nil
 		}
 		hold := 2*githubIssueCommandTimeout + 10*time.Second
 		permitDone := make(chan error, 1)
 		lookups, lookupsAtTag, refWrites := 0, 0, 0
 		var releasedAt time.Time
+		var labelRetryAt time.Time
+		labelWrites := 0
 		s.GitHubIssueRunner = githubIssueRunnerFunc(func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
 			args := strings.Join(cmd.Args, " ")
 			switch {
@@ -421,6 +459,17 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 				if err := ctx.Err(); err != nil {
 					return execx.Result{}, err
 				}
+			case strings.Contains(args, "--method POST repos/acme/repo/issues/17/labels"):
+				labelWrites++
+				task := assertTask("admitting", "admitting", "reserving", time.Time{}, 1, 1)
+				if task.StartedAt != "" || task.Stage != "" || task.Error != "" ||
+					len(task.IssueAttempts) != 1 || task.IssueAttempts[0].Status != "admitting" {
+					t.Errorf("active label setup = %+v", task)
+				}
+				if labelWrites == 1 {
+					labelRetryAt = time.Now().Add(time.Minute)
+					return execx.Result{}, &githubutil.WritePacingError{RetryAt: labelRetryAt}
+				}
 			}
 			res, err := f.Run(ctx, cmd)
 			// Supply response headers for paginated reads with tracing enabled.
@@ -432,7 +481,7 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 			}
 			return res, err
 		})
-		handler := s.handler(t.Context())
+		handler = s.handler(t.Context())
 		run := issueRunConfig(GitHubRepo{FullName: "acme/repo", DefaultBranch: "main"}, f.issue, config.GitHubIssueLinkReference)
 		body, err := json.Marshal(run)
 		if err != nil {
@@ -460,6 +509,8 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 			t.Fatalf("receipt = %+v, failures = %d, recovery = %+v, lookups after tag = %d, ref writes = %d, submissions = %d",
 				receipt, record.Failures, record.LastRecoveryFailure, lookups-lookupsAtTag, refWrites, len(f.submissions))
 		}
+		requestID = receipt.RequestID
+		assertTask("queued", "", "retry_wait", receipt.RetryAt, 1, 1)
 
 		time.Sleep(time.Until(receipt.RetryAt))
 		err = s.ReconcileIssueWork(t.Context())
@@ -478,15 +529,32 @@ func TestManualIssueStartWaitsForSharedWritePermit(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		err = s.ReconcileIssueWork(t.Context())
+		var labelDeferred *githubutil.WritePacingError
+		if !errors.As(err, &labelDeferred) || labelWrites != 1 || !labelRetryAt.After(waiting.NextAttemptAt) {
+			t.Fatalf("label retry = %v at %v after ownership retry at %v, writes = %d", err, labelRetryAt, waiting.NextAttemptAt, labelWrites)
+		}
+		assertTask("queued", "", "retry_wait", labelRetryAt, 1, 1)
+		time.Sleep(time.Until(labelRetryAt))
 		if err := s.ReconcileIssueWork(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		recovered := latestRecoveryRecord(t, s)
 		if recovered.ID != record.ID || recovered.RequestID != receipt.RequestID || recovered.Phase != "submitted" ||
-			recovered.Failures != 0 || refWrites != 1 || len(f.tags) != 1 || len(f.submissions) != 1 ||
+			recovered.Failures != 0 || refWrites != 1 || labelWrites != 2 || len(f.tags) != 1 || len(f.submissions) != 1 ||
 			f.refs["refs/tags/agent00-issue-17-claim-1"] != record.AttemptTagSHA {
 			t.Fatalf("recovery changed the claim or task: state = %q, failures = %d, tag writes = %d, ref writes = %d, submissions = %d",
 				recovered.Phase, recovered.Failures, len(f.tags), refWrites, len(f.submissions))
+		}
+		assertTask("pending", "queued", "queued", time.Time{}, 1, 1)
+		recovered.State, recovered.StartedAt = "running", time.Now()
+		if err := s.IssueClaims.Save(recovered); err != nil {
+			t.Fatal(err)
+		}
+		s.Broker.IngestLog("task status=start request_id=" + requestID)
+		task := assertTask("running", "running", "running", time.Time{}, 2, 0)
+		if task.HistoryOnly || task.StartedAt == "" {
+			t.Errorf("started worker = %+v", task)
 		}
 	})
 }
