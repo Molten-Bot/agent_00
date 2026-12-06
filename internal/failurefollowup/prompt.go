@@ -103,6 +103,8 @@ const ExternalRolloutPrerequisitesReason = "rollout requires external prerequisi
 // needs from an authorized source before the task can proceed.
 const ExternalEvidencePrerequisitesReason = "task requires approved evidence and authorized access"
 
+const LiveVerificationEnvironmentReason = "live query verification requires an authorized development bucket or query workgroup"
+
 // OpenDependencyReason identifies an agent-reported open prerequisite.
 const OpenDependencyReason = "required dependency is still open"
 
@@ -132,6 +134,9 @@ var unmergedDependencySummary = regexp.MustCompile(`^(?:codex: codex|claude: cla
 const rolloutEnvironment = `(?:dev|development|production)`
 const rolloutOperationStatus = rolloutEnvironment + ` (?:rollout|deployment)`
 const pendingRolloutStatus = ` (?:remains?|is|are)(?: still)? (?:pending|incomplete)`
+
+var pendingLiveQueryVerification = regexp.MustCompile(`^failure:\s*(?:the )?live query verification` + pendingRolloutStatus + `\.?$`)
+var missingLiveQueryEnvironment = regexp.MustCompile(`^(?:the |this )?(?:assigned |current )?runtime (?:has no|lacks(?: an?)?) authorized (?:dev|development) (?:bucket(?: or (?:query )?workgroup)?|(?:query )?workgroup)$`)
 
 var pendingRolloutSummary = regexp.MustCompile(`^failure:\s*(?:(?:the )?` + rolloutOperationStatus + `(?: for #[1-9][0-9]*)?|#[1-9][0-9]* ` + rolloutOperationStatus + `)(?: and (?:container )?image verification)?` + pendingRolloutStatus + `\.?$`)
 var outstandingProvisioning = regexp.MustCompile(` (?:remains?|are|is)(?: still)? (?:outstanding|pending)$`)
@@ -662,6 +667,24 @@ func ExternalPrerequisiteFailureReason(summary, details string) string {
 	}
 	summary = strings.ToLower(strings.TrimSpace(summary))
 	details = strings.ToLower(strings.TrimSpace(details))
+	if pendingLiveQueryVerification.MatchString(summary) && !HasTruncatedErrorDetails(details) {
+		confirmed := false
+		for _, line := range strings.Split(strings.ReplaceAll(details, " | ", "\n"), "\n") {
+			for _, statement := range rolloutStatements(trimRolloutBullet(line)) {
+				statement = strings.TrimSpace(statement)
+				switch {
+				case missingLiveQueryEnvironment.MatchString(statement):
+					confirmed = true
+				case statement == "", localRolloutValidationPassed.MatchString(statement):
+				default:
+					return ""
+				}
+			}
+		}
+		if confirmed {
+			return LiveVerificationEnvironmentReason
+		}
+	}
 	report := blockedFailureSummary.FindStringSubmatch("codex: codex reported failure: " + summary)
 	if report == nil || report[2] != "" || negatedBlockerOperation.MatchString(report[1]) ||
 		HasTruncatedErrorDetails(details) || !missingAuthorizedEvidence.MatchString(details) ||

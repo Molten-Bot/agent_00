@@ -62,6 +62,8 @@ func issueExplicitRetryError(incident string) string {
 		return failurefollowup.ExternalRolloutPrerequisitesReason + "; explicit retry required after provisioning"
 	case localruntime.IssueIncidentHumanAction:
 		return failurefollowup.HumanActionRequiredReason + "; explicit retry required after the handoff"
+	case localruntime.IssueIncidentLiveVerification:
+		return failurefollowup.LiveVerificationEnvironmentReason + "; explicit retry required after provisioning"
 	case localruntime.IssueIncidentExternalEvidence:
 		return failurefollowup.ExternalEvidencePrerequisitesReason + "; explicit retry required after evidence and access are available"
 	default:
@@ -828,6 +830,8 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 			record.Incident = localruntime.IssueIncidentOpenDependency
 		case reason == failurefollowup.HumanActionRequiredReason:
 			record.Incident = localruntime.IssueIncidentHumanAction
+		case reason == failurefollowup.LiveVerificationEnvironmentReason:
+			record.Incident = localruntime.IssueIncidentLiveVerification
 		case reason == failurefollowup.ExternalEvidencePrerequisitesReason:
 			record.Incident = localruntime.IssueIncidentExternalEvidence
 		case reason == failurefollowup.ExternalRolloutPrerequisitesReason:
@@ -1904,7 +1908,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 			if current.Outcome == "error" && current.RunError == "" {
 				switch failurefollowup.NonRemediableFailureReason(errors.New(current.Error)) {
 				case failurefollowup.OpenDependencyReason, failurefollowup.UnmergedDependencyReason, failurefollowup.HumanActionRequiredReason,
-					failurefollowup.ExternalEvidencePrerequisitesReason, failurefollowup.ExternalRolloutPrerequisitesReason:
+					failurefollowup.LiveVerificationEnvironmentReason, failurefollowup.ExternalEvidencePrerequisitesReason, failurefollowup.ExternalRolloutPrerequisitesReason:
 					current.RunError = current.Error
 				default:
 					if strings.HasSuffix(current.Error, legacyIssueBranchRenameFailure) || failurefollowup.HasTruncatedErrorDetails(current.Error) {
