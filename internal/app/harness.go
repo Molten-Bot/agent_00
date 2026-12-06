@@ -143,7 +143,16 @@ var ErrReviewPending = errors.New("pull request review pending")
 // ErrReviewHeadChanged requires a new review on the current published head.
 var ErrReviewHeadChanged = githubutil.ErrReviewHeadChanged
 
-var errFinalReviewFindingsRemain = errors.New("post-task review findings remain")
+// ErrReviewFixBudgetExhausted indicates that a submitted review still has
+// findings after the configured repair passes were spent.
+var ErrReviewFixBudgetExhausted = errors.New("post-task review findings remain")
+
+// IsReviewFixBudgetFailure recognizes the terminal review error in saved claims.
+func IsReviewFixBudgetFailure(detail string) bool {
+	detail = strings.TrimPrefix(detail, "review: ")
+	detail = strings.TrimPrefix(detail, ErrReviewPending.Error()+"\n")
+	return strings.HasPrefix(detail, ErrReviewFixBudgetExhausted.Error()+" after exhausting ")
+}
 
 // Result captures run output and status.
 type Result struct {
@@ -1175,7 +1184,7 @@ reviewCurrentHead:
 		h.recordObservedMerge(repo)
 		return ExitSuccess, "", nil
 	}
-	findingsRemain := errors.Is(err, errFinalReviewFindingsRemain)
+	findingsRemain := errors.Is(err, ErrReviewFixBudgetExhausted)
 	if findingsRemain {
 		if draftErr := h.ensurePullRequestDraft(ctx, *repo, "review", ""); draftErr != nil {
 			return ExitPR, "review", draftErr
@@ -1228,6 +1237,9 @@ verifyReviewedMergeability:
 		}
 		if cfg.Workflow != nil && cfg.Workflow.DefaultApplied {
 			return ExitPR, "review", errors.Join(ErrReviewPending, err)
+		}
+		if cfg.GitHubIssue != nil && cfg.GitHubIssue.Claim != nil {
+			return ExitPR, "review", err
 		}
 		return ExitSuccess, "", nil
 	}
@@ -5451,7 +5463,8 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", fmt.Errorf("submitted review pass %d has neither a clean receipt nor actionable findings", pass)
 		}
 		if pass > h.FinalReviewPasses {
-			return ExitSuccess, "review", fmt.Errorf("%w after exhausting %d fix pass(es); leaving pull request in draft for human review", errFinalReviewFindingsRemain, h.FinalReviewPasses)
+			return ExitSuccess, "review", fmt.Errorf("%w after exhausting %d fix pass(es); see submitted review %d on head %s for %d finding(s). Pull request remains in draft for human review",
+				ErrReviewFixBudgetExhausted, h.FinalReviewPasses, receipt.ReviewID, receipt.Head, len(submittedOutcome.Findings))
 		}
 
 		tasktiming.Set(ctx, tasktiming.Repair)

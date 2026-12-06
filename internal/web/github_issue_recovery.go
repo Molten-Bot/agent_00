@@ -657,6 +657,25 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	if record.PRMerged() {
 		return s.finishMergedIssue(ctx, record)
 	}
+	// Older workers sent exhausted reviews through missing-PR recovery.
+	// Restore the terminal reason before checking any retry deadlines.
+	if record.Incident == "missing_pr" && record.Control == "" && record.TimeoutReason == "" &&
+		(record.Outcome == "error" || record.Outcome == workflow.OutcomeReviewPending) &&
+		app.IsReviewFixBudgetFailure(record.FailureDetail()) {
+		if prURL := s.knownIssuePR(record); prURL != "" {
+			record.PRURL = prURL
+			record.RunError = record.FailureDetail()
+			record.Error = record.RunError
+			record.State, record.Outcome = "blocked", workflow.OutcomeReviewPending
+			record.Incident = localruntime.IssueIncidentReviewFixBudget
+			record.DraftReviewRefresh = false
+			record.NextAttemptAt = time.Time{}
+			record.UnlockPending = record.UnlockPending || record.LabelAdded
+			if err := s.IssueClaims.Save(record); err != nil {
+				return err
+			}
+		}
+	}
 	now := s.Broker.now()
 	if deadline := record.TaskFailureDeadline(); !deadline.IsZero() && !now.Before(deadline) {
 		// Merge receipts can be written independently of the claim worker lock.
@@ -790,6 +809,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		return nil
 	}
 	requiresExplicitRecovery := record.Incident == workflowIssueRecoveryIncident || invalidRetry ||
+		record.Incident == localruntime.IssueIncidentReviewFixBudget ||
 		(record.State == "blocked" && record.Incident == localruntime.IssueIncidentBranchRecovery)
 	if !cleanupPending && (linkedPRDeferred || requiresExplicitRecovery) {
 		return nil
@@ -1863,7 +1883,8 @@ func issueRunFailures(record localruntime.IssueClaimRecord) int {
 		return 0
 	}
 	failures := record.PriorRunFailures
-	if record.Incident == localruntime.IssueIncidentWorkspaceStorage || isDraftReviewRefresh(record) {
+	if record.Incident == localruntime.IssueIncidentWorkspaceStorage || record.Incident == localruntime.IssueIncidentReviewFixBudget ||
+		isDraftReviewRefresh(record) {
 		return failures
 	}
 	switch record.Outcome {
