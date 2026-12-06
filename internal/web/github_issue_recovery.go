@@ -655,9 +655,6 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		if err != nil {
 			return err
 		}
-		if s.Workflows != nil {
-			s.Workflows.RequestScan()
-		}
 	}
 	if record.TimeoutReason != "" && !record.PRMerged() {
 		return s.finishTimedOutIssue(ctx, record)
@@ -1246,6 +1243,9 @@ func (s Server) finishTimedOutIssue(ctx context.Context, record localruntime.Iss
 	}
 	if task, ok := s.Broker.Task(record.RequestID); ok && task.Status != "stopped" {
 		s.Broker.recordRetainedIssueStop(record.RequestID, record.PRURL, record.TimeoutReason)
+	}
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		lookupErr = errors.Join(lookupErr, s.Workflows.ExpireIssueTask(policy.EventID, record.RequestID, record.TimeoutReason, record.StoppedAt))
 	}
 	var diagnosisErr error
 	if s.DiagnoseIssueTimeout != nil {

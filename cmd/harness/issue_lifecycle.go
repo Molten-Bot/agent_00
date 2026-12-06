@@ -310,6 +310,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 				record.NextAttemptAt = e.policy.RetryDeadline(stoppedAt, record.ID, record.Failures, result.Err)
 				record.Error = fmt.Sprintf("Waiting for GitHub check verification. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
 				if state == localruntime.IssueChecksPending && result.Err != nil {
+					record.RecordTaskFailure(stoppedAt)
 					record.RecordRecoveryFailure(result.Err, stoppedAt, record.NextAttemptAt)
 				}
 			}

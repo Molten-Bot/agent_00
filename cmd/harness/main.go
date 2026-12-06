@@ -505,6 +505,26 @@ func runServer(args []string) int {
 		if retry.requestID != "" {
 			requestID = retry.requestID
 		}
+		var limitPath string
+		var standaloneLimit standaloneTaskLimit
+		var failureDeadline time.Time
+		if issueWork != nil {
+			failureDeadline = issueWork.record.TaskFailureDeadline()
+		} else {
+			dir, ok := taskLogDir(logRoot, requestID)
+			if !ok {
+				return "", fmt.Errorf("task limit storage is unavailable")
+			}
+			limitPath = filepath.Join(dir, taskLimitFile)
+			standaloneLimit, err = readStandaloneTaskLimit(limitPath)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("load task limit: %w", err)
+			}
+			if !standaloneLimit.StoppedAt.IsZero() && retry.requestID == "" {
+				return "", fmt.Errorf("task is already stopped: %s", standaloneLimit.Reason)
+			}
+			failureDeadline = standaloneLimit.failureDeadline()
+		}
 		if dedupeKey != "" {
 			if accepted, state, duplicateOf := localSubmitDeduper.Begin(dedupeKey, requestID, allowCompletedDuplicate); !accepted {
 				daemonLogger(
@@ -527,10 +547,6 @@ func runServer(args []string) int {
 		}
 		runCtx, cancelRun := context.WithCancelCause(ctx)
 		taskHandle := localTaskController.Register(requestID, cancelRun)
-		var failureDeadline time.Time
-		if issueWork != nil {
-			failureDeadline = issueWork.record.TaskFailureDeadline()
-		}
 		taskHandle.configureLimits(time.Now, failureDeadline)
 		acceptedAt := time.Now()
 		runCtx = tasktiming.WithRecorder(runCtx, requestID, attempt, time.Now, daemonLogger)
@@ -643,6 +659,17 @@ func runServer(args []string) int {
 				}()
 			}
 
+			if limitPath != "" {
+				defer func() {
+					if finalState == "" || (finalState == "stopped" && taskTimedOut(issueResult.Err)) ||
+						(runCtx.Err() != nil && finalState != "completed" && finalState != "no_changes" && finalState != "stopped") {
+						return
+					}
+					if err := removeStandaloneTaskLimit(limitPath); err != nil {
+						daemonLogger("task_limit status=warn action=clear request_id=%s err=%q", requestID, err)
+					}
+				}()
+			}
 			defer func() {
 				cause := context.Cause(runCtx)
 				if !taskTimedOut(cause) || finalState == "completed" || finalState == "no_changes" || issueResult.PRAlreadyMerged {
@@ -655,20 +682,41 @@ func runServer(args []string) int {
 						return
 					}
 				}
-				if task, ok := monitorBroker.Task(requestID); ok && task.Status == "merged" {
-					issueResult.PRAlreadyMerged = true
-					finalState = "completed"
-					return
+				if task, ok := monitorBroker.Task(requestID); ok {
+					if task.Status == "merged" {
+						issueResult.PRAlreadyMerged = true
+						finalState = "completed"
+						return
+					}
+					issueResult.PRURL = stringsx.FirstNonEmpty(issueResult.PRURL, task.PRURL)
 				}
 				finalState = "stopped"
 				issueResult.Err = cause
-				daemonLogger("task status=stopped request_id=%s pr_url=%s err=%q", requestID, issueResult.PRURL, cause)
+				if limitPath != "" {
+					standaloneLimit.RequestID, standaloneLimit.StoppedAt = requestID, time.Now().UTC()
+					standaloneLimit.Reason, standaloneLimit.PRURL = cause.Error(), issueResult.PRURL
+					if err := saveRuntimeJSON(limitPath, standaloneLimit); err != nil {
+						daemonLogger("task_limit status=error action=save_timeout request_id=%s err=%q", requestID, err)
+					}
+				}
+				logRouter.Log(taskTimeoutLog(requestID, issueResult.PRURL, cause.Error()))
 				completeWorkflow(workflow.Outcome{
 					Status: "failed", PRURL: issueResult.PRURL, Reason: cause.Error(),
 					TimingAttempt: attempt, TimingAcceptedAt: acceptedAt.UTC(),
 				})
 			}()
 
+			if !standaloneLimit.StoppedAt.IsZero() {
+				// An explicit rerun starts a new failure window.
+				if err := removeStandaloneTaskLimit(limitPath); err != nil {
+					issueResult.Err = fmt.Errorf("reset task limit: %w", err)
+					finalState = "error"
+					completeWorkflow(workflow.Outcome{Status: "failed", Reason: issueResult.Err.Error()})
+					daemonLogger("task status=error request_id=%s err=%q", requestID, issueResult.Err)
+					return
+				}
+				standaloneLimit = standaloneTaskLimit{}
+			}
 			diskKey := localruntime.TaskDiskKey(runCfg.RepoList())
 			diskRequest := localTaskDiskRequest(runCtx, diskHistory, diskKey)
 			diskRequest.Review = app.IsReviewOnlyRun(runCfg)
@@ -883,8 +931,16 @@ func runServer(args []string) int {
 					issueResult = outcome.Result
 					return
 				}
+				if outcome.State == "retry_workspace" && standaloneLimit.FirstFailureAt.IsZero() {
+					standaloneLimit = standaloneTaskLimit{RequestID: requestID, FirstFailureAt: time.Now().UTC()}
+					if err := saveRuntimeJSON(limitPath, standaloneLimit); err != nil {
+						outcome.State = "error"
+						outcome.Result.Err = errors.Join(outcome.Result.Err, fmt.Errorf("persist workspace retry deadline: %w", err))
+					} else {
+						taskHandle.setFailureDeadline(standaloneLimit.failureDeadline())
+					}
+				}
 				if outcome.State == "retry_workspace" {
-					taskHandle.recordRetryFailure()
 					daemonLogger("task status=warn action=retry_workspace_allocation request_id=%s err=%q", requestID, outcome.Result.Err)
 					lease.suspend()
 					queuedAt = time.Now()
@@ -989,7 +1045,7 @@ func runServer(args []string) int {
 					latest = record
 				}
 			}
-			return latest.Outcome == "stopped"
+			return latest.Outcome == "stopped" && latest.TimeoutReason == ""
 		}
 		brokerStatus := workflowEngine.Status
 		workflowEngine.Status = func(requestID string) workflow.Outcome {
@@ -1181,6 +1237,11 @@ func runServer(args []string) int {
 			return localTaskController.Stop(requestID)
 		}
 		uiServer.CancelMergedTask = localTaskController.CancelMergedTask
+		if err := restoreStandaloneTaskTimeouts(logRoot, monitorBroker, func(requestID string) error {
+			return diagnostics.recordTimeout("timeout/task/"+requestID, localruntime.IssueClaimRecord{}, nil)
+		}); err != nil {
+			daemonLogger("task_limit status=warn action=restore_timeouts err=%q", err)
+		}
 		if err := restoreFailedInputTasks(workflowEngine, monitorBroker); err != nil {
 			daemonLogger("workflow status=warn action=restore_input_tasks err=%q", err)
 		}

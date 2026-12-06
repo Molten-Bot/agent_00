@@ -46,7 +46,7 @@ type diagnosticWorker struct {
 	logf   func(string, ...any)
 }
 
-func saveDiagnostic(path string, v any) error {
+func saveRuntimeJSON(path string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -105,7 +105,7 @@ func (w diagnosticWorker) recordTimeout(id string, claim localruntime.IssueClaim
 			return err
 		}
 	}
-	return saveDiagnostic(filepath.Join(w.root, "pending", name), diagnosticJob{
+	return saveRuntimeJSON(filepath.Join(w.root, "pending", name), diagnosticJob{
 		Claim: claim.ID, Timeout: true, Digest: diagnosticDigest,
 		Events: append(events, diagnostic.Event{Attempt: 1, Stage: "task", Operation: "task_deadline", Outcome: "expired"}),
 	})
@@ -114,7 +114,7 @@ func (w diagnosticWorker) recordTimeout(id string, claim localruntime.IssueClaim
 func (w diagnosticWorker) enqueue(id string, j diagnosticJob) {
 	path := filepath.Join(w.root, "pending", fmt.Sprintf("%x.json", sha256.Sum256([]byte(id))))
 	j.Digest = diagnosticDigest
-	if err := saveDiagnostic(path, j); err != nil {
+	if err := saveRuntimeJSON(path, j); err != nil {
 		w.logf("diagnostic status=error operation=enqueue")
 	}
 }
@@ -149,7 +149,7 @@ func (w diagnosticWorker) run(ctx context.Context) {
 				j.Retries++
 				j.Next = time.Now().Add(time.Minute << min(j.Retries, 8))
 			}
-			if err = saveDiagnostic(path, j); err == nil && j.State != "" {
+			if err = saveRuntimeJSON(path, j); err == nil && j.State != "" {
 				done := filepath.Join(w.root, "finished")
 				if err = os.MkdirAll(done, 0700); err == nil {
 					err = os.Rename(path, filepath.Join(done, entry.Name()))
@@ -233,7 +233,7 @@ func (w diagnosticWorker) diagnose(ctx context.Context, j *diagnosticJob, index 
 	}
 	defer os.RemoveAll(home)
 	log := filepath.Join(home, "events.json")
-	if err = saveDiagnostic(log, j.Events); err != nil {
+	if err = saveRuntimeJSON(log, j.Events); err != nil {
 		return false, err
 	}
 	cmd := agentruntime.DiagnosticCodex(home, log)
@@ -317,5 +317,5 @@ func (w diagnosticWorker) publish(ctx context.Context, events diagnostic.Events,
 			return 0, errors.New("invalid issue receipt")
 		}
 	}
-	return number, saveDiagnostic(receipt, number)
+	return number, saveRuntimeJSON(receipt, number)
 }

@@ -374,6 +374,11 @@ func configureTaskCleanup(server *web.Server, persistentLogs *taskLogMirror, loc
 			return fmt.Errorf("unresolved issue evidence is retained; resolve or explicitly abandon the issue before deleting it")
 		}
 		if automatic {
+			if dir, ok := taskLogDir(persistentLogs.rootDir, requestID); ok && record.ID == "" {
+				if err := removeStandaloneTaskLimit(filepath.Join(dir, taskLimitFile)); err != nil {
+					return err
+				}
+			}
 			if retainMergedIssueLogs(record) {
 				return nil
 			}

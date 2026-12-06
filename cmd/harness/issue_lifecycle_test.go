@@ -397,6 +397,7 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	}
 	got, err = store.Load(record.ID)
 	if err != nil || got.NextAttemptAt.Sub(got.StoppedAt) != 2*time.Second || got.Failures != 1 || got.UnlockPending ||
+		!got.FirstFailureAt.Equal(got.StoppedAt) || !got.TaskFailureDeadline().Equal(got.StoppedAt.Add(localruntime.TaskExecutionLimit)) ||
 		got.AgentAttempts != record.AgentAttempts || got.PRURL != prURL {
 		t.Fatalf("persistent failure did not use bounded backoff: %+v, %v", got, err)
 	}
@@ -432,7 +433,7 @@ func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
 			saved, err := store.Load(record.ID)
 			if err != nil || saved.NextAttemptAt.Sub(saved.StoppedAt) != 15*time.Second ||
 				!saved.NextAttemptAt.Before(policy.RetryDeadline(saved.StoppedAt, saved.ID, saved.Failures+1, nil)) ||
-				saved.Failures != record.Failures || saved.AgentAttempts != record.AgentAttempts ||
+				saved.Failures != record.Failures || saved.AgentAttempts != record.AgentAttempts || !saved.FirstFailureAt.IsZero() ||
 				saved.PRURL != prURL || saved.UnlockPending || !saved.LabelAdded || !reflect.DeepEqual(saved.WatchedChecks, &scope) {
 				t.Fatalf("healthy wait used failure backoff or lost retained state: %+v, err=%v", saved, err)
 			}

@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,10 +38,12 @@ func TestTaskExecutionDeadlineIgnoresProgressAndExcludesPause(t *testing.T) {
 		if err := h.Pause(); err != nil {
 			t.Fatal(err)
 		}
+		h.SetRunning(false)
 		time.Sleep(7 * time.Hour)
 		if err := h.Run(); err != nil {
 			t.Fatal(err)
 		}
+		h.SetRunning(true)
 		for range 179 {
 			time.Sleep(time.Minute)
 			broker.IngestLog("task request_id=task cmd stream=stdout text=progress")
@@ -81,6 +86,73 @@ func TestRetryLimitWhileRunningAndCompletedBeforeExpiry(t *testing.T) {
 			controller.Complete("retry")
 		})
 	}
+}
+
+func TestStandaloneTaskFailureDeadlineAndTimeoutSurviveRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		const requestID = "local-123-000001"
+		dir, _ := taskLogDir(root, requestID)
+		path := filepath.Join(dir, taskLimitFile)
+		firstFailure := time.Now()
+		record := standaloneTaskLimit{RequestID: requestID, FirstFailureAt: firstFailure}
+		if err := saveRuntimeJSON(path, record); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(localruntime.TaskExecutionLimit - time.Minute)
+		restarted, err := readStandaloneTaskLimit(path)
+		if err != nil || !restarted.FirstFailureAt.Equal(firstFailure) {
+			t.Fatalf("restarted task limit = %+v, %v", restarted, err)
+		}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		controller := newLocalTaskController()
+		h := controller.Register(requestID, cancel)
+		defer controller.Complete(requestID)
+		h.configureLimits(time.Now, restarted.failureDeadline())
+		h.SetRunning(true)
+		time.Sleep(59 * time.Second)
+		if ctx.Err() != nil {
+			t.Fatal("restarted task stopped before its original deadline")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !errors.Is(context.Cause(ctx), errTaskFailureTimeout) {
+			t.Fatalf("restarted task cancellation cause = %v", context.Cause(ctx))
+		}
+		restarted.StoppedAt, restarted.Reason = time.Now(), context.Cause(ctx).Error()
+		if err := saveRuntimeJSON(path, restarted); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(time.Hour)
+		broker := web.NewBroker()
+		diagnostics := diagnosticWorker{root: filepath.Join(t.TempDir(), "diagnostics")}
+		for range 2 {
+			if err := restoreStandaloneTaskTimeouts(root, broker, func(id string) error {
+				return diagnostics.recordTimeout("timeout/task/"+id, localruntime.IssueClaimRecord{}, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		broker.IngestLog("task status=start request_id=" + requestID)
+		req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+		res := httptest.NewRecorder()
+		(web.Server{Broker: broker}).Handler().ServeHTTP(res, req)
+		var snapshot web.Snapshot
+		if err := json.Unmarshal(res.Body.Bytes(), &snapshot); err != nil || res.Code != http.StatusOK {
+			t.Fatalf("state response = %d, %v", res.Code, err)
+		}
+		if snapshot.Stats.ActiveTasks != 0 || len(snapshot.Tasks) != 1 ||
+			snapshot.Tasks[0].RequestID != requestID || snapshot.Tasks[0].Status != "stopped" ||
+			snapshot.Tasks[0].Error != localruntime.TaskFailureTimeout {
+			t.Fatalf("restored API state = %+v, tasks = %+v", snapshot.Stats, snapshot.Tasks)
+		}
+		jobs, err := os.ReadDir(filepath.Join(diagnostics.root, "pending"))
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("diagnostic jobs = %v, %v", jobs, err)
+		}
+	})
 }
 
 func TestTimeoutDiagnosisSurvivesRepeatedCleanup(t *testing.T) {
@@ -153,6 +225,9 @@ func TestTaskDeadlineTerminatesRunningProcess(t *testing.T) {
 		t.Fatalf("process exited during start: %v", err)
 	case <-testCtx.Done():
 		t.Fatal(testCtx.Err())
+	}
+	if err := h.Pause(); err != nil {
+		t.Fatal(err)
 	}
 	advance := func(d time.Duration) {
 		h.mu.Lock()
