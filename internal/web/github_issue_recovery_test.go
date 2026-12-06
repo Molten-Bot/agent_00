@@ -2291,7 +2291,7 @@ func TestLabeledIssueImplementationRetryResumesMerge(t *testing.T) {
 			}
 			w := &doc.Workflows[0]
 			w.Trigger = workflow.Trigger{Event: "issue.labeled", Value: "ready"}
-			w.IncludeBacklog, w.Merge.Enabled = true, true
+			w.Merge.Enabled = true
 			if phase == "at workflow cap" {
 				w.TaskCap = new(1)
 			}
@@ -2478,7 +2478,7 @@ func testLabeledIssueDraftVerificationRetry(t *testing.T, outcome string) {
 	}
 	w := &doc.Workflows[0]
 	w.Trigger = workflow.Trigger{Event: "issue.labeled", Value: "ready"}
-	w.IncludeBacklog, w.Merge.Enabled = true, true
+	w.Merge.Enabled = true
 	w.Task.IssueLinkMode = "close"
 	if _, err := engine.Store.Save(doc); err != nil {
 		t.Fatal(err)

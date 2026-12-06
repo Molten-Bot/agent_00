@@ -80,10 +80,12 @@ func CapturedExecution(w *config.WorkflowRunConfig) *ExecutionPolicy {
 }
 
 type Definition struct {
-	ID             string                   `json:"id"`
-	Name           string                   `json:"name"`
-	Repository     string                   `json:"repository"`
-	Enabled        bool                     `json:"enabled"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Repository string `json:"repository"`
+	Enabled    bool   `json:"enabled"`
+	// IncludeBacklog preserves execution policy hashes for existing workflows.
+	// Polling always includes existing matches.
 	IncludeBacklog bool                     `json:"includeBacklog"`
 	TaskCap        *int                     `json:"taskCap,omitempty"`
 	Trigger        Trigger                  `json:"trigger"`
@@ -195,8 +197,8 @@ func (w Definition) Validate() error {
 		if math.IsNaN(minutes) || math.IsInf(minutes, 0) || minutes < 1 || minutes > 525600 || math.Abs(minutes-math.Round(minutes)) > 1e-7 {
 			return fmt.Errorf("scheduled interval must be whole minutes between 1 minute and 365 days")
 		}
-		if w.Task.Kind != "implement" || len(w.Filters.Rules) != 0 || w.IncludeBacklog {
-			return fmt.Errorf("scheduled triggers run repository tasks without issue/PR filters or backlog")
+		if w.Task.Kind != "implement" || len(w.Filters.Rules) != 0 {
+			return fmt.Errorf("scheduled triggers run repository tasks without issue/PR filters")
 		}
 		if w.Trigger.StartAt != nil && w.Trigger.StartAt.IsZero() {
 			return fmt.Errorf("startAt must be a valid timestamp")
@@ -204,8 +206,8 @@ func (w Definition) Validate() error {
 	} else if w.Trigger.IntervalHours != 0 || w.Trigger.StartAt != nil {
 		return fmt.Errorf("schedule options require a scheduled trigger")
 	}
-	if IsInputEvent(w.Trigger.Event) && (w.Task.Kind != "implement" || w.Task.LibraryTaskName != "" || len(w.Filters.Rules) != 0 || w.IncludeBacklog || w.Trigger.Value != "") {
-		return fmt.Errorf("app triggers use the submitted task with optional instructions, without library templates, GitHub filters, or backlog")
+	if IsInputEvent(w.Trigger.Event) && (w.Task.Kind != "implement" || w.Task.LibraryTaskName != "" || len(w.Filters.Rules) != 0 || w.Trigger.Value != "") {
+		return fmt.Errorf("app triggers use the submitted task with optional instructions, without library templates or GitHub filters")
 	}
 	if w.Trigger.Event == ActionFailedEvent {
 		if !actionWorkflowPattern.MatchString(strings.TrimSpace(w.Trigger.Value)) {

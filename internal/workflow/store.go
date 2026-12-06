@@ -61,6 +61,15 @@ func (s *Store) Save(d Document) (Document, error) {
 	if err = d.Validate(); err != nil {
 		return old, err
 	}
+	// Keep the legacy field stable so saving can't reset trigger observations
+	// or invalidate captured policies. New workflows use the zero value.
+	legacyBacklog := make(map[string]bool, len(old.Workflows))
+	for _, w := range old.Workflows {
+		legacyBacklog[w.ID] = w.IncludeBacklog
+	}
+	for i := range d.Workflows {
+		d.Workflows[i].IncludeBacklog = legacyBacklog[d.Workflows[i].ID]
+	}
 	if raw, readErr := os.ReadFile(s.Path); readErr == nil {
 		var header struct {
 			Version int `json:"version"`
