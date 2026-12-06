@@ -2861,6 +2861,84 @@ func TestRunAgentClaimsChangesButGitIsCleanFails(t *testing.T) {
 	}
 }
 
+func TestRunCodexProviderRejection(t *testing.T) {
+	t.Parallel()
+
+	const rejection = "ERROR: Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+	exitErr := errors.New("exit status 1")
+	for _, tc := range []struct {
+		name            string
+		stdout          string
+		stderr          string
+		runErr          error
+		wantRejection   bool
+		wantToolWarning bool
+	}{
+		{name: "terminal rejection after prompt echo", stderr: rejection, runErr: exitErr, wantRejection: true},
+		{name: "successful interaction quotes rejection", stdout: "Done. Documented this example:\n" + rejection, stderr: rejection},
+		{name: "genuine missing validation tool", stderr: "Validation: npm test\nsh: 1: vitest: not found", runErr: exitErr, wantToolWarning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := sampleConfig()
+			cfg.Prompt += "\n\n" + failurefollowup.ValidationToolingInstruction
+			cfg.Prompt += "\nFor example, npm test may report `command not found`."
+			now := time.Date(2026, 4, 2, 15, 4, 5, 0, time.UTC)
+			guid := "providerrejection"
+			runDir := testRunDir(guid)
+			repoDir := filepath.Join(runDir, "repo")
+			targetDir := filepath.Join(repoDir, cfg.TargetSubdir)
+			branch := slug.BranchName(cfg.Prompt, now, guid)
+			agentsPath := filepath.Join(runDir, "AGENTS.md")
+			prompt := withAgentsPrompt(cfg.Prompt, agentsPath)
+			stderr := tc.stderr + "\n"
+			if tc.wantRejection {
+				stderr = "user\n" + withBackpressurePrompt(prompt, nil) + "\n" + stderr
+			}
+			fake := &fakeRunner{t: t, exps: []expectedRun{
+				{cmd: execx.Command{Name: "git", Args: []string{"--version"}}},
+				{cmd: execx.Command{Name: "gh", Args: []string{"--version"}}},
+				{cmd: execx.Command{Name: "codex", Args: []string{"--help"}}},
+				{cmd: execx.Command{Name: "gh", Args: []string{"auth", "status"}}},
+				{cmd: cloneCommand(cfg, repoDir)},
+				{cmd: branchCommand(repoDir, branch)},
+				{cmd: pushDryRunCommand(repoDir, branch)},
+				{
+					cmd: codexCommand(targetDir, prompt),
+					res: execx.Result{Stdout: tc.stdout, Stderr: stderr},
+					err: tc.runErr,
+				},
+				{cmd: statusCommand(repoDir), res: execx.Result{Stdout: "\n"}},
+				{cmd: remoteBranchExistsOnOriginCommand(repoDir, branch)},
+				{cmd: prLookupAnyByHeadCommand(repoDir, branch)},
+			}}
+
+			h := New(fake)
+			h.Now = func() time.Time { return now }
+			h.Workspace = testWorkspaceManager(guid)
+			h.TargetDirOK = func(path string) bool { return path == targetDir }
+			var logs []string
+			h.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+			res := h.Run(t.Context(), cfg)
+			if tc.wantRejection {
+				if res.ExitCode != ExitCodex || res.NoChanges || res.Err == nil || res.Err.Error() != "codex: "+rejection {
+					t.Fatalf("Run() = %+v, want Codex rejection before no-change classification", res)
+				}
+				if slices.ContainsFunc(fake.calls, func(cmd execx.Command) bool {
+					return commandsEqual(cmd, statusCommand(repoDir))
+				}) {
+					t.Fatal("Git scanned for changes after Codex rejection")
+				}
+			} else if res.ExitCode != ExitSuccess || res.Err != nil || !res.NoChanges {
+				t.Fatalf("Run() = %+v, want successful no-change result", res)
+			}
+			if got := strings.Contains(strings.Join(logs, "\n"), "action=validation_tooling_unavailable"); got != tc.wantToolWarning {
+				t.Fatalf("validation tooling warning present = %v, want %v", got, tc.wantToolWarning)
+			}
+		})
+	}
+}
+
 func TestRunAgentAwaitingTaskReturnsCodexFailure(t *testing.T) {
 	t.Parallel()
 

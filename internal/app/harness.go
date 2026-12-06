@@ -8303,6 +8303,15 @@ func (h Harness) runCodexWithHeartbeat(
 				agentTerminalDiskFull(run.res, prompt, detail)) {
 				return run.res, fmt.Errorf("%s: workspace storage ran out of space while the agent was running; configure HARNESS_WORKSPACE_DISK_BASE on a disk-backed filesystem or free up space: %w", agentStage, errors.Join(ErrWorkspaceDiskFull, run.err))
 			}
+			if runtime.Harness == agentruntime.HarnessCodex && run.err != nil {
+				// Surface the terminal CLI rejection before validation fallback can
+				// mistake missing-tool examples in the echoed prompt for evidence.
+				stderr := strings.TrimSpace(run.res.Stderr)
+				lastLine := strings.TrimSpace(stderr[strings.LastIndexByte(stderr, '\n')+1:])
+				if lastLine == "ERROR: Invalid prompt: your prompt was flagged as potentially violating our usage policy." {
+					return run.res, errors.New(diagnostic(lastLine))
+				}
+			}
 			if failed {
 				detail, fullDetail := codexFailureDetailWithErrorDetails(run.res, detail)
 				if _, handoff := draftHandoffRequest(run.res.Stdout); handoff || invocation.Mode == "pr_verification" {
