@@ -620,5 +620,14 @@ func (h Harness) syncChecksResumeHead(ctx context.Context, repo repoWorkspace, e
 		}
 		return fmt.Errorf("%w: cannot fast-forward the saved checkout to the published pull request head: %v", ErrIssueBranchRecovery, err)
 	}
+	// Git also accepts --ff-only when the published commit is already an
+	// ancestor of HEAD. In that case the retained commits are still local.
+	head, err = h.currentHead(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if head != expected {
+		return fmt.Errorf("%w: saved checkout is at %s but the published PR head is %s; inspect the retained commits on %q and reconcile the branch before using Recover / retry", ErrIssueBranchRecovery, head, expected, repo.Branch)
+	}
 	return nil
 }

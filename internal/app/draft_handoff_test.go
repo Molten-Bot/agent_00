@@ -279,6 +279,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 		checkAuthOutage        string
 		mergeabilityRateLimit  int
 		resumeCheckConclusion  string
+		unpublishedCheckRepair bool
 		retryBeforeCheckTick   bool
 		timeoutSnapshot        string
 		watchedWake            bool
@@ -409,6 +410,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "SUCCESS"},
 		{name: "merge after an implementation retry and restart", answer: localSuccess, change: true, delivery: true, implementationRetry: true},
 		{name: "merge after replacing a promptless pre-PR check failure", answer: localSuccess, change: true, delivery: true, implementationRetry: true, prePRCheckFailure: true},
+		{name: "preserve unpublished repair on failed check recovery", answer: localSuccess, change: true, delivery: true,
+			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "FAILURE", unpublishedCheckRepair: true},
 		{name: "failed resumed checks enter at ordinary priority", answer: localSuccess, change: true, delivery: true,
 			watchOutages: 3, wantExit: ExitPR, resumeCheckConclusion: "FAILURE"},
 		{name: "draft evidence resumes with a fresh review on the new head", answer: localSuccess, change: true, evidenceOutage: true, wantExit: ExitPR},
@@ -3862,6 +3865,33 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 				if tc.resumeCheckConclusion != "" {
 					h.ReleaseWorkspace()
+				}
+				if tc.unpublishedCheckRepair {
+					checkout := filepath.Join(h.IssueWorkspaceDir, "repo")
+					published := git(remote, "rev-parse", branch)
+					if err := os.WriteFile(filepath.Join(checkout, "work.txt"), []byte("local CI repair\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					git(checkout, "commit", "-am", "Repair failed check locally")
+					local := git(checkout, "rev-parse", "HEAD")
+					logf := h.Logf
+					h.Logf = func(format string, args ...any) {
+						if strings.Contains(fmt.Sprintf(format, args...), "action=wait_for_published_head expected_head="+local) {
+							t.Fatal("polled GitHub for an unpublished repair commit")
+						}
+						logf(format, args...)
+					}
+					result = run(t.Context())
+					if !errors.Is(result.Err, ErrIssueBranchRecovery) || errors.Is(result.Err, ErrChecksUnavailable) ||
+						!strings.Contains(result.Err.Error(), local) || !strings.Contains(result.Err.Error(), published) {
+						t.Fatalf("expected actionable branch recovery for local %s and published %s, got %v", local, published, result.Err)
+					}
+					if result.PRURL != prURL || dispatches != 1 || creates != 1 || resumeCheckReads != 2 ||
+						reviewerRuns != 0 || repairs != 0 || ready != 0 || merges != 0 || mergeReceipts != 0 || !draft ||
+						git(checkout, "rev-parse", "HEAD") != local || git(remote, "rev-parse", branch) != published {
+						t.Fatalf("recovery lost local work or advanced the original draft: %+v", result)
+					}
+					return
 				}
 				result = run(t.Context())
 				if tc.staleConflict == "clean" {
