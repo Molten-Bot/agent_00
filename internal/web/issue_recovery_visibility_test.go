@@ -515,7 +515,7 @@ func TestClaimedIssueReviewRecoveryVisibility(t *testing.T) {
 		}
 		if event.Line != "" {
 			if step > 1 && event.Record.State == "running" {
-				s.Broker.IngestLog("task status=queued action=resume_draft_verification request_id=" + event.Record.RequestID)
+				s.Broker.BeginTaskRetry("task status=queued action=resume_draft_verification request_id=" + event.Record.RequestID)
 			}
 			s.Broker.IngestLog(event.Line)
 		}

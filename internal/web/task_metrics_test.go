@@ -33,7 +33,7 @@ func TestTaskDeleteDismissesImmediatelyAndRetriesInBrowser(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /test/resume", func(w http.ResponseWriter, r *http.Request) {
-		b.IngestLog("task status=queued request_id=resumed action=resume_draft_verification")
+		b.BeginTaskRetry("task status=queued request_id=resumed action=resume_draft_verification")
 		b.IngestLog("task status=completed request_id=resumed")
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -132,7 +132,7 @@ func TestQueuedTaskDeletePreservesResumedGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.IngestLog("task status=queued request_id=original action=resume_draft_verification")
+	b.BeginTaskRetry("task status=queued request_id=original action=resume_draft_verification")
 	postDelete("original", string(body), http.StatusNotFound)
 	b.IngestLog("task status=completed request_id=original")
 

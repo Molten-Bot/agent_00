@@ -125,6 +125,7 @@ type Server struct {
 	assetTransport          http.RoundTripper
 	assetPlaybackKey        []byte
 	IssueClaims             *localruntime.IssueClaimStore
+	DiagnoseIssueTimeout    func(localruntime.IssueClaimRecord) error
 	issueProcessProbe       localruntime.IssueProcessProbe
 	// IssueRecovery is enabled only when the submitter implements durable
 	// receipts and inherited worker locks. Legacy embedders remain manual-only.
@@ -2059,7 +2060,7 @@ func (s Server) withTaskControls(snapshot Snapshot) Snapshot {
 
 	for i := range snapshot.Tasks {
 		task := &snapshot.Tasks[i]
-		if task.IssueState == localruntime.IssueStateMerged {
+		if isCompletedTaskStatus(task.Status) {
 			continue
 		}
 		if controls := s.ResolveTaskControls(task.RequestID); controls != (TaskControls{}) {

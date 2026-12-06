@@ -1681,7 +1681,7 @@ func TestBrokerIgnoresActionOnlyDispatchStatusForTerminalState(t *testing.T) {
 	}
 }
 
-func TestBrokerClosedTaskTombstoneExpires(t *testing.T) {
+func TestBrokerClosedTaskStaysTerminalUntilAdmittedRetry(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 4, 9, 12, 0, 0, 0, time.UTC)
@@ -1701,10 +1701,14 @@ func TestBrokerClosedTaskTombstoneExpires(t *testing.T) {
 
 	now = now.Add(defaultClosedTaskRetention + time.Second)
 	b.IngestLog("task status=start request_id=req-reuse-after-close")
+	if got := len(b.Snapshot().Tasks); got != 0 {
+		t.Fatalf("late start after tombstone expiry created %d tasks", got)
+	}
+	b.BeginTaskRetry("task status=queued request_id=req-reuse-after-close action=retry_task")
 
 	snap := b.Snapshot()
 	if got := len(snap.Tasks); got != 1 {
-		t.Fatalf("len(tasks) after tombstone expiry = %d, want 1", got)
+		t.Fatalf("len(tasks) after admitted retry = %d, want 1", got)
 	}
 	if got := snap.Tasks[0].RequestID; got != requestID {
 		t.Fatalf("task.RequestID = %q, want %q", got, requestID)

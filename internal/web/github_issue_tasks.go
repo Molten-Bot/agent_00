@@ -333,7 +333,10 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 			task.ExecutionState, task.Controls = "", TaskControls{}
 		case latest.Outcome == "stopped" || task.Status == "stopped":
 			task.Status, task.IssueState, task.ReviewGate, task.RetryAt = "stopped", "stopped", "", ""
-			task.Error, task.Warning = "task was stopped by operator", ""
+			task.Error = stringsx.FirstNonEmpty(latest.TimeoutReason, task.Error, "task was stopped by operator")
+			task.ExecutionState, task.Controls, task.Warning = "", TaskControls{}, ""
+		case task.IssueState == "verifying" && isCompletedTaskStatus(latest.Outcome):
+			task.Status, task.Error, task.ExecutionState = latest.Outcome, latest.FailureDetail(), ""
 		case latest.Control == "paused" && !latest.Fulfilled():
 			task.Status, task.IssueState, task.RetryAt = "paused", "paused", ""
 		case task.IssueState == "retry_wait" || task.IssueState == "waiting_for_worker" ||
@@ -620,7 +623,7 @@ func (s Server) persistRetainedIssueStop(record localruntime.IssueClaimRecord) e
 	}); err != nil {
 		return err
 	}
-	s.Broker.recordRetainedIssueStop(stringsx.FirstNonEmpty(record.RequestID, "issue-"+record.ID), record.PRURL)
+	s.Broker.recordRetainedIssueStop(stringsx.FirstNonEmpty(record.RequestID, "issue-"+record.ID), record.PRURL, "task was stopped by operator")
 	s.WakeIssueRecovery()
 	return nil
 }

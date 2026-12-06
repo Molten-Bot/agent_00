@@ -117,16 +117,35 @@ func IsQueuedInputRequest(id string) bool { return strings.HasPrefix(id, inputRe
 
 // BindInput records worker admission before the worker can make changes.
 func (e *Engine) BindInput(eventID, requestID, attempt string) error {
+	return e.bindInput(eventID, requestID, attempt, false)
+}
+
+// ResumeInputWorkspace attaches a replacement worker to the same activation
+// after an interrupted workspace retry. Publication and terminal outcomes
+// already recorded in the workflow journal take precedence over the retry.
+func (e *Engine) ResumeInputWorkspace(eventID, requestID, attempt string) error {
+	return e.bindInput(eventID, requestID, attempt, true)
+}
+
+func (e *Engine) bindInput(eventID, requestID, attempt string, resumeWorkspace bool) error {
 	return e.transaction(func(s *State) error {
 		r := s.run(eventID)
 		if r == nil {
-			if IsQueuedInputRequest(requestID) {
+			if resumeWorkspace || IsQueuedInputRequest(requestID) {
 				return ErrActivationNotFound
 			}
 			return errJournalUnchanged
 		}
 		if r.Item.Kind != "app" || r.Input == nil {
 			return errJournalUnchanged
+		}
+		if resumeWorkspace {
+			if r.RequestID != requestID || r.InputForgotten || r.Outcome != nil || r.LinkedPRURL() != "" ||
+				(r.Status != "dispatching" && r.Status != "running") {
+				return ErrActivationNotFound
+			}
+			r.InputAttempt = attempt
+			return nil
 		}
 		if r.Status != "dispatching" || r.RequestID != "" {
 			return ErrActivationNotFound

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/app"
 	"github.com/Molten-Bot/agent_00/internal/config"
+	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
@@ -47,7 +48,9 @@ func checkLocalIssueOwnership(ctx context.Context, run config.Config, requestID 
 		logf("task status=queued request_id=%s action=wait_for_github_checks", requestID)
 		return localTaskOutcome{State: localruntime.IssueChecksPending, Result: result}
 	}
-	logf("task status=error request_id=%s err=%q", requestID, err)
+	if !taskTimedOut(context.Cause(ctx)) {
+		logf("task status=error request_id=%s err=%q", requestID, err)
+	}
 	return localTaskOutcome{State: "error", Result: result}
 }
 
@@ -191,6 +194,25 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 			record.ExecutionAgentAttempts = nil
 			return nil
 		}
+		if state == "stopped" && taskTimedOut(result.Err) {
+			if result.PRURL != "" {
+				record.PRURL = result.PRURL
+			}
+			reason := localruntime.TaskExecutionTimeout
+			if errors.Is(result.Err, errTaskFailureTimeout) {
+				reason = localruntime.TaskFailureTimeout
+			}
+			record.RecordTaskTimeout(reason, stoppedAt)
+			record.TimeoutEvents = diagnostic.Snapshot(ctx)
+			record.ExecutionAgentAttempts = nil
+			return nil
+		}
+		switch state {
+		case "error":
+			record.RecordTaskFailure(stoppedAt)
+		case "completed", "no_changes":
+			record.FirstFailureAt, record.FailureChainID = time.Time{}, ""
+		}
 		record.Outcome = state
 		record.DraftReviewRefresh = false
 		record.ExitCode = result.ExitCode
@@ -281,6 +303,9 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 			if errors.As(result.Err, &rate) {
 				record.NextAttemptAt = rate.RetryAt
 				record.Error = fmt.Sprintf("Waiting for GitHub quota. Retry after %s.", rate.RetryAt.UTC().Format(time.RFC3339))
+				if state == localruntime.IssueChecksPending {
+					record.RecordTaskFailure(stoppedAt)
+				}
 				record.RecordRecoveryFailure(result.Err, stoppedAt, record.NextAttemptAt)
 			} else if state == localruntime.IssueChecksPending && watched != nil && watched.Missing == "" && watched.Cause == nil {
 				record.NextAttemptAt = stoppedAt.Add(localruntime.WatchedChecksRetryDelay)
@@ -290,6 +315,7 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 				record.NextAttemptAt = e.policy.RetryDeadline(stoppedAt, record.ID, record.Failures, result.Err)
 				record.Error = fmt.Sprintf("Waiting for GitHub check verification. Retry after %s.", record.NextAttemptAt.UTC().Format(time.RFC3339))
 				if state == localruntime.IssueChecksPending && result.Err != nil {
+					record.RecordTaskFailure(stoppedAt)
 					record.RecordRecoveryFailure(result.Err, stoppedAt, record.NextAttemptAt)
 				}
 			}

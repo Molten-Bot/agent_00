@@ -2404,6 +2404,37 @@ func (e *Engine) FailIssueReviewRetry(id, requestID, reason string) error {
 	})
 }
 
+// ExpireTask releases an activation whose retained task timed out.
+func (e *Engine) ExpireTask(id, requestID, reason string, stoppedAt time.Time) error {
+	var stopped Run
+	err := e.transaction(func(s *State) error {
+		r := s.run(id)
+		if r == nil || (r.Item.Kind != "issue" && r.Item.Kind != "app") ||
+			(r.RequestID != "" && r.RequestID != requestID) ||
+			(r.Item.Kind == "app" && (r.RequestID != requestID || r.LinkedPRURL() != "")) ||
+			!r.HasContinuation() || r.PRMergeConfirmed() ||
+			(r.Outcome != nil && (r.Outcome.Status == "succeeded" || r.Outcome.Status == OutcomeAlreadyMerged || r.Outcome.ReviewInterrupted)) {
+			return errJournalUnchanged
+		}
+		outcome := Outcome{PRURL: r.LinkedPRURL()}
+		if r.Outcome != nil {
+			outcome = *r.Outcome
+		}
+		outcome.Status, outcome.Reason, outcome.CompletedAt = "failed", reason, stoppedAt
+		r.Status, r.Reason, r.Outcome = "failed", reason, &outcome
+		r.RequestID = requestID
+		r.MergeHead, r.UpdatedAt, r.GitHubRetryAt = "", e.now(), time.Time{}
+		r.closeTimingWait(e.TimingLog, stoppedAt)
+		stopped = *r
+		return nil
+	})
+	if err == nil && stopped.ID != "" {
+		e.logRun(stopped, "transition", stoppedAt, time.Time{})
+		e.RequestScan()
+	}
+	return err
+}
+
 // Complete durably records the task's semantic outcome independently of UI logs.
 func (e *Engine) Complete(id string, outcome Outcome) error {
 	return e.transaction(func(s *State) error {

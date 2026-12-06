@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/agentruntime"
@@ -29,6 +30,7 @@ var diagnosticDigest string // embedded from the build-stage manifest
 
 type diagnosticJob struct {
 	Events  diagnostic.Events
+	Timeout bool
 	Claim   string
 	Attempt int
 	Digest  string
@@ -44,7 +46,7 @@ type diagnosticWorker struct {
 	logf   func(string, ...any)
 }
 
-func saveDiagnostic(path string, v any) error {
+func saveRuntimeJSON(path string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -86,10 +88,36 @@ func (w diagnosticWorker) recordFailure(ctx context.Context, attempt, state, sou
 	w.enqueue(attempt, job)
 }
 
+// Timeout receipts can be replayed by claim recovery after a restart.
+var timeoutDiagnosticMu sync.Mutex
+
+func (w diagnosticWorker) recordTimeout(id string, claim localruntime.IssueClaimRecord, events diagnostic.Events) error {
+	if len(claim.TimeoutEvents) != 0 {
+		events = claim.TimeoutEvents
+	}
+	if issue := claim.Run.GitHubIssue; issue != nil && strings.EqualFold(issue.Repository, diagnosticRepo) &&
+		strings.HasPrefix(issue.Title, diagnosticPrefix) {
+		return nil
+	}
+	timeoutDiagnosticMu.Lock()
+	defer timeoutDiagnosticMu.Unlock()
+	name := fmt.Sprintf("%x.json", sha256.Sum256([]byte(id)))
+	// Check pending first. The worker moves it atomically to finished.
+	for _, dir := range []string{"pending", "finished"} {
+		if _, err := os.Stat(filepath.Join(w.root, dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return saveRuntimeJSON(filepath.Join(w.root, "pending", name), diagnosticJob{
+		Claim: claim.ID, Timeout: true, Digest: diagnosticDigest,
+		Events: append(events, diagnostic.Event{Attempt: 1, Stage: "task", Operation: "task_deadline", Outcome: "expired"}),
+	})
+}
+
 func (w diagnosticWorker) enqueue(id string, j diagnosticJob) {
 	path := filepath.Join(w.root, "pending", fmt.Sprintf("%x.json", sha256.Sum256([]byte(id))))
 	j.Digest = diagnosticDigest
-	if err := saveDiagnostic(path, j); err != nil {
+	if err := saveRuntimeJSON(path, j); err != nil {
 		w.logf("diagnostic status=error operation=enqueue")
 	}
 }
@@ -124,7 +152,7 @@ func (w diagnosticWorker) run(ctx context.Context) {
 				j.Retries++
 				j.Next = time.Now().Add(time.Minute << min(j.Retries, 8))
 			}
-			if err = saveDiagnostic(path, j); err == nil && j.State != "" {
+			if err = saveRuntimeJSON(path, j); err == nil && j.State != "" {
 				done := filepath.Join(w.root, "finished")
 				if err = os.MkdirAll(done, 0700); err == nil {
 					err = os.Rename(path, filepath.Join(done, entry.Name()))
@@ -155,7 +183,10 @@ func (w diagnosticWorker) process(ctx context.Context, j *diagnosticJob) error {
 		if err != nil {
 			return err
 		}
-		if r.Fulfilled() || r.PRMerged() || r.Control != "" || r.Outcome == "completed" || r.Outcome == "stopped" || r.Run.GitHubIssue == nil || r.Run.GitHubIssue.Claim == nil || r.Run.GitHubIssue.Claim.Attempt != j.Attempt {
+		if r.Fulfilled() || r.PRMerged() || r.PRAlreadyMerged || r.Outcome == "completed" ||
+			(j.Timeout && r.TimeoutReason == "") ||
+			(!j.Timeout && (r.Control != "" || r.Outcome == "stopped" || r.Run.GitHubIssue == nil ||
+				r.Run.GitHubIssue.Claim == nil || r.Run.GitHubIssue.Claim.Attempt != j.Attempt)) {
 			j.State = "superseded"
 			return nil
 		}
@@ -205,7 +236,7 @@ func (w diagnosticWorker) diagnose(ctx context.Context, j *diagnosticJob, index 
 	}
 	defer os.RemoveAll(home)
 	log := filepath.Join(home, "events.json")
-	if err = saveDiagnostic(log, j.Events); err != nil {
+	if err = saveRuntimeJSON(log, j.Events); err != nil {
 		return false, err
 	}
 	cmd := agentruntime.DiagnosticCodex(home, log)
@@ -289,5 +320,5 @@ func (w diagnosticWorker) publish(ctx context.Context, events diagnostic.Events,
 			return 0, errors.New("invalid issue receipt")
 		}
 	}
-	return number, saveDiagnostic(receipt, number)
+	return number, saveRuntimeJSON(receipt, number)
 }

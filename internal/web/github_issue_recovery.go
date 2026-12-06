@@ -186,9 +186,9 @@ type issueDeadlineAttempt struct {
 	at       time.Time
 }
 
-type issueDeadlineAttempts [2]issueDeadlineAttempt
+type issueDeadlineAttempts [3]issueDeadlineAttempt
 
-func issueRecoveryDeadlines(record localruntime.IssueClaimRecord) (deadlines [2]time.Time) {
+func issueRecoveryDeadlines(record localruntime.IssueClaimRecord) (deadlines [3]time.Time) {
 	if record.Version != 2 {
 		return deadlines
 	}
@@ -207,6 +207,7 @@ func issueRecoveryDeadlines(record localruntime.IssueClaimRecord) (deadlines [2]
 	if record.UnlockPending {
 		deadlines[1] = record.NextUnlockAt
 	}
+	deadlines[2] = record.TaskFailureDeadline()
 	return deadlines
 }
 
@@ -656,6 +657,28 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	if record.PRMerged() {
 		return s.finishMergedIssue(ctx, record)
 	}
+	now := s.Broker.now()
+	if deadline := record.TaskFailureDeadline(); !deadline.IsZero() && !now.Before(deadline) {
+		// Merge receipts can be written independently of the claim worker lock.
+		if task, ok := s.Broker.Task(record.RequestID); ok && task.Status == "merged" && task.PRURL != "" {
+			return s.recordMergedIssuePR(ctx, record, issuePullRequest{URL: task.PRURL, Title: task.PRTitle})
+		}
+		if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+			if deadline := current.TaskFailureDeadline(); !deadline.IsZero() && !now.Before(deadline) {
+				current.RecordTaskTimeout(localruntime.TaskFailureTimeout, now)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		record, err = s.IssueClaims.Load(record.ID)
+		if err != nil {
+			return err
+		}
+	}
+	if record.TimeoutReason != "" && !record.PRMerged() {
+		return s.finishTimedOutIssue(ctx, record)
+	}
 	workerRecorded := record.Phase == "submitted" || record.Outcome != "" || !record.StartedAt.IsZero()
 	cleanupPending := record.UnlockPending ||
 		(record.LabelAdded && workerRecorded && record.Outcome != localruntime.IssueChecksPending)
@@ -898,7 +921,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 	record.ProcessSandboxes = nil
 	record.ProcessPIDNamespace = ""
 	record.ProcessUncertain = false
-	now := time.Now()
+	now = time.Now()
 	if record.UnlockPending && now.Before(record.NextUnlockAt) {
 		return nil
 	}
@@ -1125,6 +1148,7 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		return s.deferIssueRecord(record, errIssueRetryMissingPrompt)
 	}
 	if record.Outcome != "" && record.NextAttemptAt.IsZero() {
+		record.RecordTaskFailure(now)
 		record.State = "retry_wait"
 		record.NextAttemptAt = time.Now().Add(policy.RetryDelay(record.ID, issueRetryFailures(record)))
 		return s.IssueClaims.Save(record)
@@ -1229,6 +1253,70 @@ func (s Server) reconcileIssueRecordWithObserver(ctx context.Context, record loc
 		return s.deferIssueRecord(record, err)
 	}
 	return nil
+}
+
+func (s Server) finishTimedOutIssue(ctx context.Context, record localruntime.IssueClaimRecord) error {
+	var lookupErr error
+	if prURL, err := s.resolveIssuePR(record); err != nil {
+		lookupErr = err
+	} else if prURL != "" && !s.linkedIssuePRDeferred(record.ID, prURL) {
+		s.deferLinkedIssuePRPoll(record.ID, prURL)
+		if allowed, err := s.RepositoryAllowed(ctx, record.Run.GitHubIssue.Repository); err != nil {
+			lookupErr = err
+		} else if allowed {
+			pr, err := s.linkedIssuePR(ctx, record.Run.GitHubIssue.Repository, prURL)
+			if err == nil && pr.Merged {
+				return s.recordMergedIssuePR(ctx, record, pr)
+			}
+			lookupErr = err
+		}
+	}
+	if task, ok := s.Broker.Task(record.RequestID); ok && task.Status != "stopped" {
+		s.Broker.recordRetainedIssueStop(record.RequestID, record.PRURL, record.TimeoutReason)
+	}
+	if policy := record.Run.Workflow; s.Workflows != nil && policy != nil && !policy.IsDefaultExecution() && !policy.DetachedReview {
+		lookupErr = errors.Join(lookupErr, s.Workflows.ExpireTask(policy.EventID, record.RequestID, record.TimeoutReason, record.StoppedAt))
+	}
+	var diagnosisErr error
+	if s.DiagnoseIssueTimeout != nil {
+		diagnosisErr = s.DiagnoseIssueTimeout(record)
+	}
+	diagnosisErr = errors.Join(lookupErr, diagnosisErr)
+	if stopped, err := localruntime.IssueProcessesStopped(record); !stopped || err != nil {
+		return errors.Join(diagnosisErr, err)
+	}
+	if record.ExecutionAgentAttempts != nil {
+		if err := s.IssueClaims.ReleaseExecutionReserve(record.ID); err != nil {
+			return errors.Join(diagnosisErr, err)
+		}
+		if err := s.IssueClaims.Update(record.ID, func(current *localruntime.IssueClaimRecord) error {
+			current.ExecutionAgentAttempts = nil
+			return nil
+		}); err != nil {
+			return errors.Join(diagnosisErr, err)
+		}
+		record.ExecutionAgentAttempts = nil
+	}
+	if !record.UnlockPending || s.Broker.now().Before(record.NextUnlockAt) {
+		return diagnosisErr
+	}
+	if err := s.IssueClaims.CheckOwner(record.InstanceID); err != nil {
+		return errors.Join(diagnosisErr, err)
+	}
+	issue := record.Run.GitHubIssue
+	remote, err := s.latestIssueAttempt(ctx, issue.Repository, issue.Number)
+	if err == nil {
+		if remote.Claim.ID == record.ID && remote.InstanceID == record.InstanceID {
+			err = s.unlockIssue(ctx, &record)
+		} else {
+			record.LabelAdded, record.UnlockPending = false, false
+			err = s.IssueClaims.Save(record)
+		}
+	}
+	if err != nil {
+		return errors.Join(diagnosisErr, s.deferIssueUnlock(record.ID, err))
+	}
+	return diagnosisErr
 }
 
 // restoreDraftVerification consumes the coordinator's durable refresh request
@@ -1840,6 +1928,9 @@ func (s Server) scheduleIssueRetry(record *localruntime.IssueClaimRecord, cause 
 			record.NextAttemptAt = deadline
 		}
 	}
+	if record.Phase == "submitted" || record.Outcome != "" {
+		record.RecordTaskFailure(now)
+	}
 	record.RecordRecoveryFailure(cause, now, record.NextAttemptAt)
 }
 
@@ -1924,6 +2015,7 @@ func (s Server) deferIssueRecord(record localruntime.IssueClaimRecord, cause err
 					current.NextAttemptAt = deadline
 				}
 			}
+			current.RecordTaskFailure(now)
 			current.RecordRecoveryFailure(cause, now, current.NextAttemptAt)
 			return nil
 		}

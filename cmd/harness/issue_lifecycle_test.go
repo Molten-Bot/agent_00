@@ -236,6 +236,34 @@ func TestIssueExecutionClearsVerificationOnlyOnVerifiedCompletion(t *testing.T) 
 	}
 }
 
+func TestIssueExecutionPersistsTimeoutAndReleasesClaim(t *testing.T) {
+	t.Parallel()
+	store, record := lifecycleRecord(t)
+	work, _, err := prepareIssueExecution(store, record.Run, localruntime.IssueRecoveryConfig{})
+	if err != nil || work == nil {
+		t.Fatalf("prepare issue execution = %v, %v", work, err)
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errTaskExecutionTimeout)
+	if err := work.finish(ctx, "stopped", app.Result{Err: errTaskExecutionTimeout}, nil); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &localruntime.IssueClaimStore{Root: store.Root}
+	got, err := restarted.Load(record.ID)
+	if err != nil || got.Outcome != "stopped" || got.TimeoutReason != localruntime.TaskExecutionTimeout ||
+		got.StoppedAt.IsZero() || got.ExecutionAgentAttempts != nil || !got.NextAttemptAt.IsZero() {
+		t.Fatalf("timed-out claim = %+v, %v", got, err)
+	}
+	lock, err := restarted.TryControlLock(localruntime.IssueExecutionKey(record.Run.GitHubIssue))
+	if err != nil || lock == nil {
+		t.Fatalf("timed-out worker still owns claim: lock = %v, err = %v", lock, err)
+	}
+	lock.Close()
+	if worker, duplicate, err := prepareIssueExecution(restarted, record.Run, localruntime.IssueRecoveryConfig{}); err != nil || worker != nil || duplicate != record.RequestID {
+		t.Fatalf("timed-out attempt was dispatched again: worker = %v, request = %q, err = %v", worker, duplicate, err)
+	}
+}
+
 func TestIssueExecutionStopPreservesObservedMerge(t *testing.T) {
 	t.Parallel()
 	store, record := lifecycleRecord(t)
@@ -355,7 +383,8 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	if err != nil || got.Outcome != localruntime.IssueChecksPending || got.UnlockPending || !got.LabelAdded ||
 		got.PRURL != prURL || !got.NextAttemptAt.Equal(reset) || got.Failures != record.Failures ||
 		got.AgentAttempts != record.AgentAttempts || got.PRVerification != record.PRVerification ||
-		!reflect.DeepEqual(got.WatchedChecks, &scope) || got.RunError != quota.Error() || got.ExecutionAgentAttempts != nil {
+		!reflect.DeepEqual(got.WatchedChecks, &scope) || got.RunError != quota.Error() || got.ExecutionAgentAttempts != nil ||
+		!got.FirstFailureAt.Equal(got.StoppedAt) {
 		t.Fatalf("waiting issue receipt = %+v, %v", got, err)
 	}
 	if failure := got.LastRecoveryFailure; failure == nil || failure.Error != quota.Error() ||
@@ -365,6 +394,7 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	if next, request, err := prepareIssueExecution(store, record.Run, policy); err != nil || next != nil || request != record.RequestID {
 		t.Fatalf("early retry = %v, %q, %v", next, request, err)
 	}
+	firstFailureAt := got.FirstFailureAt
 	got.NextAttemptAt = time.Now().Add(-time.Second)
 	if err := store.Save(got); err != nil {
 		t.Fatal(err)
@@ -389,6 +419,7 @@ func TestIssueCheckWaitResumesSameClaimAndPreservesBackoff(t *testing.T) {
 	}
 	got, err = store.Load(record.ID)
 	if err != nil || got.NextAttemptAt.Sub(got.StoppedAt) != 2*time.Second || got.Failures != 1 || got.UnlockPending ||
+		!got.FirstFailureAt.Equal(firstFailureAt) || !got.TaskFailureDeadline().Equal(firstFailureAt.Add(localruntime.TaskExecutionLimit)) ||
 		got.AgentAttempts != record.AgentAttempts || got.PRURL != prURL {
 		t.Fatalf("persistent failure did not use bounded backoff: %+v, %v", got, err)
 	}
@@ -424,7 +455,7 @@ func TestWatchedIssueChecksRetryBeforeFailureBackoff(t *testing.T) {
 			saved, err := store.Load(record.ID)
 			if err != nil || saved.NextAttemptAt.Sub(saved.StoppedAt) != 15*time.Second ||
 				!saved.NextAttemptAt.Before(policy.RetryDeadline(saved.StoppedAt, saved.ID, saved.Failures+1, nil)) ||
-				saved.Failures != record.Failures || saved.AgentAttempts != record.AgentAttempts ||
+				saved.Failures != record.Failures || saved.AgentAttempts != record.AgentAttempts || !saved.FirstFailureAt.IsZero() ||
 				saved.PRURL != prURL || saved.UnlockPending || !saved.LabelAdded || !reflect.DeepEqual(saved.WatchedChecks, &scope) {
 				t.Fatalf("healthy wait used failure backoff or lost retained state: %+v, err=%v", saved, err)
 			}

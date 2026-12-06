@@ -514,6 +514,45 @@ var legacyLogPrefixRenames = [...][2]string{
 }
 
 func (b *Broker) IngestLog(line string) {
+	b.ingestLog(line, false)
+}
+
+// RestoreTaskOutcome reconstructs terminal standalone history using the
+// recorded timestamps so a restart does not reset its retention window.
+func (b *Broker) RestoreTaskOutcome(requestID, status, prURL, reason string, startedAt, stoppedAt time.Time) bool {
+	if !isCompletedTaskStatus(status) || stoppedAt.IsZero() {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	if now.Sub(stoppedAt) >= defaultTerminalTaskTimeout && b.tasks[requestID] == nil {
+		b.closedTasks[requestID] = now.UTC()
+		return false
+	}
+	if existing := b.tasks[requestID]; existing != nil && (existing.Status == "merged" ||
+		(isCompletedTaskStatus(existing.Status) && existing.UpdatedAt.After(stoppedAt))) {
+		return false
+	}
+	if startedAt.IsZero() {
+		startedAt = stoppedAt
+	}
+	t := b.ensureTaskLocked(requestID, startedAt)
+	t.Status, t.Error, t.StageStatus = status, reason, status
+	t.PRURL = stringsx.FirstNonEmpty(prURL, t.PRURL)
+	t.StartedAt, t.UpdatedAt, t.TerminalAt = startedAt, stoppedAt, stoppedAt
+	t.ExecutionState = ""
+	b.recordTaskAttemptLocked(b.taskAttemptRootLocked(requestID), requestID, "", status, reason, t.Workflow, t.AgentHarness, t.Source, t.Repos, t.PRURL, stoppedAt)
+	b.notifySubscribersLocked()
+	return true
+}
+
+// BeginTaskRetry records an admission authorized to reuse an existing request ID.
+func (b *Broker) BeginTaskRetry(line string) {
+	b.ingestLog(line, true)
+}
+
+func (b *Broker) ingestLog(line string, admittedRetry bool) {
 	if b == nil {
 		return
 	}
@@ -610,10 +649,19 @@ func (b *Broker) IngestLog(line string) {
 	taskCleanupEvent := strings.HasPrefix(line, "task ") &&
 		(fields["action"] == "task_close_cleanup" || fields["action"] == "skip_workspace_cleanup")
 	if requestID != "" && !workflowEvent && !taskCleanupEvent &&
-		!isDuplicateTaskLifecycleLine(fields) &&
-		!b.isClosedTaskLocked(requestID, now) {
-		t := b.ensureTaskLocked(requestID, now)
-		b.updateTaskFromLineLocked(t, line, fields, now)
+		!isDuplicateTaskLifecycleLine(fields) && (admittedRetry || !b.isClosedTaskLocked(requestID, now)) &&
+		(b.tasks[requestID] != nil || b.canCreateTaskFromLogLocked(requestID, line, admittedRetry)) {
+		if admittedRetry {
+			delete(b.closedTasks, requestID)
+		}
+		t := b.tasks[requestID]
+		if t == nil || canApplyTaskLog(t, line, fields, admittedRetry) {
+			b.updateTaskFromLineLocked(b.ensureTaskLocked(requestID, now), line, fields, now)
+		} else if strings.Contains(line, " cmd ") {
+			b.appendTaskCommandLogLocked(t, fields, now)
+		} else if strings.HasPrefix(line, "task status=") {
+			b.appendTaskLogLocked(t, TaskLog{Time: formatTimeOrEmpty(now), Stream: "meta", Text: line})
+		}
 		if strings.HasPrefix(line, "task status=") {
 			switch fields["status"] {
 			case "paused", "resumed", "forced":
@@ -624,6 +672,21 @@ func (b *Broker) IngestLog(line string) {
 	b.updateResourceMetricsFromLineLocked(line, fields, now)
 
 	b.notifySubscribersLocked()
+}
+
+func (b *Broker) canCreateTaskFromLogLocked(requestID, line string, admittedRetry bool) bool {
+	if admittedRetry {
+		return true
+	}
+	if !strings.HasPrefix(line, "task ") {
+		return false
+	}
+	for _, attempt := range b.attempts[b.taskAttemptRootLocked(requestID)] {
+		if attempt.RequestID == requestID && isCompletedTaskStatus(attempt.Status) {
+			return false
+		}
+	}
+	return true
 }
 
 func workflowMergeConfirmed(fields map[string]string) bool {
@@ -1536,10 +1599,12 @@ func (b *Broker) dashboardStatsLocked(now time.Time, tasks []*taskState, issueTa
 }
 
 func isActiveTaskStatus(status string) bool {
-	if isCompletedTaskStatus(status) {
+	switch normalizeTaskTerminalStatus(status) {
+	case "", "pending", "queued", "admitting", "running", "paused":
+		return true
+	default:
 		return false
 	}
-	return true
 }
 
 func isSuccessfulTaskStatus(status string) bool {
@@ -2145,7 +2210,7 @@ func (b *Broker) RecordReleaseFromTask(task Task, mergedAt string) {
 	b.notifySubscribersLocked()
 }
 
-func (b *Broker) recordRetainedIssueStop(requestID, prURL string) {
+func (b *Broker) recordRetainedIssueStop(requestID, prURL, reason string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now().UTC()
@@ -2154,9 +2219,9 @@ func (b *Broker) recordRetainedIssueStop(requestID, prURL string) {
 		// Keep checking the retained PR for an external merge.
 		task = b.ensureTaskLocked(requestID, now)
 	}
-	if task != nil && task.Status != "merged" {
+	if task != nil && !isSuccessfulTaskStatus(task.Status) && task.Status != "stopped" {
 		b.updateTaskFromLineLocked(task, "task status=stopped", map[string]string{
-			"err":    "task was stopped by operator",
+			"err":    reason,
 			"pr_url": stringsx.FirstNonEmpty(task.PRURL, prURL),
 		}, now)
 	}
@@ -2627,7 +2692,9 @@ func (b *Broker) ensureTaskLocked(requestID string, now time.Time) *taskState {
 			existing.PRURL = fields.prURL
 		}
 		existing.AutoMerge = fields.autoMerge
-		existing.UpdatedAt = now
+		if !isCompletedTaskStatus(existing.Status) {
+			existing.UpdatedAt = now
+		}
 		b.recordTaskAttemptLocked(b.taskAttemptRootLocked(requestID), requestID, "", existing.Status, existing.Error, existing.Workflow, existing.AgentHarness, existing.Source, existing.Repos, existing.PRURL, now)
 		return existing
 	}
@@ -2669,6 +2736,22 @@ func (b *Broker) registerTaskLocked(t *taskState) {
 	})
 }
 
+func canApplyTaskLog(t *taskState, line string, fields map[string]string, admittedRetry bool) bool {
+	if !isCompletedTaskStatus(t.Status) {
+		return true
+	}
+	if !strings.HasPrefix(line, "task status=") {
+		return false
+	}
+	if admittedRetry && t.Status != "merged" && fields["status"] == "queued" {
+		return true
+	}
+	status := normalizeTaskTerminalStatus(fields["status"])
+	// A detailed final error can follow an earlier failure summary.
+	return isFinalTaskLifecycleLine(fields) && isCompletedTaskStatus(status) &&
+		t.Status == "error" && (status == "error" || t.TerminalAt.IsZero())
+}
+
 func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[string]string, now time.Time) {
 	previousStatus := normalizeTaskTerminalStatus(t.Status)
 	defer func() {
@@ -2679,7 +2762,7 @@ func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[
 			if normalizeTaskTerminalStatus(t.Status) != previousStatus {
 				t.recordStatusTransition(previousStatus)
 			}
-			if isFinalTaskLifecycleLine(fields) && isCompletedTaskStatus(t.Status) {
+			if t.TerminalAt.IsZero() && strings.HasPrefix(line, "task status=") && isFinalTaskLifecycleLine(fields) && isCompletedTaskStatus(t.Status) {
 				t.TerminalAt = now
 			}
 			b.registerRepositoriesLocked(t.Repos, nil)
@@ -2929,26 +3012,7 @@ func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[
 	}
 
 	if strings.Contains(line, " cmd ") {
-		text := strings.TrimSpace(fields["text"])
-		if text == "" {
-			encoded := strings.TrimSpace(fields["b64"])
-			if encoded == "" {
-				return
-			}
-			decoded, err := base64.StdEncoding.DecodeString(encoded)
-			if err != nil {
-				return
-			}
-			text = strings.TrimSpace(string(decoded))
-		}
-		if text == "" {
-			return
-		}
-		b.appendTaskLogLocked(t, TaskLog{
-			Time:   now.Format(time.RFC3339Nano),
-			Stream: stringsx.FirstNonEmpty(fields["stream"], "stdout"),
-			Text:   text,
-		})
+		b.appendTaskCommandLogLocked(t, fields, now)
 		return
 	}
 
@@ -2959,6 +3023,29 @@ func (b *Broker) updateTaskFromLineLocked(t *taskState, line string, fields map[
 			Text:   line,
 		})
 	}
+}
+
+func (b *Broker) appendTaskCommandLogLocked(t *taskState, fields map[string]string, now time.Time) {
+	text := strings.TrimSpace(fields["text"])
+	if text == "" {
+		encoded := strings.TrimSpace(fields["b64"])
+		if encoded == "" {
+			return
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return
+		}
+		text = strings.TrimSpace(string(decoded))
+	}
+	if text == "" {
+		return
+	}
+	b.appendTaskLogLocked(t, TaskLog{
+		Time:   now.Format(time.RFC3339Nano),
+		Stream: stringsx.FirstNonEmpty(fields["stream"], "stdout"),
+		Text:   text,
+	})
 }
 
 func (t *taskState) recordPublishedPR(target string) {

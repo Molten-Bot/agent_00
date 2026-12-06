@@ -1033,6 +1033,12 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 			latest = record
 		}
 	}
+	if automatic {
+		deadline := latest.TaskFailureDeadline()
+		if latest.TimeoutReason != "" || (!deadline.IsZero() && !s.Broker.now().Before(deadline)) {
+			return issueRetryResult{}, http.StatusConflict, errors.New(localruntime.TaskFailureTimeout)
+		}
+	}
 	if previous.PRAlreadyMerged || previous.PRMerged() {
 		return issueRetryResult{}, http.StatusConflict, errors.New(issueAlreadyMergedError)
 	}
@@ -1404,6 +1410,9 @@ func (s Server) recoverIssueClaimWithRun(ctx context.Context, repository string,
 		// A manual receipt can address the claim before branch reservation or dispatch.
 		if requestedRun != nil && record.RequestID == "" {
 			record.RequestID = "issue-" + record.ID
+		}
+		if automatic || !previous.TaskFailureDeadline().IsZero() {
+			record.FirstFailureAt, record.FailureChainID = previous.FirstFailureAt, previous.FailureChainID
 		}
 		if automatic {
 			record.AgentAttempts = previous.AgentAttempts
