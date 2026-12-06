@@ -15,6 +15,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/execx"
+	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
 )
@@ -118,6 +119,8 @@ func TestIssueTaskSnapshotKeepsRetryAndCompletionOnOneTask(t *testing.T) {
 	record := completeRecoveryRecord(t, s, workflow.OutcomeReviewPending, 1)
 	record.PRURL = "https://github.com/acme/repo/pull/42"
 	record.PlanningStatus = issueInReview
+	followUp := githubutil.PostMergeFollowUp{Owner: "release team", Evidence: "Record the digest from the default-branch build."}
+	record.PostMergeFollowUp = &followUp
 	record.State, record.Step = "retry_wait", "review"
 	record.Error = "review: pull request head changed"
 	record.RunError = record.Error
@@ -164,7 +167,7 @@ func TestIssueTaskSnapshotKeepsRetryAndCompletionOnOneTask(t *testing.T) {
 	if current.TaskID != waiting.TaskID || current.RequestID != retry.RequestID || total != 1 ||
 		current.PRURL != record.PRURL || current.GitHubIssueURL != issue.URL || current.WorkflowID != policy.ID ||
 		len(current.IssueAttempts) != 2 || current.IssueAttempts[0].Error != record.Error ||
-		len(current.IssueAttempts[0].Logs) == 0 {
+		len(current.IssueAttempts[0].Logs) == 0 || current.PostMergeFollowUp == nil || *current.PostMergeFollowUp != followUp {
 		t.Fatalf("retry changed task identity or lost evidence: %+v total=%d", current, total)
 	}
 	retry.State, retry.Outcome, retry.RunError = "blocked", "error", "pr_verification: persistent failure"
@@ -197,7 +200,7 @@ func TestIssueTaskSnapshotKeepsRetryAndCompletionOnOneTask(t *testing.T) {
 	s.Broker = NewBroker()
 	restored, _ := snapshot()
 	if restored.TaskID != done.TaskID || restored.Status != "merged" || len(restored.IssueAttempts) != 2 ||
-		restored.PRURL != record.PRURL {
+		restored.PRURL != record.PRURL || restored.PostMergeFollowUp == nil || *restored.PostMergeFollowUp != followUp {
 		t.Fatalf("restart lost issue task history: %+v", restored)
 	}
 	if len(f.submissions) != 1 {

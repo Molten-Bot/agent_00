@@ -222,6 +222,8 @@ type repoWorkspace struct {
 	ReviewSanitize              bool
 	PrivateReviewOutput         bool
 	PRVerification              string
+	PostMergeFollowUp           *githubutil.PostMergeFollowUp
+	PostMergeTaskPrompt         string
 	PRVerificationPassed        bool
 }
 
@@ -270,6 +272,8 @@ type Harness struct {
 	IssuePublicationReady bool
 	// IssuePRVerification is the accepted PR-scoped work carried across attempts.
 	IssuePRVerification string
+	// IssuePostMergeFollowUp is retained independently of draft verification.
+	IssuePostMergeFollowUp *githubutil.PostMergeFollowUp
 	// IssueChecksPRURL resumes verification on the already published issue PR.
 	IssueChecksPRURL string
 	// IssueWatchedChecks preserves the scope of a timed-out watch across retries.
@@ -278,7 +282,7 @@ type Harness struct {
 	GitHubCooldown       *githubutil.Cooldown
 	WaitForGitHub        bool
 	// SaveIssuePublicationReady checkpoints agent acceptance before publication.
-	SaveIssuePublicationReady func(ready bool, verification string) error
+	SaveIssuePublicationReady func(ready bool, verification string, followUp *githubutil.PostMergeFollowUp) error
 
 	Signing          *gitsigning.Snapshot
 	LoadSigning      func(context.Context) (*gitsigning.Snapshot, error)
@@ -546,6 +550,7 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 			RelDir:                   relDir,
 			RequiresNonDefaultBranch: runCfg.RequiresNonDefaultBranch || issueClaim != nil,
 			IssueClaimBranch:         issueClaim != nil,
+			PostMergeTaskPrompt:      cfg.Prompt,
 			RequiredBranch:           normalizeBranchRef(cloneBaseBranch),
 			RequiredBranchTask:       strings.TrimSpace(runCfg.LibraryTaskName),
 			PushRemote:               publishRemoteOrigin,
@@ -678,6 +683,7 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 
 	allowDraftHandoff := issueClaim != nil && !IsReviewOnlyRun(runCfg) && !workflowRepair
 	verification := h.IssuePRVerification
+	postMergeFollowUp := h.IssuePostMergeFollowUp
 	publicationPending := false
 	if !resumePR && h.ResumeIssueWorkspace && issueClaim != nil {
 		status, statusErr := h.runCommand(ctx, "git", statusCommand(repos[0].Dir))
@@ -841,15 +847,17 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 			}
 			initialHarness.SaveIssuePublicationReady = nil
 			if h.SaveIssuePublicationReady != nil {
-				if err := h.SaveIssuePublicationReady(false, ""); err != nil {
+				if err := h.SaveIssuePublicationReady(false, "", nil); err != nil {
 					return h.fail(ExitCodex, agentStage, fmt.Errorf("clear issue publication readiness: %w", err), runDir)
 				}
 			}
 		}
 		agentRes, err = initialHarness.runCodexCapture(ctx, runtime, codexDir, initialPrompt, codexOpts, agentsPath, agentResponseMode, initialAgentInvocation)
 		if err == nil && allowDraftHandoff {
-			if request, ok := draftHandoffRequest(agentRes.Stdout); ok {
-				draftHandoffReported = true
+			var request string
+			request, draftHandoffReported = draftHandoffRequest(agentRes.Stdout)
+			postMergeFollowUp, err = postMergeFollowUpRequest(agentRes.Stdout, draftHandoffReported)
+			if err == nil && draftHandoffReported {
 				if request != "" && !slices.Contains(strings.Split(verification, "\n"), request) {
 					verification = strings.TrimSpace(verification + "\n" + request)
 				}
@@ -927,16 +935,20 @@ func (h Harness) Run(ctx context.Context, cfg config.Config) Result {
 		res.ExitCode = ExitSuccess
 		return res
 	}
+	if allowDraftHandoff && !publicationPending && postMergeFollowUp != nil && changedCount == 0 {
+		return h.fail(ExitCodex, agentStage, fmt.Errorf("post-merge follow-up requires a repository change to publish"), runDir)
+	}
 	if allowDraftHandoff && changedCount > 0 {
 		if !publicationPending && !draftHandoffReported {
 			return h.fail(ExitCodex, agentStage, fmt.Errorf("claimed issue changes require a final Draft handoff line with a PR verification request"), runDir)
 		}
 		if !publicationPending && h.SaveIssuePublicationReady != nil {
-			if err := h.SaveIssuePublicationReady(true, verification); err != nil {
+			if err := h.SaveIssuePublicationReady(true, verification, postMergeFollowUp); err != nil {
 				return h.fail(ExitCodex, agentStage, fmt.Errorf("record issue publication readiness: %w", err), runDir)
 			}
 		}
 		repos[0].PRVerification = verification
+		repos[0].PostMergeFollowUp = postMergeFollowUp
 		repos[0].ReviewRequired = true
 		h.logf("stage=pr status=ok action=accept_draft_handoff")
 	}
@@ -3626,6 +3638,9 @@ func (h Harness) createPullRequestURL(
 	targetRepo string,
 ) (string, bool, error) {
 	cfg.Draft = cfg.Draft || h.autoDraftForReviewCycle(cfg) || repo.PRVerification != ""
+	if followUp := repo.PostMergeFollowUp; followUp != nil {
+		cfg.PRBody += fmt.Sprintf("\n\n### Pending post-merge follow-up\n\n    Owner: %s\n    Evidence: %s", followUp.Owner, followUp.Evidence)
+	}
 	var cmd execx.Command
 	if createWorkBranch {
 		cmd = prCreateWithOptionsCommand(repo.Dir, cfg, repo.BaseBranch, headRef, targetRepo)
@@ -7530,7 +7545,7 @@ func (h Harness) runCodexCaptureWithGuide(
 	reviewGuide *string,
 ) (execx.Result, error) {
 	if h.SaveIssuePublicationReady != nil {
-		if err := h.SaveIssuePublicationReady(false, ""); err != nil {
+		if err := h.SaveIssuePublicationReady(false, "", nil); err != nil {
 			return execx.Result{}, fmt.Errorf("clear issue publication readiness: %w", err)
 		}
 	}
@@ -7602,7 +7617,7 @@ func (h Harness) runCodexCaptureWithGuide(
 		)
 	}
 	if err == nil && h.SaveIssuePublicationReady != nil {
-		if saveErr := h.SaveIssuePublicationReady(true, ""); saveErr != nil {
+		if saveErr := h.SaveIssuePublicationReady(true, "", nil); saveErr != nil {
 			err = fmt.Errorf("record issue publication readiness: %w", saveErr)
 		}
 	}

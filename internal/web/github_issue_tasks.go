@@ -241,6 +241,7 @@ func (s Server) projectIssueTasksLocked(snapshot Snapshot, records []localruntim
 		task.Source = stringsx.FirstNonEmpty(task.Source, "github_issues")
 		task.Workflow = stringsx.FirstNonEmpty(latest.Run.LibraryTaskName, task.Workflow)
 		task.IssueState = latest.State
+		task.PostMergeFollowUp = latest.PostMergeFollowUp
 		if latest.PRRecoveryBlocker != "" {
 			task.IssueState = "blocked"
 			task.IssuePRRecoveryBlocker = latest.PRRecoveryBlocker
