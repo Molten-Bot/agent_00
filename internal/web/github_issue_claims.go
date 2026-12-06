@@ -513,6 +513,7 @@ func (s Server) blockIssueClaim(record localruntime.IssueClaimRecord, cause erro
 		return nil
 	})
 	if err == nil && record.Version == 2 && s.IssueRecovery != nil {
+		s.wakeIssueRecoveryDeadlines()
 		return deferred
 	}
 	return errors.Join(cause, err)
