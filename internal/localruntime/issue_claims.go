@@ -197,6 +197,7 @@ const (
 	IssueIncidentOpenDependency     = "open_dependency"
 	IssueIncidentExternalRollout    = "external_rollout_prerequisites"
 	IssueIncidentHumanAction        = "human_action_required"
+	IssueIncidentLiveVerification   = "live_verification_environment"
 	IssueIncidentExternalEvidence   = "external_evidence_prerequisites"
 	IssueIncidentWorkspaceStorage   = "workspace_storage"
 	IssueIncidentBranchRecovery     = "reserved_branch_recovery"

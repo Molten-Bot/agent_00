@@ -3602,6 +3602,9 @@ func TestIssueRecoveryBlocksExternalRolloutWithoutRepair(t *testing.T) {
 
 func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T) {
 	t.Parallel()
+	const liveSummary = "Live query verification remains pending."
+	const liveDetails = "The runtime has no authorized development bucket or query workgroup."
+	const handoffSummary = "Human action remains pending."
 	const devSummary = "Dev rollout and image verification remain pending."
 	const devBlocker = "The assigned runtime lacks registry credentials and container tooling. All repository checks passed."
 	const prodSummary = "Production rollout remains pending."
@@ -3609,6 +3612,11 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 		name, summary, details string
 		blocked                bool
 	}{
+		{"live query environment", liveSummary, liveDetails + " All repository checks passed.", true},
+		{"explicit verification handoff", handoffSummary, liveDetails, true},
+		{"failed repository test", liveSummary, liveDetails + " Repository tests failed.", false},
+		{"incomplete implementation", liveSummary, liveDetails + " The query adapter still needs implementation.", false},
+		{"no confirmed prerequisite", liveSummary, "All repository checks passed.", false},
 		{"dev runtime", devSummary, devBlocker, true},
 		{"dev runtime with separate tooling clause", devSummary, "The assigned runtime lacks registry credentials, and container tooling is unavailable. All repository checks passed.", true},
 		{"dev runtime missing authorization", devSummary, "Registry authorization is missing in the assigned runtime. Container tooling is unavailable. All repository checks passed.", true},
@@ -3633,6 +3641,9 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 			record.State = "retry_wait"
 			record.Incident = "missing_pr"
 			record.RunError = "codex: codex reported failure: Failure: " + tc.summary + " Error details: " + tc.details
+			if tc.summary == liveSummary && tc.blocked {
+				record.AgentAttempts = s.IssueRecovery.Defaults().MaxAttempts
+			}
 			if tc.blocked {
 				// Clear an existing deadline whether it is still cooling or due.
 				record.NextAttemptAt = time.Now().Add(time.Hour)
@@ -3646,13 +3657,20 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 			if err := s.ReconcileIssueWork(t.Context()); err != nil {
 				t.Fatal(err)
 			}
+			incident := localruntime.IssueIncidentExternalRollout
+			switch tc.summary {
+			case liveSummary:
+				incident = localruntime.IssueIncidentLiveVerification
+			case handoffSummary:
+				incident = localruntime.IssueIncidentHumanAction
+			}
 			assertHeld := func(server Server) {
 				t.Helper()
 				got := latestRecoveryRecord(t, server)
 				if got.ID != record.ID || got.RequestID != record.RequestID || got.AgentAttempts != record.AgentAttempts ||
-					got.State != "blocked" || got.Incident != localruntime.IssueIncidentExternalRollout ||
+					got.State != "blocked" || got.Incident != incident ||
 					got.RunError != record.RunError || got.RepairRequestID != "" || !got.NextAttemptAt.IsZero() ||
-					got.Error != issueExplicitRetryError(localruntime.IssueIncidentExternalRollout) || len(f.submissions) != 1 {
+					got.Error != issueExplicitRetryError(incident) || len(f.submissions) != 1 {
 					t.Fatalf("rollout hold lost: state=%q incident=%q error=%q deadline=%v attempts=%d submissions=%d",
 						got.State, got.Incident, got.Error, got.NextAttemptAt, got.AgentAttempts, len(f.submissions))
 				}
@@ -3697,7 +3715,7 @@ func TestIssueRecoveryExternalDeploymentPrerequisitesAcrossRestart(t *testing.T)
 			}
 			if len(snapshot.Tasks) != 1 || snapshot.Tasks[0].RequestID != record.RequestID ||
 				snapshot.Tasks[0].IssueState != "blocked" || snapshot.Tasks[0].RetryAt != "" ||
-				!strings.Contains(snapshot.Tasks[0].Error, "explicit retry required after provisioning") {
+				!strings.Contains(snapshot.Tasks[0].Error, issueExplicitRetryError(incident)) {
 				t.Fatalf("unexpected task state: %+v", snapshot.Tasks)
 			}
 			if response := retryIssue(t, restarted, record.ID, true); response.Code != http.StatusAccepted || len(f.submissions) != 2 {

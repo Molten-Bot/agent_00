@@ -246,7 +246,7 @@ func isIssueRepairDependencyBlock(reason string) bool {
 	switch reason {
 	case failurefollowup.OpenDependencyReason, failurefollowup.UnmergedDependencyReason,
 		failurefollowup.ExternalRolloutPrerequisitesReason, legacyExternalRolloutReason, failurefollowup.ExternalEvidencePrerequisitesReason,
-		failurefollowup.HumanActionRequiredReason:
+		failurefollowup.LiveVerificationEnvironmentReason, failurefollowup.HumanActionRequiredReason:
 		return true
 	default:
 		return false
@@ -321,6 +321,8 @@ func (q *issueRepairQueue) dependencyBlockReason(record localruntime.IssueRepair
 			return failurefollowup.OpenDependencyReason, nil
 		case localruntime.IssueIncidentHumanAction:
 			return failurefollowup.HumanActionRequiredReason, nil
+		case localruntime.IssueIncidentLiveVerification:
+			return failurefollowup.LiveVerificationEnvironmentReason, nil
 		case localruntime.IssueIncidentExternalEvidence:
 			return failurefollowup.ExternalEvidencePrerequisitesReason, nil
 		}
@@ -338,6 +340,8 @@ func (q *issueRepairQueue) dependencyBlockReason(record localruntime.IssueRepair
 			switch reason {
 			case failurefollowup.HumanActionRequiredReason:
 				incident = localruntime.IssueIncidentHumanAction
+			case failurefollowup.LiveVerificationEnvironmentReason:
+				incident = localruntime.IssueIncidentLiveVerification
 			case failurefollowup.ExternalEvidencePrerequisitesReason:
 				incident = localruntime.IssueIncidentExternalEvidence
 			}
