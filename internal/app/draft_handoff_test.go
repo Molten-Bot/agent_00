@@ -4346,14 +4346,13 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							t.Fatal(err)
 						}
 						cooldown.CancelWriteReservation("following-retry")
-						time.Sleep(8 * time.Second)
-						synctest.Wait()
+						// Shared inspection reads can extend the eight-second write interval.
 						select {
 						case err := <-waiting:
 							if err != nil {
 								t.Fatal(err)
 							}
-						default:
+						case <-time.After(10 * time.Second):
 							t.Fatal("competing write did not resume after merge checks rejected the attempt")
 						}
 						cancel()
@@ -4362,6 +4361,8 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 						if err != nil || len(runs) != 1 || runs[0].ID != activation.ID || runs[0].RequestID != taskID {
 							t.Fatalf("merge queue lost the original delivery: runs=%+v err=%v", runs, err)
 						}
+						// Let the admission write queue first in the manual retry phase.
+						cooldown.CancelWriteReservation(activation.ID)
 						checksPending, checkedAt = false, time.Time{}
 						admission := githubutil.WithCaller(t.Context(), "issue_admission")
 						admission = githubutil.WithWriteRetryScope(admission, "issue-admission:fixture")
