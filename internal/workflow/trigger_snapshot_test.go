@@ -417,7 +417,10 @@ func TestPartialIssueScanIncludesMatchesWithoutResettingMissingIssues(t *testing
 func TestIssuePlanningStatusGatesWorkflowMatch(t *testing.T) {
 	t.Parallel()
 	w := definition("issues")
-	items, err := (GitHub{Runner: fakeRunner(func(_ context.Context, _ execx.Command) (execx.Result, error) {
+	items, err := (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+		if strings.Contains(strings.Join(cmd.Args, " "), openIssueQuery) {
+			return execx.Result{Stdout: openIssuePage()}, nil
+		}
 		return execx.Result{Stdout: `[
 			{"number":1,"labels":[{"name":"ready"}],"status":{"name":"Backlog"}},
 			{"number":2,"labels":[{"name":"ready"}],"status":{"name":"Todo"}},
@@ -538,5 +541,42 @@ func TestIssueRecoveryBatchesOmissionsAndPreservesPlanningStatus(t *testing.T) {
 			(n == 0 && (!decision.Item.HasIssueStatus || decision.Item.IssueStatus != "Backlog" || !contains(decision.Item.Labels, "ready"))) {
 			t.Fatalf("unexpected decision for issue %d: %+v", n+2, decision)
 		}
+	}
+}
+
+func TestExistingIssueBecomesEligibleAfterLabelChange(t *testing.T) {
+	for _, event := range []string{"issue.opened", "issue.labeled"} {
+		t.Run(event, func(t *testing.T) {
+			w := definition("issues")
+			if event == "issue.opened" {
+				w.Trigger = Trigger{Event: event}
+				w.Filters.Rules = []Rule{{Field: "label", Operator: "is", Value: "ready"}}
+			}
+			e, _, submitted := testEngine(t, w)
+			label := "triage"
+			e.Fetch = (GitHub{Runner: fakeRunner(func(_ context.Context, cmd execx.Command) (execx.Result, error) {
+				if strings.Contains(strings.Join(cmd.Args, " "), openIssueQuery) {
+					return execx.Result{Stdout: openIssuePage(graphqlIssue(42, "OPEN", label, `{"name":"Todo"}`))}, nil
+				}
+				return execx.Result{Stdout: "[]"}, nil
+			})}).Fetch
+			tick(t, e)
+			if *submitted != 0 {
+				t.Fatal("submitted before issue matched")
+			}
+			label = "ready"
+			tick(t, e)
+			runs, err := e.Runs()
+			if err != nil || len(runs) != 1 || runs[0].Item.Number != 42 {
+				t.Fatalf("runs after labeling = %+v, err = %v", runs, err)
+			}
+			if err := e.Complete(runs[0].ID, Outcome{Status: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+			tick(t, e)
+			if *submitted != 1 {
+				t.Fatalf("submitted %d times, want once", *submitted)
+			}
+		})
 	}
 }

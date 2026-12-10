@@ -70,7 +70,6 @@ func (g GitHub) commandResult(ctx context.Context, check func(context.Context) e
 
 // ScanNeeds combines the GitHub data required by enabled triggers in one repository.
 type ScanNeeds struct {
-	labeledIssues                                               bool
 	verifyDeliveryChecks                                        bool
 	expectedCheckHead                                           string
 	observedChecks                                              []string
@@ -85,7 +84,6 @@ func (n *ScanNeeds) include(w Definition) {
 		n.ActionWorkflow = strings.TrimSpace(w.Trigger.Value)
 		return
 	}
-	n.labeledIssues = n.labeledIssues || w.Trigger.Event == "issue.labeled"
 	n.Issues = n.Issues || strings.HasPrefix(w.Trigger.Event, "issue.")
 	n.PullRequests = n.PullRequests || strings.HasPrefix(w.Trigger.Event, "pr.")
 	n.Reviews = n.Reviews || w.Trigger.Event == "pr.changes_requested"
@@ -346,7 +344,7 @@ func (g GitHub) fetchCollection(ctx context.Context, repo, resource, viewer stri
 		return nil, err
 	}
 	var issueErr error
-	if resource == "issues" && needs.labeledIssues {
+	if resource == "issues" {
 		pages, err = g.reconcileIssuePages(ctx, repo, pages)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
