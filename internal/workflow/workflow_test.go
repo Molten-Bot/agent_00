@@ -467,6 +467,9 @@ func TestGitHubPollingAndHeadBoundMerge(t *testing.T) {
 	g := GitHub{Runner: fakeRunner(func(_ context.Context, c execx.Command) (execx.Result, error) {
 		commands = append(commands, c)
 		args := strings.Join(c.Args, " ")
+		if strings.Contains(args, openIssueQuery) {
+			return execx.Result{Stdout: openIssuePage()}, nil
+		}
 		if strings.Contains(args, "reviewThreads(first:100") {
 			return execx.Result{Stdout: fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"state":"OPEN","headRefOid":"abc","reviewThreads":{"nodes":[{"id":"finding","isResolved":%t}],"pageInfo":{"hasNextPage":false}}}}}}`, resolved)}, nil
 		}

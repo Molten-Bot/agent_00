@@ -15,6 +15,9 @@ func TestGitHubPaginationWorksWithoutSlurp(t *testing.T) {
 		if strings.Contains(args, "--slurp") {
 			t.Fatal("requires unsupported --slurp flag")
 		}
+		if strings.Contains(args, openIssueQuery) {
+			return execx.Result{Stdout: openIssuePage()}, nil
+		}
 		if strings.Contains(args, "/issues?") {
 			return execx.Result{Stdout: `[{"number":1,"title":"First"}]
 [{"number":2,"title":"Second"}]`}, nil
