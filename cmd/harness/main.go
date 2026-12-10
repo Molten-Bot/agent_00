@@ -1033,7 +1033,8 @@ func runServer(args []string) int {
 					reviewOutcome.Status = workflow.OutcomeAlreadyMerged
 				}
 				var rate *githubutil.RateLimitError
-				if outcome.State == "error" && (errors.Is(outcome.Result.Err, app.ErrReviewPending) || errors.Is(outcome.Result.Err, app.ErrReviewHeadChanged) || errors.As(outcome.Result.Err, &rate)) {
+				reviewBlocked := issueWork != nil && reviewOutcome.PRURL != "" && errors.Is(outcome.Result.Err, app.ErrReviewFixBudgetExhausted)
+				if outcome.State == "error" && (reviewBlocked || errors.Is(outcome.Result.Err, app.ErrReviewPending) || errors.Is(outcome.Result.Err, app.ErrReviewHeadChanged) || errors.As(outcome.Result.Err, &rate)) {
 					reviewOutcome.Status = workflow.OutcomeReviewPending
 					reviewOutcome.DraftReviewRefresh = isAppWorkflowInput(runCfg) && reviewOutcome.PRURL != "" &&
 						errors.Is(outcome.Result.Err, app.ErrReviewHeadChanged)

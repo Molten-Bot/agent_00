@@ -207,10 +207,12 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 			record.ExecutionAgentAttempts = nil
 			return nil
 		}
-		switch state {
-		case "error":
+		reviewBlocked := state == "error" && (result.PRURL != "" || record.PRURL != "") &&
+			errors.Is(result.Err, app.ErrReviewFixBudgetExhausted)
+		switch {
+		case state == "error" && !reviewBlocked:
 			record.RecordTaskFailure(stoppedAt)
-		case "completed", "no_changes":
+		case state == "completed" || state == "no_changes":
 			record.FirstFailureAt, record.FailureChainID = time.Time{}, ""
 		}
 		record.Outcome = state
@@ -264,7 +266,12 @@ func (e *issueExecution) finishWithClaimUpdate(ctx context.Context, state string
 		if state == "interrupted" && errors.Is(context.Cause(ctx), context.Canceled) {
 			record.Incident = "service_shutdown"
 		}
-		if state == "error" && (errors.Is(result.Err, app.ErrReviewPending) || errors.Is(result.Err, app.ErrReviewHeadChanged)) {
+		if reviewBlocked {
+			record.State, record.Outcome = "blocked", workflow.OutcomeReviewPending
+			record.Incident = localruntime.IssueIncidentReviewFixBudget
+			record.Error = record.RunError
+			record.NextAttemptAt = time.Time{}
+		} else if state == "error" && (errors.Is(result.Err, app.ErrReviewPending) || errors.Is(result.Err, app.ErrReviewHeadChanged)) {
 			record.DraftReviewRefresh = errors.Is(result.Err, app.ErrReviewHeadChanged) || errors.Is(result.Err, app.ErrDraftBaseChanged) ||
 				errors.Is(result.Err, app.ErrDraftBaseMetadataPending) || errors.Is(result.Err, app.ErrDraftConflictPending)
 			if record.DraftReviewRefresh {

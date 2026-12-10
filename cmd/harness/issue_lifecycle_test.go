@@ -1414,6 +1414,37 @@ func TestIssueRepairRecoversRawAgentStdoutAtEveryLogLevel(t *testing.T) {
 	}
 }
 
+func TestIssueExecutionBlocksExhaustedDraftReview(t *testing.T) {
+	t.Parallel()
+	store, record := lifecycleRecord(t)
+	const pr = "https://github.com/acme/repo/pull/42"
+	record.PRURL = pr
+	record.AgentAttempts = 1
+	record.PRVerification = "Verify the reviewed head"
+	if err := store.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	work, _, err := prepareIssueExecution(store, record.Run, localruntime.IssueRecoveryConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := fmt.Errorf("review: %w", errors.Join(app.ErrReviewPending,
+		fmt.Errorf("%w after exhausting 1 fix pass(es)", app.ErrReviewFixBudgetExhausted)))
+	if err := work.finish(t.Context(), "error", app.Result{ExitCode: app.ExitPR, Err: detail}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load(record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "blocked" || got.Outcome != workflow.OutcomeReviewPending || got.Incident != localruntime.IssueIncidentReviewFixBudget ||
+		got.Error != detail.Error() || got.RunError != detail.Error() || got.PRURL != pr || got.RequestID != record.RequestID ||
+		got.PRVerification != record.PRVerification || got.AgentAttempts != 1 || !got.NextAttemptAt.IsZero() ||
+		got.DraftReviewRefresh || !got.FirstFailureAt.IsZero() || !got.UnlockPending {
+		t.Fatalf("exhausted draft review receipt: %+v", got)
+	}
+}
+
 func TestIssueExecutionRefreshesStaleDraftReviewPromptly(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

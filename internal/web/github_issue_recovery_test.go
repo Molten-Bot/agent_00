@@ -3113,6 +3113,122 @@ func TestIssueRecoveryBudgetStopAndNoChangeDoNotRerun(t *testing.T) {
 	}
 }
 
+func TestIssueRecoveryRetainsExhaustedDraftReviewAcrossRestart(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"review hold", "legacy retry_wait", "legacy blocked", "legacy worker wait"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			s, f := recoveryServer(t)
+			reconcileOrAdmitTestIssue(ctx, s)
+			record := completeRecoveryRecord(t, s, "error", 1)
+			const prURL = "https://github.com/acme/repo/pull/42"
+			const detail = `review: post-task review findings remain after exhausting 1 fix pass(es); see submitted review 2 on head repaired-head for 1 finding(s). First finding: "Incorrect output". Pull request remains in draft for human review`
+			record.PRURL, record.RunError, record.Error = prURL, detail, detail
+			record.PRVerification = "Verify the reviewed head"
+			record.State, record.Outcome = "blocked", workflow.OutcomeReviewPending
+			record.Incident = localruntime.IssueIncidentReviewFixBudget
+			switch state {
+			case "review hold":
+				record.ProcessUncertain = true
+			case "legacy worker wait":
+				record.State = "waiting_for_worker"
+				record.Error = "worker descendants may still be running; issue remains locked"
+				record.FirstFailureAt = time.Now().Add(-2 * localruntime.TaskExecutionLimit)
+			default:
+				record.Incident = "missing_pr"
+				record.NextAttemptAt = time.Now().Add(-time.Hour)
+				record.FirstFailureAt = time.Now().Add(-2 * localruntime.TaskExecutionLimit)
+				if state == "legacy retry_wait" {
+					record.State = "retry_wait"
+					record.Outcome = "error"
+				} else {
+					record.Error = "workflow retry budget exhausted; explicit retry or deployed fix required"
+					record.PriorRunFailures = 2
+				}
+			}
+			if err := s.IssueClaims.Save(record); err != nil {
+				t.Fatal(err)
+			}
+			branch := record.Run.GitHubIssue.Claim.Branch
+			f.prs = strings.Replace(recoveryPR("open", "null", branch, "main"), `"state":"open"`, `"state":"open","draft":true`, 1)
+			f.closingPRURL = prURL
+			assertHeld := func(s Server, cleanupPending bool) {
+				t.Helper()
+				if err := s.ReconcileIssueWork(ctx); err != nil {
+					t.Fatal(err)
+				}
+				got := latestRecoveryRecord(t, s)
+				if got.ID != record.ID || got.RequestID != record.RequestID || got.PRURL != prURL ||
+					got.State != "blocked" || got.Outcome != workflow.OutcomeReviewPending || got.Error != detail || got.RunError != detail ||
+					got.Incident != localruntime.IssueIncidentReviewFixBudget || got.AgentAttempts != 1 ||
+					issueRunFailures(got) != record.PriorRunFailures || got.Failures != record.Failures ||
+					!got.NextAttemptAt.IsZero() || got.UnlockPending != cleanupPending || got.LabelAdded != cleanupPending || got.PRVerification != record.PRVerification ||
+					len(f.submissions) != 1 {
+					t.Fatalf("scheduler changed the review hold: %+v, submissions=%d", got, len(f.submissions))
+				}
+				response := httptest.NewRecorder()
+				s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/github/automation", nil))
+				encodedDetail, err := json.Marshal(detail)
+				if err != nil {
+					t.Fatal(err)
+				}
+				workerAlive := `"workerAlive":false`
+				if cleanupPending {
+					workerAlive = `"workerAlive":"unknown"`
+				}
+				for _, field := range []string{`"phase":"blocked"`, `"incident":"review_fix_budget_exhausted"`,
+					`"prUrl":"` + prURL + `"`, `"error":` + string(encodedDetail), `"agentAttempts":1`, workerAlive} {
+					if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), field) {
+						t.Fatalf("automation status missing %s: %d %s", field, response.Code, response.Body.String())
+					}
+				}
+			}
+			assertHeld(s, record.ProcessUncertain)
+			restarted := NewServer("", NewBroker())
+			restarted.IssueClaims = &localruntime.IssueClaimStore{Root: s.IssueClaims.Root}
+			restarted.IssueRecovery = s.IssueRecovery
+			restarted.Workflows = s.Workflows
+			restarted.GitHubIssueRunner = s.GitHubIssueRunner
+			// The daemon uses the request ID already persisted with the retry intent.
+			restarted.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+				if _, err := f.submit(ctx, body); err != nil {
+					return "", err
+				}
+				id := f.submissions[len(f.submissions)-1].GitHubIssue.Claim.ID
+				next, err := restarted.IssueClaims.Load(id)
+				return next.RequestID, err
+			}
+			restarted.ReviewSettingsStatus = s.ReviewSettingsStatus
+			assertHeld(restarted, record.ProcessUncertain)
+			if record.ProcessUncertain {
+				if f.deletes != 0 {
+					t.Fatal("label cleanup ran before worker termination was confirmed")
+				}
+				if err := restarted.IssueClaims.Update(record.ID, func(r *localruntime.IssueClaimRecord) error {
+					r.ProcessUncertain = false
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertHeld(restarted, false)
+			if state == "review hold" {
+				if f.deletes != 1 {
+					t.Fatalf("label removals after worker termination = %d, want 1", f.deletes)
+				}
+				if response := retryIssue(t, restarted, record.ID, true); response.Code != http.StatusAccepted {
+					t.Fatalf("explicit recovery rejected: %d %s", response.Code, response.Body.String())
+				}
+				next := latestRecoveryRecord(t, restarted)
+				if next.RequestID != record.RequestID || next.PRURL != prURL || next.PRVerification != record.PRVerification ||
+					next.Run.GitHubIssue.Claim.Branch != branch || len(f.submissions) != 2 {
+					t.Fatalf("explicit recovery lost the retained draft or task: %+v", next)
+				}
+			}
+		})
+	}
+}
+
 func TestIssueRecoveryBoundsFailuresBeforeAgentStarts(t *testing.T) {
 	t.Parallel()
 	s, f := recoveryServer(t)

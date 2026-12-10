@@ -211,6 +211,7 @@ const (
 	IssueIncidentExternalEvidence   = "external_evidence_prerequisites"
 	IssueIncidentWorkspaceStorage   = "workspace_storage"
 	IssueIncidentBranchRecovery     = "reserved_branch_recovery"
+	IssueIncidentReviewFixBudget    = "review_fix_budget_exhausted"
 )
 
 // LegacyIssueOwnershipFailure is the error rendered by older binaries that wrapped a nil error.

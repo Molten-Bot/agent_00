@@ -1654,6 +1654,9 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 							}
 						}
 						if tc.findings || tc.repairStillHasFindings || (tc.repair && tc.exactInitial == "" && reviewerRuns == 1) {
+							if tc.repairStillHasFindings && reviewerRuns > 1 {
+								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Still incorrect output with secret fixture-only-credential\n  from /workspace/private/fixture at https://github.com/acme/private"}]}`}, nil
+							}
 							if tc.concurrentDelivery {
 								return execx.Result{Stdout: `{"status":"findings","findings":[{"severity":"high","path":"work.txt","line":1,"title":"Incorrect output","body":"Correct the output and remove generated.txt directly from the worktree."}]}`}, nil
 							}
@@ -3915,9 +3918,27 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 				}
 			}
 			if tc.repairStillHasFindings {
-				if !errors.Is(result.Err, errFinalReviewFindingsRemain) || !draft || ready != 0 || verifications != 0 || merges != 0 ||
-					creates != 1 || implementations != 1 || repairs != 1 || reviewerRuns != 2 || api.posts != 2 || result.PRURL != prURL {
+				const wantFinding = "Address the first finding on line 1 of the reviewed diff."
+				if !errors.Is(result.Err, ErrReviewFixBudgetExhausted) || !IsReviewFixBudgetFailure(result.Err.Error()) ||
+					!strings.Contains(result.Err.Error(), fmt.Sprintf("after exhausting 1 fix pass(es); see submitted review %d on head %s for 1 finding(s)", api.review.ID, api.head)) ||
+					!strings.Contains(result.Err.Error(), wantFinding) || strings.Contains(result.Err.Error(), "fixture-only-credential") ||
+					!draft || ready != 0 || verifications != 0 || merges != 0 || mergeReceipts != 0 ||
+					creates != 1 || implementations != 1 || repairs != 1 || reviewerRuns != 2 || api.posts != 2 || result.PRURL != prURL ||
+					headBeforeRepair == api.head || api.review.Head != api.head || len(api.comments) != 1 || len(resolvedThreads) != 0 {
 					t.Fatalf("exhausted repair left its draft or ran more work: repairs=%d, reviews=%d, draft=%t, result=%+v", repairs, reviewerRuns, draft, result)
+				}
+				outcome := workflow.Outcome{Status: workflow.OutcomeReviewPending, PRURL: result.PRURL, Reason: result.Err.Error()}
+				if err := delivery.Complete(activation.ID, outcome); err != nil {
+					t.Fatal(err)
+				}
+				if err := delivery.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				runs, err := delivery.Runs()
+				if err != nil || len(runs) != 1 || runs[0].RequestID != taskID || runs[0].LinkedPRURL() != prURL ||
+					runs[0].ReviewPolicy().ReviewCycles != repairs || runs[0].Reason != outcome.Reason ||
+					runs[0].Status != "awaiting_review" || dispatches != 1 || mergeReceipts != 0 || merges != 0 || ready != 0 {
+					t.Fatalf("workflow did not retain the blocked task and draft: runs=%+v, error=%v", runs, err)
 				}
 				return
 			}
@@ -4536,7 +4557,7 @@ func TestClaimedIssueDraftHandoff(t *testing.T) {
 					cfg.Workflow.ResumePRURL = prURL
 					recovered := run(t.Context())
 					if tc.exactRefresh == "mixed" {
-						if !errors.Is(recovered.Err, errFinalReviewFindingsRemain) || recovered.PRURL != prURL || recovered.ReviewReceipt != nil ||
+						if !errors.Is(recovered.Err, ErrReviewFixBudgetExhausted) || recovered.PRURL != prURL || recovered.ReviewReceipt != nil ||
 							!draft || ready != 0 || merges != 0 || mergeReceipts != 0 || repairs != 1 || implementations != 1 || creates != 1 ||
 							api.head != retainedHead || reviewerRuns != 3 || api.posts != 3 || verifications != 1 ||
 							len(api.comments) != 1 || !strings.Contains(api.comments[0].Body, unrelatedFinding) ||

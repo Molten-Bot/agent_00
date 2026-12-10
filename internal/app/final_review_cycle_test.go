@@ -808,7 +808,7 @@ func TestRunFinalReviewCycleReportsRemainingFindingsAfterFinalConfirmation(t *te
 	)
 	// Exhausting the repair budget is a controlled incomplete-review outcome,
 	// not an agent execution failure. The caller keeps the PR in draft.
-	if !errors.Is(err, errFinalReviewFindingsRemain) || exitCode != ExitSuccess || stage != "review" {
+	if !errors.Is(err, ErrReviewFixBudgetExhausted) || exitCode != ExitSuccess || stage != "review" {
 		t.Fatalf("runFinalReviewCycle() = (%d, %q, %v), want remaining-findings outcome", exitCode, stage, err)
 	}
 	if runner.reviews != 2 || runner.fixes != 1 {
@@ -832,7 +832,7 @@ func TestManagedFinalReviewKeepsExhaustedDraftPending(t *testing.T) {
 	code, stage, err := h.finalizePullRequestReview(t.Context(), cfg, repo, agentruntime.Default(), dir,
 		codexRunOptions{}, "", "", "repo", "codex", false)
 	if code != ExitPR || stage != "review" || !errors.Is(err, ErrReviewPending) ||
-		!errors.Is(err, errFinalReviewFindingsRemain) || runner.drafted != 1 || runner.released != 0 {
+		!errors.Is(err, ErrReviewFixBudgetExhausted) || runner.drafted != 1 || runner.released != 0 {
 		t.Fatalf("review = (%d, %q, %v), draft/ready = %d/%d", code, stage, err, runner.drafted, runner.released)
 	}
 }
