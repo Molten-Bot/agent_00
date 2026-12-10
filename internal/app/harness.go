@@ -5463,9 +5463,9 @@ func (h Harness) runFinalReviewCycle(
 			return ExitPR, "review", fmt.Errorf("submitted review pass %d has neither a clean receipt nor actionable findings", pass)
 		}
 		if pass > h.FinalReviewPasses {
-			title := cleanReviewCommentPoint(failurefollowup.RedactFailureDetail(submittedOutcome.Findings[0].Title))
-			return ExitSuccess, "review", fmt.Errorf("%w after exhausting %d fix pass(es); see submitted review %d on head %s for %d finding(s). First finding: %q. Pull request remains in draft for human review",
-				ErrReviewFixBudgetExhausted, h.FinalReviewPasses, receipt.ReviewID, receipt.Head, len(submittedOutcome.Findings), title)
+			// Finding titles can quote credentials from the diff. Keep free-form text in the submitted review.
+			return ExitSuccess, "review", fmt.Errorf("%w after exhausting %d fix pass(es); see submitted review %d on head %s for %d finding(s). Address the first finding on line %d of the reviewed diff. Pull request remains in draft for human review",
+				ErrReviewFixBudgetExhausted, h.FinalReviewPasses, receipt.ReviewID, receipt.Head, len(submittedOutcome.Findings), submittedOutcome.Findings[0].Line)
 		}
 
 		tasktiming.Set(ctx, tasktiming.Repair)
