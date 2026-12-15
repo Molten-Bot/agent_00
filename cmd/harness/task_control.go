@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Molten-Bot/agent_00/internal/web"
 )
@@ -13,14 +14,17 @@ import (
 var errTaskStoppedByOperator = errors.New("task was stopped by operator")
 
 type localTaskController struct {
+	active      atomic.Int64
 	mu          sync.RWMutex
 	tasks       map[string]*localTaskHandle
 	persistStop func(string) error
 }
 
 type localTaskHandle struct {
-	cancel context.CancelCauseFunc
-	done   chan struct{}
+	active  *atomic.Int64
+	counted bool
+	cancel  context.CancelCauseFunc
+	done    chan struct{}
 
 	mu            sync.Mutex
 	paused        bool
@@ -49,7 +53,7 @@ func (c *localTaskController) Register(requestID string, cancel context.CancelCa
 		return nil
 	}
 
-	handle := &localTaskHandle{cancel: cancel, done: make(chan struct{})}
+	handle := &localTaskHandle{active: &c.active, cancel: cancel, done: make(chan struct{})}
 	c.mu.Lock()
 	if c.tasks == nil {
 		c.tasks = map[string]*localTaskHandle{}
@@ -60,21 +64,32 @@ func (c *localTaskController) Register(requestID string, cancel context.CancelCa
 }
 
 func (c *localTaskController) Complete(requestID string) {
+	c.releaseControls(requestID, nil).SetRunning(false)
+}
+
+// Retries can reuse a request ID. Retire only the worker that exited.
+func (c *localTaskController) releaseControls(requestID string, handle *localTaskHandle) *localTaskHandle {
 	if c == nil {
-		return
+		return nil
 	}
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
-		return
+		return nil
 	}
 
 	c.mu.Lock()
-	if handle := c.tasks[requestID]; handle != nil {
+	if handle == nil {
+		handle = c.tasks[requestID]
+	}
+	if handle != nil {
 		handle.BeginFinalization()
 		close(handle.done)
 	}
-	delete(c.tasks, requestID)
+	if c.tasks[requestID] == handle {
+		delete(c.tasks, requestID)
+	}
 	c.mu.Unlock()
+	return handle
 }
 
 func (c *localTaskController) waitForCompletion(ctx context.Context, requestID string) error {
@@ -393,13 +408,32 @@ func (h *localTaskHandle) ClearAcquireCancel(cancel context.CancelFunc) {
 	h.mu.Unlock()
 }
 
+// ActiveTasks samples live execution independently of log history. A pause
+// request or cancellation can precede the worker actually stopping.
+func (c *localTaskController) ActiveTasks() int {
+	return int(c.active.Load())
+}
+
+func (h *localTaskHandle) updateActivityLocked() {
+	executing := h.running && h.pauseWaiters == 0
+	if h.active != nil && executing != h.counted {
+		if executing {
+			h.active.Add(1)
+		} else {
+			h.active.Add(-1)
+		}
+		h.counted = executing
+	}
+	h.updateLimitsLocked()
+}
+
 func (h *localTaskHandle) SetRunning(running bool) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	h.running = running
-	h.updateLimitsLocked()
+	h.updateActivityLocked()
 	if running {
 		h.forceAcquire = false
 	}
@@ -427,7 +461,7 @@ func (h *localTaskHandle) WaitUntilRunnable(ctx context.Context) error {
 			h.pauseWait = waitCh
 		}
 		h.pauseWaiters++
-		h.updateLimitsLocked()
+		h.updateActivityLocked()
 		h.mu.Unlock()
 
 		select {
@@ -437,7 +471,7 @@ func (h *localTaskHandle) WaitUntilRunnable(ctx context.Context) error {
 
 		h.mu.Lock()
 		h.pauseWaiters--
-		h.updateLimitsLocked()
+		h.updateActivityLocked()
 		h.mu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return err

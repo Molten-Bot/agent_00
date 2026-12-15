@@ -105,6 +105,7 @@ type Server struct {
 	ForceRunTask            func(context.Context, string) error
 	StopTask                func(context.Context, string) error
 	CancelMergedTask        func(string)
+	ActiveTasks             func() int
 	ResolveTaskControls     func(string) TaskControls
 	LoadTaskTiming          func(context.Context, string) ([]tasktiming.Span, error)
 	CustomLibrarySources    *localruntime.CustomLibrarySources
@@ -2054,6 +2055,9 @@ func (s Server) projectedSnapshot(opts snapshotOptions) Snapshot {
 
 func (s Server) withTaskControls(snapshot Snapshot) Snapshot {
 	snapshot.GitHubRate = s.GitHubCooldown.Status()
+	if s.ActiveTasks != nil {
+		snapshot.Stats.ActiveTasks = s.ActiveTasks()
+	}
 	if s.ResolveTaskControls == nil {
 		return snapshot
 	}

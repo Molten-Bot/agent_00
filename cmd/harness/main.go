@@ -627,6 +627,9 @@ func runServer(args []string) int {
 					diagnostics.recordFailure(runCtx, attempt, finalState, source, issueResult, runCfg, diagnostic.Snapshot(runCtx), issueWork != nil)
 				}
 			}()
+			// Keep execution visible until issue and repair outcomes are saved,
+			// even after task controls have been released for recovery.
+			defer taskHandle.SetRunning(false)
 			if repairWork != nil {
 				runCtx = context.WithValue(runCtx, issueRepairContextKey{}, repairWork)
 				defer func() { repairWork.finish(finalState, issueResult) }()
@@ -639,6 +642,7 @@ func runServer(args []string) int {
 					reported := false
 					if err := issueWork.finish(runCtx, finalState, issueResult, func() bool {
 						if !reported {
+							taskHandle.SetRunning(false) // Waiting for storage, no longer executing.
 							daemonLogger("event=issue_finish status=warn request_id=%s err=%q", requestID, "issue journal is full; free disk space so the outcome can be saved")
 							reported = true
 						}
@@ -660,7 +664,7 @@ func runServer(args []string) int {
 				runCtx = context.WithValue(runCtx, issueExecutionContextKey{}, issueWork)
 			}
 			// Release task controls before the issue worker releases its lock for recovery.
-			defer localTaskController.Complete(requestID)
+			defer localTaskController.releaseControls(requestID, taskHandle)
 			defer tasktiming.Set(runCtx, "")
 			if dedupeKey != "" {
 				defer func() {
@@ -963,7 +967,9 @@ func runServer(args []string) int {
 				outcome := runLocalTask(taskCtx, taskRunner, daemonLogger, source, requestID, runCfg, taskReviewPasses(runCfg), taskHandle, signingSnapshot, monitorBroker, taskWorkspace, func(runDir string) {
 					recordLocalTaskDiskUsage(diskHistory, diskKey, requestID, runDir, daemonLogger)
 				}, canRetryWorkspace)
-				if taskHandle != nil {
+				// Keep the worker counted through finalization and receipt persistence.
+				// Only a workspace retry returns to the admission queue.
+				if outcome.State == "retry_workspace" {
 					taskHandle.SetRunning(false)
 				}
 				if taskTimedOut(context.Cause(runCtx)) && outcome.State != "completed" &&
@@ -1251,6 +1257,7 @@ func runServer(args []string) int {
 			return enqueueLocalRun(reqCtx, runCfg, localSubmitSource, false)
 		}
 		uiServer.SubmitTaskRerun = taskRerunSubmitter(monitorBroker, localTaskController, workflowEngine, recordLibraryUsage, enqueueLocalRun)
+		uiServer.ActiveTasks = localTaskController.ActiveTasks
 		uiServer.ResolveTaskControls = localTaskController.Controls
 		uiServer.PauseTask = func(_ context.Context, requestID string) error {
 			if localTaskController.Controls(requestID).Pause {

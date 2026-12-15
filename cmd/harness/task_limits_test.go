@@ -85,6 +85,9 @@ func TestTaskExecutionDeadlineSuspendsWhenPollingActuallyPauses(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- h.WaitUntilRunnable(ctx) }()
 		synctest.Wait()
+		if controller.ActiveTasks() != 0 {
+			t.Fatal("paused poller counted as executing")
+		}
 		time.Sleep(7 * time.Hour)
 		if ctx.Err() != nil {
 			t.Fatal("polling pause consumed execution budget")
@@ -94,6 +97,9 @@ func TestTaskExecutionDeadlineSuspendsWhenPollingActuallyPauses(t *testing.T) {
 		}
 		if err := <-done; err != nil {
 			t.Fatal(err)
+		}
+		if controller.ActiveTasks() != 1 {
+			t.Fatal("resumed poller missing from active count")
 		}
 		time.Sleep(29 * time.Minute)
 		if ctx.Err() != nil {
@@ -421,5 +427,89 @@ func TestTaskDeadlineTerminatesRunningProcess(t *testing.T) {
 		}
 	case <-testCtx.Done():
 		t.Fatal("timed-out process did not exit")
+	}
+}
+
+func TestRestartActivityAPI(t *testing.T) {
+	t.Parallel()
+	controller := newLocalTaskController()
+	broker := web.NewBroker()
+	for _, status := range []string{"completed", "error", "failed", "paused", "queued", "start"} {
+		broker.IngestLog("task status=" + status + " request_id=history-" + status)
+	}
+	server := web.NewServer("", broker)
+	server.ActiveTasks = controller.ActiveTasks
+	handler := server.Handler()
+	check := func(want int) {
+		t.Helper()
+		for _, path := range []string{"/api/status", "/api/state"} {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			var body struct {
+				Stats struct {
+					Active *int `json:"active_tasks"`
+				} `json:"stats"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 200 || body.Stats.Active == nil || *body.Stats.Active != want {
+				t.Fatalf("%s want active_tasks=%d, got %d %s", path, want, w.Code, w.Body.String())
+			}
+		}
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	h := controller.Register("worker", cancel)
+	now := time.Now()
+	h.configureLimits(func() time.Time { return now }, time.Time{})
+	check(0)
+	h.SetRunning(true)
+	h.SetRunning(true)
+	check(1)
+	second := controller.Register("second", func(error) {})
+	second.SetRunning(true)
+	check(2)
+	second.SetRunning(false)
+	check(1)
+	controller.Complete("second")
+	if err := h.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	h.mu.Lock()
+	now = now.Add(localruntime.TaskExecutionLimit)
+	h.mu.Unlock()
+	h.SetRunning(true)
+	if !errors.Is(context.Cause(ctx), errTaskExecutionTimeout) {
+		t.Fatal(context.Cause(ctx))
+	}
+	check(1)
+	h.BeginFinalization()
+	check(1)
+	retry := controller.Register("worker", func(error) {})
+	retry.SetRunning(true)
+	check(2)
+	controller.releaseControls("worker", h)
+	check(2)
+	h.SetRunning(false)
+	check(1)
+	controller.Complete("worker")
+	check(0)
+}
+
+func TestExecutionDeadlineAtWorkspaceYield(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	controller := newLocalTaskController()
+	h := controller.Register("worker", cancel)
+	defer controller.Complete("worker")
+	now := time.Now()
+	h.configureLimits(func() time.Time { return now }, time.Time{})
+	h.SetRunning(true)
+	h.mu.Lock()
+	now = now.Add(localruntime.TaskExecutionLimit)
+	h.mu.Unlock()
+	h.SetRunning(false)
+	if !errors.Is(context.Cause(ctx), errTaskExecutionTimeout) {
+		t.Fatalf("yield lost execution timeout: %v", context.Cause(ctx))
 	}
 }

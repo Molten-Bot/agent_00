@@ -23,6 +23,30 @@ the previous `vnext` manifest, so ARM users should use a dated tag from a build
 that included ARM64. **deploy-prod** promotes the architectures present in its
 selected source tag; choose a build with ARM64 to include it in `latest`.
 
+### Checking for running tasks before a container update
+
+Read the numeric `stats.active_tasks` field from `GET /api/status` or
+`GET /api/state`. In `serve`, it counts executing workers, including workers
+polling GitHub and workers winding down after cancellation. Queued tasks,
+workers waiting at a pause, and historical records (including completed,
+failed and stale running entries) do not count. A pause request takes effect
+when the worker reaches its pause point.
+
+The execution timeout cancels a worker after six cumulative hours of execution.
+Waiting in the queue or paused does not consume that budget. Cancellation
+does not make a still-executing worker disappear from the count.
+
+Allow an update only after a successful response with an explicit numeric zero.
+For example, this check fails on HTTP errors, malformed JSON or missing counts.
+
+```bash
+curl --fail --silent --show-error --max-time 10 http://127.0.0.1:7777/api/status | jq -e '.stats.active_tasks == 0'
+```
+
+The response is a snapshot. A new task can start between a poll and a restart.
+Pause sources of new work and recheck immediately before stopping the container
+when that race matters. Queued or paused work may need resubmission after restart.
+
 ### Docker Compose with Prompt Dictation
 
 ```bash

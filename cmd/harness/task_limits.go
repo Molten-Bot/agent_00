@@ -70,7 +70,9 @@ func (h *localTaskHandle) updateLimitsLocked() {
 	cause := errTaskFailureTimeout
 	// Pause requests take effect at the next runnable wait. Until then the
 	// worker may still be executing, including inside an agent subprocess.
-	if h.running && h.pauseWaiters == 0 {
+	// A pause or workspace yield can win the lock ahead of an expired
+	// timer. Enforce the elapsed budget even if execution is now suspended.
+	if l.executed >= localruntime.TaskExecutionLimit || (h.running && h.pauseWaiters == 0) {
 		l.runningSince = now
 		deadline = now.Add(localruntime.TaskExecutionLimit - l.executed)
 		cause = errTaskExecutionTimeout
