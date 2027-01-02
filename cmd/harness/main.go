@@ -537,7 +537,13 @@ func runServer(args []string) int {
 			}
 		}
 		attempt := rand.Text()
-		if isAppWorkflowInput(runCfg) && !runCfg.Workflow.DetachedReview {
+		appInput := isAppWorkflowInput(runCfg) && !runCfg.Workflow.DetachedReview
+		initialInput := appInput && retry.requestID == ""
+		var stopInput func(string) error
+		if appInput {
+			if initialInput {
+				stopInput = workflowEngine.StopWaitingInput
+			}
 			bindInput := workflowEngine.BindInput
 			if retry.resumeWorkspace {
 				bindInput = workflowEngine.ResumeInputWorkspace
@@ -550,7 +556,7 @@ func runServer(args []string) int {
 			}
 		}
 		runCtx, cancelRun := context.WithCancelCause(ctx)
-		taskHandle := localTaskController.Register(requestID, cancelRun)
+		taskHandle := localTaskController.registerWithStop(requestID, cancelRun, stopInput)
 		taskHandle.configureLimits(time.Now, failureDeadline)
 		acceptedAt := time.Now()
 		runCtx = tasktiming.WithRecorder(runCtx, requestID, attempt, time.Now, daemonLogger)
@@ -960,6 +966,14 @@ func runServer(args []string) int {
 						issueResult.Err = fmt.Errorf("persist workspace retry admission: %w", err)
 						finalState = "error"
 						completeWorkflow(workflow.Outcome{Status: "failed", Reason: issueResult.Err.Error()})
+						daemonLogger("task status=error request_id=%s err=%q", requestID, issueResult.Err)
+						return
+					}
+				}
+				if initialInput && standaloneLimit.FirstFailureAt.IsZero() {
+					if err := workflowEngine.StartInput(runCfg.Workflow.EventID, requestID, attempt); err != nil {
+						issueResult.Err = fmt.Errorf("persist app workflow start: %w", err)
+						finalState = "error"
 						daemonLogger("task status=error request_id=%s err=%q", requestID, issueResult.Err)
 						return
 					}

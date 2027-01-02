@@ -21,10 +21,11 @@ type localTaskController struct {
 }
 
 type localTaskHandle struct {
-	active  *atomic.Int64
-	counted bool
-	cancel  context.CancelCauseFunc
-	done    chan struct{}
+	persistStop func(string) error
+	active      *atomic.Int64
+	counted     bool
+	cancel      context.CancelCauseFunc
+	done        chan struct{}
 
 	mu            sync.Mutex
 	paused        bool
@@ -45,6 +46,10 @@ func newLocalTaskController() *localTaskController {
 }
 
 func (c *localTaskController) Register(requestID string, cancel context.CancelCauseFunc) *localTaskHandle {
+	return c.registerWithStop(requestID, cancel, nil)
+}
+
+func (c *localTaskController) registerWithStop(requestID string, cancel context.CancelCauseFunc, persistStop func(string) error) *localTaskHandle {
 	if c == nil {
 		return nil
 	}
@@ -53,7 +58,7 @@ func (c *localTaskController) Register(requestID string, cancel context.CancelCa
 		return nil
 	}
 
-	handle := &localTaskHandle{active: &c.active, cancel: cancel, done: make(chan struct{})}
+	handle := &localTaskHandle{persistStop: persistStop, active: &c.active, cancel: cancel, done: make(chan struct{})}
 	c.mu.Lock()
 	if c.tasks == nil {
 		c.tasks = map[string]*localTaskHandle{}
@@ -163,6 +168,9 @@ func (c *localTaskController) StopWithCanonical(requestID string) (string, error
 		return canonical, err
 	}
 	return canonical, handle.stop(func() error {
+		if handle.persistStop != nil {
+			return handle.persistStop(canonical)
+		}
 		if c.persistStop == nil {
 			return nil
 		}

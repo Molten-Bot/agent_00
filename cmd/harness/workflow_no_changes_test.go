@@ -270,6 +270,11 @@ esac
 	blockJournalUpdate := func(name string, blockArchive bool) (string, func()) {
 		t.Helper()
 		id := submit(name)
+		// Inject the failure at completion, after the worker has journaled admission.
+		waitFor("worker admission", func() bool {
+			run := readReceipt(id)
+			return run.InputAttempt != "" && !run.InputWaiting
+		})
 		original, err := os.ReadFile(journal.StatePath)
 		if err != nil {
 			t.Fatal(err)

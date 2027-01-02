@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -150,6 +151,13 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 	engine.Allowed = func(repo string) bool {
 		return workflowRepositoryGate(cfg.RuntimeConfigPath, config.Config{RepoURL: repo}) == nil
 	}
+	engine.InputMissing = func(id string) bool {
+		if _, ok := broker.Task(id); ok {
+			return false
+		}
+		_, err := workflow.LoadReviewOutcome(root, id)
+		return errors.Is(err, os.ErrNotExist)
+	}
 	engine.InputQueued = func(r workflow.Run) {
 		id := r.InputRequestID()
 		if _, exists := broker.Task(id); exists {
@@ -172,7 +180,7 @@ func configureWorkflows(ctx context.Context, cfg localruntime.InitConfig, runner
 			if err != nil {
 				return "", err
 			}
-			input := workflowInputSubmission{requestID: r.InputRequestID(), source: strings.TrimPrefix(r.Workflow.Trigger.Event, "app.")}
+			input := workflowInputSubmission{requestID: cmp.Or(r.RequestID, r.InputRequestID()), source: strings.TrimPrefix(r.Workflow.Trigger.Event, "app.")}
 			return server.SubmitLocalPrompt(context.WithValue(ctx, workflowInputSubmission{}, input), data)
 		}
 		c, err := workflowRunConfigWithLibrary(r, func(name, repo, branch, promptContext string) (config.Config, error) {
