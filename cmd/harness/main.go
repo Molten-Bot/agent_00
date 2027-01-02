@@ -652,6 +652,7 @@ func runServer(args []string) int {
 			defer taskHandle.SetRunning(false)
 			if repairWork != nil {
 				runCtx = context.WithValue(runCtx, issueRepairContextKey{}, repairWork)
+				repairWork.drain = drain
 				defer func() { repairWork.finish(ctx, issueResult) }()
 			}
 			if issueWork != nil {
@@ -1048,6 +1049,14 @@ func runServer(args []string) int {
 					}
 				}
 				if outcome.State == "retry_workspace" {
+					if repairWork != nil {
+						if err := repairWork.requeueWorkspace(); err != nil {
+							issueResult = outcome.Result
+							issueResult.Err = errors.Join(issueResult.Err, fmt.Errorf("persist repair workspace retry: %w", err))
+							finalState = "error"
+							return
+						}
+					}
 					daemonLogger("task status=warn action=retry_workspace_allocation request_id=%s err=%q", requestID, outcome.Result.Err)
 					lease.suspend()
 					queuedAt = time.Now()

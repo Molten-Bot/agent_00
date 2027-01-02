@@ -183,6 +183,10 @@ func restoreStandaloneTasks(root string, broker *web.Broker, diagnose func(stand
 			problems = append(problems, fmt.Errorf("read task limit: %w", err))
 			return nil
 		}
+		// Repair reconciliation owns replay. Its worker reads this deadline on admission.
+		if record.Submission == issueRepairSource {
+			return nil
+		}
 		dir, ok := taskLogDir(root, record.RequestID)
 		if !ok || filepath.Join(dir, taskLimitFile) != path {
 			return nil

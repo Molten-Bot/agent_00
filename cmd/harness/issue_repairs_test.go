@@ -9,12 +9,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/app"
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 )
 
 func TestIssueRepairCaptureUsesWorkerFailureAfterUnlockError(t *testing.T) {
@@ -603,9 +605,44 @@ func TestIssueRepairShutdownBeforeStartReplaysDispatch(t *testing.T) {
 		}
 		return work
 	}
-	work := dispatch()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	dispatch().finish(ctx, app.Result{Err: ctx.Err()})
+
+	work := dispatch()
+	if err := work.start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.requeueWorkspace(); err != nil {
+		t.Fatal(err)
+	}
 	work.finish(ctx, app.Result{Err: ctx.Err()})
 	dispatch().lock.Close()
+}
+
+func TestIssueRepairReceiptBlocksDrainUntilSaved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		lock, err := os.CreateTemp(root, "lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := &issueRepairQueue{store: &localruntime.IssueRepairStore{}, logf: t.Logf}
+		drain := &restart.Drain{}
+		work := issueRepairWork{queue: q, lock: lock, drain: drain, record: localruntime.IssueRepairRecord{ID: strings.Repeat("a", 32), Started: true}}
+		result := app.Result{PRURL: "https://github.com/example/project/pull/1", Branch: "repair"}
+		drain.Set(true)
+		go work.finish(t.Context(), result)
+		synctest.Wait()
+		if status := drain.Status(); status.Safe || status.Blockers["issue_repair_receipt"] != 1 {
+			t.Fatalf("missing receipt blocker: %+v", status)
+		}
+		q.store.Root = root
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		records, err := q.store.List()
+		if err != nil || len(records) != 1 || records[0].PRURL != result.PRURL || records[0].Branch != result.Branch || !drain.Status().Safe {
+			t.Fatalf("receipt after retry: %+v, %v, %+v", records, err, drain.Status())
+		}
+	})
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/failurefollowup"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 )
 
 const issueRepairSource = "issue_repair"
@@ -35,6 +36,7 @@ type issueRepairWork struct {
 	queue  *issueRepairQueue
 	record localruntime.IssueRepairRecord
 	lock   *os.File
+	drain  *restart.Drain
 }
 type issueRepairQueue struct {
 	mu      sync.Mutex
@@ -533,6 +535,20 @@ func (w *issueRepairWork) start() error {
 	return w.queue.store.Save(w.record)
 }
 
+// Workspace allocation failed before execution. Replay through the same repair lock.
+func (w *issueRepairWork) requeueWorkspace() error {
+	w.queue.mu.Lock()
+	defer w.queue.mu.Unlock()
+	record := w.record
+	record.Started = false
+	record.State = "queued"
+	if err := w.queue.store.Save(record); err != nil {
+		return err
+	}
+	w.record = record
+	return nil
+}
+
 func (w *issueRepairWork) finish(daemonCtx context.Context, result app.Result) {
 	defer w.lock.Close()
 	if !w.record.Started && daemonCtx.Err() != nil {
@@ -560,10 +576,27 @@ func (w *issueRepairWork) finish(daemonCtx context.Context, result app.Result) {
 			record.NextAttemptAt = time.Now().Add(time.Minute)
 		}
 	}
-	w.queue.mu.Lock()
-	defer w.queue.mu.Unlock()
-	if err := w.queue.store.Save(record); err != nil {
-		w.queue.logf("event=issue_repair_finish status=error err=%q", err)
+	var saved func()
+	for {
+		w.queue.mu.Lock()
+		err := w.queue.store.Save(record)
+		w.queue.mu.Unlock()
+		if err == nil {
+			if saved != nil {
+				saved()
+			}
+			return
+		}
+		if saved == nil {
+			saved = w.drain.Continue("issue_repair_receipt")
+			w.queue.logf("event=issue_repair_finish status=error err=%q", err)
+		}
+		// Keep the execution lock and retry only the receipt, never the PR write.
+		select {
+		case <-daemonCtx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 

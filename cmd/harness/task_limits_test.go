@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -511,5 +512,22 @@ func TestExecutionDeadlineAtWorkspaceYield(t *testing.T) {
 	h.SetRunning(false)
 	if !errors.Is(context.Cause(ctx), errTaskExecutionTimeout) {
 		t.Fatalf("yield lost execution timeout: %v", context.Cause(ctx))
+	}
+}
+
+func TestStandaloneRestartLeavesWorkspaceRetryToRepairQueue(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	record := standaloneTaskLimit{RequestID: "repair-" + strings.Repeat("a", 32), Submission: issueRepairSource, FirstFailureAt: time.Now()}
+	dir, ok := taskLogDir(root, record.RequestID)
+	if !ok {
+		t.Fatal("invalid repair request ID")
+	}
+	if err := saveRuntimeJSON(filepath.Join(dir, taskLimitFile), record); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := restoreStandaloneTasks(root, web.NewBroker(), nil)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("standalone repair replay: %v, %v", pending, err)
 	}
 }
