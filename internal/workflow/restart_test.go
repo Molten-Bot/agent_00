@@ -107,3 +107,47 @@ func TestRestartDrainPreservesDueSchedule(t *testing.T) {
 		t.Fatalf("scheduled submissions after cancellation = %d", *submitted)
 	}
 }
+
+func TestRestartDrainWorkerOutcome(t *testing.T) {
+	t.Parallel()
+	w := definition("review")
+	e, _, _ := testEngine(t, w)
+	e.Drain = &restart.Drain{}
+	e.MemoryPressure = func() bool { return true }
+	s, err := e.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Runs = []Run{{ID: "activation", RequestID: "task", Workflow: w, Status: "running"}}
+	if err := e.save(s); err != nil {
+		t.Fatal(err)
+	}
+	workerDone := e.Drain.Begin("worker")
+	e.Drain.Set(true)
+	path := e.StatePath
+	e.StatePath = t.TempDir()
+	outcome := Outcome{Status: "succeeded", ReviewReceipt: fixtureRunReviewReceipt(s.Runs[0], "https://github.com/acme/repo/pull/12")}
+	if err := e.Complete("activation", outcome); err == nil {
+		t.Fatal("expected journal failure")
+	}
+	workerDone()
+	if v := e.Drain.Status(); v.Safe || v.Blockers["workflow_outcome"] != 1 {
+		t.Fatalf("lost worker outcome: %+v", v)
+	}
+	e.Drain.Set(false)
+	if err := e.Tick(t.Context()); err == nil {
+		t.Fatal("expected retry failure")
+	}
+	e.StatePath = path
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.Drain.Set(true)
+	s, err = e.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.Drain.Status().Safe || s.Runs[0].Outcome == nil || s.Runs[0].Outcome.ReviewReceipt == nil {
+		t.Fatalf("receipt not checkpointed: %+v %+v", e.Drain.Status(), s.Runs[0].Outcome)
+	}
+}

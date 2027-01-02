@@ -780,7 +780,7 @@ func runServer(args []string) int {
 				logIssueWorkspaceStorage(diskRequest.Workspace.Root, diskRequest.ExistingDir, requestID, daemonLogger)
 			}
 			lease := &taskWorkspaceLease{
-				drain: drain, scheduler: scheduler, requestID: requestID, handle: taskHandle,
+				scheduler: scheduler, requestID: requestID, handle: taskHandle,
 				logf: daemonLogger, timings: checkTimings,
 				history: diskHistory, diskKey: diskKey,
 			}

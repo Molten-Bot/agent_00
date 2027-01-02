@@ -370,11 +370,11 @@ type Engine struct {
 	// MemoryPressure defers background ticks while host memory is exhausted.
 	MemoryPressure func() bool
 
-	wakeOnce sync.Once
-	wake     chan struct{}
-	tickMu   sync.Mutex
-	// A failed checkpoint must be retried before another merge attempt.
-	pendingReceipts []func() error  // guarded by tickMu
+	wakeOnce        sync.Once
+	wake            chan struct{}
+	tickMu          sync.Mutex
+	receiptMu       sync.Mutex
+	pendingReceipts []func() error  // guarded by receiptMu
 	submitting      map[string]bool // Live input reservations, guarded by mu.
 	mu              sync.Mutex
 }
@@ -752,13 +752,41 @@ func (e *Engine) tick(ctx context.Context, retryOnly bool) error {
 	return e.tickLocked(ctx, retryOnly)
 }
 
-func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
+// Worker completions can race a tick. Retain failed writes until a scan
+// persists them, before allowing any further workflow actions.
+func (e *Engine) checkpointReceipt(reason string, persist func(*State) error) error {
+	e.receiptMu.Lock()
+	defer e.receiptMu.Unlock()
+	err := e.transaction(persist)
+	if err != nil && e.Drain != nil && !errors.Is(err, ErrActivationNotFound) {
+		done := e.Drain.Continue(reason)
+		e.pendingReceipts = append(e.pendingReceipts, func() error {
+			if err := e.transaction(persist); err != nil {
+				return err
+			}
+			done()
+			return nil
+		})
+	}
+	return err
+}
+
+func (e *Engine) flushReceipts() error {
+	e.receiptMu.Lock()
+	defer e.receiptMu.Unlock()
 	for len(e.pendingReceipts) > 0 {
 		if err := e.pendingReceipts[0](); err != nil {
 			return err
 		}
 		e.pendingReceipts[0] = nil
 		e.pendingReceipts = e.pendingReceipts[1:]
+	}
+	return nil
+}
+
+func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
+	if err := e.flushReceipts(); err != nil {
+		return err
 	}
 	if e.MemoryPressure != nil && e.MemoryPressure() {
 		return nil
@@ -1291,18 +1319,7 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 			}
 			return nil
 		}
-		err := e.transaction(persist)
-		if err != nil && e.Drain != nil {
-			done := e.Drain.Continue("merge_receipt")
-			e.pendingReceipts = append(e.pendingReceipts, func() error {
-				if err := e.transaction(persist); err != nil {
-					return err
-				}
-				done()
-				return nil
-			})
-		}
-		return err
+		return e.checkpointReceipt("merge_receipt", persist)
 	}
 	commit := func(finishedAt time.Time) error {
 		return e.transaction(func(s *State) error {
@@ -2489,7 +2506,7 @@ func (e *Engine) ExpireTask(id, requestID, reason string, stoppedAt time.Time) e
 
 // Complete durably records the task's semantic outcome independently of UI logs.
 func (e *Engine) Complete(id string, outcome Outcome) error {
-	return e.transaction(func(s *State) error {
+	return e.checkpointReceipt("workflow_outcome", func(s *State) error {
 		r := s.run(id)
 		if r == nil {
 			return ErrActivationNotFound
