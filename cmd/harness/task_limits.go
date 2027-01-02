@@ -13,6 +13,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/web"
 )
 
@@ -114,6 +115,27 @@ type standaloneTaskLimit struct {
 	TimeoutEvents  diagnostic.Events `json:",omitempty"`
 }
 
+func saveStandaloneOutcome(ctx context.Context, drain *restart.Drain, path string, receipt standaloneTaskLimit, logf func(string, ...any)) {
+	err := saveRuntimeJSON(path, receipt)
+	if err == nil {
+		return
+	}
+	// Keep task controls until the terminal receipt replaces any pending retry.
+	saved := drain.Continue("standalone_task_receipt")
+	logf("task_limit status=warn action=save_outcome request_id=%s err=%q", receipt.RequestID, err)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+			if saveRuntimeJSON(path, receipt) == nil {
+				saved()
+				return
+			}
+		}
+	}
+}
+
 func (r standaloneTaskLimit) restore(broker *web.Broker) {
 	if !r.StoppedAt.IsZero() {
 		status := r.Status
@@ -161,6 +183,7 @@ func removeStandaloneTaskLimit(path string) error {
 }
 
 type standaloneTaskRecovery struct {
+	drain  *restart.Drain
 	path   string
 	record standaloneTaskLimit
 }
@@ -179,6 +202,10 @@ func restoreStandaloneTasks(root string, broker *web.Broker, diagnose func(stand
 		record, err := readStandaloneTaskLimit(path)
 		if err != nil {
 			problems = append(problems, fmt.Errorf("read task limit: %w", err))
+			return nil
+		}
+		// Repair reconciliation owns replay. Its worker reads this deadline on admission.
+		if record.Submission == issueRepairSource {
 			return nil
 		}
 		dir, ok := taskLogDir(root, record.RequestID)
@@ -229,6 +256,13 @@ func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enq
 	retryCtx = context.WithValue(retryCtx, workflowInputSubmission{}, workflowInputSubmission{source: record.Source})
 	deadline := record.failureDeadline()
 	for ctx.Err() == nil {
+		done := r.drain.Begin("workspace_recovery")
+		if done == nil {
+			if r.drain.Wait(ctx) != nil {
+				return
+			}
+			continue
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			expired, err := r.expire()
@@ -239,6 +273,7 @@ func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enq
 				if err := diagnose(expired); err != nil {
 					logf("diagnostic status=error operation=enqueue_timeout")
 				}
+				done()
 				return
 			}
 			remaining = 30 * time.Second
@@ -247,11 +282,13 @@ func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enq
 			_, err := enqueue(admitCtx, run, record.Submission, true)
 			cancel()
 			if err == nil {
+				done()
 				return
 			}
 			logf("task_limit status=warn action=resume request_id=%s err=%q", record.RequestID, err)
 			remaining = max(0, time.Until(deadline))
 		}
+		done()
 		timer := time.NewTimer(min(remaining, 30*time.Second))
 		select {
 		case <-ctx.Done():

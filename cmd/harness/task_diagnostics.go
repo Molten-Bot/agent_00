@@ -21,6 +21,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 )
 
 const diagnosticRepo = "Molten-Bot/agent_00"
@@ -40,6 +41,7 @@ type diagnosticJob struct {
 	Next    time.Time
 }
 type diagnosticWorker struct {
+	drain  *restart.Drain
 	root   string
 	runner execx.Runner
 	claims *localruntime.IssueClaimStore
@@ -142,10 +144,15 @@ func (w diagnosticWorker) run(ctx context.Context) {
 			if err != nil || json.Unmarshal(data, &j) != nil || time.Now().Before(j.Next) {
 				continue
 			}
+			finish := w.drain.Begin("diagnostic")
+			if finish == nil {
+				break
+			}
 			timed, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			err = w.process(timed, &j)
 			cancel()
 			if ctx.Err() != nil {
+				finish()
 				return
 			}
 			if err != nil {
@@ -161,6 +168,7 @@ func (w diagnosticWorker) run(ctx context.Context) {
 			if err != nil {
 				w.logf("diagnostic status=error operation=persist")
 			}
+			finish()
 		}
 		select {
 		case <-ctx.Done():

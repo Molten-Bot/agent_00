@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 )
 
 const (
@@ -22,9 +23,10 @@ const (
 )
 
 type issueStarts struct {
-	ctx  context.Context
-	mu   sync.Mutex
-	jobs map[string]issueStart
+	drain *restart.Drain
+	ctx   context.Context
+	mu    sync.Mutex
+	jobs  map[string]issueStart
 }
 
 type issueStart struct {
@@ -104,7 +106,9 @@ func (starts *issueStarts) start(key string, configHash [sha256.Size]byte, submi
 	}
 	id := rand.Text()
 	starts.jobs[id] = issueStart{key: key, configHash: configHash}
+	done := starts.drain.Continue("issue_start")
 	go func() {
+		defer done()
 		ctx, cancel := context.WithTimeout(starts.ctx, issueStartTimeout)
 		defer cancel()
 		status, result := submit(ctx)

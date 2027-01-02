@@ -191,6 +191,8 @@ func (l *taskWorkspaceLease) reportState(state string) {
 	l.logf("task request_id=%s task_state=%s", l.requestID, state)
 }
 
+// The admitted worker keeps its drain blocker while the workspace is released.
+// Waiting for admission again here would prevent that worker from draining.
 func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 	if l.release != nil {
 		return nil

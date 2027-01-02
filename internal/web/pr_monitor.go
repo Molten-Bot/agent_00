@@ -10,6 +10,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 )
 
 const defaultPRMergePollInterval = time.Minute
@@ -18,6 +19,7 @@ const prMonitorStateLookupTimeout = 30 * time.Second
 
 // PRMergeMonitor watches task pull requests and marks merged tasks as done.
 type PRMergeMonitor struct {
+	Drain             *restart.Drain
 	Runner            execx.Runner
 	Broker            *Broker
 	Logf              func(string, ...any)
@@ -66,6 +68,11 @@ func (m *PRMergeMonitor) Run(ctx context.Context) error {
 }
 
 func (m *PRMergeMonitor) pollOnce(ctx context.Context) {
+	done := m.Drain.Begin("pr_monitor")
+	if done == nil {
+		return
+	}
+	defer done()
 	if (m.MemoryPressure != nil && m.MemoryPressure()) || !m.Cooldown.RetryAt().IsZero() {
 		return
 	}
@@ -91,7 +98,9 @@ func (m *PRMergeMonitor) pollOnce(ctx context.Context) {
 			})
 			reads[task.PRURL] = read
 		}
+		finish := m.Drain.Continue("pr_monitor")
 		go func(task Task) {
+			defer finish()
 			defer m.endCheck(task.RequestID)
 			state, err := read()
 			m.applyPRState(ctx, task, state, err)

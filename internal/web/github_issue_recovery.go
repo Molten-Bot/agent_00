@@ -98,6 +98,13 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 		if !deadlinesOnly {
 			clear(attempted)
 		}
+		done := s.Drain.Begin("issue_recovery")
+		if done == nil {
+			if s.Drain.Wait(ctx) != nil {
+				return
+			}
+			continue
+		}
 		err := s.reconcileIssueWork(ctx, deadlinesOnly, attempted)
 		if !deadlinesOnly && s.MaintainIssueWorkspaces != nil && s.issueAutomation.lockAdmission(ctx) == nil {
 			s.MaintainIssueWorkspaces(ctx)
@@ -117,6 +124,7 @@ func (s Server) runIssueRecovery(ctx context.Context) {
 			s.issueAutomation.status = status
 		}
 		s.issueAutomation.mu.Unlock()
+		done()
 		deadlinesOnly = s.waitForIssueRecovery(ctx, ticker.C, deadlinesOnly, attempted)
 	}
 }
@@ -540,7 +548,7 @@ func (s Server) reconcileIssueWork(ctx context.Context, deadlinesOnly bool, atte
 		if ctx.Err() != nil {
 			return errors.Join(append(problems, ctx.Err())...)
 		}
-		if offset > 0 && !time.Now().Before(scanUntil) {
+		if s.Drain.Closed() || offset > 0 && !time.Now().Before(scanUntil) {
 			break
 		}
 		if latest == nil {

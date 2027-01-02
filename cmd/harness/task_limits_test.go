@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/web"
 )
 
@@ -512,4 +514,48 @@ func TestExecutionDeadlineAtWorkspaceYield(t *testing.T) {
 	if !errors.Is(context.Cause(ctx), errTaskExecutionTimeout) {
 		t.Fatalf("yield lost execution timeout: %v", context.Cause(ctx))
 	}
+}
+
+func TestStandaloneRestartLeavesWorkspaceRetryToRepairQueue(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	record := standaloneTaskLimit{RequestID: "repair-" + strings.Repeat("a", 32), Submission: issueRepairSource, FirstFailureAt: time.Now()}
+	dir, ok := taskLogDir(root, record.RequestID)
+	if !ok {
+		t.Fatal("invalid repair request ID")
+	}
+	if err := saveRuntimeJSON(filepath.Join(dir, taskLimitFile), record); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := restoreStandaloneTasks(root, web.NewBroker(), nil)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("standalone repair replay: %v, %v", pending, err)
+	}
+}
+
+func TestStandaloneOutcomeBlocksDrainUntilSaved(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		drain := &restart.Drain{}
+		drain.Set(true)
+		path := filepath.Join(t.TempDir(), taskLimitFile)
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		receipt := standaloneTaskLimit{RequestID: "task", Status: "completed", StoppedAt: time.Now(), PRURL: "https://github.com/example/repo/pull/1"}
+		go saveStandaloneOutcome(t.Context(), drain, path, receipt, t.Logf)
+		synctest.Wait()
+		if status := drain.Status(); status.Safe || status.Blockers["standalone_task_receipt"] != 1 {
+			t.Fatalf("failed save: %+v", status)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		got, err := readStandaloneTaskLimit(path)
+		if err != nil || got.PRURL != receipt.PRURL || got.Status != receipt.Status || !got.StoppedAt.Equal(receipt.StoppedAt) || !drain.Status().Safe {
+			t.Fatalf("receipt after retry: %+v, %v, %+v", got, err, drain.Status())
+		}
+	})
 }
