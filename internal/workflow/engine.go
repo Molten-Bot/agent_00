@@ -1519,7 +1519,8 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 	// marker permits replay; old journals and interrupted workers lack one.
 	if r.InputWaiting && r.Input != nil && r.RequestID != "" && r.Outcome == nil && r.LinkedPRURL() == "" &&
 		(r.Status == "running" || r.Status == "dispatching") && e.InputMissing != nil && e.InputMissing(r.RequestID) {
-		if !active || !e.StillEnabled(r.Workflow) {
+		// Recheck the current definition, but submit with the policy captured at acceptance.
+		if !active || !strings.EqualFold(w.Repository, r.Workflow.Repository) || !e.StillEnabled(w) {
 			return nil
 		}
 		r.Status, r.InputAttempt = "dispatching", ""

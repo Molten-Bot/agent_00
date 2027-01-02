@@ -821,6 +821,7 @@ func TestWorkflowInputHTTPRestartAtAdmission(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				doc.Workflows[0].Task.Instructions = "New instructions for future submissions."
 				doc.DefaultExecution.ReviewCycles = 3
 				if _, err := server.Workflows.Store.Save(doc); err != nil {
 					t.Fatal(err)
