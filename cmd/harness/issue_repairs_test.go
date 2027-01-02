@@ -637,7 +637,14 @@ func TestIssueRepairReceiptBlocksDrainUntilSaved(t *testing.T) {
 		if status := drain.Status(); status.Safe || status.Blockers["issue_repair_receipt"] != 1 {
 			t.Fatalf("missing receipt blocker: %+v", status)
 		}
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if status := drain.Status(); status.Safe || status.Blockers["issue_repair_receipt"] != 1 {
+			t.Fatalf("expected one receipt blocker after failed retry: %+v", status)
+		}
+		q.mu.Lock()
 		q.store.Root = root
+		q.mu.Unlock()
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
 		records, err := q.store.List()
