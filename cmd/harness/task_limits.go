@@ -115,6 +115,27 @@ type standaloneTaskLimit struct {
 	TimeoutEvents  diagnostic.Events `json:",omitempty"`
 }
 
+func saveStandaloneOutcome(ctx context.Context, drain *restart.Drain, path string, receipt standaloneTaskLimit, logf func(string, ...any)) {
+	err := saveRuntimeJSON(path, receipt)
+	if err == nil {
+		return
+	}
+	// Keep task controls until the terminal receipt replaces any pending retry.
+	saved := drain.Continue("standalone_task_receipt")
+	logf("task_limit status=warn action=save_outcome request_id=%s err=%q", receipt.RequestID, err)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+			if saveRuntimeJSON(path, receipt) == nil {
+				saved()
+				return
+			}
+		}
+	}
+}
+
 func (r standaloneTaskLimit) restore(broker *web.Broker) {
 	if !r.StoppedAt.IsZero() {
 		status := r.Status

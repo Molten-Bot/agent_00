@@ -727,9 +727,7 @@ func runServer(args []string) int {
 							receipt.TimeoutEvents = standaloneLimit.TimeoutEvents
 						}
 					}
-					if err := saveRuntimeJSON(limitPath, receipt); err != nil {
-						daemonLogger("task_limit status=warn action=save_outcome request_id=%s err=%q", requestID, err)
-					}
+					saveStandaloneOutcome(ctx, drain, limitPath, receipt, daemonLogger)
 				}()
 			}
 			defer func() {

@@ -18,6 +18,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/execx"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/web"
 )
 
@@ -530,4 +531,31 @@ func TestStandaloneRestartLeavesWorkspaceRetryToRepairQueue(t *testing.T) {
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("standalone repair replay: %v, %v", pending, err)
 	}
+}
+
+func TestStandaloneOutcomeBlocksDrainUntilSaved(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		drain := &restart.Drain{}
+		drain.Set(true)
+		path := filepath.Join(t.TempDir(), taskLimitFile)
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		receipt := standaloneTaskLimit{RequestID: "task", Status: "completed", StoppedAt: time.Now(), PRURL: "https://github.com/example/repo/pull/1"}
+		go saveStandaloneOutcome(t.Context(), drain, path, receipt, t.Logf)
+		synctest.Wait()
+		if status := drain.Status(); status.Safe || status.Blockers["standalone_task_receipt"] != 1 {
+			t.Fatalf("failed save: %+v", status)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		got, err := readStandaloneTaskLimit(path)
+		if err != nil || got.PRURL != receipt.PRURL || got.Status != receipt.Status || !got.StoppedAt.Equal(receipt.StoppedAt) || !drain.Status().Safe {
+			t.Fatalf("receipt after retry: %+v, %v, %+v", got, err, drain.Status())
+		}
+	})
 }
