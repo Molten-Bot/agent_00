@@ -13,6 +13,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/diagnostic"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/web"
 )
 
@@ -161,6 +162,7 @@ func removeStandaloneTaskLimit(path string) error {
 }
 
 type standaloneTaskRecovery struct {
+	drain  *restart.Drain
 	path   string
 	record standaloneTaskLimit
 }
@@ -229,6 +231,13 @@ func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enq
 	retryCtx = context.WithValue(retryCtx, workflowInputSubmission{}, workflowInputSubmission{source: record.Source})
 	deadline := record.failureDeadline()
 	for ctx.Err() == nil {
+		done := r.drain.Begin("workspace_recovery")
+		if done == nil {
+			if r.drain.Wait(ctx) != nil {
+				return
+			}
+			continue
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			expired, err := r.expire()
@@ -239,6 +248,7 @@ func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enq
 				if err := diagnose(expired); err != nil {
 					logf("diagnostic status=error operation=enqueue_timeout")
 				}
+				done()
 				return
 			}
 			remaining = 30 * time.Second
@@ -247,11 +257,13 @@ func (r standaloneTaskRecovery) run(ctx context.Context, broker *web.Broker, enq
 			_, err := enqueue(admitCtx, run, record.Submission, true)
 			cancel()
 			if err == nil {
+				done()
 				return
 			}
 			logf("task_limit status=warn action=resume request_id=%s err=%q", record.RequestID, err)
 			remaining = max(0, time.Until(deadline))
 		}
+		done()
 		timer := time.NewTimer(min(remaining, 30*time.Second))
 		select {
 		case <-ctx.Done():

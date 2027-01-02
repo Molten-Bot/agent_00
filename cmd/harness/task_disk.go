@@ -10,6 +10,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/app"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workspace"
 )
@@ -152,6 +153,7 @@ type taskWorkspaceLeaseKey struct{}
 // The task goroutine owns this lease. A remote wait releases both its disk
 // reservation and scheduler slot while keeping the task and checkout intact.
 type taskWorkspaceLease struct {
+	drain     *restart.Drain
 	scheduler *localruntime.AdaptiveScheduler
 	requestID string
 	disk      localruntime.TaskDiskRequest
@@ -207,6 +209,9 @@ func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 	}
 	force := false
 	for {
+		if err := l.drain.Wait(ctx); err != nil {
+			return err
+		}
 		if err := l.handle.WaitUntilRunnable(ctx); err != nil {
 			return err
 		}
@@ -226,6 +231,12 @@ func (l *taskWorkspaceLease) acquire(ctx context.Context) error {
 			release()
 			continue
 		}
+		resume := l.drain.Begin("workspace_resume")
+		if resume == nil {
+			release()
+			continue
+		}
+		defer resume()
 		l.release = release
 		l.handle.SetRunning(true)
 		l.logf("task status=admitted request_id=%s action=resume_workspace review=%t elapsed_ms=%d", l.requestID, disk.Review, time.Since(started).Milliseconds())

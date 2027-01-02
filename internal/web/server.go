@@ -28,6 +28,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
 	"github.com/Molten-Bot/agent_00/internal/library"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/stringsx"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/workflow"
@@ -88,6 +89,7 @@ type sitePageData struct {
 
 // Server provides an HTTP UI for local task monitoring.
 type Server struct {
+	Drain                   *restart.Drain
 	stream                  *streamFrames
 	Workflows               *workflow.Engine
 	CommitSigning           *localruntime.SigningSettings
@@ -256,6 +258,7 @@ type ReviewSettingsRequest struct {
 // NewServer returns a monitor HTTP server.
 func NewServer(addr string, broker *Broker) Server {
 	return Server{
+		Drain:                     &restart.Drain{},
 		Addr:                      strings.TrimSpace(addr),
 		stream:                    &streamFrames{},
 		Broker:                    broker,
@@ -337,7 +340,10 @@ func (s Server) Handler() http.Handler {
 func (s Server) handler(ctx context.Context) http.Handler {
 	s.stream = &streamFrames{}
 	s.assetPlaybackKey = []byte(rand.Text())
-	s.issueStarts = &issueStarts{ctx: ctx, jobs: make(map[string]issueStart)}
+	if s.Drain == nil {
+		s.Drain = &restart.Drain{}
+	}
+	s.issueStarts = &issueStarts{drain: s.Drain, ctx: ctx, jobs: make(map[string]issueStart)}
 	mux := http.NewServeMux()
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
@@ -391,7 +397,7 @@ func (s Server) handler(ctx context.Context) http.Handler {
 	mux.HandleFunc("/api/tasks/", s.handleTaskAction)
 	mux.HandleFunc("/task-asset-auth", handleTaskAssetAuth)
 	mux.HandleFunc("/healthz", s.handleHealth)
-	return withGzip(mux)
+	return withGzip(s.restartHandler(mux))
 }
 
 func defaultAgentAuthState() AgentAuthState {

@@ -32,6 +32,7 @@ import (
 	"github.com/Molten-Bot/agent_00/internal/library"
 	"github.com/Molten-Bot/agent_00/internal/localruntime"
 	"github.com/Molten-Bot/agent_00/internal/multiplex"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/stringsx"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 	"github.com/Molten-Bot/agent_00/internal/web"
@@ -364,7 +365,8 @@ func runServer(args []string) int {
 		logRoot = strings.TrimSpace(mirror.rootDir)
 	}
 
-	diagnostics := diagnosticWorker{root: filepath.Join(filepath.Dir(cfg.RuntimeConfigPath), "diagnostics"), runner: runner, claims: issueClaims, logf: daemonLogger}
+	drain := &restart.Drain{}
+	diagnostics := diagnosticWorker{drain: drain, root: filepath.Join(filepath.Dir(cfg.RuntimeConfigPath), "diagnostics"), runner: runner, claims: issueClaims, logf: daemonLogger}
 	diagnosticDone := make(chan struct{})
 	go func() { defer close(diagnosticDone); diagnostics.run(ctx) }()
 	defer func() { stop(); <-diagnosticDone }()
@@ -539,16 +541,14 @@ func runServer(args []string) int {
 		attempt := rand.Text()
 		appInput := isAppWorkflowInput(runCfg) && !runCfg.Workflow.DetachedReview
 		initialInput := appInput && retry.requestID == ""
+		var replayableInput bool
 		var stopInput func(string) error
 		if appInput {
 			if initialInput {
 				stopInput = workflowEngine.StopWaitingInput
 			}
-			bindInput := workflowEngine.BindInput
-			if retry.resumeWorkspace {
-				bindInput = workflowEngine.ResumeInputWorkspace
-			}
-			if err := bindInput(runCfg.Workflow.EventID, requestID, attempt); err != nil {
+			replayableInput, err = workflowEngine.BindInputForAdmission(runCfg.Workflow.EventID, requestID, attempt, retry.resumeWorkspace)
+			if err != nil {
 				if dedupeKey != "" {
 					localSubmitDeduper.Done(dedupeKey, requestID, "error")
 				}
@@ -581,6 +581,11 @@ func runServer(args []string) int {
 		}
 		tasktiming.Accepted(runCtx, acceptedAt, tasktiming.IssueAdmissionStart(reqCtx))
 
+		// Only journaled initial inputs and claim-backed work can be replayed.
+		var queuedDone func()
+		if !replayableInput && issueWork == nil && repairWork == nil && !retry.resumeWorkspace {
+			queuedDone = drain.Continue("volatile_queue")
+		}
 		go func(
 			requestID string,
 			runCfg config.Config,
@@ -591,6 +596,15 @@ func runServer(args []string) int {
 			cancelRun context.CancelCauseFunc,
 			taskHandle *localTaskHandle,
 		) {
+			var workerDone func()
+			defer func() {
+				if workerDone != nil {
+					workerDone()
+				}
+				if queuedDone != nil {
+					queuedDone()
+				}
+			}()
 			finalState := ""
 			completeWorkflow := func(outcome workflow.Outcome) {
 				if runCfg.Workflow != nil && !runCfg.Workflow.IsDefaultExecution() && !runCfg.Workflow.DetachedReview && workflowEngine != nil {
@@ -766,7 +780,7 @@ func runServer(args []string) int {
 				logIssueWorkspaceStorage(diskRequest.Workspace.Root, diskRequest.ExistingDir, requestID, daemonLogger)
 			}
 			lease := &taskWorkspaceLease{
-				scheduler: scheduler, requestID: requestID, handle: taskHandle,
+				drain: drain, scheduler: scheduler, requestID: requestID, handle: taskHandle,
 				logf: daemonLogger, timings: checkTimings,
 				history: diskHistory, diskKey: diskKey,
 			}
@@ -774,6 +788,15 @@ func runServer(args []string) int {
 			forceRetry := false
 			queuedAt := acceptedAt
 			for {
+				if workerDone != nil {
+					workerDone()
+					workerDone = nil
+				}
+				if waitErr := drain.Wait(runCtx); waitErr != nil {
+					issueResult.Err = waitErr
+					finalState = "error"
+					return
+				}
 				if waitErr := waitForLocalTaskAdmission(runCtx, taskHandle, githubCooldown, lease); waitErr != nil {
 					if taskHandle.IsStopped() {
 						finalState = "stopped"
@@ -882,6 +905,15 @@ func runServer(args []string) int {
 					continue
 				}
 
+				// Recheck after signing and scheduler waits, including forced and remote resumes.
+				workerDone = admission.startWorker(drain)
+				if workerDone == nil {
+					continue
+				}
+				if queuedDone != nil {
+					queuedDone()
+					queuedDone = nil
+				}
 				tasktiming.Set(runCtx, tasktiming.App)
 				signingSnapshot := admission.SigningSnapshot
 				release := admission.Release
@@ -1098,6 +1130,7 @@ func runServer(args []string) int {
 	if strings.TrimSpace(*uiListen) != "" {
 		uiServer := web.NewServer(*uiListen, monitorBroker)
 		uiReady := make(chan error, 1)
+		uiServer.Drain = drain
 		uiServer.Ready = uiReady
 		uiServer.AutomaticMode = *uiAutomatic
 		uiServer.ConfiguredHarness = cfg.AgentHarness
@@ -1341,6 +1374,7 @@ func runServer(args []string) int {
 				return app.ExitPreflight
 			}
 			for _, pending := range pendingStandalone {
+				pending.drain = drain
 				go pending.run(ctx, monitorBroker, enqueueLocalRun, diagnoseStandalone, daemonLogger)
 			}
 			go workflowEngine.Run(ctx)
@@ -1349,6 +1383,7 @@ func runServer(args []string) int {
 			return app.ExitSuccess
 		}
 		prMonitor := &web.PRMergeMonitor{
+			Drain:             drain,
 			Cooldown:          githubCooldown,
 			Runner:            runner,
 			Broker:            monitorBroker,
@@ -1670,6 +1705,14 @@ type localTaskAdmission struct {
 	Release         func()
 	SigningErr      error
 	AcquireErr      error
+}
+
+func (a localTaskAdmission) startWorker(d *restart.Drain) func() {
+	done := d.Begin("worker")
+	if done == nil {
+		a.Release()
+	}
+	return done
 }
 
 func prepareLocalTaskAdmission(

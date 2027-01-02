@@ -117,18 +117,22 @@ func IsQueuedInputRequest(id string) bool { return strings.HasPrefix(id, inputRe
 
 // BindInput reserves the request identity before scheduler admission.
 func (e *Engine) BindInput(eventID, requestID, attempt string) error {
-	return e.bindInput(eventID, requestID, attempt, false)
+	_, err := e.BindInputForAdmission(eventID, requestID, attempt, false)
+	return err
 }
 
 // ResumeInputWorkspace attaches a replacement worker to the same activation
 // after an interrupted workspace retry. Publication and terminal outcomes
 // already recorded in the workflow journal take precedence over the retry.
 func (e *Engine) ResumeInputWorkspace(eventID, requestID, attempt string) error {
-	return e.bindInput(eventID, requestID, attempt, true)
+	_, err := e.BindInputForAdmission(eventID, requestID, attempt, true)
+	return err
 }
 
-func (e *Engine) bindInput(eventID, requestID, attempt string, resumeWorkspace bool) error {
-	return e.transaction(func(s *State) error {
+// BindInputForAdmission reports whether this attempt has a replayable queue entry.
+func (e *Engine) BindInputForAdmission(eventID, requestID, attempt string, resumeWorkspace bool) (bool, error) {
+	waiting := false
+	err := e.transaction(func(s *State) error {
 		r := s.run(eventID)
 		if r == nil {
 			if resumeWorkspace || IsQueuedInputRequest(requestID) {
@@ -157,8 +161,10 @@ func (e *Engine) bindInput(eventID, requestID, attempt string, resumeWorkspace b
 		}
 		r.RequestID, r.InputAttempt = requestID, attempt
 		r.InputWaiting = r.RetryOf == "" && r.LinkedPRURL() == ""
+		waiting = r.InputWaiting
 		return nil
 	})
+	return waiting && err == nil, err
 }
 
 // StartInput durably closes the replay window before the first worker runs.

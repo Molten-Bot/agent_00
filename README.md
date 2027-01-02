@@ -36,16 +36,44 @@ The execution timeout cancels a worker after six cumulative hours of execution.
 Waiting in the queue or paused does not consume that budget. Cancellation
 does not make a still-executing worker disappear from the count.
 
-Allow an update only after a successful response with an explicit numeric zero.
-For example, this check fails on HTTP errors, malformed JSON or missing counts.
+Worker counts are snapshots. For automated updates, use the process-local
+restart drain. Keep one updater in control of the same instance until it stops.
+Restrict access to the management listener to trusted operators.
+
+- `POST /api/restart/drain` closes admission idempotently. New mutating requests
+  receive HTTP 503 with `Retry-After`. Running work can finish and save receipts.
+- `GET /api/restart/drain` reports `draining`, `safe_to_restart` and blocker
+  counts. Polling this endpoint or the status endpoints never starts a drain.
+  Durable queued inputs and parked workflow retries can recover after restart.
+  A `volatile_queue` blocker means an accepted submission needs to run first.
+  A `merge_receipt` blocker means the journal write failed.
+- `DELETE /api/restart/drain` reopens admission and wakes recovery. Cancel
+  if blocked, address storage failures or let queued work finish, then drain
+  again. An interrupted watcher leaves admission closed. A new process starts
+  open and uses the existing journals on persistent storage.
+
+This watcher exits successfully only when the drained instance is safe to
+stop. Run the upgrade only on exit code zero. Errors, cancellation, invalid
+responses and timeout all leave the upgrade on hold.
 
 ```bash
-curl --fail --silent --show-error --max-time 10 http://127.0.0.1:7777/api/status | jq -e '.stats.active_tasks == 0'
+set -euo pipefail
+url=http://127.0.0.1:7777/api/restart/drain
+request() { curl --fail --silent --show-error --max-time 10 -X "$1" "$url"; }
+request POST | jq -es 'length == 1 and .[0].draining == true' >/dev/null
+for ((i=0; i<120; i++)); do
+  state=$(request GET)
+  jq -es 'length == 1 and .[0].draining == true and
+    (.[0].safe_to_restart | type == "boolean") and
+    (.[0].blockers | type == "object")' <<<"$state" >/dev/null
+  if jq -e '.safe_to_restart == true and .blockers == {}' <<<"$state" >/dev/null; then
+    exit 0
+  fi
+  jq '.blockers' <<<"$state" >&2
+  sleep 5
+done
+exit 1
 ```
-
-The response is a snapshot. A new task can start between a poll and a restart.
-Pause sources of new work and recheck immediately before stopping the container
-when that race matters. Queued or paused work may need resubmission after restart.
 
 ### Docker Compose with Prompt Dictation
 

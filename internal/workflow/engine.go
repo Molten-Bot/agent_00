@@ -19,6 +19,7 @@ import (
 
 	"github.com/Molten-Bot/agent_00/internal/config"
 	"github.com/Molten-Bot/agent_00/internal/githubutil"
+	"github.com/Molten-Bot/agent_00/internal/restart"
 	"github.com/Molten-Bot/agent_00/internal/tasktiming"
 )
 
@@ -331,6 +332,7 @@ type Outcome struct {
 	LegacyReviewedHead string `json:"reviewedHead,omitempty"`
 }
 type Engine struct {
+	Drain     *restart.Drain
 	Now       func() time.Time
 	Active    func(Definition) bool
 	Store     *Store
@@ -368,11 +370,13 @@ type Engine struct {
 	// MemoryPressure defers background ticks while host memory is exhausted.
 	MemoryPressure func() bool
 
-	wakeOnce   sync.Once
-	wake       chan struct{}
-	tickMu     sync.Mutex
-	submitting map[string]bool // Live input reservations, guarded by mu.
-	mu         sync.Mutex
+	wakeOnce sync.Once
+	wake     chan struct{}
+	tickMu   sync.Mutex
+	// A failed checkpoint must be retried before another merge attempt.
+	pendingReceipts []func() error  // guarded by tickMu
+	submitting      map[string]bool // Live input reservations, guarded by mu.
+	mu              sync.Mutex
 }
 
 var ErrIssueAdmissionPending = errors.New("waiting for issue claim recovery")
@@ -666,6 +670,9 @@ func (e *Engine) Run(ctx context.Context) {
 	defer retry.Stop()
 	retryOnly := false
 	for ctx.Err() == nil {
+		if e.Drain.Wait(ctx) != nil {
+			return
+		}
 		if err := e.tick(ctx, retryOnly); err != nil && e.Logf != nil {
 			var rate *githubutil.RateLimitError
 			if errors.As(err, &rate) {
@@ -737,10 +744,22 @@ func (e *Engine) Tick(ctx context.Context) error {
 func (e *Engine) tick(ctx context.Context, retryOnly bool) error {
 	e.tickMu.Lock()
 	defer e.tickMu.Unlock()
+	done := e.Drain.Begin("workflow")
+	if done == nil {
+		return nil
+	}
+	defer done()
 	return e.tickLocked(ctx, retryOnly)
 }
 
 func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
+	for len(e.pendingReceipts) > 0 {
+		if err := e.pendingReceipts[0](); err != nil {
+			return err
+		}
+		e.pendingReceipts[0] = nil
+		e.pendingReceipts = e.pendingReceipts[1:]
+	}
 	if e.MemoryPressure != nil && e.MemoryPressure() {
 		return nil
 	}
@@ -790,7 +809,7 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 	var errs []error
 	attempted := make(map[string]bool)
 	for _, r := range runs {
-		if ctx.Err() != nil || e.MemoryPressure != nil && e.MemoryPressure() {
+		if e.Drain.Closed() || ctx.Err() != nil || e.MemoryPressure != nil && e.MemoryPressure() {
 			return errors.Join(errs...)
 		}
 		// A merge already attempted in this tick may now have a new deadline.
@@ -873,7 +892,7 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 	cache := map[scanKey]snapshot{}
 	reportedErrors := map[scanKey]bool{}
 	for _, w := range d.Workflows {
-		if scanCtx.Err() != nil || e.MemoryPressure != nil && e.MemoryPressure() {
+		if e.Drain.Closed() || scanCtx.Err() != nil || e.MemoryPressure != nil && e.MemoryPressure() {
 			break
 		}
 		if !featureEnabled || !w.Enabled || !e.Allowed(w.Repository) {
@@ -931,7 +950,7 @@ func (e *Engine) tickLocked(ctx context.Context, retryOnly bool) error {
 		}
 		seen := make(map[string]bool, len(items))
 		for _, i := range items {
-			if scanCtx.Err() != nil {
+			if e.Drain.Closed() || scanCtx.Err() != nil {
 				return errors.Join(errs...)
 			}
 			if i.Kind != kind {
@@ -1243,7 +1262,7 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 	// The issue claim and workflow journal are separate writes. Preserve the
 	// GitHub result and the prior review state before updating the claim.
 	checkpointMerge := func(receipt *mergeReceipt, byApp bool) error {
-		return e.transaction(func(s *State) error {
+		persist := func(s *State) error {
 			current := s.run(r.ID)
 			if current == nil || current.RequestID != expected.RequestID ||
 				(current.LinkedPRURL() != "" && !strings.EqualFold(current.LinkedPRURL(), r.PRURL)) {
@@ -1271,7 +1290,19 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 				current.ObservedMerge = receipt
 			}
 			return nil
-		})
+		}
+		err := e.transaction(persist)
+		if err != nil && e.Drain != nil {
+			done := e.Drain.Continue("merge_receipt")
+			e.pendingReceipts = append(e.pendingReceipts, func() error {
+				if err := e.transaction(persist); err != nil {
+					return err
+				}
+				done()
+				return nil
+			})
+		}
+		return err
 	}
 	commit := func(finishedAt time.Time) error {
 		return e.transaction(func(s *State) error {
