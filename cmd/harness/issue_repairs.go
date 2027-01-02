@@ -533,8 +533,12 @@ func (w *issueRepairWork) start() error {
 	return w.queue.store.Save(w.record)
 }
 
-func (w *issueRepairWork) finish(state string, result app.Result) {
+func (w *issueRepairWork) finish(daemonCtx context.Context, result app.Result) {
 	defer w.lock.Close()
+	if !w.record.Started && daemonCtx.Err() != nil {
+		// Leave the saved dispatch intent for replay after shutdown.
+		return
+	}
 	record := w.record
 	record.PRURL = result.PRURL
 	record.Branch = result.Branch

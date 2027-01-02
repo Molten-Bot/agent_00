@@ -401,7 +401,7 @@ func TestIssueRepairOutboxKeepsSupersededRolloutSkipped(t *testing.T) {
 					}
 				}
 				err := waiting.start()
-				waiting.finish("", app.Result{Err: err})
+				waiting.finish(t.Context(), app.Result{Err: err})
 				repairs, readErr := q.store.List()
 				if readErr != nil || len(repairs) != 1 {
 					t.Fatalf("repair records = %d, err = %v", len(repairs), readErr)
@@ -583,4 +583,29 @@ func TestIssueRepairOutboxWithCorruptClaim(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIssueRepairShutdownBeforeStartReplaysDispatch(t *testing.T) {
+	t.Parallel()
+	claims, issue := lifecycleRecord(t)
+	q := issueRepairQueue{store: &localruntime.IssueRepairStore{Root: t.TempDir()}, claims: claims, logRoot: t.TempDir(), logf: t.Logf}
+	issue.RunError = "worker failed"
+	record := saveLegacyIssueRepair(t, &q, issue)
+	dispatch := func() *issueRepairWork {
+		t.Helper()
+		var work *issueRepairWork
+		q.reconcile(t.Context(), func(ctx context.Context, _ config.Config, _ bool, _ string, _ bool) (string, error) {
+			work = ctx.Value(issueRepairContextKey{}).(*issueRepairWork)
+			return work.record.RequestID, nil
+		})
+		if work == nil || work.record.Started || work.record.RequestID != record.RequestID {
+			t.Fatal("expected the same unstarted repair dispatch")
+		}
+		return work
+	}
+	work := dispatch()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	work.finish(ctx, app.Result{Err: ctx.Err()})
+	dispatch().lock.Close()
 }

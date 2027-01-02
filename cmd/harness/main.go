@@ -652,7 +652,7 @@ func runServer(args []string) int {
 			defer taskHandle.SetRunning(false)
 			if repairWork != nil {
 				runCtx = context.WithValue(runCtx, issueRepairContextKey{}, repairWork)
-				defer func() { repairWork.finish(finalState, issueResult) }()
+				defer func() { repairWork.finish(ctx, issueResult) }()
 			}
 			if issueWork != nil {
 				defer func() {

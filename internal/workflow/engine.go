@@ -1314,6 +1314,7 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 			}
 			if byApp {
 				current.AppMerge = receipt
+				current.MergeRequested = r.MergeRequested && receipt.PendingVerification
 			} else {
 				current.ObservedMerge = receipt
 			}
@@ -2101,11 +2102,9 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 			r.Reason = "Waiting for human approval"
 		} else if errors.Is(mergeErr, errMergePending) {
 			r.MergeRequested = true
-			if r.Item.Kind == "issue" || r.Item.Kind == "app" {
-				r.AppMerge = &mergeReceipt{Title: i.Title, PendingVerification: true}
-				if err := checkpointMerge(r.AppMerge, true); err != nil || stale {
-					return err
-				}
+			r.AppMerge = &mergeReceipt{Title: i.Title, PendingVerification: true}
+			if err := checkpointMerge(r.AppMerge, true); err != nil || stale {
+				return err
 			}
 			if !waitForQuota(mergeErr) {
 				r.Reason = "Waiting for GitHub to confirm the pull request merged"
@@ -2152,11 +2151,9 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 				r.Status, r.Reason = "merged", "Pull request merged"
 			} else {
 				r.MergeRequested = true
-				if r.Item.Kind == "issue" || r.Item.Kind == "app" {
-					r.AppMerge = &mergeReceipt{Title: i.Title, PendingVerification: true}
-					if err := checkpointMerge(r.AppMerge, true); err != nil || stale {
-						return err
-					}
+				r.AppMerge = &mergeReceipt{Title: i.Title, PendingVerification: true}
+				if err := checkpointMerge(r.AppMerge, true); err != nil || stale {
+					return err
 				}
 				r.Reason = "Waiting for GitHub to confirm the pull request merged"
 			}

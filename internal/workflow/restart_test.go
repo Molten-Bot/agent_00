@@ -151,3 +151,54 @@ func TestRestartDrainWorkerOutcome(t *testing.T) {
 		t.Fatalf("receipt not checkpointed: %+v %+v", e.Drain.Status(), s.Runs[0].Outcome)
 	}
 }
+
+func TestRestartDrainPendingPRMerge(t *testing.T) {
+	t.Parallel()
+	for _, pending := range []bool{true, false} {
+		name := "open after merge"
+		if pending {
+			name = "pending response"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := definition("merge")
+			w.Merge.Enabled, w.Merge.RequireApproval = true, false
+			e, _, _ := testEngine(t, w)
+			e.Drain = &restart.Drain{}
+			if err := e.transaction(func(s *State) error {
+				s.Runs = []Run{{ID: "activation", Workflow: w, Status: "waiting", PRURL: "https://github.com/acme/repo/pull/12", Item: Item{Kind: "pr", Repository: w.Repository}}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.InspectPR = func(context.Context, string, string) (Item, error) {
+				return Item{Open: true, HeadSHA: "head", ChecksPassed: true}, nil
+			}
+			e.InspectPRState = e.InspectPR
+			path, badPath := e.StatePath, t.TempDir()
+			merges := 0
+			e.Merge = func(context.Context, Run) error {
+				merges++
+				e.StatePath = badPath
+				if pending {
+					return errMergePending
+				}
+				return nil
+			}
+			err := e.Tick(t.Context())
+			e.Drain.Set(true)
+			if v := e.Drain.Status(); err == nil || v.Safe || v.Blockers["merge_receipt"] != 1 {
+				t.Fatalf("checkpoint failure: %v %+v", err, v)
+			}
+			e.StatePath = path
+			if err := e.flushReceipts(); err != nil || !e.Drain.Status().Safe {
+				t.Fatalf("receipt retry: %v %+v", err, e.Drain.Status())
+			}
+			restarted := &Engine{Store: e.Store, StatePath: path, Enabled: e.Enabled, Allowed: e.Allowed, Fetch: e.Fetch, InspectPR: e.InspectPR, InspectPRState: e.InspectPRState, Merge: e.Merge}
+			tick(t, restarted)
+			runs, err := restarted.Runs()
+			if err != nil || merges != 1 || len(runs) != 1 || !runs[0].MergeRequested || runs[0].AppMerge == nil || !runs[0].AppMerge.PendingVerification {
+				t.Fatalf("pending merge lost: submissions=%d runs=%+v err=%v", merges, runs, err)
+			}
+		})
+	}
+}
