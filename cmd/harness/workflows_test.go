@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -717,5 +718,144 @@ func TestFailedAppDraftRetryHTTPAfterRestart(t *testing.T) {
 				t.Fatalf("retry journal lost draft or merge policy: %+v, %v", runs, err)
 			}
 		})
+	}
+}
+
+func TestWorkflowInputHTTPRestartAtAdmission(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"prompt", "chat", "json", "library"} {
+		for _, boundary := range []string{"waiting", "started", "stopped"} {
+			t.Run(source+"/"+boundary, func(t *testing.T) {
+				init := localruntime.InitConfig{RuntimeConfigPath: filepath.Join(t.TempDir(), "config.json")}
+				if err := os.WriteFile(init.RuntimeConfigPath, []byte(`{"workflow_enabled":true}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				const id = "original-task"
+				var captured config.Config
+				var submissions, publications int
+				var release func()
+				newServer := func() *web.Server {
+					broker := web.NewBroker()
+					server := web.NewServer("", broker)
+					if err := configureWorkflows(t.Context(), init, nil, &server, broker, nil, nil); err != nil {
+						t.Fatal(err)
+					}
+					server.Workflows.InspectPRState = func(context.Context, string, string) (workflow.Item, error) { return workflow.Item{Merged: true}, nil }
+					controller := newLocalTaskController()
+					server.ActiveTasks = controller.ActiveTasks
+					server.StopTask = func(_ context.Context, id string) error { return controller.Stop(id) }
+					server.ReviewSettingsStatus = func(context.Context) (web.ReviewSettingsState, error) {
+						return web.ReviewSettingsState{ChatEnabled: true, JSONEnabled: true}, nil
+					}
+					server.SubmitLocalPrompt = func(ctx context.Context, body []byte) (string, error) {
+						c, err := parseWorkflowOrSelection(body)
+						if err != nil {
+							return "", err
+						}
+						if submissions == 0 {
+							captured = c
+						} else {
+							input, _ := ctx.Value(workflowInputSubmission{}).(workflowInputSubmission)
+							if input.requestID != id || input.source != source || !reflect.DeepEqual(c, captured) {
+								t.Fatal("recovery changed request, route, input or policy")
+							}
+						}
+						submissions++
+						attempt := fmt.Sprint(submissions)
+						if err := server.Workflows.BindInput(c.Workflow.EventID, id, attempt); err != nil {
+							return "", err
+						}
+						_, cancel := context.WithCancelCause(t.Context())
+						t.Cleanup(func() { cancel(nil) })
+						handle := controller.registerWithStop(id, cancel, server.Workflows.StopWaitingInput)
+						broker.RecordTaskRunConfigWithSource(id, body, source)
+						broker.IngestLog("task status=queued request_id=" + id)
+						release = func() {
+							handle.SetRunning(true)
+							if err := server.Workflows.StartInput(c.Workflow.EventID, id, attempt); err != nil {
+								t.Fatal(err)
+							}
+							if boundary == "waiting" {
+								if err := server.Workflows.RecordInputPR(c.Workflow.EventID, id, "https://github.com/acme/repo/pull/42"); err != nil {
+									t.Fatal(err)
+								}
+								publications++
+							}
+						}
+						return id, nil
+					}
+					return &server
+				}
+				server := newServer()
+				w := workflow.Definition{ID: "fixture", Name: "Fixture", Repository: "acme/repo", Enabled: true, TaskCap: new(1),
+					Trigger: workflow.Trigger{Event: "app." + source}, Filters: workflow.Filters{Mode: "all"},
+					Task: workflow.Task{Kind: "implement", IssueLinkMode: "reference"}, Merge: workflow.Merge{Method: "squash"}}
+				policy := workflow.ExecutionPolicy{ReviewCycles: 1, ReviewAgent: config.ReviewAgentConfig{Complexity: "easy", Instructions: "Verify fixture bytes."}}
+				doc := workflow.Document{Version: workflow.Version, DefaultExecution: &policy, Workflows: []workflow.Definition{w}}
+				if _, err := server.Workflows.Store.Save(doc); err != nil {
+					t.Fatal(err)
+				}
+				path, body := "/api/local-prompt", `{"repoUrl":"https://github.com/acme/repo","prompt":"Update fixture."}`
+				if source == "library" {
+					path, body = "/api/library/run", `{"repoUrl":"https://github.com/acme/repo","libraryTaskName":"unit-test-coverage"}`
+				}
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("X-Agent-Task-Source", source)
+				resp := httptest.NewRecorder()
+				server.Handler().ServeHTTP(resp, req)
+				if resp.Code != 202 || submissions != 1 {
+					t.Fatalf("HTTP %d: %s", resp.Code, resp.Body)
+				}
+				checkQueued := func() {
+					resp := httptest.NewRecorder()
+					server.Handler().ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+					var status struct {
+						Stats map[string]any `json:"stats"`
+					}
+					if json.Unmarshal(resp.Body.Bytes(), &status) != nil || status.Stats["active_tasks"] != float64(0) || status.Stats["pending_tasks"] != float64(1) {
+						t.Fatalf("stats = %v", status.Stats)
+					}
+				}
+				checkQueued()
+				doc, err := server.Workflows.Store.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				doc.DefaultExecution.ReviewCycles = 3
+				if _, err := server.Workflows.Store.Save(doc); err != nil {
+					t.Fatal(err)
+				}
+				switch boundary {
+				case "started":
+					release()
+				case "stopped":
+					if err := server.StopTask(t.Context(), id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				restart := func() {
+					server = newServer()
+					for range 2 {
+						if err := server.Workflows.Tick(t.Context()); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				restart()
+				want := 1
+				if boundary == "waiting" {
+					want = 2
+					checkQueued()
+					release()
+					if publications != 1 {
+						t.Fatal("expected one PR")
+					}
+				}
+				restart()
+				if submissions != want {
+					t.Fatalf("submissions = %d, want %d", submissions, want)
+				}
+			})
+		}
 	}
 }

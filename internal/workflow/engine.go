@@ -191,6 +191,7 @@ type Run struct {
 	Input         *config.Config   `json:"input,omitempty"`
 
 	InputForgotten      bool             `json:"inputForgotten,omitempty"`
+	InputWaiting        bool             `json:"inputWaiting,omitempty"`
 	InputAttempt        string           `json:"inputAttempt,omitempty"`
 	TimingWait          *tasktiming.Span `json:"timingWait,omitempty"`
 	TimingChecksResumed bool             `json:"timingChecksResumed,omitempty"`
@@ -339,8 +340,9 @@ type Engine struct {
 	Fetch     func(context.Context, string, ScanNeeds) ([]Item, error)
 	Submit    func(context.Context, Run) (string, error)
 	// InputQueued publishes the task receipt while its input waits for capacity.
-	InputQueued func(Run)
-	Status      func(string) Outcome
+	InputQueued  func(Run)
+	InputMissing func(string) bool
+	Status       func(string) Outcome
 	// InputReviewRefresh exposes a retry once the app draft's review is stale.
 	InputReviewRefresh func(Run) error
 	// Reconcile looks for a worker binding. ErrIssueAdmissionPending means a
@@ -1277,7 +1279,7 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 			if current == nil || !sameOutcome(current.Outcome, expected.Outcome) || current.Status != expected.Status ||
 				current.RequestID != expected.RequestID || current.PRURL != expected.PRURL || !reflect.DeepEqual(current.TimingWait, expected.TimingWait) ||
 				current.TimingChecksResumed != expected.TimingChecksResumed || current.InputForgotten != expected.InputForgotten ||
-				current.InputAttempt != expected.InputAttempt || (current.Input == nil) != (expected.Input == nil) {
+				current.InputWaiting != expected.InputWaiting || current.InputAttempt != expected.InputAttempt || (current.Input == nil) != (expected.Input == nil) {
 				stale = true
 				return errJournalUnchanged
 			}
@@ -1512,6 +1514,24 @@ func (e *Engine) reconcileRun(ctx, tickCtx context.Context, original Run, w Defi
 			r.AppMerge = nil
 		}
 		return finish()
+	}
+	// Bound inputs already hold a workflow slot. Only a positive pre-execution
+	// marker permits replay; old journals and interrupted workers lack one.
+	if r.InputWaiting && r.Input != nil && r.RequestID != "" && r.Outcome == nil && r.LinkedPRURL() == "" &&
+		(r.Status == "running" || r.Status == "dispatching") && e.InputMissing != nil && e.InputMissing(r.RequestID) {
+		if !active || !e.StillEnabled(r.Workflow) {
+			return nil
+		}
+		r.Status, r.InputAttempt = "dispatching", ""
+		if err := finish(); err != nil || stale {
+			return err
+		}
+		// Keep the reservation recoverable if enqueue fails before binding.
+		request, err := e.Submit(tickCtx, r)
+		if err != nil {
+			return err
+		}
+		return e.finishSubmission(r.ID, request, nil)
 	}
 	if r.Status == "pending_action" || r.Status == pendingInput {
 		if r.Status == pendingInput {

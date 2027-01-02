@@ -115,7 +115,7 @@ func (r Run) InputRequestID() string { return inputRequestPrefix + r.ID }
 
 func IsQueuedInputRequest(id string) bool { return strings.HasPrefix(id, inputRequestPrefix) }
 
-// BindInput records worker admission before the worker can make changes.
+// BindInput reserves the request identity before scheduler admission.
 func (e *Engine) BindInput(eventID, requestID, attempt string) error {
 	return e.bindInput(eventID, requestID, attempt, false)
 }
@@ -144,10 +144,11 @@ func (e *Engine) bindInput(eventID, requestID, attempt string, resumeWorkspace b
 				(r.Status != "dispatching" && r.Status != "running") {
 				return ErrActivationNotFound
 			}
-			r.InputAttempt = attempt
+			r.InputAttempt, r.InputWaiting = attempt, false
 			return nil
 		}
-		if r.Status != "dispatching" || r.RequestID != "" {
+		recovering := r.InputWaiting && r.InputAttempt == "" && r.RequestID == requestID && r.Outcome == nil && r.LinkedPRURL() == ""
+		if r.Status != "dispatching" || (r.RequestID != "" && !recovering) {
 			return ErrActivationNotFound
 		}
 		if prior := s.run(r.RetryOf); prior != nil && prior.RequestID == requestID {
@@ -155,7 +156,39 @@ func (e *Engine) bindInput(eventID, requestID, attempt string, resumeWorkspace b
 			prior.Status, prior.Reason = "completed", "Superseded by same-task retry"
 		}
 		r.RequestID, r.InputAttempt = requestID, attempt
+		r.InputWaiting = r.RetryOf == "" && r.LinkedPRURL() == ""
 		return nil
+	})
+}
+
+// StartInput durably closes the replay window before the first worker runs.
+func (e *Engine) StartInput(eventID, requestID, attempt string) error {
+	return e.transaction(func(s *State) error {
+		r := s.run(eventID)
+		if r == nil || r.RequestID != requestID || r.InputAttempt != attempt || r.Outcome != nil ||
+			(r.Status != "running" && r.Status != "dispatching") {
+			return ErrActivationNotFound
+		}
+		if !r.InputWaiting {
+			return errJournalUnchanged
+		}
+		r.InputWaiting = false
+		return nil
+	})
+}
+
+// StopWaitingInput persists an operator stop before the scheduler wait is canceled.
+func (e *Engine) StopWaitingInput(requestID string) error {
+	return e.transaction(func(s *State) error {
+		for i := range s.Runs {
+			r := &s.Runs[i]
+			if r.RequestID == requestID && r.InputWaiting && r.Outcome == nil {
+				r.InputWaiting = false
+				r.Outcome = &Outcome{Status: "failed", Reason: "Task was stopped by operator", CompletedAt: e.now()}
+				return nil
+			}
+		}
+		return errJournalUnchanged
 	})
 }
 
