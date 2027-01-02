@@ -761,11 +761,10 @@ test('review cycles loop through an independently configurable review agent', as
  assert.equal(await label.locator('svg.lucide-refresh-ccw-dot').count(),1);
  assert.equal(await edge.getAttribute('aria-label'),'Review cycles and review agent, up to 1 cycle');
  const paths=edge.locator('.react-flow__edge-path');
- assert.equal(await paths.count(),2);
- const marker=await paths.first().getAttribute('marker-end');
+ assert.equal(await paths.count(),1);
+ const marker=await paths.getAttribute('marker-end');
  assert.match(marker,/arrowclosed/);
- assert.equal(await paths.last().getAttribute('marker-end'),marker);
- assert.match(await paths.last().getAttribute('d'),/ Q /);
+ assert.equal(await paths.getAttribute('marker-start'),marker);
 
  await page.getByRole('button',{name:'4 passes',exact:true}).click();
  await label.getByText('4',{exact:true}).waitFor();
@@ -863,7 +862,7 @@ test('dragging a workflow node keeps nodes and edges visible', async t => {
 
  const node=page.locator('.react-flow__node[data-id="task"]');
  const source=node.locator('.react-flow__handle.source');
- await page.waitForFunction(()=>document.querySelectorAll('.react-flow__edge-path').length===6);
+ await page.waitForFunction(()=>document.querySelectorAll('.react-flow__edge-path').length===5);
  await node.hover();
  const initialTransform=await node.evaluate(el=>el.style.transform);
  const start=await node.boundingBox();
@@ -887,7 +886,7 @@ test('dragging a workflow node keeps nodes and edges visible', async t => {
   return window.dragFrames;
  });
  assert.ok(frames.length>1);
- assert.ok(frames.every(frame=>frame.edges===6&&!frame.hidden), 'nodes and edges stay visible while dragging');
+ assert.ok(frames.every(frame=>frame.edges===5&&!frame.hidden), 'nodes and edges stay visible while dragging');
  assert.equal(await source.getAttribute('data-handlepos'),'bottom');
  const dragged=await node.boundingBox();
  assert.notEqual(await node.evaluate(el=>el.style.transform),initialTransform);

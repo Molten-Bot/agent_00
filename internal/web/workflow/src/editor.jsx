@@ -11,7 +11,6 @@ import {
   ControlButton,
   MiniMap,
   Handle,
-  Position,
   useUpdateNodeInternals,
   useReactFlow,
 } from "@xyflow/react";
@@ -98,15 +97,9 @@ function StepNode({ id, data, selected, sourcePosition, targetPosition }) {
 const nodeTypes = { workflow: StepNode };
 function ReviewCycleEdge(props) {
   const [path, x, y] = getSmoothStepPath(props);
-  const { sourceX, sourceY, targetX, targetY, sourcePosition } = props;
-  const horizontal = sourcePosition === Position.Left || sourcePosition === Position.Right;
-  const returnX = (sourceX + targetX) / 2 + (horizontal ? 0 : 48);
-  const returnY = (sourceY + targetY) / 2 + (horizontal ? 48 : 0);
-  const returnPath = `M ${targetX},${targetY} Q ${returnX},${returnY} ${sourceX},${sourceY}`;
   return (
     <>
-      <BaseEdge path={path} markerEnd={props.markerEnd} />
-      <BaseEdge path={returnPath} markerEnd={props.markerEnd} interactionWidth={0} />
+      <BaseEdge path={path} markerStart={props.markerStart} markerEnd={props.markerEnd} />
       <EdgeLabelRenderer>
         <span className="wf-review-cycle-label" aria-hidden="true"
           style={{ transform: `translate(${x}px, ${y}px) translate(-50%, -50%)` }}>

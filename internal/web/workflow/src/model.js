@@ -142,6 +142,7 @@ export function diagram(w) {
       sourceHandle: "reviewAgent",
       target: "reviewAgent",
       type: "reviewCycle",
+      markerStart: cycleArrow,
       markerEnd: cycleArrow,
       data: { cycles: w.reviewCycles },
       ariaLabel: `Review cycles and review agent, up to ${label}`,

@@ -38,6 +38,7 @@ test("diagram represents actual policy and preserves layout", () => {
   const reviewEdge = graph.edges.find(edge => edge.id === "review-reviewAgent");
   assert.equal(reviewEdge.data.cycles, 5);
   assert.equal(reviewEdge.ariaLabel, "Review cycles and review agent, up to 5 cycles");
+  assert.equal(reviewEdge.markerStart.type, "arrowclosed");
   assert.equal(reviewEdge.markerEnd.type, "arrowclosed");
   assert.equal(graph.edges.filter(edge => edge.markerStart || edge.markerEnd).length, 1);
   assert.match(graph.nodes.find((n) => n.id === "merge").data.detail, /rebase/);
